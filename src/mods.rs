@@ -449,6 +449,8 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
         return Ok(Vec::new());
     }
 
+    mount_asset_overlays(&manager)?;
+
     if !enabled.is_empty() {
         let mut payload = LifecycleStartupPayload {
             mods_dir: Some(mods_dir.to_string_lossy().into_owned()),
@@ -469,6 +471,41 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
         .unwrap_or_else(|e| e.into_inner());
     *slot = Some(manager);
     Ok(enabled)
+}
+
+static ASSET_OVERLAYS_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when an enabled directory mod declares `[[asset_overlays]]`.
+fn declares_asset_overlays(manager: &ModManager) -> bool {
+    let dirs: std::collections::HashMap<_, _> = manager
+        .statuses()
+        .into_iter()
+        .filter_map(|status| match status.source {
+            d2_mod::ModSource::Directory(dir) => Some((status.id, dir)),
+            _ => None,
+        })
+        .collect();
+    manager.enabled_mods().iter().any(|id| {
+        dirs.get(id).is_some_and(|dir| {
+            ModManifest::load_from_file(&dir.join("mod.toml")).is_ok_and(|m| !m.asset_overlays.is_empty())
+        })
+    })
+}
+
+/// Mounts the enabled mods' asset overlays onto the game files, opening them first, so every later reader sees them.
+fn mount_asset_overlays(manager: &ModManager) -> ModResult<()> {
+    use std::sync::atomic::Ordering;
+    if !declares_asset_overlays(manager) {
+        return Ok(());
+    }
+    if ASSET_OVERLAYS_MOUNTED.load(Ordering::Acquire) {
+        record_startup_warning("Asset overlays are mounted once per process; restart the client to apply overlay changes.");
+        return Ok(());
+    }
+    let files = crate::play::open_game_files().map_err(|e| ModError::Asset(e.0))?;
+    files.mount_mod_overlays(manager).map_err(|e| ModError::Asset(e.0))?;
+    ASSET_OVERLAYS_MOUNTED.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// Discovers mods in `mods_dir`, applies persisted `enabled` and `load_order` overrides onto each
@@ -1092,6 +1129,34 @@ number = 4
         assert_eq!(removed, 1);
         assert!(!manager.hooks().has_any_hooks());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn startup_mounts_enabled_mod_asset_overlays_onto_game_files() {
+        let files = d2r_assets::gamefiles::require();
+        let tmp = std::env::temp_dir().join(format!("d2r_client_overlay_mount_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mods = tmp.join("mods");
+        let overlay = mods.join("overlay-mod/files");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(overlay.join("Fresh.TXT"), b"overlay bytes").unwrap();
+        std::fs::write(
+            mods.join("overlay-mod/mod.toml"),
+            "id = \"overlay-mod\"\nname = \"Overlay\"\nversion = \"1.0.0\"\n\n[[asset_overlays]]\ndir = \"files\"\nvirtual_prefix = \"data/overlay_startup_probe\"\n",
+        )
+        .unwrap();
+        let path = "data/overlay_startup_probe/fresh.txt";
+        assert!(!files.contains(path));
+
+        let mut manager = ModManager::new(Arc::new(d2_mod::HookRegistry::new()));
+        let (found, enabled, errors) =
+            discover_and_enable_resilient(&mut manager, &mods, &crate::mods_ui::PersistedModsState::default()).unwrap();
+        assert_eq!((found, enabled.len(), errors.len()), (1, 1, 0), "{errors:?}");
+        mount_asset_overlays(&manager).unwrap();
+
+        assert!(files.contains(path));
+        assert_eq!(files.read(path).unwrap(), b"overlay bytes");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

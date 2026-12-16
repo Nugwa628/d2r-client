@@ -1,12 +1,18 @@
 //! crates/client-split: `open_assets` (moved from play.rs unchanged): the game files and the prewarm threads
 //! before a window opens. play.rs re-exports it as `crate::play::open_assets`.
 
+/// The active game files: opened from `D2R_GAME_FILES`, else from the app cache (idempotent).
+pub fn open_game_files() -> Result<&'static d2r_assets::gamefiles::GameFiles, d2r_assets::Error> {
+    use d2r_assets::gamefiles;
+    match gamefiles::init_from_env()? {
+        Some(files) => Ok(files),
+        None => gamefiles::init(&d2r_assets::app_paths::cache_root()),
+    }
+}
+
 pub fn open_assets() -> Result<(), Box<dyn std::error::Error>> {
     use d2r_assets::gamefiles;
-    if gamefiles::init_from_env()?.is_none() {
-        let cache = d2r_assets::app_paths::cache_root();
-        gamefiles::init(&cache)?;
-    }
+    open_game_files()?;
     // Bind before starting prewarm. Realm startup reuses this cached profile.
     // The engine queries the live session on each frame, including after disconnect.
     #[cfg(feature = "world")]
