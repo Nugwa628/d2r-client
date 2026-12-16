@@ -81,6 +81,7 @@ pub fn quest_event_sounds(event: crate::wire::quest_events::QuestEvent) -> &'sta
     }
 }
 
+/// Invariant: keys strictly on the `monstats.txt` `Id`, never the HD `monsters.json` token, so mod monsters drawn with `ancientbarb1|2|3` HD tokens do not trigger `ancient_death_hd`.
 /// Secondary scripted CASC boss & Act V Minion (Eldritch) death audio
 /// (delayed to match the death burst after the initial voice, or immediate when `monsounds.txt` `DeathSound` is empty
 /// such as `nihlathakboss` -> `quest_nihlathakdeath` and `minion1..8` -> `minion_death_a1`).
@@ -1814,6 +1815,10 @@ fn play_cue_bounded(
         _ => sounds.play_resolved(sound),
     }
 }
+
+#[cfg(test)]
+#[path = "monster_sounds_mod_tests.rs"]
+mod monster_sounds_mod_tests;
 
 #[cfg(test)]
 mod tests {
