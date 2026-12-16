@@ -427,7 +427,7 @@ fn snapshot(world: &World, rules: &ItemRules, items: &mut LiveItems, wire: &Pric
         None,
         &|item| wire.header(item),
     );
-    let attributes: std::collections::BTreeMap<u8, u32> = [(0, strength), (1, energy), (2, dexterity), (3, vitality), (12, level)].into();
+    let attributes: std::collections::BTreeMap<u16, u32> = [(0, strength), (1, energy), (2, dexterity), (3, vitality), (12, level)].into();
     let view = items.view();
     let births: Arc<[BagBirth]> = view.items.iter().filter_map(|v| BagBirth::read(PLAYER, items.get(v.id)?)).collect();
     let stash = world.stash.then(|| {

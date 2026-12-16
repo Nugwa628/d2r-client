@@ -1,6 +1,7 @@
 use d2_gs::d2gs::{Position, WorldEvent};
 use d2_gs::d2gs_messages::ServerMessage;
-use d2_gs::unit_states::{SendWidth, StateMessage, StateStat, decode_state_message};
+use crate::native_profile::decode_state_message;
+use d2_gs::unit_states::{SendWidth, StateMessage, StateStat};
 
 use crate::wire::state_header::state_header;
 

@@ -872,7 +872,8 @@ impl MonsterRegistry {
         use d2_gs::hirelings::PetPacket;
         use d2_gs::monsters::UNIT_MONSTER;
         use d2_gs::skill_casts::CastPacket;
-        use d2_gs::unit_states::{decode_state_message, StateMessage};
+        use d2_gs::unit_states::StateMessage;
+        use crate::native_profile::decode_state_message;
         // Classic state 105 carries itemstatcost stat 172 (alignment).
         const ALIGNMENT_STATE: u8 = 105;
         const ALIGNMENT_STAT: u16 = 172;

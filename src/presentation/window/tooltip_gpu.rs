@@ -347,7 +347,7 @@ pub(super) fn presenter_lines(ui: &UiState, item: &crate::presentation::ItemView
         snapshot.inventory.as_deref(),
         tables,
         snapshot.difficulty,
-        snapshot.hud.attributes.get(&model::stat::LEVEL).copied(),
+        snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied(),
         class.and_then(|c| tables.class_table_name(c)),
         class,
         snapshot.item_requirements.as_deref(),

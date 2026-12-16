@@ -185,12 +185,12 @@ pub struct Snapshot {
 }
 
 /// Attributes that change by themselves between sessions (current life, mana and stamina).
-pub const VOLATILE_ATTRIBUTES: [u8; 3] = [6, 8, 10];
+pub const VOLATILE_ATTRIBUTES: [u16; 3] = [6, 8, 10];
 
 impl Snapshot {
     pub fn build(
         items: impl IntoIterator<Item = String>,
-        attributes: &BTreeMap<u8, u32>,
+        attributes: &BTreeMap<u16, u32>,
         skills: impl IntoIterator<Item = (u16, u8)>,
         quest_record: Option<&[u8]>,
         quest_log: Option<String>,
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn snapshot_round_trips_and_ignores_current_vitals() {
         let mut attrs = BTreeMap::new();
-        attrs.insert(6u8, 100u32 << 8);
+        attrs.insert(6u16, 100u32 << 8);
         attrs.insert(14, 40000);
         attrs.insert(15, 105000);
         let a = Snapshot::build(["crs bag 0 0".to_string(), "hp1 belt 1".into()], &attrs, [(36, 20), (37, 0)], Some(&[1, 2]), Some("log".into()), Some("1,2".into()));
@@ -317,7 +317,7 @@ mod tests {
     #[test]
     fn snapshot_diff_names_moved_items_gold_and_missing_sections() {
         let mut attrs = BTreeMap::new();
-        attrs.insert(14u8, 40000u32);
+        attrs.insert(14u16, 40000u32);
         let a = Snapshot::build(["rin stash 0 0".to_string()], &attrs, [], Some(&[1]), None, Some("1".into()));
         attrs.insert(14, 39000);
         let b = Snapshot::build(["rin bag 0 0".to_string()], &attrs, [], Some(&[1]), None, Some("1".into()));

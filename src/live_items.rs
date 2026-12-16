@@ -625,7 +625,11 @@ impl StatTables {
             (r.id, def)
         }));
         let (defs, writer_widths, supports_op13) = match server {
-            S::Installed => (Arc::new(installed()), false, true),
+            S::Installed => {
+                // The tables' own ids select the extended width; an extended data profile selects it too.
+                let data = crate::native_profile::data_profile();
+                (Arc::new(if data.is_extended() { installed().with_profile(data) } else { installed() }), false, true)
+            }
             S::D2r { items, durability_percent_op13, .. } => (Arc::clone(items), true, *durability_percent_op13),
             S::Classic { items, durability_percent_op13, .. } => (Arc::new(installed().with_server_columns(items)), true, *durability_percent_op13),
             S::Missing(_) => return None,
@@ -2037,7 +2041,8 @@ impl LiveItems {
             sockets: width_of(194, t.sockets),
         };
         let types = (header.quality == ItemQuality::Normal).then(|| normal_types(entry));
-        let again = bits.continue_tail(types, layout);
+        let profile = self.stat_tables.as_ref().map_or_else(crate::native_profile::data_profile, |t| t.defs.profile());
+        let again = bits.continue_tail_for_profile(types, layout, profile);
         match again.tail {
             Some(tail) if again.complete == Some(header) && again.stop == Some(ItemStop::Tables) => {
                 let stats = match (&self.stat_tables, tail.stat_lists) {
@@ -6122,6 +6127,44 @@ Odd	odd	1	1	x
         let tkf = bits(F, ItemMode::Stored, stored(4, 0, Some(InvPage::Inventory)), code(b"tkf "));
         l.apply(&world(ItemAction::PutInContainer, 192, tkf));
         assert_eq!(l.get(192).unwrap().own_stats(), OwnStats::Unknown);
+    }
+
+    #[test]
+    fn extended_item_tails_decode_ten_bit_stat_lists_from_0x9c_and_0x9d() {
+        use d2r_assets::item_catalog::{ITEMSTATCOST, ITEMTYPES};
+        let mut f = HashMap::new();
+        let head = "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\tstackable\tmaxstack\tgemsockets\tnodurability\tdurability\n";
+        f.insert(WEAPONS, head.to_owned());
+        f.insert(ARMOR, format!("{head}Cap\thelm\tcap\tcap\t2\t2\tinvcap\t0\t0\t2\t0\t12\n"));
+        f.insert(MISC, head.to_owned());
+        f.insert(ITEMTYPES, "Code\tEquiv1\nhelm\tarmo\narmo\t\n".to_owned());
+        f.insert(
+            ITEMSTATCOST,
+            "Stat\t*ID\tSave Bits\tSave Add\tSave Param Bits\tValShift\top\top stat1\top stat2\top stat3\n\
+             armorclass\t31\t11\t10\t\t\t\t\t\t\nfireresist\t39\t8\t50\t\t\t\t\t\t\ndurability\t72\t9\t0\t\t\t\t\t\t\n\
+             maxdurability\t73\t8\t0\t\t\t\t\t\t\nitem_numsockets\t194\t4\t0\t\t\t\t\t\t\nwidestat511\t511\t8\t0\t\t\t\t\t\t\nwidestat538\t538\t8\t0\t\t\t\t\t\t\n"
+                .to_owned(),
+        );
+        let catalog = Arc::new(ItemCatalog::load(&Files(f, HashSet::new()), "enUS"));
+        let mut l = LiveItems::with_server_columns(Some(catalog), &crate::server_stats::ServerColumns::Installed);
+        l.set_player(ME);
+        assert!(l.stat_tables.as_ref().unwrap().defs.profile().is_extended(), "a stat above 510 selects the ten-bit stat id");
+        // Magic cap whose list starts with stat 511 = 5 (the nine-bit terminator), then fire resist +10 (written 60, Save Add 50), stat 538 = 7.
+        let mut w = Bits::complete(F, b"cap ", 2, 0, 4);
+        w.put(0, 22).put(3 + 10, 11).put(12, 8).put(12, 9).put(511, 10).put(5, 8).put(39, 10).put(60, 8).put(538, 10).put(7, 8).put(0x3ff, 10);
+        let bits = d2_items::items::decode_item_bits(&w.bytes);
+        l.apply(&world(ItemAction::PutInContainer, 301, bits.clone()));
+        l.apply(&owned(ItemAction::PutInContainer, 302, (0, ME), bits));
+        for id in [301, 302] {
+            let stats = l.get(id).unwrap().own_stats();
+            assert_eq!([39, 511, 538].map(|stat| stats.active_total(stat, 0)), [Some(10), Some(5), Some(7)], "item {id}");
+        }
+        // Normal runeword cap: an empty base list, then a runeword list with stat 538. A nine-bit terminator misreads both.
+        let mut w = Bits::complete(F | ItemFlags::RUNEWORD | ItemFlags::SOCKETED, b"cap ", 4, 0, 2);
+        w.put(20507, 16).put(3 + 10, 11).put(12, 8).put(12, 9).put(2, 4).put(0x3ff, 10).put(538, 10).put(7, 8).put(0x3ff, 10);
+        l.apply(&world(ItemAction::PutInContainer, 303, d2_items::items::decode_item_bits(&w.bytes)));
+        let stats = l.get(303).unwrap().own_stats();
+        assert_eq!((stats.active_total(538, 0), stats.active_total(39, 0)), (Some(7), Some(0)), "runeword list");
     }
 
     #[cfg(test)]

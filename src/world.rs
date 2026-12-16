@@ -49,13 +49,22 @@ pub(crate) fn exp_tracking_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_EXP_TRACKING").map_or(true, |v| v.trim() != "0"))
 }
 
+/// A stat id below 256 means the same under every data profile, so the consumers that match classic ids read it as
+/// [`WorldEvent::Attribute`]; only a stat above 255 stays [`WorldEvent::WideAttribute`].
+pub fn narrow_attribute(event: WorldEvent) -> WorldEvent {
+    match event {
+        WorldEvent::WideAttribute { id, raw } => u8::try_from(id).map_or(event, |id| WorldEvent::Attribute { id, raw }),
+        other => other,
+    }
+}
+
 /// Values published by the game server during this character's session.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PlayerHud {
     pub character_name: String,
     pub class: Option<u8>,
     pub skill_owner: Option<SkillOwner>,
-    pub attributes: std::collections::BTreeMap<u8, u32>,
+    pub attributes: std::collections::BTreeMap<u16, u32>,
     pub life: Option<u32>,
     pub max_life: Option<u32>,
     pub mana: Option<u32>,
@@ -334,6 +343,21 @@ mod tests {
     }
 
     #[test]
+    fn wide_attributes_keep_their_full_stat_id_in_the_hud() {
+        let mut world = ClientWorld::new("Wide");
+        world.apply(&WorldEvent::WideAttribute { id: 538, raw: 70 });
+        world.apply(&WorldEvent::WideAttribute { id: 1022, raw: 3 });
+        world.apply(&WorldEvent::WideAttribute { id: 7, raw: 500 << 8 });
+        assert_eq!((world.hud.attributes.get(&538), world.hud.attributes.get(&1022)), (Some(&70), Some(&3)));
+        assert_eq!((world.hud.attributes.get(&7), world.hud.max_life), (Some(&(500 << 8)), Some(500)), "a classic id through the wide frame");
+        let classic = |id| WorldEvent::Attribute { id, raw: 4 };
+        let wide = |id| WorldEvent::WideAttribute { id, raw: 4 };
+        assert_eq!([12, 255].map(|id| narrow_attribute(wide(id))), [classic(12), classic(255)]);
+        assert_eq!([256, 538].map(|id| narrow_attribute(wide(id))), [wide(256), wide(538)]);
+        assert_eq!(narrow_attribute(WorldEvent::LoadComplete), WorldEvent::LoadComplete);
+    }
+
+    #[test]
     fn unspent_points_and_base_attributes_follow_the_assigned_local_player() {
         use d2_gs::ui_commands::stat;
         let mut world = ClientWorld::new("Sage");
@@ -347,16 +371,16 @@ mod tests {
         world.apply(&update(stat::MAX_STAMINA, 80 << 8));
         world.apply(&assign(9, b"Sage"));
         world.apply(&assign(10, b"Other"));
-        assert_eq!(world.hud.attributes.get(&stat::STRENGTH), Some(&25));
-        assert_eq!(world.hud.attributes.get(&stat::STAT_POINTS), Some(&3));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::STRENGTH)), Some(&25));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::STAT_POINTS)), Some(&3));
         // A later 0x59 with the local name and a new id is the local corpse; nothing resets.
         world.apply(&assign(11, b"Sage"));
         assert_eq!(world.player_id, Some(9));
-        assert_eq!(world.hud.attributes.get(&stat::STRENGTH), Some(&25));
-        assert_eq!(world.hud.attributes.get(&stat::STAT_POINTS), Some(&3));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::STRENGTH)), Some(&25));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::STAT_POINTS)), Some(&3));
         assert_eq!(world.hud.max_stamina, Some(80));
         world.apply(&update(stat::STAT_POINTS, 1));
-        assert_eq!(world.hud.attributes.get(&stat::STAT_POINTS), Some(&1));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::STAT_POINTS)), Some(&1));
     }
 
     #[test]
@@ -381,15 +405,15 @@ mod tests {
         let offer = guard.stat_point_offers()[usize::from(stat::VITALITY)].unwrap();
         let sent = guard.spend_offered_stat_point(offer, 0).unwrap();
         assert_eq!(sent.encode(), [0x3A, stat::VITALITY, 0]);
-        assert_eq!(world.hud.attributes.get(&stat::STAT_POINTS), Some(&2));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::STAT_POINTS)), Some(&2));
         assert_eq!(feed(&[0x1D, stat::STAT_POINTS, 1], &mut world, &mut guard), None);
         assert_eq!(feed(&[0x1E, stat::MAX_STAMINA, 0, 80], &mut world, &mut guard), None);
         assert_eq!(world.hud.max_stamina, Some(80));
-        assert_eq!(world.hud.attributes.get(&stat::VITALITY), Some(&20));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::VITALITY)), Some(&20));
         let confirmed = feed(&[0x1D, stat::VITALITY, 21], &mut world, &mut guard);
         assert_eq!(confirmed, Some(UiCompletion { command: sent, outcome: UiOutcome::Confirmed }));
-        assert_eq!(world.hud.attributes.get(&stat::VITALITY), Some(&21));
-        assert_eq!(world.hud.attributes.get(&stat::STAT_POINTS), Some(&1));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::VITALITY)), Some(&21));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::STAT_POINTS)), Some(&1));
     }
 
     #[test]
@@ -439,7 +463,7 @@ mod tests {
         }
         assert_eq!(world.player_id, Some(2));
         assert_eq!(world.hud.skill_owner, owner);
-        assert_eq!(world.hud.attributes.get(&stat::VITALITY), Some(&25));
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::VITALITY)), Some(&25));
         assign(&mut world, 2);
         assert_eq!((world.player_id, world.hud.skill_owner), (Some(2), owner));
     }
@@ -1023,6 +1047,36 @@ impl ClientWorld {
         }
     }
 
+    /// One local stat update, from the classic or the wide frame. True when it set a hit-point, mana or stamina field.
+    fn apply_attribute(&mut self, id: u16, raw: u32) -> bool {
+        if let Ok(classic) = u8::try_from(id) {
+            self.skills.on_attribute(classic, raw);
+        }
+        self.hud.attributes.insert(id, raw);
+        // These six hit-point, mana and stamina stats have eight fractional bits.
+        let field = match id {
+            6 => &mut self.hud.life,
+            7 => &mut self.hud.max_life,
+            8 => &mut self.hud.mana,
+            9 => &mut self.hud.max_mana,
+            10 => {
+                self.hud.stamina_q8[0] = Some(raw);
+                &mut self.hud.stamina
+            }
+            11 => {
+                self.hud.stamina_q8[1] = Some(raw);
+                &mut self.hud.max_stamina
+            }
+            _ => return false,
+        };
+        *field = Some(raw >> 8);
+        if id == 6 && (raw >> 8) == 0 {
+            self.hud.potion_life_pct = None;
+            self.hud.potion_life_target = None;
+        }
+        true
+    }
+
     pub fn apply(&mut self, event: &WorldEvent) {
         match event {
             WorldEvent::Skill(packet) => {
@@ -1225,7 +1279,7 @@ impl ClientWorld {
                     eprintln!("world: 0x59 unit {id} with the local name is the local player's corpse (the player stays unit {:?})", self.player_id);
                 } else if name[..end].eq_ignore_ascii_case(self.character.as_bytes()) {
                     if self.player_id.is_some_and(|previous| previous != *id) {
-                        self.hud.attributes.retain(|&id, _| id > d2_gs::ui_commands::stat::STAT_POINTS);
+                        self.hud.attributes.retain(|&id, _| id > u16::from(d2_gs::ui_commands::stat::STAT_POINTS));
                     }
                     if self.player_id != Some(*id) || self.hud.class != Some(*class) {
                         self.vitals18 = None;
@@ -1324,29 +1378,9 @@ impl ClientWorld {
                     }
                 }
             }
-            WorldEvent::Attribute { id, raw } => {
-                self.skills.on_attribute(*id, *raw);
-                self.hud.attributes.insert(*id, *raw);
-                // These six hit-point, mana and stamina stats have eight fractional bits.
-                let field = match id {
-                    6 => &mut self.hud.life,
-                    7 => &mut self.hud.max_life,
-                    8 => &mut self.hud.mana,
-                    9 => &mut self.hud.max_mana,
-                    10 => {
-                        self.hud.stamina_q8[0] = Some(*raw);
-                        &mut self.hud.stamina
-                    }
-                    11 => {
-                        self.hud.stamina_q8[1] = Some(*raw);
-                        &mut self.hud.max_stamina
-                    }
-                    _ => return,
-                };
-                *field = Some(raw >> 8);
-                if *id == 6 && (raw >> 8) == 0 {
-                    self.hud.potion_life_pct = None;
-                    self.hud.potion_life_target = None;
+            WorldEvent::Attribute { .. } | WorldEvent::WideAttribute { .. } => {
+                if !event.attribute().is_some_and(|(id, raw)| self.apply_attribute(id, raw)) {
+                    return;
                 }
             }
             WorldEvent::SkillSelected {

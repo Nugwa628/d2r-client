@@ -5817,7 +5817,7 @@ impl App {
                 let char_level = if on_hireling {
                     hireling_view.as_deref().and_then(|v| v.level)
                 } else {
-                    ui.snapshot.hud.attributes.get(&model::stat::LEVEL).copied()
+                    ui.snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied()
                 };
                 let mut lines = build_item_tooltip_lines(
                     item,

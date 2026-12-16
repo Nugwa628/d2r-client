@@ -547,7 +547,7 @@ mod tests {
         use d2_gs::skill_packets::stat::SKILL_POINTS;
         use d2r_ui::quest_log_panel::progress::Display;
 
-        let points = |w: &ClientWorld| (w.skills.skill_points(), w.hud.attributes.get(&SKILL_POINTS).copied());
+        let points = |w: &ClientWorld| (w.skills.skill_points(), w.hud.attributes.get(&u16::from(SKILL_POINTS)).copied());
         let mut p = QuestPresenter::default();
         let mut views = QuestViews::default();
         let mut first = ClientWorld::new("Sage");

@@ -97,9 +97,9 @@ pub struct SpeedStats {
 
 impl SpeedStats {
     /// From the totals (`(stat, value)`, ascending or not) and the attributes the server sent.
-    pub fn of(totals: &[(u16, i32)], attributes: &std::collections::BTreeMap<u8, u32>) -> Self {
+    pub fn of(totals: &[(u16, i32)], attributes: &std::collections::BTreeMap<u16, u32>) -> Self {
         let total = |id: u16| totals.iter().find(|(s, _)| *s == id).map_or(0, |(_, v)| *v);
-        let base = attributes.get(&(VELOCITY_PERCENT as u8)).map(|v| *v as i32);
+        let base = attributes.get(&VELOCITY_PERCENT).map(|v| *v as i32);
         Self { frw: total(FASTER_MOVE_VELOCITY), velocity_base: base, velocity_extra: total(VELOCITY_PERCENT) - base.unwrap_or(0) }
     }
 }
@@ -301,7 +301,7 @@ mod tests {
         let run = Motion::of(Locomotion::Run, SORC, cold).unwrap();
         assert_eq!(run.velocity_percent, 100);
         let mut attributes = BTreeMap::new();
-        attributes.insert(67u8, 100u32);
+        attributes.insert(67u16, 100u32);
         let s = SpeedStats::of(&[(67, 100), (96, 30)], &attributes);
         assert_eq!(s, SpeedStats { frw: 30, velocity_base: Some(100), velocity_extra: 0 });
         let s = SpeedStats::of(&[(67, -50)], &BTreeMap::new());

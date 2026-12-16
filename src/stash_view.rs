@@ -39,9 +39,9 @@ use crate::presentation::ItemView;
 pub use crate::presentation::StashView;
 
 /// itemstatcost rows (public table).
-pub const STAT_LEVEL: u8 = 12;
-pub const STAT_GOLD: u8 = 14;
-pub const STAT_GOLDBANK: u8 = 15;
+pub const STAT_LEVEL: u16 = 12;
+pub const STAT_GOLD: u16 = 14;
+pub const STAT_GOLDBANK: u16 = 15;
 
 /// Actions in server packet 0x77.
 pub const UPDATEUI_CLOSETRADE: u8 = 12;
@@ -106,7 +106,7 @@ impl StashSession {
 }
 
 /// The view of the character's stash right now (no cache).
-pub fn build(items: &mut LiveItems, attributes: &BTreeMap<u8, u32>, size: [u8; 2]) -> StashView {
+pub fn build(items: &mut LiveItems, attributes: &BTreeMap<u16, u32>, size: [u8; 2]) -> StashView {
     let mut notes = Vec::new();
     let mut found: Vec<ItemView> = Vec::new();
     let mut incomplete_footprints = false;
@@ -133,7 +133,7 @@ pub fn build(items: &mut LiveItems, attributes: &BTreeMap<u8, u32>, size: [u8; 2
     for note in notes {
         items.note(note);
     }
-    let stat = |row: u8| attributes.get(&row).copied();
+    let stat = |row: u16| attributes.get(&row).copied();
     let (gold, gold_bank, level) = (stat(STAT_GOLD), stat(STAT_GOLDBANK), stat(STAT_LEVEL));
     StashView {
         size,
@@ -168,14 +168,14 @@ type Key = (u64, [u8; 2], [Option<u32>; 3], u32, u32, bool);
 
 impl StashViews {
     /// The published stash while `session` is open; None while closed.
-    pub fn publish(&mut self, session: &StashSession, items: &mut LiveItems, attributes: &BTreeMap<u8, u32>, variant: Variant) -> Option<Arc<StashView>> {
+    pub fn publish(&mut self, session: &StashSession, items: &mut LiveItems, attributes: &BTreeMap<u16, u32>, variant: Variant) -> Option<Arc<StashView>> {
         self.publish_grid(session, items, attributes, server_grid(variant))
     }
 
     /// The network selects one grid for both the personal view and the command planner.
     pub fn publish_grid(
         &mut self, session: &StashSession, items: &mut LiveItems,
-        attributes: &BTreeMap<u8, u32>, size: [u8; 2],
+        attributes: &BTreeMap<u16, u32>, size: [u8; 2],
     ) -> Option<Arc<StashView>> {
         self.publish_grid_with_pending(session, items, attributes, size, false)
     }
@@ -183,7 +183,7 @@ impl StashViews {
     /// Like [`Self::publish_grid`], also publishing whether a personal stash gold transfer awaits server confirmation.
     pub fn publish_grid_with_pending(
         &mut self, session: &StashSession, items: &mut LiveItems,
-        attributes: &BTreeMap<u8, u32>, size: [u8; 2], gold_transfer_pending: bool,
+        attributes: &BTreeMap<u16, u32>, size: [u8; 2], gold_transfer_pending: bool,
     ) -> Option<Arc<StashView>> {
         if !session.is_open() {
             self.cache = None;
@@ -323,7 +323,7 @@ mod tests {
         l.apply(&ItemPacket { opcode: 0x9d, action: ItemAction::PutInContainer, length: 0, component: 0, item_id: id, owner, item: bits(at, c) });
     }
 
-    fn attributes(pairs: &[(u8, u32)]) -> BTreeMap<u8, u32> {
+    fn attributes(pairs: &[(u16, u32)]) -> BTreeMap<u16, u32> {
         pairs.iter().copied().collect()
     }
 

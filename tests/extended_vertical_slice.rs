@@ -14,7 +14,7 @@ use d2_gs::{
     d2gs::{WorldEvent, decode_world_for_profile},
     d2gs_send::set_attribute_for_profile,
     d2r::{ALL_CAPABILITIES, CAP_WIDE_STATS, Profile},
-    unit_states::{SendWidth, StateMessage, StateStat, decode_state_message_for_profile},
+    unit_states::{SendWidth, StateMessage, StateStat, decode_state_message, decode_state_message_for_profile},
 };
 use d2_tables::{DataProfile, table::Table};
 use d2r_assets::{gamefiles, item_catalog::overlay_string_files};
@@ -24,7 +24,9 @@ use d2r_client_core::{
     native_profile,
     play::open_game_files,
     server_stats::{ServerColumns, TableLimits},
-    skill_requirements::{CostState, SkillRequirementsTable},
+    skill_requirements::{CostState, LiveCostState, SkillRequirementsTable},
+    wire::{Facts, Wire},
+    world::{ClientWorld, narrow_attribute},
 };
 use d2r_ui::inventory_layout::GridDims;
 
@@ -202,12 +204,46 @@ fn the_extended_package_loads_on_the_client_headless() {
             assert_eq!(decode_world_for_profile(&stream, extended).unwrap(), Some((WorldEvent::WideAttribute { id: WIDE_STAT, raw: value }, frame.len())));
         }
         let unit = [0x20, 1, 0, 0, 0, 0x1A, 0x02, 0x63, 0, 0, 0];
-        assert_eq!(decode_world_for_profile(&[&unit[..], &[0x04]].concat(), extended).unwrap(), Some((WorldEvent::Other(0x20), 11)));
+        let stat = WorldEvent::WideUnitStat { unit_id: 1, stat: WIDE_STAT, value: 0x63 };
+        assert_eq!(decode_world_for_profile(&[&unit[..], &[0x04]].concat(), extended).unwrap(), Some((stat, 11)));
         let set = StateMessage::Set { unit_type: 0, unit_id: 1, state: 5, stats: vec![StateStat { stat: WIDE_STAT, param: 0, value: 9 }] };
         let width = |_| Some(SendWidth { bits: 12, param_bits: 0, signed: false });
         let bytes = set.to_server_message_for_profile(extended, width).unwrap().encode();
         assert_eq!(decode_state_message_for_profile(&bytes, extended, width).unwrap(), (set, bytes.len()), "0xA8 carries the ten-bit id");
         assert!(set_attribute_for_profile(DataProfile::D2r34Vanilla, WIDE_STAT, 1).is_err());
+    });
+    report.check("client-wide-stat-live-dispatch-and-storage", || {
+        let extended = DataProfile::D2r34Extended;
+        let mut world = ClientWorld::new("Wide");
+        world.player_id = Some(1);
+        let mut wire = Wire::new();
+        for (stat, value) in [(WIDE_STAT, 0x1234_5678), (12, 31), (WIDE_STAT, 70)] {
+            let frame = set_attribute_for_profile(extended, stat, value).unwrap();
+            let (event, used) = decode_world_for_profile(&frame, extended).unwrap().unwrap();
+            assert_eq!(used, frame.len());
+            let event = narrow_attribute(event);
+            let expected = if stat > 255 { WorldEvent::WideAttribute { id: stat, raw: value } } else { WorldEvent::Attribute { id: stat as u8, raw: value } };
+            assert_eq!(event, expected, "only a stat above 255 stays wide for the live dispatch");
+            world.apply(&event);
+            assert_eq!(world.hud.attributes.get(&stat), Some(&value), "stat {stat} is stored under its full id");
+        }
+        let live = LiveCostState { skills: &world.skills, attributes: &world.hud.attributes };
+        assert_eq!((live.stat(WIDE_STAT), live.stat(12)), (70, 31), "the cost state reads the stored wide stat");
+        let unit = [0x20, 7, 0, 0, 0, 0x1A, 0x02, 0x63, 0, 0, 0];
+        let (event, _) = decode_world_for_profile(&unit, extended).unwrap().unwrap();
+        wire.on_world(&event, &unit, &Facts { world: &world, now_ms: 1 });
+        assert_eq!(wire.units.player_stats.get(&(7, WIDE_STAT)), Some(&0x63), "0x20 reaches the unit facts with its two-byte stat id");
+    });
+    report.check("client-extended-state-message-decode", || {
+        let extended = DataProfile::D2r34Extended;
+        let width = |_| Some(SendWidth { bits: 12, param_bits: 0, signed: false });
+        let set = StateMessage::Set { unit_type: 0, unit_id: 1, state: 5, stats: vec![StateStat { stat: WIDE_STAT, param: 0, value: 9 }] };
+        let all = StateMessage::All { unit_type: 0, unit_id: 1, states: vec![(5, Some(vec![StateStat { stat: WIDE_STAT, param: 0, value: 9 }]))] };
+        for message in [set, all] {
+            let bytes = message.to_server_message_for_profile(extended, width).unwrap().encode();
+            assert_eq!(native_profile::decode_state_message(&bytes, width).unwrap(), (message.clone(), bytes.len()), "the live helper follows the data profile");
+            assert_ne!(decode_state_message(&bytes, width).ok(), Some((message, bytes.len())), "the vanilla nine-bit reader misreads stat {WIDE_STAT}");
+        }
     });
     report.check("client-namespaced-strings-engine-side", || {
         let active = gamefiles::active().expect("active game files");

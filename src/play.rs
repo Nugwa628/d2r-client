@@ -394,7 +394,7 @@ pub(crate) fn left_unit_click_fix_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_LEFT_UNIT_CLICK_FIX").map_or(true, |v| v.trim() != "0"))
 }
 
-pub(crate) fn confirmed_gold(attributes: &std::collections::BTreeMap<u8, u32>, stat: u8) -> Option<u32> {
+pub(crate) fn confirmed_gold(attributes: &std::collections::BTreeMap<u16, u32>, stat: u16) -> Option<u32> {
     attributes.get(&stat).copied().or_else(|| {
         (zero_gold_display_on() && attributes.contains_key(&12)).then_some(0)
     })
@@ -542,7 +542,7 @@ impl StashGoldPairState {
     }
 }
 
-fn confirmed_gold_attributes(attributes: &std::collections::BTreeMap<u8, u32>) -> std::borrow::Cow<'_, std::collections::BTreeMap<u8, u32>> {
+fn confirmed_gold_attributes(attributes: &std::collections::BTreeMap<u16, u32>) -> std::borrow::Cow<'_, std::collections::BTreeMap<u16, u32>> {
     if !zero_gold_display_on()
         || !attributes.contains_key(&12)
         || (attributes.contains_key(&14) && attributes.contains_key(&15))
@@ -1975,7 +1975,7 @@ impl Network {
     }
 
     fn player_stats(&self) -> PlayerStats {
-        let attr = |id: u8| self.world.hud.attributes.get(&id).copied();
+        let attr = |id: u8| self.world.hud.attributes.get(&u16::from(id)).copied();
         PlayerStats { class: self.world.hud.class, level: attr(12), strength: attr(0), dexterity: attr(2) }
     }
 
@@ -9169,8 +9169,8 @@ impl Network {
             WorldEvent::Ui(ServerUiPacket::TradeUi(d2_gs::cube_commands::UPDATEUI_OPENCUBE)) => {
                 self.inventory.on_world_event(event, &self.world.items, now)
             }
-            WorldEvent::Ui(ServerUiPacket::GoldGain(_))
-            | WorldEvent::Attribute { id: crate::stash_view::STAT_GOLD, .. } => {
+            WorldEvent::Ui(ServerUiPacket::GoldGain(_)) => self.inventory.on_gold_changed(&self.world.items, now),
+            WorldEvent::Attribute { id, .. } if u16::from(*id) == crate::stash_view::STAT_GOLD => {
                 self.inventory.on_gold_changed(&self.world.items, now)
             }
             WorldEvent::GameMessage(event_type) => {
@@ -9224,13 +9224,17 @@ impl Network {
                 None
             }
             // The 0x1D..0x1F stat updates describe the receiving client's own player.
-            WorldEvent::Attribute { id, raw } => {
-                if id == crate::stash_view::STAT_GOLD {
-                    self.stash_gold_pair.on_carried_updated(raw);
-                }
-                let stash_res = self.stash_guard.on_attribute(id, raw);
-                self.stash_done(stash_res, now);
-                self.ui.on_attribute(id, raw)
+            WorldEvent::Attribute { .. } | WorldEvent::WideAttribute { .. } => {
+                // The stash and UI commands read stats below 256 only.
+                let classic = event.attribute().and_then(|(id, raw)| Some((u8::try_from(id).ok()?, raw)));
+                classic.and_then(|(id, raw)| {
+                    if u16::from(id) == crate::stash_view::STAT_GOLD {
+                        self.stash_gold_pair.on_carried_updated(raw);
+                    }
+                    let stash_res = self.stash_guard.on_attribute(id, raw);
+                    self.stash_done(stash_res, now);
+                    self.ui.on_attribute(id, raw)
+                })
             }
             WorldEvent::Ui(packet) => {
                 if let ServerUiPacket::TradeUi(action) = packet {
@@ -9260,7 +9264,7 @@ impl Network {
                 {
                     self.stash_gold_pair.on_carried_updated(gold);
                     if self.ui.gold().is_none() {
-                        let _ = self.ui.on_attribute(crate::stash_view::STAT_GOLD, gold);
+                        let _ = self.ui.on_attribute(d2_gs::ui_commands::stat::GOLD, gold);
                     }
                 }
                 done
@@ -9753,6 +9757,7 @@ impl PlayNetwork {
                                     }
                                 }
                             }
+                            let event = crate::world::narrow_attribute(event);
                             #[cfg(all(windows, feature = "world"))]
                             shared_session::receive(&net.wire_frame, net.session.dropped_frames())?;
                             if !native_realm && net.session.dropped_frames() != delivered_drops {

@@ -72,7 +72,7 @@ pub trait CostState {
 /// [`CostState`] over the published skill list and attributes of the local character.
 pub struct LiveCostState<'a> {
     pub skills: &'a LocalSkills,
-    pub attributes: &'a BTreeMap<u8, u32>,
+    pub attributes: &'a BTreeMap<u16, u32>,
 }
 
 impl CostState for LiveCostState<'_> {
@@ -96,7 +96,7 @@ impl CostState for LiveCostState<'_> {
     }
 
     fn stat(&self, stat: u16) -> i32 {
-        u8::try_from(stat).ok().and_then(|id| self.attributes.get(&id)).map_or(0, |v| i32::try_from(*v).unwrap_or(i32::MAX))
+        self.attributes.get(&stat).map_or(0, |v| i32::try_from(*v).unwrap_or(i32::MAX))
     }
 }
 
@@ -653,7 +653,7 @@ mod tests {
         skills.on_packet(&d2_gs::skill_packets::SkillPacket::List { unit_id: 1, entries: Vec::new() });
         skills.on_attribute(12, 30);
         skills.on_attribute(5, 3);
-        let attributes = BTreeMap::from([(12u8, 30u32)]);
+        let attributes = BTreeMap::from([(12u16, 30u32)]);
         let state = LiveCostState { skills: &skills, attributes: &attributes };
         let req = t.requirements(0, &state).unwrap();
         assert_eq!(req.points, Some(1));
@@ -661,6 +661,22 @@ mod tests {
         let unknown = t.get(0).unwrap();
         assert_eq!(unknown.points, None);
         assert!(!skills.can_request_skill_point(0, unknown), "the static row alone never spends points");
+    }
+
+    #[test]
+    fn live_cost_state_reads_wide_stats_like_the_character_state_does() {
+        let padding: String = (5..538).map(|id| format!("pad{id}\t{id}\n")).collect();
+        let stats = format!("{STATS}{padding}widestat\t538\n");
+        let skills = format!("{HEAD}{}", row("Wide", 0, "stat('widestat'.base) / 10 + 1"));
+        let tables = FormulaTables { itemstatcost: Some(&stats), missiles: Some(MISSILE_ROWS), skillcalc: Some(&skillcalc()) };
+        let t = SkillRequirementsTable::parse_with_tables(&skills, CLASSES, tables, DataProfile::D2r34Extended).unwrap();
+        let local = LocalSkills::new();
+        let attributes = BTreeMap::from([(0u16, 5u32), (255, 9), (538, 70), (1022, 3)]);
+        let live = LiveCostState { skills: &local, attributes: &attributes };
+        assert_eq!([0, 255, 538, 1022, 300].map(|id| live.stat(id)), [5, 9, 70, 3, 0], "stats above 255 are stored, an absent one is 0");
+        let reference = Hero { stats: HashMap::from([(538, 70)]), ..Hero::default() };
+        assert_eq!(t.requirements(0, &live).map(|r| r.points), Ok(Some(8)));
+        assert_eq!(t.requirements(0, &live).map(|r| r.points), t.requirements(0, &reference).map(|r| r.points));
     }
 
     #[test]

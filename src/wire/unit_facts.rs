@@ -76,7 +76,7 @@ pub struct RemoteStats {
 
 impl RemoteStats {
     /// Keeps one 0x20 stat; true when the value changed. Other stats stay in `UnitFacts::player_stats` only.
-    pub fn set(&mut self, stat: u8, value: i32) -> bool {
+    pub fn set(&mut self, stat: u16, value: i32) -> bool {
         let slot = match stat {
             67 => &mut self.velocity_percent,
             68 => &mut self.attack_rate,
@@ -97,7 +97,7 @@ pub struct UnitFacts {
     pub session_end: Option<SessionEnd>,
     pub player_unit: Option<(u8, u32)>,
     pub warps: Vec<Warp>,
-    pub player_stats: BTreeMap<(u32, u8), i32>,
+    pub player_stats: BTreeMap<(u32, u16), i32>,
     pub item_flags: BTreeMap<u32, (u32, u32)>,
     pub cursor_cleared: Option<(u8, u32)>,
     pub monster_kinds: BTreeMap<u32, MonsterKind>,
@@ -128,6 +128,16 @@ impl UnitFacts {
         }
     }
 
+    /// One 0x20 stat of a unit, with the one-byte stat id of the classic frame or the two-byte id of the extended one.
+    pub fn on_unit_stat(&mut self, unit_id: u32, stat: u16, value: i32, facts: &Facts<'_>) -> bool {
+        self.player_stats.insert((unit_id, stat), value);
+        let changed = self.remote_players.entry(unit_id).or_default().set(stat, value);
+        if stat == u16::from(LIFE_STAT) && value != 0 && Some(unit_id) != facts.world.player_id {
+            self.life_restored.push(unit_id);
+        }
+        changed
+    }
+
     /// Returns (the view changed, an effect for the session loop).
     pub fn on_message(&mut self, message: &ServerMessage, facts: &Facts<'_>) -> (bool, Option<Effect>) {
         use ServerMessage as M;
@@ -145,14 +155,7 @@ impl UnitFacts {
                 }
                 self.player_unit = Some((m.unit_type, m.unit_id));
             }
-            M::UnitStat(m) => {
-                self.player_stats.insert((m.unit_id, m.stat), m.value);
-                let changed = self.remote_players.entry(m.unit_id).or_default().set(m.stat, m.value);
-                if m.stat == LIFE_STAT && m.value != 0 && Some(m.unit_id) != facts.world.player_id {
-                    self.life_restored.push(m.unit_id);
-                }
-                return (changed, None);
-            }
+            M::UnitStat(m) => return (self.on_unit_stat(m.unit_id, u16::from(m.stat), m.value, facts), None),
             M::ItemFlag(m) => {
                 self.item_flags.insert(m.item_id, (m.flag, m.set));
             }
@@ -335,5 +338,23 @@ mod tab_bonus_tests {
         }
         assert_eq!(u.life_restored, [5, 6], "life not 0 of another player; not the own player, not another stat");
         assert_eq!(u.remote_players[&5].life, Some(120));
+    }
+
+    #[test]
+    fn wide_unit_stats_are_kept_with_their_full_stat_id() {
+        use d2_gs::d2gs::WorldEvent;
+        let mut world = crate::world::ClientWorld::new("Sage");
+        world.player_id = Some(1);
+        let mut wire = crate::wire::Wire::new();
+        let mut receive = |unit_id, stat, value| {
+            wire.on_world(&WorldEvent::WideUnitStat { unit_id, stat, value }, &[], &Facts { world: &world, now_ms: 0 });
+        };
+        receive(5, 538, 63);
+        receive(5, 12, 30);
+        receive(5, LIFE_STAT.into(), 120);
+        receive(1, LIFE_STAT.into(), 80);
+        assert_eq!(wire.units.player_stats[&(5, 538)], 63);
+        assert_eq!((wire.units.remote_players[&5].level, wire.units.remote_players[&5].life), (Some(30), Some(120)));
+        assert_eq!(wire.units.life_restored, [5], "the revive check reads the wide frame too, never for the own player");
     }
 }

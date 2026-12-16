@@ -17,7 +17,7 @@ const LEVEL: u8 = 12;
 pub fn skills_view_inputs(world: &ClientWorld) -> (Option<SkillDescInputs>, Vec<(u16, u16)>) {
     let levels = crate::skill_ui_bonus::levels(world);
     let [fire, ltng, cold] = world.resistance.elemental_skill_damage_percent(&world.hud.attributes, &world.items, world.hud.class);
-    let mut inputs = SkillDescInputs::confirmed(&world.skills, [fire, ltng, cold, None], world.hud.attributes.get(&LEVEL).copied());
+    let mut inputs = SkillDescInputs::confirmed(&world.skills, [fire, ltng, cold, None], world.hud.attributes.get(&u16::from(LEVEL)).copied());
     if let Some(inputs) = inputs.as_mut() {
         for (&id, &level) in &levels.ranks {
             inputs.ranks.entry(id).or_insert(DescRank { hard: Some(0), effective: None }).effective = Some(level);

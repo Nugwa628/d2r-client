@@ -256,7 +256,7 @@ pub fn level_up_points(snapshot: &Snapshot) -> (Option<u32>, Option<u32>) {
 }
 
 fn attribute(snapshot: &Snapshot, id: u8) -> Option<u32> {
-    snapshot.hud.attributes.get(&id).copied()
+    snapshot.hud.attributes.get(&u16::from(id)).copied()
 }
 
 /// Confirmed character experience (stat 13), defaulting to `0` for a Level 1 character whose zero-valued stat 13
@@ -692,7 +692,7 @@ mod tests {
         s.hud.right_skill = Some(36);
         s.hud.class = Some(1);
         s.hud.character_name = "Sage".into();
-        s.hud.attributes.extend([(0, 10), (1, 35), (2, 25), (3, 10), (stat::STAT_POINTS, 5), (stat::LEVEL, 2), (stat::EXPERIENCE, 1000)]);
+        s.hud.attributes.extend([(0, 10), (1, 35), (2, 25), (3, 10), (stat::STAT_POINTS.into(), 5), (stat::LEVEL.into(), 2), (stat::EXPERIENCE.into(), 1000)]);
         s
     }
 
@@ -770,7 +770,7 @@ mod tests {
         assert_eq!(zero_span.level_progress(), None, "equal thresholds do not give a denominator");
         xp(&mut world, u32::MAX);
         packet(&mut world, &[0x1a, 1]);
-        assert_eq!(world.hud.attributes.get(&stat::EXPERIENCE), None, "overflow cannot supply an XP total");
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::EXPERIENCE)), None, "overflow cannot supply an XP total");
     }
 
     #[test]
@@ -809,7 +809,7 @@ mod tests {
         let mut s = Snapshot::default();
         assert!(skill_tree_state(&s, &t).is_none(), "no class: no tree");
         s.hud.class = Some(1);
-        s.hud.attributes.insert(stat::SKILL_POINTS, 3);
+        s.hud.attributes.insert(stat::SKILL_POINTS.into(), 3);
         let st = skill_tree_state(&s, &t).unwrap();
         assert_eq!((st.class_code, st.class_index, st.remaining, st.requests, st.ranks.len()), ("sor", 1, Some(3), false, 0));
         s.skills = Some(Arc::new(SkillsView { ranks: vec![(36, 1)], remaining: Some(2), requests: true, learnable: vec![36], ..Default::default() }));
@@ -859,7 +859,7 @@ mod tests {
         let belt = BeltParts::new(None, &tables);
         let keys = Default::default();
         let has_points = |snapshot: &Snapshot| lower_hud(snapshot, &tables, &belt, &keys, OpenPanels::default()).skill_points;
-        s.hud.attributes.insert(stat::SKILL_POINTS, 1);
+        s.hud.attributes.insert(stat::SKILL_POINTS.into(), 1);
         assert!(has_points(&s));
         assert!(skill_point_action(&s, 36).is_none());
 
@@ -956,7 +956,7 @@ mod tests {
         let classic = SkillSession::new(false, 0);
         let mut snapshot = Snapshot::default();
         snapshot.hud.class = Some(7);
-        snapshot.hud.attributes.insert(stat::LEVEL, 99);
+        snapshot.hud.attributes.insert(stat::LEVEL.into(), 99);
         let ids: Vec<_> = table.nodes.iter().filter(|n| n.class == "war").map(|n| n.skill_id).collect();
         assert_eq!(ids, (373..=402).collect::<Vec<u16>>());
         let mut view = SkillsView {
@@ -1395,7 +1395,7 @@ mod tests {
         let tables = super::super::tables::sample();
         let mut s = Snapshot::default();
         s.hud.class = Some(1);
-        s.hud.attributes.insert(stat::LEVEL, 5);
+        s.hud.attributes.insert(stat::LEVEL.into(), 5);
         // Skill list arrived, stat 5 omitted (0 unspent skill points).
         s.skills = Some(Arc::new(SkillsView {
             ranks: vec![(36, 1)],
@@ -1642,9 +1642,9 @@ mod tests {
             let mut s = Snapshot::default();
             s.hud.class = Some(1);
             s.hud.character_name = "Sage".into();
-            s.hud.attributes.insert(stat::LEVEL, level);
+            s.hud.attributes.insert(stat::LEVEL.into(), level);
             if let Some(e) = experience {
-                s.hud.attributes.insert(stat::EXPERIENCE, e);
+                s.hud.attributes.insert(stat::EXPERIENCE.into(), e);
             }
             s
         };

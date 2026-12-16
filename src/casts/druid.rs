@@ -3,7 +3,8 @@
 use super::CastFeed;
 use crate::play::movement::{LifeState, MovementLane, others::OtherLife};
 use d2_gs::d2gs::WorldEvent;
-use d2_gs::unit_states::{StateMessage, decode_state_message};
+use crate::native_profile::decode_state_message;
+use d2_gs::unit_states::StateMessage;
 use d2r_render::world_frame::DruidState;
 use std::collections::BTreeMap;
 

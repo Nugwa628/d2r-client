@@ -27,7 +27,7 @@ use d2r_ui::character_panel::resistance::{Element, ResistanceTotal};
 use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue, LEVEL};
 use d2_gs::skill_packets::{Bonus, Effective, HardRank, LocalSkills};
 use crate::presentation::skill_hover_damage::HoverElement;
-use d2_gs::unit_states::{decode_state_message_for_profile, SendWidth, StateMessage, UnitStates};
+use d2_gs::unit_states::{SendWidth, StateMessage, UnitStates};
 
 use crate::character_attack::{self, AttackRules, SkillLevel};
 use crate::character_damage::{self, DamageRules};
@@ -233,7 +233,7 @@ pub struct ResistanceFeed {
 /// The two mouse skills (left, right) and what the client knows of their levels.
 type Sides = [Option<(u16, SkillLevel)>; 2];
 
-type StatInputs = (u64, u64, BTreeMap<u8, u32>, Option<u8>);
+type StatInputs = (u64, u64, BTreeMap<u16, u32>, Option<u8>);
 
 /// Both mouse skills' sheet values from one set of inputs: attack ratings and damage ranges (left, right).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -539,7 +539,7 @@ impl ResistanceFeed {
         }
         let widths = &self.widths;
         let states = self.others_states.entry(header.unit_id).or_insert_with(|| UnitStates::new(PLAYER, header.unit_id));
-        match decode_state_message_for_profile(data, crate::native_profile::data_profile(), |s| widths.get(&s).copied()) {
+        match crate::native_profile::decode_state_message(data, |s| widths.get(&s).copied()) {
             Ok((message, _)) => states.apply(&message),
             Err(e) => {
                 eprintln!("others-rate: player {} state message lost ({e}); its states are unknown until its next 0xAA", header.unit_id);
@@ -742,7 +742,7 @@ impl ResistanceFeed {
         self.revision += 1;
         let rank_before = self.hammer_rank_current.then(|| Self::rank_state(states)).flatten();
         let widths = &self.widths;
-        match decode_state_message_for_profile(data, crate::native_profile::data_profile(), |s| widths.get(&s).copied()) {
+        match crate::native_profile::decode_state_message(data, |s| widths.get(&s).copied()) {
             Ok((message, length)) => {
                 let local = Some(message.unit()) == states.unit();
                 if local && length != data.len() {
@@ -777,7 +777,7 @@ impl ResistanceFeed {
         }
     }
 
-    pub fn sources(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems) -> Sources {
+    pub fn sources(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems) -> Sources {
         let player = self.states.as_ref().and_then(UnitStates::unit).map(|(_, id)| id);
         let (Some(player), true) = (player, self.joined) else {
             let why = "join not complete (local player's 0xAA after the join's 0x03)";
@@ -789,7 +789,7 @@ impl ResistanceFeed {
                 let (r, m) = e.stat_ids();
                 [r, m]
             })
-            .filter_map(|stat| attributes.get(&(stat as u8)).map(|&raw| StatValue { stat, param: 0, value: raw as i32 }))
+            .filter_map(|stat| attributes.get(&stat).map(|&raw| StatValue { stat, param: 0, value: raw as i32 }))
             .collect();
         Sources {
             base: Layer::Known(base),
@@ -798,32 +798,32 @@ impl ResistanceFeed {
                 let relevant = |id: u16| {
                     Element::ALL.iter().any(|e| [e.stat_ids().0, e.stat_ids().1].contains(&id)) || ops.is_some_and(|o| o.stats.contains_key(&id))
                 };
-                item_layer(&held_items(items, player), &self.items, attributes.get(&(LEVEL as u8)).map(|&v| v as i32), &relevant)
+                item_layer(&held_items(items, player), &self.items, attributes.get(&u16::from(LEVEL)).map(|&v| v as i32), &relevant)
             },
             states: match self.states.as_ref().and_then(UnitStates::stats) {
                 Some(stats) => Layer::Known(stats.iter().map(|s| StatValue { stat: s.stat, param: s.param, value: s.value }).collect()),
                 None => Layer::unknown("a player state message was lost"),
             },
-            level: attributes.get(&(LEVEL as u8)).map(|&v| v as i32),
+            level: attributes.get(&u16::from(LEVEL)).map(|&v| v as i32),
         }
     }
 
     /// The snapshot's totals: all unknown until every source is known.
-    pub fn totals(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems) -> [ResistanceTotal; 4] {
+    pub fn totals(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems) -> [ResistanceTotal; 4] {
         self.sources(attributes, items).reduce(self.ops.as_ref()).totals
     }
 
     /// The Advanced Stats totals (`character_stats::totals`): `(stat, value in itemstatcost units)` for every stat
     /// whose total is complete and nonzero, ascending; empty before the join completes, after a lost state message,
     /// or without the tables. `class` is the player's playerclass.txt id (`PlayerHud::class`).
-    pub fn stat_totals(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>) -> Vec<(u16, i32)> {
+    pub fn stat_totals(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Vec<(u16, i32)> {
         self.derived(attributes, items, class).stat_totals
     }
 
     /// [`Self::stat_totals`] plus the hidden stats the local passives complete (`character_stats::local_passive_totals`:
     /// Warmth's Regenerate Mana from the server's hard rank and the bonus stats), ascending; the Advanced Stats rows.
     /// A hidden stat whose skill level or sources are not all known keeps no row.
-    pub fn advanced_totals(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills) -> Vec<(u16, i32)> {
+    pub fn advanced_totals(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills) -> Vec<(u16, i32)> {
         let mut rows = self.stat_totals(attributes, items, class);
         let passive = self.passive_rows(attributes, items, class, skills);
         // The local passive stats are hidden ones, so `stat_totals` never carries them; keep one row per stat anyway.
@@ -833,7 +833,7 @@ impl ResistanceFeed {
         rows
     }
 
-    fn passive_rows(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills) -> Vec<(u16, i32)> {
+    fn passive_rows(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills) -> Vec<(u16, i32)> {
         let Some(hidden) = self.hidden.as_ref() else { return Vec::new() };
         let instances: Vec<(u16, Instance)> = hidden.local_skills().into_iter().map(|id| (id, instance(skills, id))).collect();
         if instances.is_empty() {
@@ -862,7 +862,7 @@ impl ResistanceFeed {
     /// targets one of `stats`, or a replaced player with unstamped worn items: Err (as `local_passive_totals`).
     /// The last result is the number of item entries at the end of the returned values.
     pub(crate) fn skill_bonus_sources(
-        &self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>, stats: &[u16], state: Option<u8>,
+        &self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, stats: &[u16], state: Option<u8>,
     ) -> Result<(Vec<StatValue>, Option<bool>, usize), String> {
         let j = self.joined_sources(attributes, items, class).ok_or("join not complete or stat tables not read")?;
         if self.player_replaced && j.unstamped_worn {
@@ -882,32 +882,32 @@ impl ResistanceFeed {
         Ok((values, state.and_then(|s| self.states.as_ref().map(|t| t.has(s))), item_count))
     }
 
-    pub fn vendor_discount(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>) -> Option<i32> {
+    pub fn vendor_discount(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Option<i32> {
         self.derived(attributes, items, class).vendor_discount
     }
 
     /// The character sheet defense (`character_defense::defense`) behind the same join gate and sources as
     /// [`Self::stat_totals`]; `None` (a blank box) until every input is known and every rule it needs is ported.
-    pub fn defense(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>) -> Option<i32> {
+    pub fn defense(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Option<i32> {
         self.derived(attributes, items, class).defense
     }
 
     /// Boosted Max Life / Max Mana / Max Stamina (and 8.8 Max Stamina) from installed tables
     /// and confirmed base/item/state sources; `None` for any vital whose sources are incomplete.
-    pub fn vital_maxima(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>) -> ([Option<u32>; 3], Option<u32>) {
+    pub fn vital_maxima(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> ([Option<u32>; 3], Option<u32>) {
         let d = self.derived(attributes, items, class);
         (d.vital_maxima, d.vital_max_stamina_q8)
     }
 
     /// Confirmed fire, lightning and cold skill damage stats, including a known zero.
     pub fn elemental_skill_damage_percent(
-        &self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>,
+        &self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>,
     ) -> [Option<i32>; HoverElement::ALL.len()] {
         self.derived(attributes, items, class).elemental_skill_damage_percent
     }
 
     /// FCR for the local hero's cast presentation, including a known zero.
-    pub fn faster_cast_rate(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>) -> Option<u32> {
+    pub fn faster_cast_rate(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Option<u32> {
         let j = self.joined_sources(attributes, items, class)?;
         let stat = self.items.stat_id("item_fastercastrate")?;
         if j.unstamped_worn || j.hidden.contains(&stat) {
@@ -920,18 +920,18 @@ impl ResistanceFeed {
     /// Confirmed `attackrate` (stat 68) across base attributes (classic base `100` when the
     /// server omits unmodified stat 68 from `0x1D..0x1F`) + active skill states (Burst of Speed, Fanaticism,
     /// Frenzy, Werewolf, Decrepify, Holy Freeze, Chilled) + worn items, for `animdata.d2` attack/cast audio timing.
-    pub fn attack_rate(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>) -> Option<i32> {
+    pub fn attack_rate(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Option<i32> {
         let j = self.joined_sources(attributes, items, class)?;
         let stat = self.items.stat_id("attackrate").unwrap_or(68);
         if j.unstamped_worn || j.hidden.contains(&stat) {
             return None;
         }
-        let base_present = u8::try_from(stat).is_ok_and(|k| attributes.contains_key(&k));
+        let base_present = attributes.contains_key(&stat);
         let total = character_attack::total(&j.base, &j.states, &j.held, &self.items, j.ops, j.level, stat).ok()?;
         Some(if base_present { total } else { 100 + total })
     }
 
-    fn derived(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>) -> Derived {
+    fn derived(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Derived {
         let same = |k: &StatInputs| k.0 == self.revision && k.1 == items.revision() && k.2 == *attributes && k.3 == class;
         let mut memo = self.memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((_, derived)) = memo.as_ref().filter(|(k, _)| same(k)) {
@@ -947,7 +947,7 @@ impl ResistanceFeed {
     /// join completes, or while any input is unknown or a rule it needs is not ported. Whether the row draws at all
     /// is the skill's `descatt` gate (`character_panel::attack`).
     #[cfg(test)]
-    pub fn attack_ratings(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills, sides: [Option<u16>; 2]) -> [Option<u32>; 2] {
+    pub fn attack_ratings(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills, sides: [Option<u16>; 2]) -> [Option<u32>; 2] {
         self.character_hands(attributes, items, class, skills, sides, None).ratings
     }
 
@@ -955,12 +955,12 @@ impl ResistanceFeed {
     /// the same gate, sources and memo as [`Self::attack_ratings`]; `None` (a blank value) likewise. Whether the row
     /// draws is the skill's `descdam` gate (`character_panel::attack`).
     #[cfg(test)]
-    pub fn attack_damages(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills, sides: [Option<u16>; 2]) -> [Option<[u32; 2]>; 2] {
+    pub fn attack_damages(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills, sides: [Option<u16>; 2]) -> [Option<[u32; 2]>; 2] {
         self.character_hands(attributes, items, class, skills, sides, None).damages
     }
 
     pub(crate) fn character_hands(
-        &self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills,
+        &self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills,
         sides: [Option<u16>; 2], expansion: Option<bool>,
     ) -> Hands {
         self.character_hands_with_ranks(attributes, items, class, skills, sides, expansion, None)
@@ -970,7 +970,7 @@ impl ResistanceFeed {
     /// hard ranks (no `0x21` yet) or equipment changed after `0x21`, resolve the exact effective level from
     /// `skill_ui_bonus` (`D2R_SKILL_LEVEL_BONUS=0` disables).
     pub fn character_hands_with_ranks(
-        &self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills,
+        &self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills,
         sides: [Option<u16>; 2], expansion: Option<bool>, effective_ranks: Option<&[(u16, u16)]>,
     ) -> Hands {
         let bonus_on = std::env::var("D2R_SKILL_LEVEL_BONUS").as_deref() != Ok("0");
@@ -1046,9 +1046,9 @@ impl ResistanceFeed {
 
     /// Whether the local player's merging items grant `skill` an unlearned instance
     /// ([`character_stats::item_grants_skill`]); None before the player is known.
-    pub fn item_grants_skill(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, skill: u16, own_class_skill: bool) -> Option<bool> {
+    pub fn item_grants_skill(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, skill: u16, own_class_skill: bool) -> Option<bool> {
         let player = self.states.as_ref().and_then(UnitStates::unit).map(|(_, id)| id)?;
-        let level = attributes.get(&(LEVEL as u8)).map(|&v| v as i32);
+        let level = attributes.get(&u16::from(LEVEL)).map(|&v| v as i32);
         let held = held_items(items, player);
         character_stats::item_grants_skill(&held, &self.items, level, skill, own_class_skill)
     }
@@ -1057,19 +1057,19 @@ impl ResistanceFeed {
     /// own-class stat 107 single-skill bonuses) with positive total; None before the player or item layer is known.
     pub fn granted_oskills(
         &self,
-        attributes: &BTreeMap<u8, u32>,
+        attributes: &BTreeMap<u16, u32>,
         items: &LiveItems,
         is_own_class: impl Fn(u16) -> bool,
     ) -> Option<std::collections::BTreeSet<u16>> {
         let player = self.states.as_ref().and_then(UnitStates::unit).map(|(_, id)| id)?;
-        let level = attributes.get(&(LEVEL as u8)).map(|&v| v as i32);
+        let level = attributes.get(&u16::from(LEVEL)).map(|&v| v as i32);
         let held = held_items(items, player);
         character_stats::granted_oskills(&held, &self.items, level, is_own_class)
     }
 
     /// The joined sources: base attributes, state stats, held items, level, hidden passive stats and every op row;
     /// `None` before the join completes, after a lost state message, or without the tables.
-    fn joined_sources<'i>(&self, attributes: &BTreeMap<u8, u32>, items: &'i LiveItems, class: Option<u8>) -> Option<Joined<'i, '_>> {
+    fn joined_sources<'i>(&self, attributes: &BTreeMap<u16, u32>, items: &'i LiveItems, class: Option<u8>) -> Option<Joined<'i, '_>> {
         let player = self.states.as_ref().and_then(UnitStates::unit).map(|(_, id)| id);
         let (Some(player), true, Some(ops), Some(hidden)) = (player, self.joined, self.all_ops.as_ref(), self.hidden.as_ref()) else {
             return None;
@@ -1078,7 +1078,7 @@ impl ResistanceFeed {
         let states: Vec<StatValue> = states.iter().map(|s| StatValue { stat: s.stat, param: s.param, value: s.value }).collect();
         // Every attribute is a base value (`resistance_feed` module note); an absent one is 0.
         let base: Vec<StatValue> = attributes.iter().map(|(&stat, &raw)| StatValue { stat: u16::from(stat), param: 0, value: raw as i32 }).collect();
-        let level = attributes.get(&(LEVEL as u8)).map(|&v| v as i32);
+        let level = attributes.get(&u16::from(LEVEL)).map(|&v| v as i32);
         let held = held_items(items, player);
         let hidden = character_stats::hidden_for(hidden, class, &held, &self.items, level);
         let unstamped_worn = self.player_replaced && items.items().any(|item| {
@@ -1087,7 +1087,7 @@ impl ResistanceFeed {
         Some(Joined { base, states, held, level, hidden, ops, unstamped_worn })
     }
 
-    fn compute(&self, attributes: &BTreeMap<u8, u32>, items: &LiveItems, class: Option<u8>) -> Derived {
+    fn compute(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Derived {
         let Some(j) = self.joined_sources(attributes, items, class) else { return Derived::default() };
         const ITEM_REDUCED_PRICES: u16 = 87;
         let requested = self.widths.contains_key(&ITEM_REDUCED_PRICES).then_some(ITEM_REDUCED_PRICES);
@@ -1109,7 +1109,7 @@ impl ResistanceFeed {
 
     fn compute_attack(
         &self,
-        attributes: &BTreeMap<u8, u32>,
+        attributes: &BTreeMap<u16, u32>,
         items: &LiveItems,
         class: Option<u8>,
         sides: Sides,

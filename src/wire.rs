@@ -349,6 +349,12 @@ impl Wire {
                 );
                 Vec::new()
             }
+            WorldEvent::WideUnitStat { unit_id, stat, value } => {
+                if self.units.on_unit_stat(*unit_id, *stat, *value, facts) {
+                    self.bump();
+                }
+                Vec::new()
+            }
             WorldEvent::UnitState(bytes) => {
                 #[cfg(feature = "world")]
                 let issued_from = self.quickness_peer.as_ref().map(|_| self.states.overlays.len());

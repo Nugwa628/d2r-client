@@ -31,6 +31,14 @@ pub fn data_profile() -> DataProfile {
     DATA_PROFILE.get().copied().unwrap_or_default()
 }
 
+/// One 0xA7..0xAA state message of the live session: the stat ids carry the active data profile's width.
+pub fn decode_state_message(
+    data: &[u8],
+    width: impl Fn(u16) -> Option<d2_gs::unit_states::SendWidth>,
+) -> Result<(d2_gs::unit_states::StateMessage, usize), d2_gs::unit_states::StateError> {
+    d2_gs::unit_states::decode_state_message_for_profile(data, data_profile(), width)
+}
+
 /// Select the offer from the same store as the game's tables. A configured server
 /// directory can be different and is checked separately by the protocol handshake.
 pub fn installed_profile() -> Result<Profile, String> {

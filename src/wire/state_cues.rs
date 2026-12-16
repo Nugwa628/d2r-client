@@ -26,7 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use d2_gs::monsters::ServerUnitId;
-use d2_gs::unit_states::{decode_state_message, StateMessage};
+use crate::native_profile::decode_state_message;
+use d2_gs::unit_states::StateMessage;
 
 use super::{Effect, Facts};
 

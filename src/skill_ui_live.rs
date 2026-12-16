@@ -117,7 +117,9 @@ impl Live {
     /// After `world.apply(event)`.
     pub(crate) fn event(&mut self, world: &ClientWorld, event: &WorldEvent, now: u64) {
         let done = match event {
-            WorldEvent::Attribute { id, raw } => self.ui.on_attribute(*id, *raw),
+            WorldEvent::Attribute { .. } | WorldEvent::WideAttribute { .. } => {
+                event.attribute().and_then(|(id, raw)| self.ui.on_attribute(u8::try_from(id).ok()?, raw))
+            }
             WorldEvent::Ui(packet) => self.ui.on_server_packet(*packet),
             WorldEvent::LoadComplete => {
                 self.ui.on_load_complete();
@@ -151,7 +153,7 @@ impl Live {
                 println!("K rank {id} hard {} effective {}", opt(&hard), opt(&effective));
             }
         }
-        let points = world.hud.attributes.get(&SKILL_POINTS).copied();
+        let points = world.hud.attributes.get(&u16::from(SKILL_POINTS)).copied();
         if points != self.points {
             println!("K points {}", opt(&points));
             self.points = points;

@@ -320,6 +320,26 @@ impl OthersTracker {
         self.revision += 1;
     }
 
+    fn set_velocity_percent(&mut self, unit_id: u32, value: i32) {
+        if let Some(u) = self.units.get_mut(&unit_id) {
+            // A corpse's zero stat is not a speed.
+            if u.corpse_of.is_none() && u.velocity_percent != Some(value) {
+                u.velocity_percent = Some(value);
+                self.bump();
+            }
+        }
+    }
+
+    fn set_attack_rate_base(&mut self, unit_id: u32, value: i32) {
+        if let Some(u) = self.units.get_mut(&unit_id) {
+            // The base attackrate (a corpse's zero stat is not a rate).
+            if u.corpse_of.is_none() && u.attack_rate_base != Some(value) {
+                u.attack_rate_base = Some(value);
+                self.bump();
+            }
+        }
+    }
+
     fn speed(unit: &OtherUnit, locomotion: Locomotion, class: Option<ClassVelocity>) -> Option<Motion> {
         let stats = SpeedStats { frw: unit.item_speed.frw, velocity_base: unit.velocity_percent, velocity_extra: unit.item_speed.velocity };
         Motion::of(locomotion, class?, stats)
@@ -457,23 +477,13 @@ impl OthersTracker {
                 }
             }
             WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::UnitStat(m)) if u16::from(m.stat) == VELOCITY_PERCENT => {
-                if let Some(u) = self.units.get_mut(&m.unit_id) {
-                    // A corpse's zero stat is not a speed.
-                    if u.corpse_of.is_none() && u.velocity_percent != Some(m.value) {
-                        u.velocity_percent = Some(m.value);
-                        self.bump();
-                    }
-                }
+                self.set_velocity_percent(m.unit_id, m.value);
             }
+            WorldEvent::WideUnitStat { unit_id, stat: VELOCITY_PERCENT, value } => self.set_velocity_percent(*unit_id, *value),
             WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::UnitStat(m)) if u16::from(m.stat) == ATTACK_RATE => {
-                if let Some(u) = self.units.get_mut(&m.unit_id) {
-                    // The base attackrate (a corpse's zero stat is not a rate).
-                    if u.corpse_of.is_none() && u.attack_rate_base != Some(m.value) {
-                        u.attack_rate_base = Some(m.value);
-                        self.bump();
-                    }
-                }
+                self.set_attack_rate_base(m.unit_id, m.value);
             }
+            WorldEvent::WideUnitStat { unit_id, stat: ATTACK_RATE, value } => self.set_attack_rate_base(*unit_id, *value),
             WorldEvent::Movement { unit_type: 0, id, origin, target, mode } => {
                 let class = self.units.get(id).map(|u| u.class);
                 if let Some(u) = self.units.get_mut(id).filter(|u| u.corpse_of.is_none()) {

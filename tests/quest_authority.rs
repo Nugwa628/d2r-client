@@ -299,6 +299,6 @@ fn same_difficulty_rejoin_requires_fresh_service_offers_and_confirmed_points() {
             assert!(item_service_of(class, joined.npc_menu_record.as_ref()).is_none());
         }
         assert_eq!(joined.skills.skill_points(), Some(2));
-        assert_eq!(joined.hud.attributes.get(&SKILL_POINTS).copied(), Some(2));
+        assert_eq!(joined.hud.attributes.get(&u16::from(SKILL_POINTS)).copied(), Some(2));
     }
 }

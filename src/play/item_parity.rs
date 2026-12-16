@@ -115,7 +115,7 @@ impl Network {
         let miss = |what: String| Start::Done(Err(what));
         let view = self.world.items.view();
         let worn = |loc: u8| view.items.iter().find(|i| i.location == Location::Equipment(loc)).map(|i| i.id);
-        let attr = |id: u8| self.world.hud.attributes.get(&id).copied().unwrap_or(0);
+        let attr = |id: u8| self.world.hud.attributes.get(&u16::from(id)).copied().unwrap_or(0);
         match op {
             ItemOp::Drop(code) => match self.parity_bag_item(code) {
                 Some((id, column, row)) => Start::Send(
@@ -450,7 +450,7 @@ impl Network {
                 if belt.iter().any(|&(_, i)| i == id) { Err(line) } else { Ok(format!("slot {slot} item {id} used; {line}")) }
             }
             Expect::Gold { carried, banked } => {
-                let attr = |id: u8| self.world.hud.attributes.get(&id).copied().unwrap_or(0);
+                let attr = |id: u8| self.world.hud.attributes.get(&u16::from(id)).copied().unwrap_or(0);
                 let line = format!("carried {} banked {} (want {carried} / {banked})", attr(14), attr(15));
                 if attr(14) == carried && attr(15) == banked { Ok(line) } else { Err(line) }
             }
