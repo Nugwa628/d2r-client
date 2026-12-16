@@ -1,6 +1,7 @@
 # Keep target flags separate from host build scripts and procedural macros.
 # Cargo resolves this to the actual host, including Apple Silicon macOS.
 [build]
+target-dir = "../target/d2r-client"
 target = "host-tuple"
 
 # The official prebuilt rusty_v8 Windows archive uses the static MSVC runtime.
