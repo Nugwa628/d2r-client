@@ -495,11 +495,11 @@ fn declares_asset_overlays(manager: &ModManager) -> bool {
 /// Mounts the enabled mods' asset overlays onto the game files, opening them first, so every later reader sees them.
 fn mount_asset_overlays(manager: &ModManager) -> ModResult<()> {
     use std::sync::atomic::Ordering;
-    if !declares_asset_overlays(manager) {
-        return Ok(());
-    }
     if ASSET_OVERLAYS_MOUNTED.load(Ordering::Acquire) {
         record_startup_warning("Asset overlays are mounted once per process; restart the client to apply overlay changes.");
+        return Ok(());
+    }
+    if !declares_asset_overlays(manager) {
         return Ok(());
     }
     let files = crate::play::open_game_files().map_err(|e| ModError::Asset(e.0))?;
