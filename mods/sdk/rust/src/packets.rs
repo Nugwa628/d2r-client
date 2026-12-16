@@ -7636,4 +7636,105 @@ pub mod s2c {
         }
     }
 
+    /// S2C `0x1D` `stat_byte_wide` (typed). Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the vanilla packet; select it by the negotiated profile.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct StatByteWide {
+        pub stat: u16,
+        pub value: u8,
+    }
+    impl PacketCodec for StatByteWide {
+        const OPCODE: u8 = 0x1D;
+        const DIRECTION: PacketDirection = PacketDirection::S2C;
+
+        fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {
+            w.write_u16(self.stat);
+            w.write_u8(self.value);
+            Ok(())
+        }
+
+        fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {
+            Ok(Self {
+                stat: r.read_u16()?,
+                value: r.read_u8()?,
+            })
+        }
+    }
+
+    /// S2C `0x1E` `stat_word_wide` (typed). Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the vanilla packet; select it by the negotiated profile.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct StatWordWide {
+        pub stat: u16,
+        pub value: u16,
+    }
+    impl PacketCodec for StatWordWide {
+        const OPCODE: u8 = 0x1E;
+        const DIRECTION: PacketDirection = PacketDirection::S2C;
+
+        fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {
+            w.write_u16(self.stat);
+            w.write_u16(self.value);
+            Ok(())
+        }
+
+        fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {
+            Ok(Self {
+                stat: r.read_u16()?,
+                value: r.read_u16()?,
+            })
+        }
+    }
+
+    /// S2C `0x1F` `stat_dword_wide` (typed). Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the vanilla packet; select it by the negotiated profile.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct StatDwordWide {
+        pub stat: u16,
+        pub value: i32,
+    }
+    impl PacketCodec for StatDwordWide {
+        const OPCODE: u8 = 0x1F;
+        const DIRECTION: PacketDirection = PacketDirection::S2C;
+
+        fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {
+            w.write_u16(self.stat);
+            w.write_i32(self.value);
+            Ok(())
+        }
+
+        fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {
+            Ok(Self {
+                stat: r.read_u16()?,
+                value: r.read_i32()?,
+            })
+        }
+    }
+
+    /// S2C `0x20` `unit_stat_wide` (typed). Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the vanilla packet; select it by the negotiated profile.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct UnitStatWide {
+        pub unit_id: u32,
+        pub stat: u16,
+        pub value: i32,
+    }
+    impl PacketCodec for UnitStatWide {
+        const OPCODE: u8 = 0x20;
+        const DIRECTION: PacketDirection = PacketDirection::S2C;
+
+        fn write_to(&self, w: &mut BinWriter) -> Result<(), String> {
+            w.write_u32(self.unit_id);
+            w.write_u16(self.stat);
+            w.write_i32(self.value);
+            Ok(())
+        }
+
+        fn read_from(r: &mut BinReader<'_>) -> Result<Self, String> {
+            Ok(Self {
+                unit_id: r.read_u32()?,
+                stat: r.read_u16()?,
+                value: r.read_i32()?,
+            })
+        }
+    }
+
+    /// Opcodes whose `*Wide` variant replaces the vanilla layout under the extended data profile.
+    pub const WIDE_STAT_OPCODES: [u8; 4] = [0x1D, 0x1E, 0x1F, 0x20];
 }

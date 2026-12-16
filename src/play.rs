@@ -625,6 +625,26 @@ fn load_skill_requirements() -> Option<SkillRequirementsTable> {
     }
 }
 
+/// The server's backpack and cube grids (`inventory.txt`); an extended profile has no vanilla fallback.
+fn load_inventory_grids(native: bool, data: d2_tables::DataProfile) -> io::Result<crate::live_items::InventoryGrids> {
+    use crate::live_items::InventoryGrids;
+    use d2r_assets::item_catalog::CatalogFiles;
+    if !native {
+        return Ok(InventoryGrids::VANILLA);
+    }
+    let loaded = d2r_assets::gamefiles::active()
+        .ok_or_else(|| "no active game files".to_owned())
+        .and_then(|files| InventoryGrids::load(|rel| CatalogFiles::read(files, rel)));
+    match loaded {
+        Ok(grids) => Ok(grids),
+        Err(why) if data.is_extended() => Err(io::Error::new(io::ErrorKind::InvalidData, format!("inventory grids ({data}): {why}"))),
+        Err(why) => {
+            eprintln!("inventory: no inventory.txt grids ({why}); the vanilla 10 x 4 bag and 3 x 4 cube stay");
+            Ok(InventoryGrids::VANILLA)
+        }
+    }
+}
+
 fn trace_combat_input(event: &WorldEvent, player: Option<u32>, now: u64) {
     use d2_gs::monsters::{MonsterPacket, modes_for_action};
     use d2_gs::skill_casts::CastPacket;
@@ -872,9 +892,10 @@ fn skills_view_for(
         })
     });
     let mut learnable = Vec::new();
+    let cost_state = crate::skill_requirements::LiveCostState { skills, attributes: &world.hud.attributes };
     if let Some(rules) = rules {
         learnable.extend((0..rules.len()).map_while(|index| u16::try_from(index).ok()).filter(|&id| {
-            rules.get(id).is_ok_and(|req| skills.can_request_skill_point(id, req))
+            rules.requirements(id, &cost_state).is_ok_and(|req| skills.can_request_skill_point(id, &req))
         }));
     }
     // The tooltip inputs (ranks, fire / lightning / cold mastery, level) and the granted ranks.
@@ -3145,7 +3166,8 @@ impl Network {
                         equip_gate(rules, items, sockets, id, stats, &quality)
                     }
                 };
-                match self.inventory.on_cube_move(request, &self.world.items, d2r_ui::horadric_cube_panel::SERVER_GRID, now, &gate) {
+                let cube_grid = self.world.items.cube_grid();
+                match self.inventory.on_cube_move(request, &self.world.items, cube_grid, now, &gate) {
                     Ok(step) => self.handle(step),
                     Err(Rejected::Busy) => eprintln!("inventory: {action:?} ignored, an item request is still waiting for the server"),
                     Err(Rejected::Cube(why)) if cube_belt_polish_on() => {
@@ -3168,7 +3190,8 @@ impl Network {
                 }
             }
             Action::PlaceCursorInCube { item_id, column, row } => {
-                match self.inventory.on_cube_cursor_place(item_id, column, row, &self.world.items, d2r_ui::horadric_cube_panel::SERVER_GRID, now) {
+                let cube_grid = self.world.items.cube_grid();
+                match self.inventory.on_cube_cursor_place(item_id, column, row, &self.world.items, cube_grid, now) {
                     Ok(step) => self.handle(step),
                     Err(Rejected::Busy) => eprintln!("inventory: {action:?} ignored, an item request is still waiting for the server"),
                     Err(Rejected::Cube(why)) if cube_belt_polish_on() => {
@@ -3759,8 +3782,9 @@ impl Network {
                 }
             }
             Action::AddSkillPoint(skill) => {
-                let req = match self.skill_rules.as_ref().map(|t| t.get(skill)) {
-                    Some(Ok(req)) if SkillSession::current().allows_class(req.class) => *req,
+                let cost_state = crate::skill_requirements::LiveCostState { skills: &self.world.skills, attributes: &self.world.hud.attributes };
+                let req = match self.skill_rules.as_ref().map(|t| t.requirements(skill, &cost_state)) {
+                    Some(Ok(req)) if SkillSession::current().allows_class(req.class) => req,
                     Some(Ok(_)) => return Ok(true),
                     Some(Err(why)) => {
                         eprintln!("skills: add point to skill {skill} not sent, its requirements are unavailable: {why:?}");
@@ -9509,6 +9533,14 @@ impl PlayNetwork {
         let party_game = session.flags;
         let native_realm = crate::ruleset::native_realm();
         move || -> io::Result<bool> {
+            let native = crate::ruleset::d2r();
+            let data_profile = crate::native_profile::data_profile();
+            if native {
+                crate::native_profile::check_session(session.d2r_profile(), data_profile)
+                    .map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?;
+            }
+            let mut world = world;
+            world.items.set_grids(load_inventory_grids(native, data_profile)?);
             let (rules, skill_rules, waypoint_levels) = preloaded
                 .unwrap_or_else(|| (load_item_rules(), load_skill_requirements(), load_waypoint_levels()));
             // Declared before `net`, so it prints after the session state (audio included) is dropped.

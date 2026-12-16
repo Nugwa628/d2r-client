@@ -6,7 +6,7 @@ use super::{
     installed_profile, md5, mod_hooks,
 };
 use crate::server_stats::tests::native_files;
-use d2_tables::table::Table;
+use d2_tables::{DataProfile, table::Table};
 use d2r_assets::item_catalog::{ITEMSTATCOST, UNIQUEITEMS};
 
 struct StatOverride<'a> {
@@ -86,8 +86,10 @@ fn installed_sunder_rows(build: u32) {
     assert_eq!(installed_profile().unwrap(), Profile::new(build, ALL_CAPABILITIES));
     let raw = RawGameFiles(files);
     let checked = CheckedTables {
+        data: DataProfile::D2r34Vanilla,
         base: &raw,
         key: &|path| files.content_key_bytes(path),
+        holds_overlay: &|_, _| false,
         apply_hooks: &|path, bytes| mod_hooks::apply_global_asset_hooks(path, bytes).0,
     };
     let table = |path| {

@@ -475,8 +475,8 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
 
 static ASSET_OVERLAYS_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// True when an enabled directory mod declares `[[asset_overlays]]`.
-fn declares_asset_overlays(manager: &ModManager) -> bool {
+/// The `mod.toml` of every enabled directory mod, in load order.
+fn enabled_manifests(manager: &ModManager) -> Vec<ModManifest> {
     let dirs: std::collections::HashMap<_, _> = manager
         .statuses()
         .into_iter()
@@ -485,21 +485,36 @@ fn declares_asset_overlays(manager: &ModManager) -> bool {
             _ => None,
         })
         .collect();
-    manager.enabled_mods().iter().any(|id| {
-        dirs.get(id).is_some_and(|dir| {
-            ModManifest::load_from_file(&dir.join("mod.toml")).is_ok_and(|m| !m.asset_overlays.is_empty())
-        })
-    })
+    manager
+        .enabled_mods()
+        .iter()
+        .filter_map(|id| dirs.get(id))
+        .filter_map(|dir| ModManifest::load_from_file(&dir.join("mod.toml")).ok())
+        .collect()
+}
+
+/// The native data profile the enabled mods declare: all declarations must agree; none leaves the vanilla default.
+fn declared_data_profile(manifests: &[ModManifest]) -> ModResult<Option<d2_tables::DataProfile>> {
+    let mut declared = manifests.iter().filter_map(|m| m.data_profile.map(|p| (m.id.as_str(), p))).filter(|(_, p)| p.is_d2r_schema());
+    let Some((first_id, profile)) = declared.next() else { return Ok(None) };
+    match declared.find(|(_, other)| *other != profile) {
+        Some((id, other)) => Err(ModError::Asset(format!("mods {first_id} ({profile}) and {id} ({other}) declare different data profiles"))),
+        None => Ok(Some(profile)),
+    }
 }
 
 /// Mounts the enabled mods' asset overlays onto the game files, opening them first, so every later reader sees them.
 fn mount_asset_overlays(manager: &ModManager) -> ModResult<()> {
     use std::sync::atomic::Ordering;
+    let manifests = enabled_manifests(manager);
+    if let Some(profile) = declared_data_profile(&manifests)? {
+        crate::native_profile::set_data_profile(profile).map_err(ModError::Asset)?;
+    }
     if ASSET_OVERLAYS_MOUNTED.load(Ordering::Acquire) {
         record_startup_warning("Asset overlays are mounted once per process; restart the client to apply overlay changes.");
         return Ok(());
     }
-    if !declares_asset_overlays(manager) {
+    if !manifests.iter().any(|m| !m.asset_overlays.is_empty()) {
         return Ok(());
     }
     let files = crate::play::open_game_files().map_err(|e| ModError::Asset(e.0))?;

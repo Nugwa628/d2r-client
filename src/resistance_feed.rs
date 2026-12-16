@@ -27,7 +27,7 @@ use d2r_ui::character_panel::resistance::{Element, ResistanceTotal};
 use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue, LEVEL};
 use d2_gs::skill_packets::{Bonus, Effective, HardRank, LocalSkills};
 use crate::presentation::skill_hover_damage::HoverElement;
-use d2_gs::unit_states::{decode_state_message, SendWidth, StateMessage, UnitStates};
+use d2_gs::unit_states::{decode_state_message_for_profile, SendWidth, StateMessage, UnitStates};
 
 use crate::character_attack::{self, AttackRules, SkillLevel};
 use crate::character_damage::{self, DamageRules};
@@ -539,7 +539,7 @@ impl ResistanceFeed {
         }
         let widths = &self.widths;
         let states = self.others_states.entry(header.unit_id).or_insert_with(|| UnitStates::new(PLAYER, header.unit_id));
-        match decode_state_message(data, |s| widths.get(&s).copied()) {
+        match decode_state_message_for_profile(data, crate::native_profile::data_profile(), |s| widths.get(&s).copied()) {
             Ok((message, _)) => states.apply(&message),
             Err(e) => {
                 eprintln!("others-rate: player {} state message lost ({e}); its states are unknown until its next 0xAA", header.unit_id);
@@ -742,7 +742,7 @@ impl ResistanceFeed {
         self.revision += 1;
         let rank_before = self.hammer_rank_current.then(|| Self::rank_state(states)).flatten();
         let widths = &self.widths;
-        match decode_state_message(data, |s| widths.get(&s).copied()) {
+        match decode_state_message_for_profile(data, crate::native_profile::data_profile(), |s| widths.get(&s).copied()) {
             Ok((message, length)) => {
                 let local = Some(message.unit()) == states.unit();
                 if local && length != data.len() {

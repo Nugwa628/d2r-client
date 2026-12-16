@@ -360,7 +360,7 @@ fn child_plan(read: Read<'_>, map: &serde_json::Value, rows: &[std::collections:
         skill: key, skill_name: skill.to_owned(), creation: Creation::Single, missile: name.to_owned(),
         vel: 0, subtiles_per_frame: 0.0, speed_world_per_s: 0.0,
         range_frames: int(row, "Range").unwrap_or(0).max(1) as f32, accel: 0, light: int(row, "Light"),
-        explosion: None, always_explode: false, entity, program, offset, track_transition: None,
+        explosion: None, always_explode: false, entity, program, programs: Vec::new(), offset, track_transition: None,
         subs: Vec::new(), caster: None, caster_withheld: None,
     }))
 }

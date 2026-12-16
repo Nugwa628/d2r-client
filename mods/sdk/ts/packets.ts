@@ -2620,6 +2620,47 @@ export interface S2CSystemError {
   error_code: number;
 }
 
+// ---------------------------------------------------------------------------
+// Extended data profile (`CAP_WIDE_STATS`): wide stat packets
+// ---------------------------------------------------------------------------
+
+/** S2C `0x1D` `stat_byte_wide` (typed). Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the vanilla packet; select it by the negotiated profile. */
+export interface S2CStatByteWide {
+  stat: number;
+  value: number;
+}
+
+/** S2C `0x1E` `stat_word_wide` (typed). Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the vanilla packet; select it by the negotiated profile. */
+export interface S2CStatWordWide {
+  stat: number;
+  value: number;
+}
+
+/** S2C `0x1F` `stat_dword_wide` (typed). Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the vanilla packet; select it by the negotiated profile. */
+export interface S2CStatDwordWide {
+  stat: number;
+  value: number;
+}
+
+/** S2C `0x20` `unit_stat_wide` (typed). Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the vanilla packet; select it by the negotiated profile. */
+export interface S2CUnitStatWide {
+  unit_id: number;
+  stat: number;
+  value: number;
+}
+
+/** Opcodes whose wide variant replaces the vanilla layout under the extended data profile. */
+export const WIDE_STAT_OPCODES = [0x1D, 0x1E, 0x1F, 0x20] as const;
+export type WideStatOpcode = (typeof WIDE_STAT_OPCODES)[number];
+
+/** Map from a wide stat opcode to its typed packet interface. */
+export interface S2CWideStatMap {
+  0x1D: S2CStatByteWide;
+  0x1E: S2CStatWordWide;
+  0x1F: S2CStatDwordWide;
+  0x20: S2CUnitStatWide;
+}
+
 /** Map from C2S opcode to its typed packet interface. */
 export interface C2SPacketMap {
   [C2S_OPCODE.Walk]: C2SWalk;
@@ -3435,4 +3476,43 @@ export function decodeS2CPacketBin<K extends S2COpcode>(opcode: K, bin: Uint8Arr
   }
   r.finish();
   return out as S2CPacketMap[K];
+}
+
+/** Encode a wide stat packet (extended data profile) into canonical binary ABI bytes. */
+export function encodeS2CWideStatBin<K extends WideStatOpcode>(opcode: K, packet: S2CWideStatMap[K]): Uint8Array {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const p = packet as any;
+  const w = new BinWriter(16);
+  w.writeU8(MOD_BIN_ABI_VERSION);
+  w.writeU8(DIR_S2C);
+  w.writeU8(opcode);
+  switch (opcode) {
+    case 0x1D: { w.writeU16(p.stat); w.writeU8(p.value); break; }
+    case 0x1E: { w.writeU16(p.stat); w.writeU16(p.value); break; }
+    case 0x1F: { w.writeU16(p.stat); w.writeI32(p.value); break; }
+    case 0x20: { w.writeU32(p.unit_id); w.writeU16(p.stat); w.writeI32(p.value); break; }
+    default: throw new Error(`Unsupported wide stat opcode 0x${Number(opcode).toString(16)}`);
+  }
+  return w.toBytes();
+}
+
+/** Decode a canonical binary wide stat packet buffer (extended data profile) into its typed interface. */
+export function decodeS2CWideStatBin<K extends WideStatOpcode>(opcode: K, bin: Uint8Array): S2CWideStatMap[K] {
+  const r = new BinReader(bin);
+  const ver = r.readU8();
+  if (ver !== MOD_BIN_ABI_VERSION) throw new Error(`unsupported packet binary ABI version ${ver}`);
+  const dir = r.readU8();
+  if (dir !== DIR_S2C) throw new Error(`expected S2C direction (1), got ${dir}`);
+  const wireOp = r.readU8();
+  if (wireOp !== opcode) throw new Error(`opcode mismatch: expected 0x${Number(opcode).toString(16)}, got 0x${wireOp.toString(16)}`);
+  let out: unknown;
+  switch (opcode) {
+    case 0x1D: out = { stat: r.readU16(), value: r.readU8() }; break;
+    case 0x1E: out = { stat: r.readU16(), value: r.readU16() }; break;
+    case 0x1F: out = { stat: r.readU16(), value: r.readI32() }; break;
+    case 0x20: out = { unit_id: r.readU32(), stat: r.readU16(), value: r.readI32() }; break;
+    default: throw new Error(`Unsupported wide stat opcode 0x${Number(opcode).toString(16)}`);
+  }
+  r.finish();
+  return out as S2CWideStatMap[K];
 }

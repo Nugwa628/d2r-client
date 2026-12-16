@@ -1012,6 +1012,7 @@ name = "d2r-render-skills"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "d2-mod",
  "d2r-animation",
  "d2r-assets",
  "d2r-bestiary",

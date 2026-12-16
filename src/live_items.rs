@@ -125,6 +125,7 @@ use d2r_assets::item_catalog::{
     InstanceName, ItemCatalog, ItemCode, ItemEntry, ItemWire, STAT_ITEM_EXTRA_STACK, STAT_ITEM_INDESCTRUCTIBLE, STAT_MAXDURABILITY, ServerItemId,
     WireNames, WireRow, WireRuneword,
 };
+use d2r_ui::inventory_layout::GridDims;
 use d2_gs::item_commands::{self as cmd, GridCell, ItemCommand, ItemGuid, StoragePage};
 use d2_items::item_stats::{ItemStat, ItemStats, StatDef, StatDefs, StatListKind, decode_item_stats};
 use d2_items::items::{
@@ -138,7 +139,121 @@ use crate::presentation::{
 };
 
 /// Bag columns and rows of the original player inventory (`inventory.txt`, the same 10 x 4 for every class).
-pub const BAG: [u8; 2] = [10, 4];
+pub const BAG: [u8; 2] = GridDims::BACKPACK.cells();
+/// `inventory.txt` path in the installed game data.
+pub const INVENTORY_TXT: &str = "data/global/excel/inventory.txt";
+
+const PLAYER_CLASS_ROWS: [&str; 8] = ["Amazon", "Sorceress", "Necromancer", "Paladin", "Barbarian", "Druid", "Assassin", "Warlock"];
+const CUBE_ROW: &str = "Transmogrify Box Page 1";
+
+/// The backpack and Horadric Cube grids of the server's `inventory.txt` (`gridX`, `gridY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InventoryGrids {
+    pub backpack: GridDims,
+    pub cube: GridDims,
+}
+
+impl InventoryGrids {
+    /// Vanilla D2R: a 10 x 4 backpack and a 3 x 4 cube.
+    pub const VANILLA: Self = Self { backpack: GridDims::BACKPACK, cube: GridDims::CUBE };
+
+    /// All player class rows must agree on the backpack (the panel has one grid); the cube row is required.
+    pub fn parse(inventory_txt: &str) -> Result<Self, String> {
+        let mut lines = inventory_txt.trim_start_matches('\u{feff}').lines();
+        let header: Vec<&str> = lines.next().unwrap_or("").split('\t').map(str::trim).collect();
+        let col = |name: &str| header.iter().position(|h| h.eq_ignore_ascii_case(name)).ok_or_else(|| format!("inventory.txt has no `{name}` column"));
+        let (class, x, y) = (col("class")?, col("gridX")?, col("gridY")?);
+        let (mut backpack, mut cube) = (None, None);
+        for line in lines {
+            let row: Vec<&str> = line.split('\t').map(str::trim).collect();
+            let name = row.get(class).copied().unwrap_or("");
+            let is_player = PLAYER_CLASS_ROWS.iter().any(|c| c.eq_ignore_ascii_case(name));
+            if !is_player && !name.eq_ignore_ascii_case(CUBE_ROW) {
+                continue;
+            }
+            let dim = |col: usize, axis: &str| -> Result<u8, String> {
+                let cell = row.get(col).copied().unwrap_or("");
+                cell.parse::<u8>().ok().filter(|n| *n > 0).ok_or_else(|| format!("inventory.txt {name}: invalid {axis} {cell:?}"))
+            };
+            let dims = GridDims::new(dim(x, "gridX")?, dim(y, "gridY")?);
+            if is_player {
+                match backpack.replace(dims) {
+                    Some(first) if first != dims => {
+                        return Err(format!("inventory.txt {name}: backpack {}x{} differs from {}x{}", dims.cols, dims.rows, first.cols, first.rows));
+                    }
+                    _ => {}
+                }
+            } else {
+                cube = Some(dims);
+            }
+        }
+        Ok(Self {
+            backpack: backpack.ok_or("inventory.txt has no player class row")?,
+            cube: cube.ok_or_else(|| format!("inventory.txt has no `{CUBE_ROW}` row"))?,
+        })
+    }
+
+    /// `read` is any installed-file reader (`data/...` path -> bytes).
+    pub fn load(read: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Self, String> {
+        let bytes = read(INVENTORY_TXT).map_err(|e| format!("{INVENTORY_TXT}: {e}"))?;
+        Self::parse(&String::from_utf8_lossy(&bytes))
+    }
+}
+
+#[cfg(test)]
+mod inventory_grid_tests {
+    use super::*;
+
+    const HEAD: &str = "class\tinvLeft\tgridX\tgridY\tgridLeft\n";
+
+    fn table(rows: &[(&str, &str, &str)]) -> String {
+        rows.iter().fold(HEAD.to_owned(), |text, (class, x, y)| format!("{text}{class}\t0\t{x}\t{y}\t0\n"))
+    }
+
+    #[test]
+    fn vanilla_rows_read_10_by_4_and_3_by_4() {
+        let rows = [("Amazon", "10", "4"), ("Sorceress", "10", "4"), ("Monster", "10", "10"), ("Transmogrify Box Page 1", "3", "4"), ("Expansion", "", ""), ("Druid", "10", "4"), ("Warlock", "10", "4"), ("Amazon2", "10", "4")];
+        let grids = InventoryGrids::parse(&table(&rows)).unwrap();
+        assert_eq!(grids, InventoryGrids::VANILLA);
+        assert_eq!((grids.backpack.cells(), grids.cube.cells()), (BAG, [3, 4]));
+    }
+
+    #[test]
+    fn extended_rows_read_10_by_6_and_10_by_8() {
+        let rows = [("Amazon", "10", "6"), ("Necromancer", "10", "6"), ("Trade Page 1", "10", "4"), ("Transmogrify Box Page 1", "10", "8"), ("Big Bank Page 1", "10", "10"), ("Warlock", "10", "6")];
+        let grids = InventoryGrids::parse(&format!("\u{feff}{}", table(&rows))).unwrap();
+        assert_eq!((grids.backpack, grids.cube), (GridDims::new(10, 6), GridDims::new(10, 8)));
+        assert_eq!(InventoryGrids::load(|path| if path == INVENTORY_TXT { Ok(table(&rows).into_bytes()) } else { Err("absent".into()) }), Ok(grids));
+    }
+
+    #[test]
+    fn the_player_classes_must_agree_and_every_row_must_be_valid() {
+        let split = [("Amazon", "10", "6"), ("Sorceress", "10", "4"), ("Transmogrify Box Page 1", "3", "4")];
+        assert!(InventoryGrids::parse(&table(&split)).unwrap_err().contains("differs"));
+        assert!(InventoryGrids::parse(&table(&[("Amazon", "10", "4")])).unwrap_err().contains("Transmogrify Box Page 1"));
+        assert!(InventoryGrids::parse(&table(&[("Transmogrify Box Page 1", "3", "4")])).unwrap_err().contains("player class"));
+        for (x, y) in [("0", "4"), ("10", "-1"), ("x", "4"), ("", "4"), ("256", "4")] {
+            let rows = [("Amazon", x, y), ("Transmogrify Box Page 1", "3", "4")];
+            assert!(InventoryGrids::parse(&table(&rows)).unwrap_err().contains("invalid"), "{x} {y}");
+        }
+        assert!(InventoryGrids::parse("class\tgridX\nAmazon\t10\n").unwrap_err().contains("gridY"));
+        assert!(InventoryGrids::load(|_| Err("no file".into())).unwrap_err().contains(INVENTORY_TXT));
+    }
+
+    #[test]
+    fn the_store_serves_vanilla_grids_until_the_server_grids_are_set() {
+        let mut items = LiveItems::with_server_columns(None, &crate::server_stats::ServerColumns::Installed);
+        assert_eq!((items.bag_grid(), items.cube_grid()), (GridDims::BACKPACK, [3, 4]));
+        let before = items.revision();
+        items.set_grids(InventoryGrids::VANILLA);
+        assert_eq!(items.revision(), before, "unchanged grids do not republish the views");
+        let extended = InventoryGrids { backpack: GridDims::new(10, 6), cube: GridDims::new(10, 8) };
+        items.set_grids(extended);
+        assert_eq!((items.bag_grid(), items.cube_grid(), items.revision()), (extended.backpack, [10, 8], before + 1));
+        items.set_bag_size([1, 3]);
+        assert_eq!(items.bag_grid(), GridDims::new(1, 3));
+    }
+}
 /// Body locations of the inventory panel (`bodylocs.txt` rows; also the wire `BODYLOC_*` values).
 pub const PANEL_BODY_LOCS: std::ops::RangeInclusive<u8> = 1..=10;
 /// Belt body location in `bodylocs.txt` and on the wire.
@@ -677,6 +792,7 @@ pub struct LiveItems {
     inventory_loaded: bool,
     set_membership_tables: Option<Arc<crate::set_membership::SetTables>>,
     bag: [u8; 2],
+    cube: [u8; 2],
     items: HashMap<u32, LiveItem>,
     /// Complete headers whose name or table-dependent tail could not be decoded.
     /// Decoded tails (including native shared storage) carry their own level.
@@ -763,6 +879,7 @@ impl LiveItems {
             inventory_loaded: false,
             set_membership_tables: None,
             bag: BAG,
+            cube: GridDims::CUBE.cells(),
             items: HashMap::new(),
             header_levels: HashMap::new(),
             tooltip_broken: HashMap::new(),
@@ -871,6 +988,23 @@ impl LiveItems {
             self.bag = size;
             self.revision += 1;
         }
+    }
+
+    /// The server's backpack and cube grids (`inventory.txt`); the vanilla 10 x 4 and 3 x 4 until set.
+    pub fn set_grids(&mut self, grids: InventoryGrids) {
+        let (bag, cube) = (grids.backpack.cells(), grids.cube.cells());
+        if (self.bag, self.cube) != (bag, cube) {
+            (self.bag, self.cube) = (bag, cube);
+            self.revision += 1;
+        }
+    }
+
+    pub fn bag_grid(&self) -> GridDims {
+        self.bag.into()
+    }
+
+    pub fn cube_grid(&self) -> [u8; 2] {
+        self.cube
     }
 
     /// Changes whenever the items or the view inputs changed.
@@ -2911,8 +3045,8 @@ fn wire_names(data: &QualityData, quality: Option<ItemQuality>) -> WireNames {
         },
         QualityData::Normal { .. } => WireNames::Normal,
         QualityData::Magic { affixes: Some((prefix, suffix)) } => WireNames::Magic { prefix, suffix },
-        QualityData::Rare { names: Some((prefix, suffix)), .. } => WireNames::Rare { prefix, suffix },
-        QualityData::Tempered { names: Some((prefix, suffix)) } => WireNames::Tempered { prefix, suffix },
+        QualityData::Rare { names: Some((prefix, suffix)), .. } => WireNames::Rare { prefix: u16::from(prefix), suffix: u16::from(suffix) },
+        QualityData::Tempered { names: Some((prefix, suffix)) } => WireNames::Tempered { prefix: u16::from(prefix), suffix: u16::from(suffix) },
         QualityData::Magic { affixes: None } | QualityData::Rare { names: None, .. } | QualityData::Tempered { names: None } => WireNames::NotSent,
         QualityData::Unique(QualityRow::NotSent) | QualityData::Set(QualityRow::NotSent) => WireNames::NotSent,
         QualityData::Unique(_) | QualityData::Set(_) => WireNames::QualityRow,

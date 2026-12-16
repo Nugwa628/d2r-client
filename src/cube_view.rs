@@ -20,7 +20,6 @@
 
 use std::sync::Arc;
 
-use d2r_ui::horadric_cube_panel::SERVER_GRID;
 use d2r_ui::inventory::Location;
 use d2_gs::cube_commands::CubeSession;
 
@@ -75,9 +74,10 @@ impl CubeViews {
         {
             return Some(view.clone());
         }
+        let grid = items.cube_grid();
         let view = Arc::new(CubeView {
             opened: session.opens(), close_deferrals: session.close_deferrals(),
-            requests: true, transmute_ready, ..build(items, SERVER_GRID)
+            requests: true, transmute_ready, ..build(items, grid)
         });
         self.cache = Some((key, view.clone()));
         Some(view)
@@ -88,6 +88,7 @@ impl CubeViews {
 mod tests {
     //! Synthetic packets and a synthetic catalog in the installed column layout.
     use super::*;
+    use d2r_ui::horadric_cube_panel::SERVER_GRID;
     use d2r_assets::item_catalog::{ARMOR, CatalogFiles, ITEMS_JSON, ItemCatalog, MISC, STRING_FILES, WEAPONS};
     use d2_gs::cube_commands::{UPDATEUI_CLOSETRADE, UPDATEUI_OPENCUBE};
     use d2_items::items::{

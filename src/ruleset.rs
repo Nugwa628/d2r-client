@@ -153,7 +153,7 @@ impl Ruleset {
     fn game_profile(&self) -> Profile {
         let installed = self.profile().expect("native game started without an installed profile");
         if self.shared_stash() {
-            Profile::new(D2R_BUILD, d2_gs::d2r::STASH_CAPABILITIES)
+            Profile::new(D2R_BUILD, d2_gs::d2r::STASH_CAPABILITIES).with_data_profile(crate::native_profile::data_profile())
         } else {
             installed
         }
@@ -178,11 +178,12 @@ impl Ruleset {
             // Cache failures too. A second call cannot switch data stores or pick a default.
             profile.get_or_init(|| {
                 let installed = detect()?;
-                if self.shared_stash() && installed != Profile::new(D2R_BUILD, d2_gs::d2r::ALL_CAPABILITIES) {
-                    return Err(format!("--shared-stash requires build {D2R_BUILD} with capabilities {:#x}. Installed profile: {installed:?}", d2_gs::d2r::ALL_CAPABILITIES));
+                let expected = Profile::new(D2R_BUILD, d2_gs::d2r::ALL_CAPABILITIES).with_data_profile(crate::native_profile::data_profile());
+                if self.shared_stash() && installed != expected {
+                    return Err(format!("--shared-stash requires build {D2R_BUILD} with capabilities {:#x}. Installed profile: {installed:?}", expected.capabilities));
                 }
-                if *gateway && installed != Profile::new(D2R_BUILD, d2_gs::d2r::ALL_CAPABILITIES) {
-                    return Err(format!("The 3.4 private realm requires build {D2R_BUILD} with capabilities {:#x}. Installed profile: {installed:?}", d2_gs::d2r::ALL_CAPABILITIES));
+                if *gateway && installed != expected {
+                    return Err(format!("The 3.4 private realm requires build {D2R_BUILD} with capabilities {:#x}. Installed profile: {installed:?}", expected.capabilities));
                 }
                 Ok(installed)
             }).as_ref().map_err(Clone::clone)?;

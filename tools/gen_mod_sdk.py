@@ -495,6 +495,40 @@ def _packet_type_name(pkt: PacketSpec) -> str:
     return f"{prefix}{pkt.pascal_name}"
 
 
+# S2C fixed-width stat packets (`0x1D`..`0x20`): the extended data profile (`CAP_WIDE_STATS`) widens their stat id to 16 bits.
+WIDE_STAT_OPCODES: tuple[int, ...] = (0x1D, 0x1E, 0x1F, 0x20)
+WIDE_STAT_NOTE = (
+    "Extended data profile (`CAP_WIDE_STATS`): the stat id is 16 bits wide. Same opcode and field order as the "
+    "vanilla packet; select it by the negotiated profile."
+)
+
+
+def wide_stat_packets(model: ProtocolModel) -> tuple[PacketSpec, ...]:
+    """Additive wide variants of the vanilla stat packets; the vanilla types stay unchanged."""
+    wide: list[PacketSpec] = []
+    for pkt in model.s2c:
+        if pkt.opcode not in WIDE_STAT_OPCODES:
+            continue
+        if sum(1 for f in pkt.fields if f.name == "stat" and f.rust_type == "u8") != 1:
+            raise ValueError(f"S2C 0x{pkt.opcode:02X} {pkt.snake_name} has no single u8 `stat` field to widen")
+        fields = tuple(FieldSpec("stat", "u16") if f.name == "stat" else f for f in pkt.fields)
+        wide.append(
+            PacketSpec(
+                direction="s2c",
+                opcode=pkt.opcode,
+                snake_name=f"{pkt.snake_name}_wide",
+                pascal_name=f"{pkt.pascal_name}Wide",
+                status="typed",
+                owner=pkt.owner,
+                note=WIDE_STAT_NOTE,
+                fields=fields,
+            )
+        )
+    if tuple(p.opcode for p in wide) != WIDE_STAT_OPCODES:
+        raise ValueError("the catalogue lacks one of the S2C stat packets 0x1D..0x20")
+    return tuple(wide)
+
+
 def _colliding_names(model: ProtocolModel) -> set[str]:
     return {p.snake_name for p in model.c2s} & {p.snake_name for p in model.s2c}
 
@@ -1850,6 +1884,31 @@ def render_ts_packets(model: ProtocolModel) -> str:
         lines.append("}")
         lines.append("")
 
+    # Extended data profile: 16-bit stat id variants of the stat packets
+    lines.append("// ---------------------------------------------------------------------------")
+    lines.append("// Extended data profile (`CAP_WIDE_STATS`): wide stat packets")
+    lines.append("// ---------------------------------------------------------------------------")
+    lines.append("")
+    wide = wide_stat_packets(model)
+    for pkt in wide:
+        lines.append(f"/** S2C `0x{pkt.opcode:02X}` `{pkt.snake_name}` ({pkt.status}). {sanitize_doc(pkt.note)} */")
+        lines.append(f"export interface {_packet_type_name(pkt)} {{")
+        for f in pkt.fields:
+            lines.append(ts_field_decl(f))
+        lines.append("}")
+        lines.append("")
+    ops = ", ".join(f"0x{op:02X}" for op in WIDE_STAT_OPCODES)
+    lines.append("/** Opcodes whose wide variant replaces the vanilla layout under the extended data profile. */")
+    lines.append(f"export const WIDE_STAT_OPCODES = [{ops}] as const;")
+    lines.append("export type WideStatOpcode = (typeof WIDE_STAT_OPCODES)[number];")
+    lines.append("")
+    lines.append("/** Map from a wide stat opcode to its typed packet interface. */")
+    lines.append("export interface S2CWideStatMap {")
+    for pkt in wide:
+        lines.append(f"  0x{pkt.opcode:02X}: {_packet_type_name(pkt)};")
+    lines.append("}")
+    lines.append("")
+
     # Opcode -> interface maps
     lines.append("/** Map from C2S opcode to its typed packet interface. */")
     lines.append("export interface C2SPacketMap {")
@@ -1957,6 +2016,45 @@ def render_ts_packets(model: ProtocolModel) -> str:
     lines.append("  }")
     lines.append("  r.finish();")
     lines.append("  return out as S2CPacketMap[K];")
+    lines.append("}")
+    lines.append("")
+
+    lines.append("/** Encode a wide stat packet (extended data profile) into canonical binary ABI bytes. */")
+    lines.append("export function encodeS2CWideStatBin<K extends WideStatOpcode>(opcode: K, packet: S2CWideStatMap[K]): Uint8Array {")
+    lines.append("  // eslint-disable-next-line @typescript-eslint/no-explicit-any")
+    lines.append("  const p = packet as any;")
+    lines.append("  const w = new BinWriter(16);")
+    lines.append("  w.writeU8(MOD_BIN_ABI_VERSION);")
+    lines.append("  w.writeU8(DIR_S2C);")
+    lines.append("  w.writeU8(opcode);")
+    lines.append("  switch (opcode) {")
+    for pkt in wide:
+        stmts = " ".join(_ts_write_field_stmt(f"p.{f.name}", f.rust_type) for f in pkt.fields)
+        lines.append(f"    case 0x{pkt.opcode:02X}: {{ {stmts} break; }}")
+    lines.append('    default: throw new Error(`Unsupported wide stat opcode 0x${Number(opcode).toString(16)}`);')
+    lines.append("  }")
+    lines.append("  return w.toBytes();")
+    lines.append("}")
+    lines.append("")
+
+    lines.append("/** Decode a canonical binary wide stat packet buffer (extended data profile) into its typed interface. */")
+    lines.append("export function decodeS2CWideStatBin<K extends WideStatOpcode>(opcode: K, bin: Uint8Array): S2CWideStatMap[K] {")
+    lines.append("  const r = new BinReader(bin);")
+    lines.append("  const ver = r.readU8();")
+    lines.append("  if (ver !== MOD_BIN_ABI_VERSION) throw new Error(`unsupported packet binary ABI version ${ver}`);")
+    lines.append("  const dir = r.readU8();")
+    lines.append("  if (dir !== DIR_S2C) throw new Error(`expected S2C direction (1), got ${dir}`);")
+    lines.append("  const wireOp = r.readU8();")
+    lines.append("  if (wireOp !== opcode) throw new Error(`opcode mismatch: expected 0x${Number(opcode).toString(16)}, got 0x${wireOp.toString(16)}`);")
+    lines.append("  let out: unknown;")
+    lines.append("  switch (opcode) {")
+    for pkt in wide:
+        inits = ", ".join(f"{f.name}: {_ts_read_field_expr(f.rust_type)}" for f in pkt.fields)
+        lines.append(f"    case 0x{pkt.opcode:02X}: out = {{ {inits} }}; break;")
+    lines.append('    default: throw new Error(`Unsupported wide stat opcode 0x${Number(opcode).toString(16)}`);')
+    lines.append("  }")
+    lines.append("  r.finish();")
+    lines.append("  return out as S2CWideStatMap[K];")
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
@@ -4299,7 +4397,7 @@ def render_rust_packets(model: ProtocolModel) -> str:
     lines.append("pub mod s2c {")
     lines.append("    use super::*;")
     lines.append("")
-    for pkt in model.s2c:
+    for pkt in (*model.s2c, *wide_stat_packets(model)):
         doc = f"S2C `0x{pkt.opcode:02X}` `{pkt.snake_name}` ({pkt.status})."
         if pkt.note:
             doc += f" {sanitize_doc(pkt.note)}"
@@ -4311,6 +4409,9 @@ def render_rust_packets(model: ProtocolModel) -> str:
         lines.append("    }")
         lines.extend(_render_rust_packet_codec(pkt))
         lines.append("")
+    lines.append("    /// Opcodes whose `*Wide` variant replaces the vanilla layout under the extended data profile.")
+    ops = ", ".join(f"0x{op:02X}" for op in WIDE_STAT_OPCODES)
+    lines.append(f"    pub const WIDE_STAT_OPCODES: [u8; {len(WIDE_STAT_OPCODES)}] = [{ops}];")
     lines.append("}")
     lines.append("")
     return "\n".join(lines)
@@ -4722,6 +4823,27 @@ class ModSdkGeneratorTests(unittest.TestCase):
         s2c_ops = [p.opcode for p in self.model.s2c]
         self.assertEqual(c2s_ops, sorted(set(c2s_ops)))
         self.assertEqual(s2c_ops, sorted(set(s2c_ops)))
+
+    def test_wide_stat_variants_widen_only_the_stat_id(self) -> None:
+        wide = wide_stat_packets(self.model)
+        self.assertEqual([p.opcode for p in wide], list(WIDE_STAT_OPCODES))
+        vanilla = {p.opcode: p for p in self.model.s2c}
+        for pkt in wide:
+            base = vanilla[pkt.opcode]
+            self.assertEqual(pkt.pascal_name, base.pascal_name + "Wide")
+            self.assertEqual([f.name for f in pkt.fields], [f.name for f in base.fields])
+            for f, g in zip(pkt.fields, base.fields):
+                self.assertEqual(f.rust_type, "u16" if f.name == "stat" else g.rust_type)
+            self.assertEqual([f.rust_type for f in base.fields if f.name == "stat"], ["u8"], "the vanilla type is unchanged")
+        rust = self.outputs[Path("mods/sdk/rust/src/packets.rs")]
+        for name in ("StatByteWide", "StatWordWide", "StatDwordWide", "UnitStatWide"):
+            self.assertIn(f"pub struct {name} {{", rust)
+        self.assertIn("pub const WIDE_STAT_OPCODES: [u8; 4] = [0x1D, 0x1E, 0x1F, 0x20];", rust)
+        self.assertEqual(rust.count("pub struct StatByte {"), 1)
+        self.assertEqual(len([p for p in self.model.s2c]), 146, "the wide variants are not catalogue packets")
+        ts = self.outputs[Path("mods/sdk/ts/packets.ts")]
+        self.assertIn("export interface S2CStatByteWide {", ts)
+        self.assertIn("export function decodeS2CWideStatBin", ts)
 
     def test_generator_is_byte_for_byte_deterministic(self) -> None:
         model2 = load_protocol(self.proto_dir)

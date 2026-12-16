@@ -10,23 +10,33 @@
 //! - Skip the `Expansion` divider (empty `Code`) when matching class ids to the player. The resulting
 //!   ids are ama 0, sor 1, nec 2, pal 3, bar 4, dru 5 and ass 6. The installed D2R table adds war 7.
 //!   Class 7 is available only in a native session with negotiated Warlock support.
-//! - Blank `skpoints` costs one point. Formulas can depend on the level including item and shrine bonuses.
-//!   The last bonus report (0x21) may be stale. Only blank and non-negative integer constants give
-//!   exact costs here. Other expressions yield [`Unavailable::PointFormula`].
+//! - Blank `skpoints` costs one point, an integer is that many, any other cell is a `d2_tables::calc` formula.
+//!   [`SkillRequirementsTable::requirements`] evaluates it per request; a formula that does not compile is [`Unavailable::PointFormula`].
 //!
 //! Installed skills.txt (3.3.93847) has 429 rows with `*Id` equal to the row index. All 240 class rows
 //! (30 per class, ama..ass and war) have `skpoints` blank, `InGame` 1, `maxlvl` 20 and blank `reqstr` / `reqdex` /
 //! `reqint` / `reqvit`; `reqskill` names resolve to `skill` rows.
 //!
-//! The point-spend guard requires a known cost. This loader marks a formula row unavailable.
+//! The point-spend guard requires a known cost: use [`SkillRequirementsTable::requirements`] for formula rows.
 
 use std::collections::{BTreeMap, HashMap};
 
-use d2_gs::skill_packets::SkillRequirements;
+use d2_gs::skill_packets::{Effective, HardRank, LocalSkills, SkillRequirements};
+use d2_tables::calc::{self, CalcEvalContext, CalcFrame, CalcKind, MapResolver};
+use d2_tables::{DataProfile, table::Table};
 use d2r_ui::playtest_hud::Side;
 
 pub const SKILLS: &str = "data/global/excel/skills.txt";
 pub const PLAYERCLASS: &str = "data/global/excel/playerclass.txt";
+pub const SKILLCALC: &str = "data/global/excel/skillcalc.txt";
+pub const ITEMSTATCOST: &str = "data/global/excel/itemstatcost.txt";
+pub const MISSILES: &str = "data/global/excel/missiles.txt";
+
+/// Character level attribute (stat 12).
+const STAT_LEVEL: u8 = 12;
+/// skillcalc.txt rows of `clc1..clc4` (the skills.txt `calc1..calc4` columns), `par1..par8` (`Param1..Param8`).
+const CALC_SLOTS: [(u8, &str); 4] = [(0x37, "calc1"), (0x38, "calc2"), (0x39, "calc3"), (0x3A, "calc4")];
+const PARAM_COLUMNS: [&str; 8] = ["Param1", "Param2", "Param3", "Param4", "Param5", "Param6", "Param7", "Param8"];
 
 /// Why a skill's requirements are not known exactly. The client sends no skill-point request for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,17 +51,82 @@ pub enum Unavailable {
     UnknownClass(String),
     /// A `reqskill` name that is no skills.txt `skill`.
     UnknownRequiredSkill(String),
-    /// `skpoints` is an expression the client cannot evaluate exactly (it uses the level with bonuses).
+    /// `skpoints` is an expression that does not compile against the installed tables.
     PointFormula(String),
     /// A numeric column holds a value that is not a plain integer of the compiled width.
     BadNumber { column: &'static str, value: String },
+}
+
+/// What a `skpoints` formula reads from the live character.
+pub trait CostState {
+    /// `ulvl`: the character level.
+    fn character_level(&self) -> i32;
+    /// `blvl`: the skill's own rank without item bonuses, 0 when absent.
+    fn base_level(&self, skill: u16) -> i32;
+    /// `skill('x'.lvl)`: the skill's rank with item bonuses, 0 when absent.
+    fn skill_level(&self, skill: u16) -> i32;
+    /// `stat('x')`: a published attribute, 0 when unknown.
+    fn stat(&self, stat: u16) -> i32;
+}
+
+/// [`CostState`] over the published skill list and attributes of the local character.
+pub struct LiveCostState<'a> {
+    pub skills: &'a LocalSkills,
+    pub attributes: &'a BTreeMap<u8, u32>,
+}
+
+impl CostState for LiveCostState<'_> {
+    fn character_level(&self) -> i32 {
+        self.stat(u16::from(STAT_LEVEL))
+    }
+
+    fn base_level(&self, skill: u16) -> i32 {
+        match self.skills.skill(skill).map(|s| &s.hard) {
+            Some(HardRank::Known(rank)) => i32::from(*rank),
+            _ => 0,
+        }
+    }
+
+    fn skill_level(&self, skill: u16) -> i32 {
+        match self.skills.skill(skill).map(|s| (s.effective(), &s.hard)) {
+            Some((Effective::Exact(rank), _)) => i32::from(rank),
+            Some((Effective::HardOnly(rank), _)) => i32::from(rank),
+            _ => 0,
+        }
+    }
+
+    fn stat(&self, stat: u16) -> i32 {
+        u8::try_from(stat).ok().and_then(|id| self.attributes.get(&id)).map_or(0, |v| i32::try_from(*v).unwrap_or(i32::MAX))
+    }
+}
+
+/// The installed tables a formula resolves names against (all optional).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FormulaTables<'a> {
+    pub itemstatcost: Option<&'a str>,
+    pub missiles: Option<&'a str>,
+    pub skillcalc: Option<&'a str>,
+}
+
+/// One `skpoints` cell: a constant, or a formula that compiled against the installed names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cost {
+    Fixed(u32),
+    Formula(String),
 }
 
 /// skills.txt requirements by skill id.
 #[derive(Clone, Debug, Default)]
 pub struct SkillRequirementsTable {
     rows: Vec<Result<SkillRequirements, Unavailable>>,
+    costs: HashMap<u16, Cost>,
     hands: HashMap<u16, SkillRule>,
+    resolver: MapResolver,
+    /// Compiled formula slots by (skill, skillcalc code): `skpt`, `clc1..clc4`.
+    slots: HashMap<(u16, u8), Vec<u8>>,
+    /// `Param1..Param8` by skill.
+    params: HashMap<u16, [i32; 8]>,
+    profile: DataProfile,
 }
 
 /// The installed hand flags are independent of rank, item ownership and point requirements.
@@ -157,12 +232,92 @@ fn word(column: &'static str, v: &str) -> Result<u16, Unavailable> {
     v.parse().map_err(|_| Unavailable::BadNumber { column, value: v.to_string() })
 }
 
-/// Blank `skpoints` costs one point. A plain non-negative integer gives the exact cost.
-pub fn point_cost(skpoints: &str) -> Result<u32, Unavailable> {
+/// Blank `skpoints` costs one point, a plain non-negative integer that many, anything else must compile as a formula.
+fn cost_of(skpoints: &str, resolver: &MapResolver) -> Result<Cost, Unavailable> {
     if skpoints.is_empty() {
-        return Ok(1);
+        return Ok(Cost::Fixed(1));
     }
-    skpoints.parse::<u32>().map_err(|_| Unavailable::PointFormula(skpoints.to_string()))
+    if let Ok(points) = skpoints.parse::<u32>() {
+        return Ok(Cost::Fixed(points));
+    }
+    match calc::compile_strict(skpoints.as_bytes(), CalcKind::Skills, resolver) {
+        Ok(_) => Ok(Cost::Formula(skpoints.to_owned())),
+        Err(_) => Err(Unavailable::PointFormula(skpoints.to_string())),
+    }
+}
+
+struct FormulaContext<'a> {
+    table: &'a SkillRequirementsTable,
+    state: &'a dyn CostState,
+    frame: CalcFrame,
+}
+
+impl CalcEvalContext for FormulaContext<'_> {
+    fn frame(&self) -> CalcFrame {
+        self.frame
+    }
+
+    fn profile(&self) -> DataProfile {
+        self.table.profile
+    }
+
+    fn character_level(&self) -> i32 {
+        self.state.character_level()
+    }
+
+    fn skill_level(&self, skill: i32) -> i32 {
+        u16::try_from(skill).map_or(0, |id| self.state.skill_level(id))
+    }
+
+    fn base_skill_level(&self, skill: i32) -> i32 {
+        u16::try_from(skill).map_or(0, |id| self.state.base_level(id))
+    }
+
+    fn stat_value(&self, stat: i32, _part: i32) -> i32 {
+        u16::try_from(stat).map_or(0, |id| self.state.stat(id))
+    }
+
+    fn skill_param(&mut self, skill: i32, code: u8, level: i32) -> i32 {
+        let Some(p) = u16::try_from(skill).ok().and_then(|id| self.table.params.get(&id)) else { return 0 };
+        match code {
+            0 | 2 | 4 | 6 if level <= 0 => 0,
+            0 | 2 | 4 | 6 => (level - 1).wrapping_mul(p[usize::from(code) + 1]).wrapping_add(p[usize::from(code)]),
+            1 | 3 | 5 | 7 if level <= 0 => 0,
+            1 | 3 | 5 | 7 => {
+                let (low, high) = (p[usize::from(code) - 1], p[usize::from(code)]);
+                (level * 0x6E / (level + 6)).wrapping_mul(high.wrapping_sub(low)) / 100 + low
+            }
+            8..=0xF => p[usize::from(code - 8)],
+            _ => 0,
+        }
+    }
+
+    fn skill_calc(&self, skill: i32, code: u8, _level: i32) -> Option<Vec<u8>> {
+        self.table.slots.get(&(u16::try_from(skill).ok()?, code)).cloned()
+    }
+}
+
+/// The names a skills formula resolves: skills by row, plus the optional stat, missile and skillcalc rows.
+fn symbols(skill_ids: &BTreeMap<&str, u16>, tables: FormulaTables<'_>) -> MapResolver {
+    let mut resolver = MapResolver::default().d2r_schema(true);
+    for (name, id) in skill_ids {
+        resolver = resolver.skill(name, i32::from(*id));
+    }
+    let rows = |source: Option<&str>, file: &str, column: &str| -> Vec<(String, i32)> {
+        let Some(source) = source else { return Vec::new() };
+        let table = Table::parse(file, source.as_bytes());
+        table.records().iter().enumerate().map(|(index, row)| (table.get(row, column).trim().to_owned(), index as i32)).collect()
+    };
+    for (name, index) in rows(tables.itemstatcost, ITEMSTATCOST, "Stat") {
+        resolver = resolver.stat(&name, index);
+    }
+    for (name, index) in rows(tables.missiles, MISSILES, "Missile") {
+        resolver = resolver.missile(&name, index);
+    }
+    for (name, index) in rows(tables.skillcalc, SKILLCALC, "code") {
+        resolver = resolver.skill_calc(&name, index);
+    }
+    resolver
 }
 
 /// playerclass.txt `Code` -> class id (rows in order, the divider with an empty `Code` left out).
@@ -175,15 +330,24 @@ pub fn class_ids(playerclass_txt: &str) -> Result<HashMap<String, u8>, String> {
 
 impl SkillRequirementsTable {
     /// `read` is any installed-file reader (`data/...` path -> bytes): `CatalogFiles::read` on the active
-    /// `d2r_assets::gamefiles::GameFiles`, or `d2r_ui::assets::Files::read` on the window's reader.
+    /// `d2r_assets::gamefiles::GameFiles`, or `d2r_ui::assets::Files::read` on the window's reader. The formula name
+    /// tables are optional.
     pub fn load(read: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<Self, String> {
         let skills = read(SKILLS).map_err(|e| format!("{SKILLS}: {e}"))?;
         let classes = read(PLAYERCLASS).map_err(|e| format!("{PLAYERCLASS}: {e}"))?;
-        Self::parse(&text(&skills), &text(&classes))
+        let optional = |path: &str| read(path).ok().map(|bytes| text(&bytes));
+        let (stats, missiles, calc) = (optional(ITEMSTATCOST), optional(MISSILES), optional(SKILLCALC));
+        let tables = FormulaTables { itemstatcost: stats.as_deref(), missiles: missiles.as_deref(), skillcalc: calc.as_deref() };
+        Self::parse_with_tables(&text(&skills), &text(&classes), tables, crate::native_profile::data_profile())
+    }
+
+    /// [`Self::parse_with_tables`] without formula name tables: constants only, a formula row is unavailable.
+    pub fn parse(skills_txt: &str, playerclass_txt: &str) -> Result<Self, String> {
+        Self::parse_with_tables(skills_txt, playerclass_txt, FormulaTables::default(), DataProfile::D2r34Vanilla)
     }
 
     /// Fails only when a column is missing or a `*Id` differs from its row index (record order not the id order).
-    pub fn parse(skills_txt: &str, playerclass_txt: &str) -> Result<Self, String> {
+    pub fn parse_with_tables(skills_txt: &str, playerclass_txt: &str, tables: FormulaTables<'_>, profile: DataProfile) -> Result<Self, String> {
         let classes = class_ids(playerclass_txt)?;
         let (header, rows) = rows(skills_txt);
         let col = |name: &str| header.iter().position(|h| *h == name).ok_or(format!("skills.txt has no `{name}` column"));
@@ -204,7 +368,29 @@ impl SkillRequirementsTable {
             // the linker keeps the first row of a name
             ids.entry(cell(r, name)).or_insert(i);
         }
-        let row = |r: &Vec<&str>| -> Result<SkillRequirements, Unavailable> {
+        let resolver = symbols(&ids, tables);
+        let calc_columns: Vec<(u8, Option<usize>)> = CALC_SLOTS.iter().map(|(code, name)| (*code, header.iter().position(|h| h.eq_ignore_ascii_case(name)))).collect();
+        let param_columns: Vec<Option<usize>> = PARAM_COLUMNS.iter().map(|name| header.iter().position(|h| h.eq_ignore_ascii_case(name))).collect();
+        let mut costs = HashMap::new();
+        let mut slots = HashMap::new();
+        let mut params = HashMap::new();
+        let mut row = |index: usize, r: &Vec<&str>| -> Result<SkillRequirements, Unavailable> {
+            let skill = u16::try_from(index).unwrap_or(u16::MAX);
+            let mut compile_slot = |code: u8, formula: &str| {
+                if let (false, Ok(bytes)) = (formula.is_empty(), calc::compile_strict(formula.as_bytes(), CalcKind::Skills, &resolver)) {
+                    slots.insert((skill, code), bytes);
+                }
+            };
+            for (code, column) in &calc_columns {
+                if let Some(column) = column {
+                    compile_slot(*code, cell(r, *column));
+                }
+            }
+            compile_slot(calc::code::SKPOINTS, cell(r, points));
+            let values: [i32; 8] = std::array::from_fn(|i| param_columns[i].and_then(|col| cell(r, col).parse().ok()).unwrap_or(0));
+            if values != [0; 8] {
+                params.insert(skill, values);
+            }
             let code = cell(r, class);
             if code.is_empty() {
                 return Err(Unavailable::NoClass);
@@ -227,13 +413,32 @@ impl SkillRequirementsTable {
                 req_vit: word("reqvit", cell(r, vit))?,
                 req_skills,
                 max_level: i32::from(word("maxlvl", cell(r, max))?),
-                points: Some(point_cost(cell(r, points))?),
+                points: match cost_of(cell(r, points), &resolver)? {
+                    Cost::Fixed(n) => Some(n),
+                    formula => {
+                        costs.insert(skill, formula);
+                        None
+                    }
+                },
             })
         };
-        Ok(Self { rows: rows.iter().map(row).collect(), hands: hand_rules(&header, &rows) })
+        let rows_out: Vec<_> = rows.iter().enumerate().map(|(index, r)| row(index, r)).collect();
+        Ok(Self { rows: rows_out, costs, hands: hand_rules(&header, &rows), resolver, slots, params, profile })
     }
 
-    /// The requirements of `skill`, or why a skill-point request must not be sent for it.
+    /// The requirements of `skill` for the live character, with a formula `skpoints` evaluated.
+    pub fn requirements(&self, skill: u16, state: &dyn CostState) -> Result<SkillRequirements, Unavailable> {
+        let mut req = *self.get(skill)?;
+        if let Some(Cost::Formula(text)) = self.costs.get(&skill) {
+            let frame = CalcFrame { skill: i32::from(skill), level: state.base_level(skill) };
+            let mut ctx = FormulaContext { table: self, state, frame };
+            let points = calc::eval_formula_str(text, &self.resolver, &mut ctx).map_err(|_| Unavailable::PointFormula(text.clone()))?;
+            req.points = Some(u32::try_from(points).unwrap_or(0));
+        }
+        Ok(req)
+    }
+
+    /// The requirements of `skill`, or why a request must not be sent; a formula row has `points` unset.
     pub fn get(&self, skill: u16) -> Result<&SkillRequirements, Unavailable> {
         match self.rows.get(usize::from(skill)) {
             Some(Ok(r)) => Ok(r),
@@ -328,18 +533,166 @@ mod tests {
         );
         assert_eq!(t.get(0), Err(Unavailable::UnknownClass("xyz".into())));
         assert_eq!(t.get(1), Err(Unavailable::UnknownRequiredSkill("Nope".into())));
-        assert_eq!(t.get(2), Err(Unavailable::PointFormula("lvl+1".into())));
+        assert_eq!(t.get(2), Err(Unavailable::PointFormula("lvl+1".into())), "no skillcalc.txt: `lvl` is unknown");
         assert_eq!(t.get(3), Err(Unavailable::BadNumber { column: "reqlevel", value: "six".into() }));
         let e = *t.get(4).unwrap();
         assert_eq!((e.class, e.req_str, e.max_level, e.points), (Some(1), 25, 0, Some(2)), "maxlvl 0 stays 0 (the guard reads it as 20)");
     }
 
     #[test]
-    fn point_costs_and_table_errors() {
-        assert_eq!([point_cost(""), point_cost("1"), point_cost("3")], [Ok(1), Ok(1), Ok(3)]);
-        assert!(matches!(point_cost("-1"), Err(Unavailable::PointFormula(_))));
+    fn table_errors_and_constant_costs() {
         assert!(SkillRequirementsTable::parse("skill\t*Id\n", CLASSES).is_err(), "missing columns");
         assert!(SkillRequirementsTable::parse(&format!("{HEAD}A\t5\tsor\t1\t1\t\t\t\t\t\t\t\t20\t\n"), CLASSES).is_err(), "*Id differs from the row");
+        let t = table("A\t0\tsor\t1\t1\t\t\t\t\t\t\t\t20\t\nB\t1\tsor\t1\t1\t\t\t\t\t\t\t\t20\t1\nC\t2\tsor\t1\t1\t\t\t\t\t\t\t\t20\t3\n");
+        assert_eq!([0, 1, 2].map(|i| t.get(i).unwrap().points), [Some(1), Some(1), Some(3)]);
+    }
+
+    /// A skillcalc.txt whose rows sit at the codes the evaluator reads (`lvl` 0x10, `ulvl` 0x28, `blvl` 0x29, `skpt` 0x48).
+    fn skillcalc() -> String {
+        let mut text = String::from("code\tDescription\n");
+        for row in 0..73 {
+            let name = match row {
+                8 => "par1".to_owned(),
+                0x10 => "lvl".to_owned(),
+                0x28 => "ulvl".to_owned(),
+                0x29 => "blvl".to_owned(),
+                0x37 => "clc1".to_owned(),
+                0x48 => "skpt".to_owned(),
+                other => format!("row{other}"),
+            };
+            text.push_str(&format!("{name}\td\n"));
+        }
+        text
+    }
+
+    const STATS: &str = "Stat\t*ID\nstrength\t0\nenergy\t1\ndexterity\t2\nvitality\t3\nstat4\t4\n";
+    const MISSILE_ROWS: &str = "Missile\t*ID\narrow\t0\n";
+
+    fn formula_table(rows: &str) -> SkillRequirementsTable {
+        let skills = format!("{HEAD}{rows}");
+        let tables = FormulaTables { itemstatcost: Some(STATS), missiles: Some(MISSILE_ROWS), skillcalc: Some(&skillcalc()) };
+        SkillRequirementsTable::parse_with_tables(&skills, CLASSES, tables, DataProfile::D2r34Vanilla).unwrap()
+    }
+
+    #[derive(Default)]
+    struct Hero {
+        level: i32,
+        base: HashMap<u16, i32>,
+        bonus: HashMap<u16, i32>,
+        stats: HashMap<u16, i32>,
+    }
+
+    impl CostState for Hero {
+        fn character_level(&self) -> i32 {
+            self.level
+        }
+        fn base_level(&self, skill: u16) -> i32 {
+            self.base.get(&skill).copied().unwrap_or(0)
+        }
+        fn skill_level(&self, skill: u16) -> i32 {
+            self.base_level(skill) + self.bonus.get(&skill).copied().unwrap_or(0)
+        }
+        fn stat(&self, stat: u16) -> i32 {
+            self.stats.get(&stat).copied().unwrap_or(0)
+        }
+    }
+
+    fn row(name: &str, id: u16, points: &str) -> String {
+        format!("{name}\t{id}\tsor\t1\t1\t\t\t\t\t\t\t\t20\t{points}\n")
+    }
+
+    fn cost(t: &SkillRequirementsTable, skill: u16, hero: &Hero) -> Result<Option<u32>, Unavailable> {
+        t.requirements(skill, hero).map(|r| r.points)
+    }
+
+    #[test]
+    fn blank_and_fixed_skpoints_cost_without_a_formula() {
+        let t = formula_table(&(row("Blank", 0, "") + &row("One", 1, "1") + &row("Three", 2, "3") + &row("Free", 3, "0")));
+        let hero = Hero::default();
+        assert_eq!([0, 1, 2, 3].map(|i| cost(&t, i, &hero)), [Ok(Some(1)), Ok(Some(1)), Ok(Some(3)), Ok(Some(0))]);
+        assert_eq!([0, 2].map(|i| t.get(i).unwrap().points), [Some(1), Some(3)], "constants are known without a character");
+    }
+
+    #[test]
+    fn formula_skpoints_follow_the_rank_and_character_level() {
+        let t = formula_table(
+            &(row("Rank", 0, "1 + (blvl >= 1 ? 1 : 0)") + &row("Plain", 1, "lvl + 1") + &row("Level", 2, "(ulvl >= 30) ? 3 : 1")
+                + &row("Stat", 3, "stat('strength'.base) / 10") + &row("Skill", 4, "skill('Rank'.lvl) * 2 + 1")),
+        );
+        assert_eq!(t.get(0).unwrap().points, None, "a formula row has no static cost");
+        let mut hero = Hero { level: 12, ..Hero::default() };
+        assert_eq!([0, 1, 2, 3, 4].map(|i| cost(&t, i, &hero)), [Ok(Some(1)), Ok(Some(1)), Ok(Some(1)), Ok(Some(0)), Ok(Some(1))]);
+        hero.base.insert(0, 1);
+        hero.base.insert(1, 4);
+        hero.bonus.insert(0, 2);
+        hero.level = 30;
+        hero.stats.insert(0, 95);
+        assert_eq!(cost(&t, 0, &hero), Ok(Some(2)), "rank 1 costs 2");
+        assert_eq!(cost(&t, 1, &hero), Ok(Some(5)), "lvl is the own rank");
+        assert_eq!(cost(&t, 2, &hero), Ok(Some(3)));
+        assert_eq!(cost(&t, 3, &hero), Ok(Some(9)));
+        assert_eq!(cost(&t, 4, &hero), Ok(Some(7)), "skill('x'.lvl) includes the bonus rank 1 + 2");
+    }
+
+    #[test]
+    fn rival_skills_exclude_each_other_through_their_cost() {
+        let t = formula_table(&(row("Fire Wall", 0, "(skill('Ice Wall'.lvl) > 0) ? 99 : 1") + &row("Ice Wall", 1, "(skill('Fire Wall'.lvl) > 0) ? 99 : 1")));
+        let mut hero = Hero::default();
+        assert_eq!([0, 1].map(|i| cost(&t, i, &hero)), [Ok(Some(1)), Ok(Some(1))]);
+        hero.base.insert(1, 3);
+        assert_eq!([0, 1].map(|i| cost(&t, i, &hero)), [Ok(Some(99)), Ok(Some(1))], "the rival's rank prices Fire Wall out");
+        hero.base.insert(0, 1);
+        assert_eq!(cost(&t, 1, &hero), Ok(Some(99)));
+    }
+
+    #[test]
+    fn the_guard_refuses_a_rival_priced_cost_and_unknown_cost() {
+        let t = formula_table(&(row("Fire Wall", 0, "(skill('Ice Wall'.lvl) > 0) ? 99 : 1") + &row("Ice Wall", 1, "")));
+        let mut skills = LocalSkills::new();
+        skills.set_player(1, 1);
+        skills.on_packet(&d2_gs::skill_packets::SkillPacket::List { unit_id: 1, entries: Vec::new() });
+        skills.on_attribute(12, 30);
+        skills.on_attribute(5, 3);
+        let attributes = BTreeMap::from([(12u8, 30u32)]);
+        let state = LiveCostState { skills: &skills, attributes: &attributes };
+        let req = t.requirements(0, &state).unwrap();
+        assert_eq!(req.points, Some(1));
+        assert!(skills.can_request_skill_point(0, &req));
+        let unknown = t.get(0).unwrap();
+        assert_eq!(unknown.points, None);
+        assert!(!skills.can_request_skill_point(0, unknown), "the static row alone never spends points");
+    }
+
+    #[test]
+    fn malformed_and_unknown_formulas_are_point_formula_errors_only() {
+        let bad = ["1 +", "(1", "nosuchname + 1", "skill('Missing'.lvl)", "@"];
+        let rows: String = bad.iter().enumerate().map(|(i, f)| row(&format!("B{i}"), i as u16, f)).collect();
+        let t = formula_table(&(rows + &row("Good", 5, "blvl + 1")));
+        let hero = Hero::default();
+        for (i, f) in bad.iter().enumerate() {
+            assert_eq!(t.get(i as u16), Err(Unavailable::PointFormula((*f).to_owned())), "{f}");
+            assert_eq!(cost(&t, i as u16, &hero), Err(Unavailable::PointFormula((*f).to_owned())), "{f}");
+        }
+        assert_eq!(cost(&t, 5, &hero), Ok(Some(1)), "one bad row never spoils another");
+        assert_eq!(t.requirements(9, &hero), Err(Unavailable::NotInTable));
+    }
+
+    #[test]
+    fn formulas_without_the_name_tables_are_unavailable_not_guessed() {
+        let t = table(&row("Rank", 0, "blvl + 1"));
+        assert_eq!(t.get(0), Err(Unavailable::PointFormula("blvl + 1".into())));
+    }
+
+    #[test]
+    fn calc_slots_and_params_feed_the_formula() {
+        let head = "skill\t*Id\tcharclass\tInGame\treqlevel\treqstr\treqdex\treqint\treqvit\treqskill1\treqskill2\treqskill3\tmaxlvl\tskpoints\tcalc1\tParam1\tParam2\n";
+        let skills = format!("{head}Slot\t0\tsor\t1\t1\t\t\t\t\t\t\t\t20\t(clc1 + par1) * 2\tblvl * 10\t3\t4\n");
+        let tables = FormulaTables { itemstatcost: Some(STATS), missiles: Some(MISSILE_ROWS), skillcalc: Some(&skillcalc()) };
+        let t = SkillRequirementsTable::parse_with_tables(&skills, CLASSES, tables, DataProfile::D2r34Vanilla).unwrap();
+        let mut hero = Hero::default();
+        assert_eq!(cost(&t, 0, &hero), Ok(Some(6)), "calc1 reads 0 at rank 0, par1 is 3");
+        hero.base.insert(0, 2);
+        assert_eq!(cost(&t, 0, &hero), Ok(Some(46)), "(20 + 3) * 2");
     }
 
     #[test]

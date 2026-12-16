@@ -3,24 +3,50 @@
 //! Call after opening assets and before starting native host or join workers. A profile
 //! identifies local data. Only the subsequent handshake can establish session capabilities.
 
+use std::sync::OnceLock;
+
 use crate::server_stats::ServerColumns;
-use d2_gs::d2r::{ALL_CAPABILITIES, Profile};
+use d2_gs::d2r::{ALL_CAPABILITIES, CAP_WIDE_STATS, Profile};
+use d2_tables::DataProfile;
 use d2r_assets::{gamefiles, item_catalog::CatalogFiles, mod_hooks, pool::md5};
 
 const BUILD_MARKER: &str = "data/global/dataversionbuild.txt";
+
+static DATA_PROFILE: OnceLock<DataProfile> = OnceLock::new();
+
+/// Declares the active mod set's data profile. Call once, before [`installed_profile`] reads any table.
+pub fn set_data_profile(profile: DataProfile) -> Result<(), String> {
+    if !profile.is_d2r_schema() {
+        return Err(format!("The native client cannot use the {profile} data profile"));
+    }
+    match DATA_PROFILE.set(profile) {
+        Ok(()) => Ok(()),
+        Err(_) if data_profile() == profile => Ok(()),
+        Err(_) => Err(format!("The data profile is already {}; it cannot change to {profile}", data_profile())),
+    }
+}
+
+/// The active data profile: [`DataProfile::D2r34Vanilla`] until [`set_data_profile`] declares another one.
+pub fn data_profile() -> DataProfile {
+    DATA_PROFILE.get().copied().unwrap_or_default()
+}
 
 /// Select the offer from the same store as the game's tables. A configured server
 /// directory can be different and is checked separately by the protocol handshake.
 pub fn installed_profile() -> Result<Profile, String> {
     let files = gamefiles::active().ok_or("The 3.4 profile requires active game files")?;
+    let data = data_profile();
     let profile = from_catalog(files.content_key_bytes(BUILD_MARKER), || {
         files.read_io_unhooked(BUILD_MARKER).map_err(|e| e.to_string())
-    })?;
+    })?
+    .with_data_profile(data);
     let raw = RawGameFiles(files);
     check_tables_with_hooks(
         profile,
+        data,
         &raw,
         &|path| files.content_key_bytes(path),
+        &|path, bytes| files.holds_bytes(path, bytes),
         &|path, bytes| mod_hooks::apply_global_asset_hooks(path, bytes).0,
     )?;
     Ok(profile)
@@ -45,29 +71,45 @@ impl CatalogFiles for RawGameFiles<'_> {
 // Use the direct reader: from_env() depends on the profile currently being bound.
 fn check_tables_with_hooks(
     profile: Profile,
+    data: DataProfile,
     base: &dyn CatalogFiles,
     key: &dyn Fn(&str) -> Option<[u8; 16]>,
+    holds_overlay: &dyn Fn(&str, &[u8]) -> bool,
     apply_hooks: &dyn Fn(&str, Vec<u8>) -> Vec<u8>,
 ) -> Result<(), String> {
     let source = CheckedTables {
+        data,
         base,
         key,
+        holds_overlay,
         apply_hooks,
     };
-    ServerColumns::read_d2r(&source)
+    ServerColumns::read_d2r_with_profile(&source, data)
         .map(|_| ())
-        .map_err(|why| format!("D2R build {} v{}: {why}", profile.build, profile.save_version))
+        .map_err(|why| {
+            let extended = if data.is_extended() { format!(" ({data})") } else { String::new() };
+            format!("D2R build {} v{}{extended}: {why}", profile.build, profile.save_version)
+        })
 }
 
 #[cfg(test)]
 fn check_tables(profile: Profile, files: &dyn CatalogFiles, key: &dyn Fn(&str) -> Option<[u8; 16]>) -> Result<(), String> {
-    check_tables_with_hooks(profile, files, key, &|_, bytes| bytes)
+    check_tables_with_hooks(profile, DataProfile::D2r34Vanilla, files, key, &|_, _| false, &|_, bytes| bytes)
 }
 
+/// Tables read through the retail integrity check; extended overlay files are verified by their live bytes.
 struct CheckedTables<'a> {
+    data: DataProfile,
     base: &'a dyn CatalogFiles,
     key: &'a dyn Fn(&str) -> Option<[u8; 16]>,
+    holds_overlay: &'a dyn Fn(&str, &[u8]) -> bool,
     apply_hooks: &'a dyn Fn(&str, Vec<u8>) -> Vec<u8>,
+}
+
+impl CheckedTables<'_> {
+    fn verified(&self, path: &str, key: [u8; 16], bytes: &[u8]) -> bool {
+        md5(bytes) == key || (self.data.is_extended() && (self.holds_overlay)(path, bytes))
+    }
 }
 
 impl CatalogFiles for CheckedTables<'_> {
@@ -77,7 +119,7 @@ impl CatalogFiles for CheckedTables<'_> {
         // hooks, or interpreting any table fields.
         let key = (self.key)(path).filter(|k| *k != [0; 16]).ok_or("missing D2R content key")?;
         let base_bytes = self.base.read(path)?;
-        if md5(&base_bytes) != key {
+        if !self.verified(path, key, &base_bytes) {
             return Err("D2R data integrity check failed: content key mismatch".into());
         }
         Ok((self.apply_hooks)(path, base_bytes))
@@ -101,7 +143,33 @@ fn check_offer(expected: Profile, installed: Profile) -> Result<(), String> {
             installed.build, expected.build
         ));
     }
+    if expected.data_profile() != installed.data_profile() {
+        return Err(format!(
+            "Installed D2R data uses the {} profile but this client requested {}. Select matching game data or mods.",
+            installed.data_profile(),
+            expected.data_profile()
+        ));
+    }
     Ok(())
+}
+
+/// A session carries the wide-stat capability exactly when the data profile is extended.
+pub fn check_session(negotiated: Option<Profile>, data: DataProfile) -> Result<(), String> {
+    let Some(profile) = negotiated else {
+        return Err(format!("No negotiated D2R profile for the {data} data profile"));
+    };
+    let wide = profile.supports(CAP_WIDE_STATS);
+    match (data.is_extended(), wide) {
+        (true, true) | (false, false) => Ok(()),
+        (true, false) => Err(format!(
+            "The {data} data profile needs the D2RX wide-stat capability (CAP_WIDE_STATS, {CAP_WIDE_STATS:#x}), but the server did not enable it (negotiated {:#x}). Connect to a server running the same extended data.",
+            profile.capabilities
+        )),
+        (false, true) => Err(format!(
+            "The server enabled the D2RX wide-stat capability (CAP_WIDE_STATS, {CAP_WIDE_STATS:#x}) but the installed data uses the {data} profile with {}-bit stat ids. Load the matching extended mod.",
+            data.stat_id_bits()
+        )),
+    }
 }
 
 fn from_catalog(key: Option<[u8; 16]>, read: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Profile, String> {
@@ -132,6 +200,7 @@ mod data_conditions;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use d2r_assets::item_catalog::{ITEMSTATCOST, WEAPONS};
 
     fn marker(bytes: &[u8]) -> Result<Profile, String> {
         from_catalog(Some(md5(bytes)), || Ok(bytes.to_vec()))
@@ -299,8 +368,10 @@ value = "1"
         // Valid base CASC file patched by an active [[data_patches.tables]] mod passes
         // integrity verification and returns the patched table bytes.
         let checked = CheckedTables {
+            data: DataProfile::D2r34Vanilla,
             base: &base,
             key: &base_keys,
+            holds_overlay: &|_, _| false,
             apply_hooks: &apply_hooks,
         };
         let raw_weapons = base.read(WEAPONS).unwrap();
@@ -311,7 +382,7 @@ value = "1"
             patched_text.contains("hax\tweap\t\t1\t0\t0\t0"),
             "expected patched stackable value in weapons.txt, got:\n{patched_text}"
         );
-        check_tables_with_hooks(profile, &base, &base_keys, &apply_hooks).unwrap();
+        check_tables_with_hooks(profile, DataProfile::D2r34Vanilla, &base, &base_keys, &|_, _| false, &apply_hooks).unwrap();
 
         // A tampered base CASC file must still fail integrity verification even when the mod is active.
         struct TamperedWeapons<'a>(&'a dyn CatalogFiles);
@@ -329,17 +400,112 @@ value = "1"
         }
         let tampered = TamperedWeapons(&base);
         let tampered_checked = CheckedTables {
+            data: DataProfile::D2r34Vanilla,
             base: &tampered,
             key: &base_keys,
+            holds_overlay: &|_, _| false,
             apply_hooks: &apply_hooks,
         };
         let err = tampered_checked.read(WEAPONS).unwrap_err();
         assert!(err.contains("content key mismatch"), "{err}");
-        let table_err = check_tables_with_hooks(profile, &tampered, &base_keys, &apply_hooks).unwrap_err();
+        let table_err = check_tables_with_hooks(profile, DataProfile::D2r34Vanilla, &tampered, &base_keys, &|_, _| false, &apply_hooks).unwrap_err();
         assert!(
             table_err.contains(WEAPONS) && table_err.contains("content key mismatch"),
             "{table_err}"
         );
+    }
+
+    /// Extended tables where itemstatcost.txt comes from a mounted overlay (a synthetic key, not its MD5).
+    fn overlay_case() -> (crate::server_stats::tests::NativeFiles, [u8; 16]) {
+        (crate::server_stats::tests::sized_files(539, 2431, true), [0x5a; 16])
+    }
+
+    fn overlay_keys(files: &crate::server_stats::tests::NativeFiles, synthetic: [u8; 16]) -> impl Fn(&str) -> Option<[u8; 16]> + '_ {
+        move |path: &str| files.read(path).ok().map(|bytes| if path == ITEMSTATCOST { synthetic } else { md5(&bytes) })
+    }
+
+    #[test]
+    fn extended_profile_accepts_overlay_tables_by_their_live_bytes_and_vanilla_does_not() {
+        let (files, synthetic) = overlay_case();
+        let key = overlay_keys(&files, synthetic);
+        let overlay_bytes = files.read(ITEMSTATCOST).unwrap();
+        let holds = |path: &str, bytes: &[u8]| path == ITEMSTATCOST && bytes == overlay_bytes;
+        let profile = marker(b"95032").unwrap();
+        let check = |data, holds: &dyn Fn(&str, &[u8]) -> bool, key: &dyn Fn(&str) -> Option<[u8; 16]>| {
+            check_tables_with_hooks(profile, data, &files, key, holds, &|_, bytes| bytes)
+        };
+        check(DataProfile::D2r34Extended, &holds, &key).unwrap();
+        // The same overlay under the vanilla profile fails the retail integrity check (and the table limits).
+        let err = check(DataProfile::D2r34Vanilla, &holds, &key).unwrap_err();
+        assert!(err.contains(ITEMSTATCOST) && err.contains("content key mismatch"), "{err}");
+        // Bytes that differ from the mounted overlay, or a missing synthetic key, are still refused.
+        let changed = |path: &str, bytes: &[u8]| path == ITEMSTATCOST && bytes == b"other";
+        let err = check(DataProfile::D2r34Extended, &changed, &key).unwrap_err();
+        assert!(err.contains("content key mismatch"), "{err}");
+        let no_key = |path: &str| if path == ITEMSTATCOST { None } else { files.read(path).ok().map(|bytes| md5(&bytes)) };
+        let err = check(DataProfile::D2r34Extended, &holds, &no_key).unwrap_err();
+        assert!(err.contains("missing D2R content key"), "{err}");
+        let zero = |path: &str| if path == ITEMSTATCOST { Some([0; 16]) } else { files.read(path).ok().map(|bytes| md5(&bytes)) };
+        assert!(check(DataProfile::D2r34Extended, &holds, &zero).unwrap_err().contains("missing D2R content key"));
+    }
+
+    #[test]
+    fn extended_retail_tables_still_need_their_casc_md5() {
+        let (files, synthetic) = overlay_case();
+        let key = overlay_keys(&files, synthetic);
+        let overlay_bytes = files.read(ITEMSTATCOST).unwrap();
+        // `holds` claims every path, so a tampered CASC table must still match its MD5.
+        let holds = |path: &str, bytes: &[u8]| path == ITEMSTATCOST && bytes == overlay_bytes;
+        struct Tampered<'a>(&'a crate::server_stats::tests::NativeFiles);
+        impl CatalogFiles for Tampered<'_> {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                let mut bytes = self.0.read(path)?;
+                if path == WEAPONS {
+                    bytes.push(b'\n');
+                }
+                Ok(bytes)
+            }
+            fn contains(&self, path: &str) -> bool {
+                self.0.contains(path)
+            }
+        }
+        let profile = marker(b"95032").unwrap();
+        let err = check_tables_with_hooks(profile, DataProfile::D2r34Extended, &Tampered(&files), &key, &holds, &|_, b| b).unwrap_err();
+        assert!(err.contains(WEAPONS) && err.contains("content key mismatch"), "{err}");
+    }
+
+    #[test]
+    fn offers_and_sessions_follow_the_data_profile() {
+        let vanilla = marker(b"95032").unwrap();
+        let extended = vanilla.with_data_profile(DataProfile::D2r34Extended);
+        assert_eq!(extended.capabilities, ALL_CAPABILITIES | CAP_WIDE_STATS);
+        extended.validate().unwrap();
+        check_offer(extended, extended).unwrap();
+        check_offer(vanilla, vanilla).unwrap();
+        for (offer, installed) in [(vanilla, extended), (extended, vanilla)] {
+            let err = check_offer(offer, installed).unwrap_err();
+            assert!(err.contains("d2r34-vanilla") && err.contains("d2r34-extended"), "{err}");
+        }
+        // The negotiated profile must carry CAP_WIDE_STATS exactly when the data profile is extended.
+        check_session(Some(vanilla), DataProfile::D2r34Vanilla).unwrap();
+        check_session(Some(extended), DataProfile::D2r34Extended).unwrap();
+        let missing = check_session(Some(vanilla), DataProfile::D2r34Extended).unwrap_err();
+        assert!(missing.contains("needs the D2RX wide-stat capability") && missing.contains("0x400"), "{missing}");
+        let unexpected = check_session(Some(extended), DataProfile::D2r34Vanilla).unwrap_err();
+        assert!(unexpected.contains("9-bit") && unexpected.contains("d2r34-vanilla"), "{unexpected}");
+        assert!(check_session(None, DataProfile::D2r34Extended).unwrap_err().contains("No negotiated"));
+        // Only a matching extended hello is selected; the hosts never settle on a subset.
+        assert!(extended.select(&vanilla.hello().unwrap()).is_err());
+        assert!(vanilla.select(&extended.hello().unwrap()).is_err());
+        let selection = extended.select(&extended.hello().unwrap()).unwrap();
+        let (response, accepted) = extended.answer(&selection).unwrap();
+        assert!(accepted);
+        extended.accepted(&response).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_profile_cannot_be_declared_for_the_native_client() {
+        assert!(set_data_profile(DataProfile::Legacy114d).unwrap_err().contains("legacy-114d"));
     }
 
     #[test]

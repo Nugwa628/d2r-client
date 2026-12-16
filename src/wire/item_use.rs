@@ -42,7 +42,7 @@ pub const THROTTLE_MS: u64 = 250;
 pub const RELEASE_MS: u64 = 1000;
 /// The cube's base code (installed misc.txt).
 pub const CUBE_CODE: &str = "box";
-/// The server's cube grid (installed inventory.txt "Transmogrify Box Page 1").
+/// The vanilla cube grid; a live session reads `LiveItems::cube_grid` (inventory.txt "Transmogrify Box Page 1").
 pub const CUBE_GRID: [u8; 2] = d2r_ui::horadric_cube_panel::SERVER_GRID;
 /// Itemstatcost.txt ids compared for stacking.
 pub const STACK_DAMAGE_STATS: [u16; 6] = [21, 22, 23, 24, 159, 160];
@@ -399,7 +399,7 @@ fn cube_has_room(items: &LiveItems, size: [u8; 2]) -> Option<bool> {
             taken.push((x, y, items.size_of(item)?));
         }
     }
-    let [w, h] = CUBE_GRID;
+    let [w, h] = items.cube_grid();
     if size[0] > w || size[1] > h {
         return Some(false);
     }
