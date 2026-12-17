@@ -1,17 +1,19 @@
 //! Host registry of the reference panels the enabled mods declare (`[[reference_panels]]` of `mod.toml`).
 //!
 //! - **Register.** [`RefPanelHost::register_from_manifests`] takes the enabled mods' manifests with their directories. Each declared file is resolved
-//!   under its mod directory ([`resolve_reference_file`]: no `..`, no absolute path, no symlink out of the directory, regular files only); a refused
-//!   declaration is reported and never registered.
+//!   under its mod directory ([`open_reference_file`]: `d2_mod::confined_fs`, no `..`, no absolute path, no symlink, regular files only, one
+//!   handle for check and read); a refused declaration is reported and never registered.
 //! - **Load once, off the UI thread.** Registering starts one loader thread per panel that reads and parses the table
 //!   (`d2r_ui::ref_panel::RefTable::parse`); the UI thread only calls [`RefPanelHost::poll_ready`] (a non-blocking channel check) and never waits
 //!   on a large table. A panel opened while it loads opens as soon as it is ready.
 //! - **Use.** The window toggles a panel by id or manifest key ([`RefPanelHost::toggle_by_id`], [`RefPanelHost::toggle_by_key`]), then forwards
 //!   keys and draws [`RefPanelHost::active_panel_mut`] while it is open. One panel is open at a time.
+use d2_mod::confined_fs::open_confined_file;
 use d2_mod::data_patch::{ModManifest, ReferencePanelDecl};
 use d2r_ui::ref_panel::{RefPanelState, RefTable};
+use std::fs::File;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -109,33 +111,13 @@ impl HostPanel {
     }
 }
 
-/// `rel` under `mod_dir` as a canonical path to a regular file: refuses an empty path, `..`, an absolute path or drive prefix, a path whose real
-/// location (symlinks resolved) is outside the directory, a missing file and anything that is not a regular file.
-pub fn resolve_reference_file(mod_dir: &Path, rel: &str) -> Result<PathBuf, String> {
-    if rel.trim().is_empty() {
-        return Err("empty path".to_owned());
-    }
-    if rel.split(['/', '\\']).any(|part| part == "..") {
-        return Err(format!("path {rel:?} leaves the mod directory"));
-    }
-    let relative = Path::new(rel);
-    if relative.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
-        return Err(format!("path {rel:?} is not relative to the mod directory"));
-    }
-    let root = mod_dir.canonicalize().map_err(|e| format!("mod directory unavailable: {e}"))?;
-    let real = root.join(relative).canonicalize().map_err(|e| format!("file {rel:?} unavailable: {e}"))?;
-    if !real.starts_with(&root) {
-        return Err(format!("path {rel:?} resolves outside the mod directory"));
-    }
-    let meta = std::fs::metadata(&real).map_err(|e| format!("file {rel:?} unavailable: {e}"))?;
-    if !meta.is_file() {
-        return Err(format!("path {rel:?} is not a regular file"));
-    }
-    Ok(real)
+/// Opens `rel` as a regular file strictly confined inside `mod_dir` (`d2_mod::confined_fs`): validation and open share one handle, so a swapped
+/// symlink, a path escape or a FIFO cannot slip in between a check and the read.
+pub fn open_reference_file(mod_dir: &Path, rel: &str) -> Result<File, String> {
+    open_confined_file(mod_dir, rel, true).map_err(|err| format!("file {rel:?}: {err}"))
 }
 
-fn load_file(path: &Path, limit: u64) -> Result<RefTable, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot open: {e}"))?;
+fn load_file(file: File, limit: u64) -> Result<RefTable, String> {
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("cannot read: {e}"))?;
     if bytes.len() as u64 > limit {
@@ -146,10 +128,10 @@ fn load_file(path: &Path, limit: u64) -> Result<RefTable, String> {
 }
 
 /// Starts the loader thread of one table file.
-fn spawn_load(label: &str, path: PathBuf, limit: u64) -> Load {
+fn spawn_load(label: &str, file: File, limit: u64) -> Load {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name(format!("ref-panel-load:{label}")).spawn(move || {
-        let _ = tx.send(load_file(&path, limit).map(Arc::new));
+        let _ = tx.send(load_file(file, limit).map(Arc::new));
     });
     match spawned {
         Ok(_) => Load::Loading(rx),
@@ -195,8 +177,8 @@ impl RefPanelHost {
                 issues.push(issue(&decl.id, format!("panel id {:?} declared twice", decl.id), true));
                 continue;
             }
-            let path = match resolve_reference_file(mod_dir, &decl.file) {
-                Ok(path) => path,
+            let file = match open_reference_file(mod_dir, &decl.file) {
+                Ok(file) => file,
                 Err(err) => {
                     issues.push(issue(&decl.id, err, true));
                     continue;
@@ -210,7 +192,7 @@ impl RefPanelHost {
                 }
             }
             let title = if decl.title.trim().is_empty() { decl.id.clone() } else { decl.title.clone() };
-            let load = spawn_load(&decl.id, path, self.limit.unwrap_or(MAX_FILE_BYTES));
+            let load = spawn_load(&decl.id, file, self.limit.unwrap_or(MAX_FILE_BYTES));
             self.panels.push(HostPanel { mod_id: mod_id.to_owned(), id: decl.id.clone(), title, key, load, want_open: false });
         }
         issues
@@ -446,33 +428,36 @@ mod tests {
         ReferencePanelDecl { id: id.to_owned(), title: format!("Title {id}"), file: file.to_owned(), key: key.map(str::to_owned) }
     }
 
+    fn read_all(mut file: File) -> String {
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        text
+    }
+
     #[test]
-    fn resolve_accepts_files_under_the_mod_dir() {
+    fn open_accepts_files_under_the_mod_dir() {
         let dir = TempDir::new();
         dir.write("docs/a.tsv", "x");
         for rel in ["docs/a.tsv", "./docs/a.tsv", "docs/./a.tsv"] {
-            let real = resolve_reference_file(&dir.0, rel).unwrap();
-            assert!(real.ends_with("a.tsv"), "{rel}");
+            assert_eq!(read_all(open_reference_file(&dir.0, rel).unwrap()), "x", "{rel}");
         }
     }
 
     #[test]
-    fn resolve_refuses_escapes_and_non_files() {
+    fn open_refuses_escapes_and_non_files() {
         let dir = TempDir::new();
         dir.write("docs/a.tsv", "x");
         let outside = TempDir::new();
         outside.write("secret.tsv", "x");
         let abs = outside.0.join("secret.tsv").to_string_lossy().into_owned();
-        for rel in ["", "  ", "../x.tsv", "docs/../../x.tsv", "docs\\..\\..\\x.tsv", abs.as_str(), "missing.tsv", "docs"] {
-            assert!(resolve_reference_file(&dir.0, rel).is_err(), "{rel:?} must be refused");
+        for rel in ["", "  ", "../x.tsv", "docs/../../x.tsv", "docs\\..\\..\\x.tsv", "C:evil.tsv", abs.as_str(), "missing.tsv", "docs"] {
+            assert!(open_reference_file(&dir.0, rel).is_err(), "{rel:?} must be refused");
         }
-        #[cfg(windows)]
-        assert!(resolve_reference_file(&dir.0, "C:evil.tsv").is_err());
     }
 
     #[cfg(unix)]
     #[test]
-    fn resolve_follows_symlinks_only_inside_the_dir() {
+    fn open_refuses_every_symlink() {
         let dir = TempDir::new();
         let outside = TempDir::new();
         dir.write("real.tsv", "x");
@@ -480,9 +465,24 @@ mod tests {
         std::os::unix::fs::symlink(dir.0.join("real.tsv"), dir.0.join("inside.tsv")).unwrap();
         std::os::unix::fs::symlink(outside.0.join("secret.tsv"), dir.0.join("escape.tsv")).unwrap();
         std::os::unix::fs::symlink(&outside.0, dir.0.join("linkdir")).unwrap();
-        assert!(resolve_reference_file(&dir.0, "inside.tsv").is_ok());
-        assert!(resolve_reference_file(&dir.0, "escape.tsv").unwrap_err().contains("outside"));
-        assert!(resolve_reference_file(&dir.0, "linkdir/secret.tsv").unwrap_err().contains("outside"));
+        for rel in ["inside.tsv", "escape.tsv", "linkdir/secret.tsv"] {
+            assert!(open_reference_file(&dir.0, rel).is_err(), "{rel:?} must be refused");
+        }
+        assert!(open_reference_file(&dir.0, "real.tsv").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_declaration_is_rejected_at_registration() {
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        outside.write("secret.tsv", &table_text(1));
+        std::os::unix::fs::symlink(outside.0.join("secret.tsv"), dir.0.join("escape.tsv")).unwrap();
+        let mut host = RefPanelHost::new();
+        let issues = host.register_mod("m", &dir.0, &[decl("esc", "escape.tsv", None)]);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].rejected, "{issues:?}");
+        assert!(host.is_empty());
     }
 
     #[test]
