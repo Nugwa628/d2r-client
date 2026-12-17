@@ -38,6 +38,7 @@ pub mod pets;
 pub mod allies; // the party's other players and the hireling tooltip
 pub mod quick_cast;
 pub mod recorder;
+pub mod bounded_loader;
 pub mod ref_panel_host;
 pub mod script;
 pub mod skill_cycle;

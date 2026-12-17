@@ -787,28 +787,34 @@ fn report_reference_issues(issues: Vec<RegisterIssue>) {
     }
 }
 
-/// Registers the `[[reference_panels]]` of the given enabled mods that are not registered yet and drops the panels of mods no longer in the list.
+/// Registers the enabled mods' `[[reference_panels]]` not registered yet and drops the rest; opens files itself, so call it off the UI thread.
 fn register_reference_panels(enabled: &[(ModManifest, PathBuf)]) {
+    let mods = enabled
+        .iter()
+        .map(|(manifest, dir)| PreparedMod { manifest: manifest.clone(), panels: crate::ui::ref_panel_host::prepare_decls(dir, &manifest.reference_panels) })
+        .collect();
+    register_prepared_panels(mods);
+}
+
+/// [`register_reference_panels`] over already opened declarations: no disk work.
+fn register_prepared_panels(enabled: Vec<PreparedMod>) {
     let issues = {
         let mut panels = reference_panels();
         let ReferencePanels { host, registered } = &mut *panels;
-        let stale: Vec<String> = registered.iter().filter(|id| !enabled.iter().any(|(m, _)| &m.id == *id)).cloned().collect();
+        let stale: Vec<String> = registered.iter().filter(|id| !enabled.iter().any(|m| &m.manifest.id == *id)).cloned().collect();
         for id in stale {
             host.unregister_mod(&id);
             registered.remove(&id);
         }
-        let fresh: Vec<(ModManifest, PathBuf)> =
-            enabled.iter().filter(|(m, _)| !m.reference_panels.is_empty() && registered.insert(m.id.clone())).cloned().collect();
-        host.register_from_manifests(&fresh)
+        let mut issues = Vec::new();
+        for m in enabled {
+            if !m.panels.is_empty() && registered.insert(m.manifest.id.clone()) {
+                issues.extend(host.register_prepared(&m.manifest.id, m.panels));
+            }
+        }
+        issues
     };
     report_reference_issues(issues);
-}
-
-/// Registers the reference panels of the mods enabled now (the window calls it when the enabled set changed).
-pub fn sync_reference_panels() {
-    if let Some(enabled) = with_manager(|manager| directory_manifests(manager, true)) {
-        register_reference_panels(&enabled);
-    }
 }
 
 fn unregister_reference_panels(mod_id: &str) {
@@ -847,26 +853,25 @@ pub fn poll_reference_panels() {
 pub const STATBOOK_FILE: &str = "statbook.txt";
 const MAX_STATBOOK_BYTES: u64 = 1024 * 1024;
 
-fn read_confined_text(mod_dir: &Path, rel: &str, limit: u64) -> Result<Option<String>, String> {
-    use std::io::Read;
+fn read_confined_text(mod_dir: &Path, rel: &str, limit: u64, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
+    use crate::ui::bounded_loader::{ReadError, read_limited};
     let file = match d2_mod::confined_fs::open_confined_file(mod_dir, rel, true) {
         Ok(file) => file,
         Err(d2_mod::confined_fs::ConfinedOpenError::NotFound) => return Ok(None),
         Err(err) => return Err(format!("{rel}: {err}")),
     };
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("{rel}: cannot read: {e}"))?;
-    if bytes.len() as u64 > limit {
-        return Err(format!("{rel}: larger than {limit} bytes"));
-    }
+    let bytes = read_limited(file, limit, cancelled).map_err(|e| match e {
+        ReadError::Cancelled => format!("{rel}: cancelled"),
+        other => format!("{rel}: {other}"),
+    })?;
     String::from_utf8(bytes).map(Some).map_err(|_| format!("{rel}: not valid UTF-8"))
 }
 
 /// The `statbook.txt` of the last enabled mod (load order) that has one, with the mods whose file was unreadable.
-fn statbook_text_of(manifests: &[(ModManifest, PathBuf)]) -> (Option<String>, Vec<(String, String)>) {
+fn statbook_text_of(manifests: &[(ModManifest, PathBuf)], cancelled: &dyn Fn() -> bool) -> (Option<String>, Vec<(String, String)>) {
     let (mut text, mut rejected) = (None, Vec::new());
     for (manifest, dir) in manifests {
-        match read_confined_text(dir, STATBOOK_FILE, MAX_STATBOOK_BYTES) {
+        match read_confined_text(dir, STATBOOK_FILE, MAX_STATBOOK_BYTES, cancelled) {
             Ok(Some(found)) => text = Some(found),
             Ok(None) => {}
             Err(err) => rejected.push((manifest.id.clone(), err)),
@@ -875,24 +880,143 @@ fn statbook_text_of(manifests: &[(ModManifest, PathBuf)]) -> (Option<String>, Ve
     (text, rejected)
 }
 
-/// The stat book text an enabled mod supplies (`None`: no mod does, the window keeps the plain book); unreadable files are recorded per mod.
-pub fn read_statbook_text(manager: &ModManager) -> Option<String> {
-    let (text, rejected) = statbook_text_of(&directory_manifests(manager, true));
-    for (mod_id, err) in rejected {
-        record_mod_load_error(&mod_id, format!("stat book {err}"));
-    }
-    text
+/// The stat book the enabled mods supply, parsed off the UI thread ([`request_info_sync`]), with what to report about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatBookLoad {
+    /// The mod's book, or the plain book when no mod supplies one or the text is unusable.
+    pub book: d2r_ui::stat_book::Book,
+    /// Why a supplied text was unusable.
+    pub parse_error: Option<d2r_ui::stat_book::ParseError>,
+    /// `(mod id, reason)` of each unreadable `statbook.txt`.
+    pub rejected: Vec<(String, String)>,
 }
 
-/// [`read_statbook_text`] for the active client manager.
-pub fn current_statbook_text() -> Option<String> {
-    with_manager(|manager| read_statbook_text(manager)).flatten()
+impl StatBookLoad {
+    /// Records the unreadable and unusable books in the Mods diagnostics and returns the book to show.
+    pub fn report(self) -> d2r_ui::stat_book::Book {
+        for (mod_id, err) in self.rejected {
+            record_mod_load_error(&mod_id, format!("stat book {err}"));
+        }
+        if let Some(err) = self.parse_error {
+            record_startup_warning(format!("mod {STATBOOK_FILE}: {err}"));
+        }
+        self.book
+    }
+}
+
+fn load_stat_book(manifests: &[(ModManifest, PathBuf)], cancelled: &dyn Fn() -> bool) -> StatBookLoad {
+    let (text, rejected) = statbook_text_of(manifests, cancelled);
+    let (book, parse_error) = d2r_ui::stat_book::Book::from_mod_text(text.as_deref());
+    StatBookLoad { book, parse_error, rejected }
+}
+
+/// One enabled mod as the info-panel worker prepared it: its manifest and its reference files, already opened.
+struct PreparedMod {
+    manifest: ModManifest,
+    panels: Vec<crate::ui::ref_panel_host::PreparedDecl>,
+}
+
+/// What the info-panel worker prepared for the enabled mods.
+pub struct InfoSyncDone {
+    mods: Vec<PreparedMod>,
+    stat_book: StatBookLoad,
+}
+
+/// The disk work of an info-panel sync (manifests, confined reference files, stat book) for the loader thread; `None` once superseded.
+fn prepare_info(dirs: &[(String, PathBuf)], cancelled: &dyn Fn() -> bool) -> Option<InfoSyncDone> {
+    let mut manifests = Vec::with_capacity(dirs.len());
+    for (_, dir) in dirs {
+        if cancelled() {
+            return None;
+        }
+        if let Ok(manifest) = ModManifest::load_from_file(&dir.join("mod.toml")) {
+            manifests.push((manifest, dir.clone()));
+        }
+    }
+    let stat_book = load_stat_book(&manifests, cancelled);
+    if cancelled() {
+        return None;
+    }
+    let mods = manifests
+        .into_iter()
+        .map(|(manifest, dir)| {
+            let panels = crate::ui::ref_panel_host::prepare_decls(&dir, &manifest.reference_panels);
+            PreparedMod { manifest, panels }
+        })
+        .collect();
+    Some(InfoSyncDone { mods, stat_book })
+}
+
+struct InfoSync {
+    lane: crate::ui::bounded_loader::Lane,
+    pending: Option<std::sync::mpsc::Receiver<InfoSyncDone>>,
+}
+
+static INFO_SYNC: OnceLock<Mutex<InfoSync>> = OnceLock::new();
+
+fn info_sync() -> std::sync::MutexGuard<'static, InfoSync> {
+    INFO_SYNC.get_or_init(|| Mutex::new(InfoSync { lane: Default::default(), pending: None })).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Queues the info-panel sync on the host's loader thread, superseding a pending one; the UI thread only snapshots the enabled mod directories.
+pub fn request_info_sync() {
+    let dirs = with_manager(|manager| enabled_mod_dirs(manager)).unwrap_or_default();
+    let loader = with_reference_panels(|host| host.loader());
+    let mut slot = info_sync();
+    let ticket = slot.lane.next();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let queued = loader.submit(ticket, move |ticket| {
+        if let Some(done) = prepare_info(&dirs, &|| !ticket.is_current()) {
+            let _ = tx.send(done);
+        }
+    });
+    match queued {
+        Ok(()) => slot.pending = Some(rx),
+        Err(why) => {
+            slot.pending = None;
+            drop(slot);
+            record_startup_warning(format!("info panels: {why}"));
+        }
+    }
+}
+
+/// Registers the prepared reference panels of a finished sync and returns its stat book (never blocks, no disk work); `None` while the sync runs.
+pub fn poll_info_sync() -> Option<StatBookLoad> {
+    let done = {
+        let mut slot = info_sync();
+        match slot.pending.as_ref()?.try_recv() {
+            Ok(done) => {
+                slot.pending = None;
+                done
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                slot.pending = None;
+                return None;
+            }
+        }
+    };
+    register_prepared_panels(done.mods);
+    Some(done.stat_book)
 }
 
 static ASSET_OVERLAYS_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The `mod.toml` and directory of every directory mod (`enabled_only`: the enabled ones, in load order).
 fn directory_manifests(manager: &ModManager, enabled_only: bool) -> Vec<(ModManifest, PathBuf)> {
+    directory_mod_dirs(manager, enabled_only)
+        .into_iter()
+        .filter_map(|(_, dir)| ModManifest::load_from_file(&dir.join("mod.toml")).ok().map(|manifest| (manifest, dir)))
+        .collect()
+}
+
+/// The enabled directory mods as `(id, directory)`, in load order (memory only, no disk).
+fn enabled_mod_dirs(manager: &ModManager) -> Vec<(String, PathBuf)> {
+    directory_mod_dirs(manager, true)
+}
+
+/// The id and directory of every directory mod (`enabled_only`: the enabled ones, in load order).
+fn directory_mod_dirs(manager: &ModManager, enabled_only: bool) -> Vec<(String, PathBuf)> {
     let mut dirs: std::collections::HashMap<_, _> = manager
         .statuses()
         .into_iter()
@@ -908,10 +1032,7 @@ fn directory_manifests(manager: &ModManager, enabled_only: bool) -> Vec<(ModMani
         ids.sort();
         ids
     };
-    ids.iter()
-        .filter_map(|id| dirs.remove(id))
-        .filter_map(|(dir, _)| ModManifest::load_from_file(&dir.join("mod.toml")).ok().map(|manifest| (manifest, dir)))
-        .collect()
+    ids.iter().filter_map(|id| dirs.remove(id).map(|(dir, _)| (id.as_str().to_owned(), dir))).collect()
 }
 
 /// The `mod.toml` of every enabled directory mod, in load order.
@@ -2810,23 +2931,84 @@ value = "25"
             (info_manifest("refwire-a", &[]), root.join("a")),
             (info_manifest("refwire-b", &[]), root.join("b")),
         ];
-        assert_eq!(statbook_text_of(&mods), (None, Vec::new()), "no mod supplies one: the plain book stays");
+        assert_eq!(statbook_text_of(&mods, &|| false), (None, Vec::new()), "no mod supplies one: the plain book stays");
         std::fs::write(root.join("a").join(STATBOOK_FILE), "statbook\t1\n").unwrap();
-        assert_eq!(statbook_text_of(&mods).0.as_deref(), Some("statbook\t1\n"));
+        assert_eq!(statbook_text_of(&mods, &|| false).0.as_deref(), Some("statbook\t1\n"));
         std::fs::write(root.join("b").join(STATBOOK_FILE), "statbook\t1\npage\tp\tP\n").unwrap();
-        assert_eq!(statbook_text_of(&mods).0.as_deref(), Some("statbook\t1\npage\tp\tP\n"), "the later mod in load order wins");
+        assert_eq!(statbook_text_of(&mods, &|| false).0.as_deref(), Some("statbook\t1\npage\tp\tP\n"), "the later mod in load order wins");
 
         std::fs::write(root.join("b").join(STATBOOK_FILE), vec![b'x'; MAX_STATBOOK_BYTES as usize + 1]).unwrap();
-        let (text, rejected) = statbook_text_of(&mods);
+        let (text, rejected) = statbook_text_of(&mods, &|| false);
         assert_eq!(text.as_deref(), Some("statbook\t1\n"), "an oversized file is refused and the earlier book stays");
         assert_eq!(rejected.len(), 1);
         assert_eq!(rejected[0].0, "refwire-b");
         std::fs::write(root.join("b").join(STATBOOK_FILE), [0xff, 0xfe]).unwrap();
-        assert!(statbook_text_of(&mods).1[0].1.contains("UTF-8"));
+        assert!(statbook_text_of(&mods, &|| false).1[0].1.contains("UTF-8"));
 
-        assert!(read_confined_text(&root.join("a"), "../b/statbook.txt", 64).is_err(), "no path leaves the mod directory");
-        assert_eq!(read_confined_text(&root.join("a"), "missing.txt", 64), Ok(None));
+        assert!(read_confined_text(&root.join("a"), "../b/statbook.txt", 64, &|| false).is_err(), "no path leaves the mod directory");
+        assert_eq!(read_confined_text(&root.join("a"), "missing.txt", 64, &|| false), Ok(None));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn write_mod(root: &Path, id: &str, extra_toml: &str) -> PathBuf {
+        let dir = root.join(id);
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("mod.toml"), format!("id = '{id}'\nname = 'Name {id}'\nversion = '1.0.0'\n{extra_toml}")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_info_worker_reads_manifests_files_and_the_stat_book_off_the_ui_thread() {
+        let root = std::env::temp_dir().join(format!("d2r_client_info_prepare_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let a = write_mod(&root, "prep-a", "[[reference_panels]]\nid = 'one'\ntitle = 'One'\nfile = 'docs/one.tsv'\n");
+        std::fs::write(a.join("docs/one.tsv"), "V\t1\nC\tc\tCategory\nE\tc\tEntry\tsub\tentry\nL\twhite\tbody\n").unwrap();
+        let b = write_mod(&root, "prep-b", "");
+        std::fs::write(b.join(STATBOOK_FILE), "statbook\t1\npage\tmine\tMine\n").unwrap();
+        let broken = root.join("prep-missing");
+        let dirs = vec![("prep-a".to_owned(), a), ("prep-b".to_owned(), b), ("prep-missing".to_owned(), broken)];
+
+        let done = prepare_info(&dirs, &|| false).expect("not cancelled");
+        assert_eq!(done.mods.iter().map(|m| m.manifest.id.as_str()).collect::<Vec<_>>(), ["prep-a", "prep-b"], "a mod without a manifest is skipped");
+        assert_eq!(done.mods[0].panels.len(), 1);
+        assert!(done.mods[0].panels[0].file.is_ok(), "the reference file arrives already opened");
+        assert!(done.mods[1].panels.is_empty());
+        assert_eq!(done.stat_book.book.pages.len(), 1);
+        assert_eq!(done.stat_book.book.pages[0].title, "Mine");
+        assert!(done.stat_book.parse_error.is_none() && done.stat_book.rejected.is_empty());
+
+        assert!(prepare_info(&dirs, &|| true).is_none(), "a superseded sync stops before reading anything");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unusable_stat_book_falls_back_to_the_plain_book_with_the_reason() {
+        let root = std::env::temp_dir().join(format!("d2r_client_info_badbook_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = write_mod(&root, "badbook", "");
+        std::fs::write(dir.join(STATBOOK_FILE), "statbook\t1\nrow\tonly\n").unwrap();
+        let done = prepare_info(&[("badbook".to_owned(), dir.clone())], &|| false).unwrap();
+        assert_eq!(done.stat_book.book, d2r_ui::stat_book::Book::plain());
+        assert!(done.stat_book.parse_error.is_some());
+        std::fs::write(dir.join(STATBOOK_FILE), vec![b'x'; MAX_STATBOOK_BYTES as usize + 1]).unwrap();
+        let done = prepare_info(&[("badbook".to_owned(), dir)], &|| false).unwrap();
+        assert_eq!(done.stat_book.rejected.len(), 1);
+        assert_eq!(done.stat_book.book, d2r_ui::stat_book::Book::plain());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_prepared_sync_registers_panels_without_touching_the_disk() {
+        let root = std::env::temp_dir().join(format!("d2r_client_info_register_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = write_mod(&root, "refwire-prepared", "[[reference_panels]]\nid = 'one'\ntitle = 'One'\nfile = 'docs/one.tsv'\n");
+        std::fs::write(dir.join("docs/one.tsv"), "V\t1\nC\tc\tCategory\nE\tc\tEntry\tsub\tentry\nL\twhite\tbody\n").unwrap();
+        let done = prepare_info(&[("refwire-prepared".to_owned(), dir)], &|| false).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        register_prepared_panels(done.mods);
+        assert_eq!(registered_panels(&["refwire-prepared"]).len(), 1, "the files were opened before they were removed");
+        register_prepared_panels(Vec::new());
+        assert!(registered_panels(&["refwire-prepared"]).is_empty());
     }
 
     #[test]

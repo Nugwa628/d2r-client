@@ -1290,25 +1290,17 @@ impl UiState {
         crate::mods::set_hud_camera(None);
     }
 
-    /// The reference panels and the stat book follow the enabled mods (re-read when the set changes); finished panel loads are logged every frame.
+    /// The info panels follow the enabled mods: a change queues the file reads on the loader thread and every frame collects what finished (no disk or parse work).
     fn sync_info_panels(&mut self) {
         let generation = crate::mods::mod_state_generation();
         if self.info_generation != Some(generation) {
             self.info_generation = Some(generation);
-            crate::mods::sync_reference_panels();
-            let text = crate::mods::current_statbook_text();
-            self.load_stat_book(text.as_deref());
+            crate::mods::request_info_sync();
+        }
+        if let Some(loaded) = crate::mods::poll_info_sync() {
+            self.stat_book.set_book(loaded.report());
         }
         crate::mods::poll_reference_panels();
-    }
-
-    /// Replaces the stat book's pages with a mod's `statbook.txt`; none or an unusable one leaves the plain book.
-    fn load_stat_book(&mut self, text: Option<&str>) {
-        let (fresh, rejected) = d2r_ui::stat_book::StatBookState::from_mod_text(text);
-        if let Some(err) = rejected {
-            crate::mods::record_startup_warning(format!("mod {}: {err}", crate::mods::STATBOOK_FILE));
-        }
-        self.stat_book.set_book(fresh.book().clone());
     }
 
     /// A key for the open reference panel, or a manifest hotkey that opens or closes one; `hotkeys_free`: no text box owns the keyboard.
@@ -1336,11 +1328,21 @@ impl UiState {
 
     /// A key for the stat book while the character panel shows it: tab stepping, page scrolling and the All Stats search.
     fn stat_book_key(&mut self, key: &d2r_ui::search_list::Key) -> bool {
-        let open = self.char_panel.is_open();
-        if open != self.stat_book.is_open() {
-            if open { self.stat_book.open() } else { self.stat_book.close() }
+        info_panels::drive_book(&mut self.stat_book, self.char_panel.is_open(), key)
+    }
+
+    /// The modals that own the keyboard right now, before the reference panels and the stat book.
+    fn key_modals(&self) -> info_panels::KeyModals {
+        info_panels::KeyModals {
+            menu: self.overlay.screen != Screen::Closed,
+            mod_text_entry: self.mod_overlays.as_ref().is_some_and(|overlays| overlays.captures_keyboard()),
+            gold_dialog: self.gold.is_open(),
+            trade_gold: self.trade.gold_open(),
+            assign_all: self.assign_all.is_open(),
+            vendor_notice: self.vendor.notice_modal(self.snapshot.vendor.as_deref()),
+            friends_field: super::chat_window::chat_visible(self.chat_box.is_open(), self.trade_holds_panels()) && self.chat_window.wants_keys(),
+            chat_box: self.chat_box.is_open(),
         }
-        info_panels::book_wants(open, self.stat_book.view(), self.stat_book.captures_keyboard(), key) && self.stat_book.key(key)
     }
 
     /// The dev menu follows the session owner; a menu (re)created by an enable starts server-managed until synced.
@@ -12173,12 +12175,17 @@ impl App {
                     }
                     return;
                 }
-                // The reference panels and the stat book take their keys before any game binding; a hotkey waits for a free keyboard.
+                // The reference panels and the stat book take keys before game bindings, never from an active modal; a hotkey waits for a free keyboard.
                 let panel_key = overlay_key(&event, ui.ctrl);
                 let hotkeys_free = !text_input_owns_keys(ui);
-                if ui.reference_panel_key(key_vk(&event), panel_key.as_ref(), hotkeys_free)
-                    || panel_key.as_ref().is_some_and(|key| ui.stat_book_key(key))
-                {
+                let modals = ui.key_modals();
+                let routed = info_panels::route_info_key(
+                    ui,
+                    &modals,
+                    |ui| ui.reference_panel_key(key_vk(&event), panel_key.as_ref(), hotkeys_free),
+                    |ui| panel_key.as_ref().is_some_and(|key| ui.stat_book_key(key)),
+                );
+                if matches!(routed, info_panels::InfoKeyRoute::ReferencePanel | info_panels::InfoKeyRoute::StatBook) {
                     self.redraw();
                     return;
                 }
@@ -12192,20 +12199,8 @@ impl App {
                 }
                 // The open drop gold dialog takes its keys first (the belt keys are digits too), before the bindings.
                 if ui.gold.is_open() || ui.trade.gold_open() { // + the trade gold dialog
-                    match event.logical_key.as_ref() {
-                        Key::Named(NamedKey::Escape) => ui.gold_keys.push(GoldDropKey::Escape),
-                        Key::Named(NamedKey::Enter) => ui.gold_keys.push(GoldDropKey::Enter),
-                        Key::Named(NamedKey::Backspace) => ui.gold_keys.push(GoldDropKey::Backspace),
-                        Key::Named(NamedKey::Delete) => ui.gold_keys.push(GoldDropKey::Clear),
-                        Key::Named(NamedKey::ArrowUp) => ui.gold_keys.push(GoldDropKey::StepUp),
-                        Key::Named(NamedKey::ArrowDown) => ui.gold_keys.push(GoldDropKey::StepDown),
-                        Key::Named(NamedKey::End) => ui.gold_keys.push(GoldDropKey::Max),
-                        Key::Character(c) if c.eq_ignore_ascii_case("m") => ui.gold_keys.push(GoldDropKey::Max),
-                        Key::Character(c) if c.chars().all(|ch| ch.is_ascii_digit()) => {
-                            ui.gold_keys.extend(c.chars().filter_map(|ch| ch.to_digit(10)).map(GoldDropKey::Digit));
-                        }
-                        _ => return,
-                    }
+                    let Some(keys) = gold_dialog_keys(event.logical_key.as_ref()) else { return };
+                    ui.gold_keys.extend(keys);
                     self.redraw();
                     return;
                 }
@@ -13240,6 +13235,86 @@ mod info_panels {
         }
     }
 
+    /// A modal that owns the keyboard before the reference panels and the stat book, named in the order the key chain below gives them the key.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum KeyModal {
+        Menu,
+        ModTextEntry,
+        GoldDialog,
+        TradeGold,
+        AssignAll,
+        VendorNotice,
+        FriendsField,
+        ChatBox,
+    }
+
+    /// Which modals are active this key press; [`KeyModals::owner`] says which one keeps the key.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct KeyModals {
+        pub menu: bool,
+        pub mod_text_entry: bool,
+        pub gold_dialog: bool,
+        pub trade_gold: bool,
+        pub assign_all: bool,
+        pub vendor_notice: bool,
+        pub friends_field: bool,
+        pub chat_box: bool,
+    }
+
+    impl KeyModals {
+        /// The first active modal: it claims the key before the reference panels and the stat book see it.
+        pub(super) fn owner(&self) -> Option<KeyModal> {
+            [
+                (self.menu, KeyModal::Menu),
+                (self.mod_text_entry, KeyModal::ModTextEntry),
+                (self.gold_dialog, KeyModal::GoldDialog),
+                (self.trade_gold, KeyModal::TradeGold),
+                (self.assign_all, KeyModal::AssignAll),
+                (self.vendor_notice, KeyModal::VendorNotice),
+                (self.friends_field, KeyModal::FriendsField),
+                (self.chat_box, KeyModal::ChatBox),
+            ]
+            .into_iter()
+            .find_map(|(active, modal)| active.then_some(modal))
+        }
+    }
+
+    /// Where a key went.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum InfoKeyRoute {
+        /// A modal keeps the key; the caller's own chain handles it.
+        Modal(KeyModal),
+        ReferencePanel,
+        StatBook,
+        Unhandled,
+    }
+
+    /// The one place that orders the keyboard owners above the game bindings: active modals first, then the reference panels, then the stat book.
+    pub(super) fn route_info_key<C>(
+        ctx: &mut C,
+        modals: &KeyModals,
+        reference_panel: impl FnOnce(&mut C) -> bool,
+        stat_book: impl FnOnce(&mut C) -> bool,
+    ) -> InfoKeyRoute {
+        if let Some(modal) = modals.owner() {
+            InfoKeyRoute::Modal(modal)
+        } else if reference_panel(ctx) {
+            InfoKeyRoute::ReferencePanel
+        } else if stat_book(ctx) {
+            InfoKeyRoute::StatBook
+        } else {
+            InfoKeyRoute::Unhandled
+        }
+    }
+
+    /// Opens or closes the stat book with the character panel, then offers it `key`.
+    pub(super) fn drive_book(book: &mut StatBookState, char_panel_open: bool, key: &PanelKey) -> bool {
+        if char_panel_open != book.is_open() {
+            if char_panel_open { book.open() } else { book.close() }
+        }
+        book_wants(char_panel_open, book.view(), book.captures_keyboard(), key) && book.key(key)
+    }
+
     /// Whether the stat book takes `key`: typing and every key while its search box has the keyboard, else tab stepping and page scrolling.
     pub(super) fn book_wants(open: bool, view: BookView, captures_keyboard: bool, key: &PanelKey) -> bool {
         if !open {
@@ -13413,6 +13488,103 @@ mod info_panels {
             assert!(book_wants(true, BookView::AllStats, true, &K::Char('i')) && book_wants(true, BookView::AllStats, true, &K::Escape));
         }
 
+        struct KeyFixture {
+            book: StatBookState,
+            panel_asked: bool,
+            gold: d2r_ui::inventory::gold_drop::GoldDropDialog,
+        }
+
+        impl KeyFixture {
+            fn new() -> Self {
+                let mut book = StatBookState::plain();
+                book.open();
+                assert!(book.select_tab(1), "the plain book has a themed page");
+                assert!(matches!(book.view(), BookView::Page(_)));
+                KeyFixture { book, panel_asked: false, gold: d2r_ui::inventory::gold_drop::GoldDropDialog::default() }
+            }
+
+            fn route(&mut self, modals: &KeyModals, key: &PanelKey) -> InfoKeyRoute {
+                route_info_key(self, modals, |f| {
+                    f.panel_asked = true;
+                    false
+                }, |f| drive_book(&mut f.book, true, key))
+            }
+        }
+
+        const NAVIGATION: [PanelKey; 10] = [
+            PanelKey::Up, PanelKey::Down, PanelKey::Left, PanelKey::Right, PanelKey::PageUp, PanelKey::PageDown, PanelKey::Home, PanelKey::End, PanelKey::Enter,
+            PanelKey::Escape,
+        ];
+
+        #[test]
+        fn the_themed_book_takes_navigation_keys_when_no_modal_is_active() {
+            let mut f = KeyFixture::new();
+            let none = KeyModals::default();
+            assert_eq!(f.route(&none, &PanelKey::PageDown), InfoKeyRoute::StatBook);
+            assert!(f.book.page_scroll() > 0 || f.book.tabs().current == 1, "the control: the book does move for these keys");
+            let tab = f.book.tabs().current;
+            assert_eq!(f.route(&none, &PanelKey::Right), InfoKeyRoute::StatBook);
+            assert_ne!(f.book.tabs().current, tab);
+            assert!(f.panel_asked);
+        }
+
+        #[test]
+        fn an_open_gold_dialog_keeps_every_key_from_the_open_stat_book() {
+            use d2r_ui::inventory::gold_drop::{GoldDropEvent, GoldDropKey};
+            use super::super::gold_dialog_keys;
+            use winit::keyboard::{Key, NamedKey};
+            let mut f = KeyFixture::new();
+            f.gold.open();
+            let modals = KeyModals { gold_dialog: f.gold.is_open(), ..KeyModals::default() };
+            let (tab, scroll) = (f.book.tabs().current, f.book.page_scroll());
+            for key in NAVIGATION.iter().chain([&PanelKey::Char('5'), &PanelKey::Backspace]) {
+                assert_eq!(f.route(&modals, key), InfoKeyRoute::Modal(KeyModal::GoldDialog), "{key:?} stays with the gold dialog");
+            }
+            assert!(!f.panel_asked, "the reference panels are not even asked");
+            assert_eq!((f.book.tabs().current, f.book.page_scroll()), (tab, scroll), "the book did not move");
+
+            // The window then hands the same keys to the dialog.
+            let typed: Vec<_> = ["1", "2", "5"].into_iter().flat_map(|d| gold_dialog_keys(Key::Character(d)).unwrap()).collect();
+            assert_eq!(typed, [GoldDropKey::Digit(1), GoldDropKey::Digit(2), GoldDropKey::Digit(5)]);
+            for key in &typed {
+                let &GoldDropKey::Digit(d) = key else { unreachable!() };
+                f.gold.type_digit(d, Some(1000));
+            }
+            assert_eq!(f.gold.amount(), Some(125));
+            assert_eq!(gold_dialog_keys(Key::Named(NamedKey::Enter)), Some(vec![GoldDropKey::Enter]));
+            assert_eq!(f.gold.confirm(Some(1000)), Some(GoldDropEvent::Confirm(125)), "Enter confirms the gold dialog");
+            f.gold.open();
+            assert_eq!(gold_dialog_keys(Key::Named(NamedKey::Escape)), Some(vec![GoldDropKey::Escape]));
+            assert_eq!(f.gold.cancel(), Some(GoldDropEvent::Cancel), "Escape cancels the gold dialog");
+            assert_eq!(gold_dialog_keys(Key::Named(NamedKey::Tab)), None, "keys the dialog ignores stay ignored");
+        }
+
+        #[test]
+        fn every_modal_outranks_the_book_and_the_reference_panels() {
+            let cases = [
+                (KeyModals { menu: true, ..Default::default() }, KeyModal::Menu),
+                (KeyModals { mod_text_entry: true, ..Default::default() }, KeyModal::ModTextEntry),
+                (KeyModals { gold_dialog: true, ..Default::default() }, KeyModal::GoldDialog),
+                (KeyModals { trade_gold: true, ..Default::default() }, KeyModal::TradeGold),
+                (KeyModals { assign_all: true, ..Default::default() }, KeyModal::AssignAll),
+                (KeyModals { vendor_notice: true, ..Default::default() }, KeyModal::VendorNotice),
+                (KeyModals { friends_field: true, ..Default::default() }, KeyModal::FriendsField),
+                (KeyModals { chat_box: true, ..Default::default() }, KeyModal::ChatBox),
+            ];
+            for (modals, owner) in cases {
+                let mut f = KeyFixture::new();
+                let (tab, scroll) = (f.book.tabs().current, f.book.page_scroll());
+                for key in &NAVIGATION {
+                    assert_eq!(f.route(&modals, key), InfoKeyRoute::Modal(owner), "{owner:?} keeps {key:?}");
+                }
+                assert!(!f.panel_asked);
+                assert_eq!((f.book.tabs().current, f.book.page_scroll()), (tab, scroll));
+            }
+            let both = KeyModals { gold_dialog: true, chat_box: true, ..Default::default() };
+            assert_eq!(both.owner(), Some(KeyModal::GoldDialog), "the first modal in the chain's order owns the key");
+            assert_eq!(KeyModals::default().owner(), None);
+        }
+
         #[test]
         fn the_hero_adapter_reads_totals_then_the_hud_attributes() {
             let (snapshot, tables, strings) = (live_snapshot(), Tables::default(), std::collections::HashMap::from([("k".to_owned(), "Localized".to_owned())]));
@@ -13523,6 +13695,22 @@ fn hud_hero(snapshot: &Snapshot, focus: Option<[f32; 2]>) -> Option<d2_mod::ui_a
         area_id: u32::from(snapshot.world_level.unwrap_or(0)),
         flags: 0,
         active_states: Vec::new(),
+    })
+}
+
+/// The gold dialog's keys for a pressed key (digits, Backspace, Delete, Up / Down, End / M, Enter, Escape); `None` for a key it ignores.
+fn gold_dialog_keys(key: Key<&str>) -> Option<Vec<GoldDropKey>> {
+    Some(match key {
+        Key::Named(NamedKey::Escape) => vec![GoldDropKey::Escape],
+        Key::Named(NamedKey::Enter) => vec![GoldDropKey::Enter],
+        Key::Named(NamedKey::Backspace) => vec![GoldDropKey::Backspace],
+        Key::Named(NamedKey::Delete) => vec![GoldDropKey::Clear],
+        Key::Named(NamedKey::ArrowUp) => vec![GoldDropKey::StepUp],
+        Key::Named(NamedKey::ArrowDown) => vec![GoldDropKey::StepDown],
+        Key::Named(NamedKey::End) => vec![GoldDropKey::Max],
+        Key::Character(c) if c.eq_ignore_ascii_case("m") => vec![GoldDropKey::Max],
+        Key::Character(c) if c.chars().all(|ch| ch.is_ascii_digit()) => c.chars().filter_map(|ch| ch.to_digit(10)).map(GoldDropKey::Digit).collect(),
+        _ => return None,
     })
 }
 
