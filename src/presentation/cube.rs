@@ -24,7 +24,7 @@
 //!   owner ends the server's item interaction with client 0x4F button 23 (`CubeCommand::Close`, gated by
 //!   `CubeGuard::close`, D2R parity unconfirmed).
 
-use d2r_ui::assets::Assets;
+use d2r_ui::assets::{Assets, UiMode};
 use d2r_ui::draw::Rect;
 use d2r_ui::horadric_cube_panel::{CubeEvent, CubeFrame, CubeLayout, CubePanel};
 use d2r_ui::inventory::{Inventory, Item, ServerCursor};
@@ -32,7 +32,7 @@ use d2r_ui::inventory_layout::InventoryLayout;
 use d2r_ui::ui::Ui;
 
 use super::{Action, CubeView};
-use super::model::panel_item;
+use super::model::{panel_item_for, socket_pictures_for};
 
 /// The published cube as the shared panel's `Inventory`: the server grid, the items at their cube cells by the bag's
 /// picture rule, no equipment slots.
@@ -43,7 +43,11 @@ pub struct CubeParts<'a> {
 
 impl<'a> CubeParts<'a> {
     pub fn new(view: &'a CubeView) -> Self {
-        Self { size: view.size, items: view.items.iter().map(panel_item).collect() }
+        Self::new_for(view, UiMode::Hd)
+    }
+
+    pub fn new_for(view: &'a CubeView, mode: UiMode) -> Self {
+        Self { size: view.size, items: view.items.iter().map(|i| panel_item_for(i, mode)).collect() }
     }
 
     pub fn inventory(&self) -> Inventory<'_> {
@@ -67,13 +71,21 @@ pub struct CubePresenter {
 
 impl CubePresenter {
     pub fn load(assets: &Assets) -> Self {
-        let layout = CubeLayout::load(assets).map_err(|e| eprintln!("d2r-client presentation: cube layout not read: {e}")).ok();
+        Self::load_for(assets, UiMode::Hd)
+    }
+
+    pub fn load_for(assets: &Assets, mode: UiMode) -> Self {
+        let layout = CubeLayout::load_for(assets, mode).map_err(|e| eprintln!("d2r-client presentation: cube layout not read: {e}")).ok();
         Self { layout, ..Self::default() }
     }
 
     /// Reload cube layout live when Large Font Mode toggles.
     pub fn reload_layout(&mut self, assets: &Assets) {
-        if let Ok(layout) = CubeLayout::load(assets) {
+        self.reload_layout_for(assets, UiMode::Hd);
+    }
+
+    pub fn reload_layout_for(&mut self, assets: &Assets, mode: UiMode) {
+        if let Ok(layout) = CubeLayout::load_for(assets, mode) {
             self.layout = Some(layout);
         }
     }
@@ -217,7 +229,7 @@ impl CubePresenter {
         if !self.panel.is_open() {
             return None;
         }
-        let parts = CubeParts::new(v);
+        let parts = CubeParts::new_for(v, u.mode);
         let cube = parts.inventory();
         self.panel.draw(u, l, &CubeFrame { cube: &cube, carried, inventory })
     }
@@ -225,8 +237,8 @@ impl CubePresenter {
     pub fn draw_sockets(&self, u: &mut Ui<'_>, view: Option<&CubeView>) {
         let (Some(layout), Some(view), Some(id)) = (self.layout.as_ref(), view, self.hovered_item()) else { return };
         let Some(item) = view.items.iter().find(|item| item.id == id) else { return };
-        let parts = CubeParts::new(view);
-        self.panel.draw_sockets(u, layout, &parts.inventory(), id, &super::model::socket_pictures(item));
+        let parts = CubeParts::new_for(view, u.mode);
+        self.panel.draw_sockets(u, layout, &parts.inventory(), id, &socket_pictures_for(item, u.mode));
     }
 
     /// The cube's event after the frame (module note): a move is queued for [`Self::take_requests`].
@@ -288,6 +300,7 @@ mod tests {
             size: [1, 1],
             location: Location::Bag { column: 0, row: 0 },
             art: None,
+            classic_art: None,
             usable: false,
             hover: ItemHover::default(),
         };
@@ -407,5 +420,108 @@ mod tests {
         assert!(CubePresenter::is_cube_item(None, "Horadric Cube", None));
         assert!(CubePresenter::is_cube_item(None, "Unknown", Some("items/misc/horadric_cube")));
         assert!(!CubePresenter::is_cube_item(None, "Small Charm", Some("items/misc/charm_small")));
+    }
+
+    #[test]
+    fn reload_layout_for_switches_mode_and_preserves_cube_state() {
+        use d2r_ui::horadric_cube_panel::{CLASSIC_LAYOUT_FILE, LAYOUT_FILE};
+        use d2r_ui::jsonc;
+
+        let assets = Assets::synthetic(Default::default(), vec![], Default::default());
+        assets.insert_layout(
+            LAYOUT_FILE,
+            jsonc::parse(r#"{
+                "type": "HoradricCubePanel",
+                "fields": {"rect": {"x": 236, "y": -651, "width": 1162, "height": 1507}},
+                "children": [
+                    {"name": "grid", "fields": {"rect": {"x": 431, "y": 534}, "cellCount": {"x": 3, "y": 4}, "cellSize": {"x": 98, "y": 98}}}
+                ]
+            }"#).unwrap(),
+        );
+        assets.insert_layout(
+            CLASSIC_LAYOUT_FILE,
+            jsonc::parse(r#"{
+                "type": "HoradricCubePanel",
+                "fields": {"rect": {"x": 80, "y": 60, "width": 320, "height": 432}},
+                "children": [
+                    {"name": "grid", "fields": {"rect": {"x": 118, "y": 139}, "cellCount": {"x": 3, "y": 4}, "cellSize": {"x": 29, "y": 29}}}
+                ]
+            }"#).unwrap(),
+        );
+
+        let v = armed(4, true, true);
+        let mut p = CubePresenter::load(&assets);
+        assert_eq!(p.layout.as_ref().unwrap().rect.w, 1162.);
+        assert!(p.follow(Some(&v)));
+        assert!(p.is_open() && p.panel.requests() && p.panel.transmute_ready());
+
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        p.reload_layout_for(&assets, classic);
+        assert_eq!(p.layout.as_ref().unwrap().rect.w, 320.);
+        assert!(p.is_open() && p.panel.requests() && p.panel.transmute_ready());
+
+        p.reload_layout(&assets);
+        assert_eq!(p.layout.as_ref().unwrap().rect.w, 1162.);
+        assert!(p.is_open() && p.panel.requests() && p.panel.transmute_ready());
+    }
+
+    #[test]
+    fn cube_parts_new_for_projects_classic_icons_with_hd_fallback() {
+        use crate::presentation::{HoverField, HoverSocketItem, HoverSocketSlot};
+        use d2r_ui::inventory::SocketPicture;
+
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let view = CubeView {
+            size: [3, 4],
+            items: vec![
+                ItemView {
+                    id: 1,
+                    label: "Short Sword".into(),
+                    size: [1, 3],
+                    location: Location::Bag { column: 0, row: 0 },
+                    art: Some("data/hd/global/ui/items/weapon/sword/short_sword.sprite".into()),
+                    classic_art: Some("data/global/items/invssd.dc6".into()),
+                    usable: false,
+                    hover: ItemHover {
+                        socket_items: HoverField::Value(vec![
+                            HoverSocketSlot::Filled(HoverSocketItem {
+                                id: 3,
+                                label: "Ruby".into(),
+                                art: Some("data/hd/global/ui/items/misc/gem/ruby.sprite".into()),
+                                classic_art: Some("data/global/items/invggr.dc6".into()),
+                            }),
+                            HoverSocketSlot::Empty,
+                        ]),
+                        ..ItemHover::default()
+                    },
+                },
+                ItemView {
+                    id: 2,
+                    label: "Cap".into(),
+                    size: [2, 2],
+                    location: Location::Bag { column: 1, row: 0 },
+                    art: Some("data/hd/global/ui/items/armor/helmet/cap.sprite".into()),
+                    classic_art: None,
+                    usable: false,
+                    hover: ItemHover::default(),
+                },
+            ],
+            opened: 1,
+            close_deferrals: 0,
+            requests: true,
+            transmute_ready: false,
+        };
+
+        let hd_parts = CubeParts::new(&view);
+        assert_eq!(hd_parts.inventory().items[0].icon, Some("items/weapon/sword/short_sword"));
+        assert_eq!(hd_parts.inventory().items[1].icon, Some("items/armor/helmet/cap"));
+
+        let classic_parts = CubeParts::new_for(&view, classic);
+        assert_eq!(classic_parts.inventory().items[0].icon, Some("data/global/items/invssd"));
+        assert_eq!(classic_parts.inventory().items[1].icon, Some("items/armor/helmet/cap"));
+        assert_eq!(
+            socket_pictures_for(&view.items[0], classic),
+            vec![SocketPicture::Filled(Some("data/global/items/invggr")), SocketPicture::Empty],
+        );
     }
 }

@@ -182,12 +182,15 @@ fn grid_click(carry: TradeCarry, ours: &[ItemView], hit: (u8, u8), cursor: [f32;
 
 /// One grid item (module note): the picture from the footprint's top-left corner, else the label.
 fn draw_item(u: &mut Ui<'_>, item: &ItemView, area: Rect) {
-    if let Some(sheet) = item.art.as_deref().and_then(super::model::item_icon).and_then(|name| u.sheet(name)) {
-        let size = [u.px(sheet.frame_w as f32), u.px(sheet.h as f32)];
+    if let Some(sheet) = super::model::item_icon_for(u.mode, item.art.as_deref(), item.classic_art.as_deref())
+        .and_then(|name| u.item_icon(name))
+    {
+        let size = [u.px(sheet.frame_w as f32).min(area.w), u.px(sheet.h as f32).min(area.h)];
         u.image_in(&sheet, 0, Rect::new(area.x, area.y, size[0], size[1]), [1.; 4]);
         return;
     }
-    let style = Style::new(d2r_ui::assets::Face::Formal, 20., d2r_ui::style::WHITE).align(HAlign::Center, d2r_ui::text::VAlign::Center);
+    let pt = 20. * (u.mode.layout_height() / d2r_ui::ui::LAYOUT_HEIGHT);
+    let style = Style::new(d2r_ui::assets::Face::Formal, pt, d2r_ui::style::WHITE).align(HAlign::Center, d2r_ui::text::VAlign::Center);
     u.push_clip(area);
     u.text(&item.label, &style, area);
     u.pop_clip();
@@ -614,7 +617,7 @@ mod tests {
     #[test]
     fn wire_trade_grid_clicks_follow_the_carry() {
         use d2r_ui::inventory::Location;
-        let cap = ItemView { id: 5, label: "Cap".into(), size: [2, 2], location: Location::Bag { column: 3, row: 1 }, art: None, usable: false, hover: Default::default() };
+        let cap = ItemView { id: 5, label: "Cap".into(), size: [2, 2], location: Location::Bag { column: 3, row: 1 }, art: None, classic_art: None, usable: false, hover: Default::default() };
         let ours = [cap];
         let local = TradeCarry { local: Some((9, Location::Bag { column: 0, row: 0 }, [1, 3])), server: None };
         assert_eq!(
@@ -644,6 +647,7 @@ mod tests {
             size: [2, 2],
             location: Location::Bag { column: 3, row: 1 },
             art: None,
+            classic_art: None,
             usable: false,
             hover: Default::default(),
         };
@@ -707,6 +711,7 @@ mod tests {
             size,
             location: d2r_ui::inventory::Location::Bag { column, row },
             art: None,
+            classic_art: None,
             usable: false,
             hover: Default::default(),
         };

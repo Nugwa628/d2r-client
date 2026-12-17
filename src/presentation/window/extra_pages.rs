@@ -36,9 +36,12 @@ impl PageItems {
         Self { page, items }
     }
 
-    /// The shared panel's items for `PageContents::new(page, ..)`.
     pub fn panel_items(&self) -> Vec<Item<'_>> {
-        self.items.iter().map(model::panel_item).collect()
+        self.panel_items_for(d2r_ui::assets::UiMode::Hd)
+    }
+
+    pub fn panel_items_for(&self, mode: d2r_ui::assets::UiMode) -> Vec<Item<'_>> {
+        self.items.iter().map(|i| model::panel_item_for(i, mode)).collect()
     }
 
     /// The item whose footprint covers cell `x`, `y`.
@@ -293,7 +296,7 @@ mod tests {
     }
 
     fn view(id: u32, x: u8, y: u8, size: [u8; 2]) -> ItemView {
-        ItemView { id, label: "Fixture".into(), location: Location::Bag { column: x, row: y }, size, art: None, usable: false, hover: Default::default() }
+        ItemView { id, label: "Fixture".into(), location: Location::Bag { column: x, row: y }, size, art: None, classic_art: None, usable: false, hover: Default::default() }
     }
 
     fn contents(items: Vec<ItemView>) -> PageItems {
@@ -478,6 +481,23 @@ mod tests {
         assert_eq!(first_free(layout, &items, [10, 6]), None);
         assert_eq!(first_free(layout, &contents(Vec::new()), [10, 6]), Some((2, 1)));
         assert_eq!(first_free(layout, &contents(Vec::new()), [11, 1]), None, "wider than the lease");
+    }
+
+    #[test]
+    fn panel_items_for_selects_hd_or_classic_art_by_mode() {
+        let classic = d2r_ui::assets::UiMode::classic(
+            d2r_ui::draw::Rect::new(240., 0., 1440., 1080.),
+            d2r_ui::assets::UiMode::CLASSIC_REF_SIZE,
+        );
+        let item = ItemView {
+            art: Some("data/hd/global/ui/items/misc/charm/charm_small.sprite".into()),
+            classic_art: Some("data/global/items/invch1.dc6".into()),
+            ..view(30, 0, 0, [1, 1])
+        };
+        let page = contents(vec![item]);
+        assert_eq!(page.panel_items()[0].icon, Some("items/misc/charm/charm_small"));
+        assert_eq!(page.panel_items_for(d2r_ui::assets::UiMode::Hd)[0].icon, Some("items/misc/charm/charm_small"));
+        assert_eq!(page.panel_items_for(classic)[0].icon, Some("data/global/items/invch1"));
     }
 
     #[test]

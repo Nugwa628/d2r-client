@@ -163,12 +163,16 @@ impl QuestDialogue {
 /// The stash's extra tabs from the server capabilities (`crate::server_caps`, HOST POLICY): none on 1.14d.
 /// Advanced stash pictures resolve through the installed item catalog (`items.json` art).
 pub fn stash_caps() -> d2r_ui::stash_tabs::StashCaps {
+    stash_caps_for(d2r_ui::assets::UiMode::Hd)
+}
+
+pub fn stash_caps_for(mode: d2r_ui::assets::UiMode) -> d2r_ui::stash_tabs::StashCaps {
     use d2r_ui::stash_tabs::{AdvancedCount, StashCaps};
     let caps = crate::server_caps::caps();
     StashCaps {
         shared_pages: caps.shared_stash_pages,
         advanced: caps.advanced_stash.map(|counts| {
-            counts.into_iter().map(|(code, count)| AdvancedCount { icon: item_icon(&code), code, count }).collect()
+            counts.into_iter().map(|(code, count)| AdvancedCount { icon: item_icon_for(&code, mode), code, count }).collect()
         }),
         shared_gold: caps.shared_stash_gold,
         cube: caps.advanced_cube,
@@ -177,18 +181,27 @@ pub fn stash_caps() -> d2r_ui::stash_tabs::StashCaps {
 
 // Only the confirmed bank uses these display entries. Never add empty slots
 // to SharedBank.materials, which also supplies withdrawal addresses.
-fn bank_slots(assets: &d2r_ui::assets::Assets) -> &'static [d2r_ui::stash_tabs::AdvancedCount] {
+pub fn bank_slots(assets: &d2r_ui::assets::Assets) -> &'static [d2r_ui::stash_tabs::AdvancedCount] {
+    bank_slots_for(assets, d2r_ui::assets::UiMode::Hd)
+}
+
+pub fn bank_slots_for(
+    assets: &d2r_ui::assets::Assets,
+    mode: d2r_ui::assets::UiMode,
+) -> &'static [d2r_ui::stash_tabs::AdvancedCount] {
     use d2r_ui::inventory_layout::{Variant, merged};
     use d2r_ui::stash_tabs::{AdvancedCount, StashTabsLayout};
-    static SLOTS: OnceLock<Vec<AdvancedCount>> = OnceLock::new();
-    SLOTS.get_or_init(|| {
-        let tree = merged(assets, d2r_ui::stash_panel::layout_file(Variant::Expansion), 0);
-        let Ok(mut layout) = StashTabsLayout::from_tree(&tree, &assets.profile) else { return Vec::new() };
+    static HD_SLOTS: OnceLock<Vec<AdvancedCount>> = OnceLock::new();
+    static CLASSIC_SLOTS: OnceLock<Vec<AdvancedCount>> = OnceLock::new();
+    let cache = if mode.is_classic() { &CLASSIC_SLOTS } else { &HD_SLOTS };
+    cache.get_or_init(|| {
+        let tree = merged(assets, d2r_ui::stash_panel::layout_file_for(Variant::Expansion, mode), 0);
+        let Ok(mut layout) = StashTabsLayout::from_tree(&tree, assets.profile_for(mode)) else { return Vec::new() };
         layout.normalize_codes(|code| bank_item(code).is_some());
         layout
             .all_slots()
             .map(|slot| AdvancedCount {
-                icon: item_icon(&slot.code),
+                icon: item_icon_for(&slot.code, mode),
                 code: slot.code.clone(),
                 count: 0,
             })
@@ -196,15 +209,24 @@ fn bank_slots(assets: &d2r_ui::assets::Assets) -> &'static [d2r_ui::stash_tabs::
     })
 }
 
+#[cfg(test)]
 fn bank_counts(
     slots: &[d2r_ui::stash_tabs::AdvancedCount],
     bank: &super::SharedBank,
+) -> Vec<d2r_ui::stash_tabs::AdvancedCount> {
+    bank_counts_for(slots, bank, d2r_ui::assets::UiMode::Hd)
+}
+
+fn bank_counts_for(
+    slots: &[d2r_ui::stash_tabs::AdvancedCount],
+    bank: &super::SharedBank,
+    mode: d2r_ui::assets::UiMode,
 ) -> Vec<d2r_ui::stash_tabs::AdvancedCount> {
     use d2r_ui::stash_tabs::AdvancedCount;
     // Keep the original sparse projection if the expansion layout is unavailable.
     if slots.is_empty() {
         return bank.materials.iter().map(|(code, _, count)| AdvancedCount {
-            icon: item_icon(code), code: code.clone(), count: *count,
+            icon: item_icon_for(code, mode), code: code.clone(), count: *count,
         }).collect();
     }
     let mut entries = slots.to_vec();
@@ -221,9 +243,17 @@ fn bank_counts(
 }
 
 pub fn bank_caps(bank: &super::SharedBank, assets: &d2r_ui::assets::Assets) -> d2r_ui::stash_tabs::StashCaps {
+    bank_caps_for(bank, assets, d2r_ui::assets::UiMode::Hd)
+}
+
+pub fn bank_caps_for(
+    bank: &super::SharedBank,
+    assets: &d2r_ui::assets::Assets,
+    mode: d2r_ui::assets::UiMode,
+) -> d2r_ui::stash_tabs::StashCaps {
     d2r_ui::stash_tabs::StashCaps {
         shared_pages: u8::try_from(bank.pages.len()).unwrap_or(u8::MAX),
-        advanced: Some(bank_counts(bank_slots(assets), bank)),
+        advanced: Some(bank_counts_for(bank_slots_for(assets, mode), bank, mode)),
         // draw_confirmed reads the visible page's own gold.
         shared_gold: None,
         cube: bank.cube,
@@ -232,8 +262,12 @@ pub fn bank_caps(bank: &super::SharedBank, assets: &d2r_ui::assets::Assets) -> d
 
 /// The layout sprite of an item code's installed inventory picture (the item catalog's art path).
 pub(super) fn item_icon(code: &str) -> Option<String> {
+    item_icon_for(code, d2r_ui::assets::UiMode::Hd)
+}
+
+pub fn item_icon_for(code: &str, mode: d2r_ui::assets::UiMode) -> Option<String> {
     let entry = bank_item(code)?;
-    super::model::item_icon(entry.base_icon.hd.path()?).map(str::to_owned)
+    super::model::item_icon_for(mode, entry.base_icon.hd.path(), entry.base_icon.classic.path()).map(str::to_owned)
 }
 
 pub fn bank_slot_label(code: &str, assets: &d2r_ui::assets::Assets) -> Option<String> {

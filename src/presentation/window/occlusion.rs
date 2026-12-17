@@ -41,7 +41,13 @@ impl Occlusion {
     /// The world pointer of this frame (`world_pointer::window_cursor`): None outside the output, over the UI or
     /// under a modal.
     pub fn world_cursor(&self, cursor: [f32; 2], size: [f32; 2]) -> Option<[f32; 2]> {
-        crate::world_pointer::window_cursor(cursor, size, self.over_panel(cursor) || self.over_hud).filter(|_| !self.modal)
+        self.world_cursor_in(cursor, Rect::new(0., 0., size[0], size[1]))
+    }
+
+    /// World pointer constrained to `viewport` (e.g. a pillarboxed Classic viewport), rejecting UI and modal hits.
+    pub fn world_cursor_in(&self, cursor: [f32; 2], viewport: Rect) -> Option<[f32; 2]> {
+        let occluded = self.modal || self.over_panel(cursor) || self.over_hud;
+        (viewport.contains(cursor) && !occluded).then_some(cursor)
     }
 }
 
@@ -278,5 +284,24 @@ mod tests {
             assert_eq!(frame(&s, &closed, at), closed_frame(at), "{at:?}");
         }
         assert_eq!(frame(&s, &closed, [1930., 120.]).0, None, "outside the output");
+    }
+
+    #[test]
+    fn world_cursor_in_rejects_classic_pillarbox_bars_and_accepts_interior() {
+        let viewport = Rect::new(240., 0., 1440., 1080.);
+        let open = Occlusion::default();
+
+        assert_eq!(open.world_cursor_in([100., 540.], viewport), None, "left pillarbox rejected");
+        assert_eq!(open.world_cursor_in([239.9, 540.], viewport), None, "just left of viewport rejected");
+        assert_eq!(open.world_cursor_in([1800., 540.], viewport), None, "right pillarbox rejected");
+        assert_eq!(open.world_cursor_in([1680., 540.], viewport), None, "exclusive right edge rejected");
+        assert_eq!(open.world_cursor_in([1600., 540.], viewport), Some([1600., 540.]), "right-edge interior accepted");
+        assert_eq!(open.world_cursor_in([240., 0.], viewport), Some([240., 0.]), "top-left viewport corner accepted");
+
+        let panel = Occlusion { covered: vec![Rect::new(1550., 500., 100., 100.)], ..Occlusion::default() };
+        assert_eq!(panel.world_cursor_in([1600., 540.], viewport), None, "panel inside viewport occludes");
+        assert_eq!(Occlusion { over_widget: true, ..Occlusion::default() }.world_cursor_in([1600., 540.], viewport), None);
+        assert_eq!(Occlusion { over_hud: true, ..Occlusion::default() }.world_cursor_in([1600., 540.], viewport), None);
+        assert_eq!(Occlusion { modal: true, ..Occlusion::default() }.world_cursor_in([1600., 540.], viewport), None);
     }
 }

@@ -372,26 +372,63 @@ fn terror_label<'a>(assets: &Assets, text: &'a str, mut style: d2r_ui::text::Sty
     (text, style)
 }
 
+fn classic_font_points(font_type: Option<&str>) -> f32 {
+    match font_type.map(str::trim) {
+        Some("6pt") => 5.0,
+        Some("8pt") => 6.0,
+        Some("10pt") | Some("10ptF") => 7.5,
+        Some("12pt") | Some("12ptF") => 9.0,
+        Some("16pt") | Some("16ptF") => 11.5,
+        Some("24pt") => 17.0,
+        Some("30pt") => 21.0,
+        Some("42pt") => 29.0,
+        _ => 8.5,
+    }
+}
+
 /// Draw below the existing info stack and return the number of rows to reserve for durability warnings.
 pub fn draw_terror_lines(u: &mut Ui<'_>, first: usize, lines: &[String]) -> usize {
     if lines.is_empty() {
         return 0;
     }
-    let layout = u.assets.layout(hud::HUD_WARNINGS);
-    let field = |name: &str| jsonc::fields(&layout, &u.assets.profile, name);
+    let layout = u.assets.layout(hud::warnings_layout_for(u.mode));
+    let field = |name: &str| jsonc::fields(&layout, u.profile(), name);
     let enabled = field("HUDWarnings").and_then(|f| f.get("showAutomapDesecratedLevel")?.as_bool());
     if enabled != Some(true) {
         return 0;
     }
     let Some(text) = field("TerrorZoneInfoText") else { return 0 };
-    let Some(style) = text.get("style") else { return 0 };
-    let style = style_of(style);
+    let null = serde_json::Value::Null;
+    let style_val = match text.get("style") {
+        Some(v) => v,
+        None if u.mode.is_classic() => &null,
+        None => return 0,
+    };
+    let mut style = style_of(style_val);
+    if u.mode.is_classic() {
+        let font_type = text.get("fontType").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if style_val.is_null() {
+            style.h = d2r_ui::text::HAlign::Right;
+            style.v = d2r_ui::text::VAlign::Top;
+        }
+        if style_val.get("pointSize").is_none() {
+            style.size = classic_font_points(font_type);
+        } else if font_type.is_none() {
+            let hd_ratio = u.mode.layout_height() / d2r_ui::ui::LAYOUT_HEIGHT;
+            style.size *= hd_ratio;
+            if let Some((_, off)) = &mut style.shadow {
+                off[0] *= hd_ratio;
+                off[1] *= hd_ratio;
+            }
+        }
+    }
     let stack = hud::info_stack(u);
     let height = u.px(stack.pitch);
+    let vp = u.viewport();
     for (i, line) in lines.iter().enumerate() {
         let o = u.anchored(stack.anchor, [stack.right, stack.top + (first + i) as f32 * stack.pitch]);
         let (label, row) = terror_label(u.assets, line, style);
-        u.text(label, &row, Rect::new(0., o[1], o[0].max(0.), height));
+        u.text(label, &row, Rect::new(vp.x, o[1], (o[0] - vp.x).clamp(0., vp.w), height));
     }
     lines.len()
 }
@@ -447,6 +484,62 @@ mod terror_tests {
         assert_eq!(terror_hud(&game, 2, true, None, &assets.strings), ["Terrorized: 73"]);
         assert!(terror_hud(&game, 1, true, None, &assets.strings).is_empty());
         assert!(super::super::Automap::default().terror_lines(Some(&game), Some(2), &assets).is_empty());
+    }
+
+    #[test]
+    fn classic_draw_terror_lines_stays_in_viewport_and_scales_point_size() {
+        use d2r_ui::assets::UiMode;
+        use d2r_ui::text::Fonts;
+        use d2r_ui::ui::{Input, UiState};
+        let reader = GameReader::new().expect("installed files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let input = Input::default();
+        let viewport = Rect::new(240., 0., 1440., 1080.);
+        let classic = UiMode::classic(viewport, [800., 600.]);
+        let lines = ["Blood Moor".to_owned(), "Catacombs".to_owned()];
+
+        let mut hd_ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080);
+        assert_eq!(draw_terror_lines(&mut hd_ui, 1, &lines), lines.len());
+        let hd_max_h = hd_ui.list.quads.iter().map(|q| q.dst[3]).fold(0.0f32, f32::max);
+        assert!(hd_max_h > 0.);
+
+        assets.put_layout(
+            hud::HUD_WARNINGS_CLASSIC,
+            serde_json::json!({
+                "type": "HUDWarningsPanel",
+                "name": "HUDWarnings",
+                "fields": { "anchor": { "x": 1.0, "y": 0.0 }, "rect": { "x": -12, "y": 4 }, "showAutomapDesecratedLevel": true },
+                "children": [
+                    { "type": "LayoutItemWidget", "name": "BatteryInfoTextWrapper", "fields": { "marginTop": 4, "minHeight": 16, "marginBottom": 4 } },
+                    {
+                        "type": "LayoutItemWidget",
+                        "name": "InfoTextWrapper",
+                        "fields": { "marginRight": 4, "marginTop": 0, "minHeight": 16 },
+                        "children": [
+                            { "type": "TextBoxWidget", "name": "TerrorZoneInfoText", "fields": { "style": { "pointSize": 26, "alignment": { "h": "right", "v": "top" } } } }
+                        ]
+                    }
+                ]
+            }),
+        );
+
+        let mut classic_ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080).with_mode(classic);
+        assert_eq!(draw_terror_lines(&mut classic_ui, 1, &lines), lines.len());
+        let stack = hud::info_stack(&classic_ui);
+        let expected_right = classic_ui.anchored(stack.anchor, [stack.right, stack.top])[0];
+        let (classic_list, _, _) = classic_ui.finish();
+        let classic_quads = &classic_list.quads;
+        assert!(!classic_quads.is_empty());
+        for q in classic_quads {
+            assert!(
+                q.dst[0] >= viewport.x && q.dst[0] + q.dst[2] <= expected_right + 4. && q.dst[1] >= viewport.y && q.dst[1] + q.dst[3] <= viewport.bottom(),
+                "classic terror glyph {:?} escaped viewport {viewport:?} (right {expected_right})",
+                q.dst
+            );
+            assert!(q.dst[3] <= hd_max_h * 1.5, "classic glyph height {} must not blow up by 3.6x (hd {hd_max_h})", q.dst[3]);
+        }
     }
 }
 

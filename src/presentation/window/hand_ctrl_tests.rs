@@ -17,7 +17,7 @@ const FROM: Location = Location::Bag { column: 8, row: 1 };
 const FIRST: Location = Location::Bag { column: 0, row: 0 };
 
 fn item(id: u32, location: Location, size: [u8; 2]) -> ItemView {
-    ItemView { id, label: "Fixture".into(), location, size, art: None, usable: false, hover: Default::default() }
+    ItemView { id, label: "Fixture".into(), location, size, art: None, classic_art: None, usable: false, hover: Default::default() }
 }
 
 fn draw(app: &mut App, actions: &Actions) -> Vec<Action> {
@@ -140,7 +140,7 @@ fn hand_ctrl_click_routes_installed_item_panels() {
     ui.shift = true;
     assert!(ground.target(ui, SIZE, SIZE).is_err());
     ui.shift = false;
-    ui.snapshot.cursor_item = Some(CursorItemView { id: 33, label: "Held".into(), size: Some([1, 1]), art: None, ethereal: false, quantity: None });
+    ui.snapshot.cursor_item = Some(CursorItemView { id: 33, label: "Held".into(), size: Some([1, 1]), art: None, classic_art: None, ethereal: false, quantity: None });
     assert!(ground.target(ui, SIZE, SIZE).is_err());
     ui.snapshot.cursor_item = None;
     app.hand_ctrl_press(full);

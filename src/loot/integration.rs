@@ -23,6 +23,8 @@ fn drop_at(id: u32, arrival: u64, code: &str, name: &str) -> GroundItemView {
         table: None,
         amount: GroundAmount::None,
         size: Some([1, 1]),
+        quality: None,
+        quality_row: None,
     }
 }
 

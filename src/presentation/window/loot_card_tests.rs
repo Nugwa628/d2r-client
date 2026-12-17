@@ -41,6 +41,8 @@ fn drop_view(
         table: None,
         amount,
         size: None,
+        quality: None,
+        quality_row: None,
     }
 }
 

@@ -32,12 +32,14 @@
 
 use std::num::NonZeroU32;
 
+use d2r_ui::assets::UiMode;
 use d2r_ui::belt_panel::{BeltItem, BeltState, COLUMNS};
 use d2r_ui::bindings::game_keys::{GameCommand, GameKeys};
 use d2r_ui::character_panel::{Attribute, CharacterSheet, Measured, SkillStats};
 use d2r_ui::monster_target::MonsterTarget;
+use d2r_ui::inventory::cursor_item::CursorItem;
 use d2r_ui::inventory::gold_drop::GoldDropFrame;
-use d2r_ui::inventory::{BODY_SLOTS, Inventory, Item, icon_sheet};
+use d2r_ui::inventory::{BODY_SLOTS, Inventory, Item, icon_sheet, icon_sheet_for};
 use d2r_ui::playtest_hud::{skill_category, Choice, Icon, LowerHud, Resource, Side, SkillSlot};
 use d2r_ui::skill_tree_panel::SkillTreeState;
 use d2r_ui::stash_panel::GoldTransfer;
@@ -45,7 +47,7 @@ use d2r_ui::stash_panel::GoldTransfer;
 use super::skill_hover_damage::SkillHoverDamageRow;
 use super::tables::Tables;
 use crate::skill_requirements::SkillSession;
-use super::{Action, BeltView, InventoryView, ItemView, Snapshot, StashView, TargetView};
+use super::{Action, BeltView, CursorItemView, InventoryView, ItemView, Snapshot, StashView, TargetView};
 
 /// Bag size when the snapshot carries no inventory (the original 10 x 4).
 pub const DEFAULT_BAG: [u8; 2] = [10, 4];
@@ -399,8 +401,21 @@ pub struct BeltParts<'a> {
 
 impl<'a> BeltParts<'a> {
     pub fn new(view: Option<&'a BeltView>, tables: &Tables) -> Self {
+        Self::new_for(view, tables, UiMode::Hd)
+    }
+
+    pub fn new_for(view: Option<&'a BeltView>, tables: &Tables, mode: UiMode) -> Self {
         let Some(v) = view else { return Self { boxes: None, items: Vec::new() } };
-        let items = v.items.iter().map(|i| BeltItem { id: i.id, slot: i.slot, icon: i.art.as_deref().and_then(item_icon), label: &i.label }).collect();
+        let items = v
+            .items
+            .iter()
+            .map(|i| BeltItem {
+                id: i.id,
+                slot: i.slot,
+                icon: item_icon_for(mode, i.art.as_deref(), i.classic_art.as_deref()),
+                label: &i.label,
+            })
+            .collect();
         Self { boxes: tables.belt_boxes(v.equipped.as_deref()), items }
     }
 
@@ -544,6 +559,25 @@ pub fn item_icon(art: &str) -> Option<&str> {
     icon_sheet(art).or_else(|| Some(art).filter(|a| a.starts_with("items/") && !a.ends_with(".sprite")))
 }
 
+pub fn item_icon_for<'a>(mode: UiMode, hd: Option<&'a str>, classic: Option<&'a str>) -> Option<&'a str> {
+    match mode {
+        UiMode::Hd => hd.and_then(item_icon),
+        UiMode::Classic { .. } => match classic.filter(|p| !p.is_empty()) {
+            Some(p) => icon_sheet_for(mode, p).or(Some(p)),
+            None => hd.and_then(item_icon),
+        },
+    }
+}
+
+pub fn cursor_item_for(item: &CursorItemView, mode: UiMode) -> CursorItem<'_> {
+    CursorItem {
+        id: item.id,
+        label: &item.label,
+        size: item.size,
+        icon: item_icon_for(mode, item.art.as_deref(), item.classic_art.as_deref()),
+    }
+}
+
 /// The shared panel's borrowed view of a snapshot's inventory.
 pub struct InventoryParts<'a> {
     size: [u8; 2],
@@ -553,10 +587,14 @@ pub struct InventoryParts<'a> {
 
 impl<'a> InventoryParts<'a> {
     pub fn new(view: Option<&'a InventoryView>) -> Self {
+        Self::new_for(view, UiMode::Hd)
+    }
+
+    pub fn new_for(view: Option<&'a InventoryView>, mode: UiMode) -> Self {
         match view {
             Some(v) => Self {
                 size: v.size,
-                items: v.items.iter().map(panel_item).collect(),
+                items: v.items.iter().map(|i| panel_item_for(i, mode)).collect(),
                 view,
             },
             None => Self { size: DEFAULT_BAG, items: Vec::new(), view },
@@ -575,7 +613,17 @@ impl<'a> InventoryParts<'a> {
 
 /// A published item as a shared panel item (the bag's picture rule).
 pub fn panel_item(i: &ItemView) -> Item<'_> {
-    Item { id: i.id, label: &i.label, size: i.size, location: i.location, icon: i.art.as_deref().and_then(item_icon) }
+    panel_item_for(i, UiMode::Hd)
+}
+
+pub fn panel_item_for(i: &ItemView, mode: UiMode) -> Item<'_> {
+    Item {
+        id: i.id,
+        label: &i.label,
+        size: i.size,
+        location: i.location,
+        icon: item_icon_for(mode, i.art.as_deref(), i.classic_art.as_deref()),
+    }
 }
 
 /// Builds per-item visual state (ethereal translucency and stack/tome/key quantity badge) for a panel's items.
@@ -623,6 +671,10 @@ pub fn item_is_indestructible(hover: &super::ItemHover) -> bool {
 /// follows the bag's rule ([`item_icon`]; unknown art stays `Filled(None)`, drawn as nothing); a socket whose filler
 /// has not arrived stays `Unknown` (never drawn as empty); an unknown or absent socket list gives none.
 pub fn socket_pictures(i: &ItemView) -> Vec<d2r_ui::inventory::SocketPicture<'_>> {
+    socket_pictures_for(i, UiMode::Hd)
+}
+
+pub fn socket_pictures_for(i: &ItemView, mode: UiMode) -> Vec<d2r_ui::inventory::SocketPicture<'_>> {
     use super::{HoverField, HoverSocketSlot as S};
     use d2r_ui::inventory::SocketPicture as P;
     match &i.hover.socket_items {
@@ -630,7 +682,7 @@ pub fn socket_pictures(i: &ItemView) -> Vec<d2r_ui::inventory::SocketPicture<'_>
             .iter()
             .map(|s| match s {
                 S::Empty => P::Empty,
-                S::Filled(f) => P::Filled(f.art.as_deref().and_then(item_icon)),
+                S::Filled(f) => P::Filled(item_icon_for(mode, f.art.as_deref(), f.classic_art.as_deref())),
                 S::Unknown => P::Unknown,
             })
             .collect(),
@@ -647,7 +699,11 @@ pub struct StashParts<'a> {
 
 impl<'a> StashParts<'a> {
     pub fn new(view: &'a StashView) -> Self {
-        Self { size: view.size, items: view.items.iter().map(panel_item).collect() }
+        Self::new_for(view, UiMode::Hd)
+    }
+
+    pub fn new_for(view: &'a StashView, mode: UiMode) -> Self {
+        Self { size: view.size, items: view.items.iter().map(|i| panel_item_for(i, mode)).collect() }
     }
 
     pub fn inventory(&self) -> Inventory<'_> {
@@ -674,6 +730,7 @@ mod tests {
                 size: [1, 1],
                 location: Location::Bag { column: 5, row: 7 },
                 art: Some("data/hd/global/ui/items/misc/potion/healing_potion.sprite".into()),
+                classic_art: None,
                 usable: false,
                 hover: Default::default(),
             }],
@@ -785,9 +842,9 @@ mod tests {
         let belt = BeltView {
             equipped: Some("lbl".into()),
             items: vec![
-                crate::presentation::BeltItemView { id: 3, slot: 1, label: "Potion".into(), art: Some("data/hd/global/ui/items/misc/potion/healing_potion.sprite".into()) },
-                crate::presentation::BeltItemView { id: 4, slot: 5, label: "Potion".into(), art: None },
-                crate::presentation::BeltItemView { id: 5, slot: 3, label: "Potion".into(), art: None },
+                crate::presentation::BeltItemView { id: 3, slot: 1, label: "Potion".into(), art: Some("data/hd/global/ui/items/misc/potion/healing_potion.sprite".into()), classic_art: None },
+                crate::presentation::BeltItemView { id: 4, slot: 5, label: "Potion".into(), art: None, classic_art: None },
+                crate::presentation::BeltItemView { id: 5, slot: 3, label: "Potion".into(), art: None, classic_art: None },
             ],
             tips: Vec::new(),
         };
@@ -1262,6 +1319,7 @@ mod tests {
             size: [2, 2],
             location: Location::Equipment(1),
             art: art.map(Into::into),
+            classic_art: None,
             usable: id == 10,
             hover: Default::default(),
         };
@@ -1284,13 +1342,14 @@ mod tests {
     fn socket_pictures_keep_unknown_fillers_and_take_the_bag_picture_rule() {
         use crate::presentation::{HoverField, HoverSocketItem, HoverSocketSlot};
         use d2r_ui::inventory::SocketPicture as P;
-        let filled = |art: Option<&str>| HoverSocketSlot::Filled(HoverSocketItem { id: 3, label: "Chipped Ruby".into(), art: art.map(Into::into) });
+        let filled = |art: Option<&str>| HoverSocketSlot::Filled(HoverSocketItem { id: 3, label: "Chipped Ruby".into(), art: art.map(Into::into), classic_art: None });
         let mut item = ItemView {
             id: 7,
             label: "Cap".into(),
             size: [2, 2],
             location: Location::Bag { column: 0, row: 0 },
             art: None,
+            classic_art: None,
             usable: false,
             hover: Default::default(),
         };
@@ -1730,6 +1789,7 @@ mod tests {
             size: [1, 2],
             location: Location::Bag { column: 0, row: 0 },
             art: None,
+            classic_art: None,
             usable: true,
             hover: ItemHover {
                 ethereal: Some(true),
@@ -1743,6 +1803,7 @@ mod tests {
             size: [1, 2],
             location: Location::Bag { column: 1, row: 0 },
             art: None,
+            classic_art: None,
             usable: true,
             hover: ItemHover {
                 quantity: HoverField::Value(HoverCount { current: 0, max: 20, max_final: true }),
@@ -1755,6 +1816,7 @@ mod tests {
             size: [2, 2],
             location: Location::Bag { column: 2, row: 0 },
             art: None,
+            classic_art: None,
             usable: false,
             hover: Default::default(),
         };
@@ -1791,14 +1853,125 @@ mod tests {
         let belt = BeltView {
             equipped: Some("lbl".into()), // 8 boxes = 2 rows
             items: vec![
-                crate::presentation::BeltItemView { id: 1, slot: 0, label: "P".into(), art: None },
-                crate::presentation::BeltItemView { id: 2, slot: 4, label: "P".into(), art: None },
-                crate::presentation::BeltItemView { id: 3, slot: 1, label: "P".into(), art: None },
+                crate::presentation::BeltItemView { id: 1, slot: 0, label: "P".into(), art: None, classic_art: None },
+                crate::presentation::BeltItemView { id: 2, slot: 4, label: "P".into(), art: None, classic_art: None },
+                crate::presentation::BeltItemView { id: 3, slot: 1, label: "P".into(), art: None, classic_art: None },
             ],
             tips: Vec::new(),
         };
         let parts = BeltParts::new(Some(&belt), &t);
         assert_eq!(parts.column_counts(false), [Some(2), None, None, None]);
         assert_eq!(parts.column_counts(true), [None, None, None, None]);
+    }
+
+    #[test]
+    fn item_icon_for_switches_between_hd_and_classic_with_hd_fallback() {
+        use d2r_ui::draw::Rect;
+
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let hd_path = Some("data/hd/global/ui/items/weapon/sword/short_sword.sprite");
+        let dc6_path = Some("data/global/items/invssd.dc6");
+
+        assert_eq!(item_icon_for(UiMode::Hd, hd_path, dc6_path), Some("items/weapon/sword/short_sword"));
+        assert_eq!(item_icon_for(UiMode::Hd, None, dc6_path), None);
+        assert_eq!(item_icon_for(classic, hd_path, dc6_path), Some("data/global/items/invssd"));
+        assert_eq!(item_icon_for(classic, hd_path, Some("invssd")), Some("invssd"));
+        assert_eq!(item_icon_for(classic, hd_path, None), Some("items/weapon/sword/short_sword"));
+        assert_eq!(item_icon_for(classic, None, None), None);
+    }
+
+    #[test]
+    fn mode_aware_panel_projections_select_classic_dc6_or_hd_fallback() {
+        use crate::presentation::{BeltItemView, HoverField, HoverSocketItem, HoverSocketSlot};
+        use d2r_ui::draw::Rect;
+        use d2r_ui::inventory::SocketPicture as P;
+
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        let mut sword = ItemView {
+            id: 11,
+            label: "Short Sword".into(),
+            size: [1, 3],
+            location: Location::Bag { column: 0, row: 0 },
+            art: Some("data/hd/global/ui/items/weapon/sword/short_sword.sprite".into()),
+            classic_art: Some("data/global/items/invssd.dc6".into()),
+            usable: false,
+            hover: Default::default(),
+        };
+        sword.hover.socket_items = HoverField::Value(vec![
+            HoverSocketSlot::Filled(HoverSocketItem {
+                id: 12,
+                label: "Chipped Ruby".into(),
+                art: Some("data/hd/global/ui/items/misc/gem/chipped_ruby.sprite".into()),
+                classic_art: Some("data/global/items/invgsrc.dc6".into()),
+            }),
+            HoverSocketSlot::Filled(HoverSocketItem {
+                id: 13,
+                label: "Fallback Gem".into(),
+                art: Some("data/hd/global/ui/items/misc/gem/chipped_ruby.sprite".into()),
+                classic_art: None,
+            }),
+            HoverSocketSlot::Empty,
+        ]);
+        let hd_only = ItemView {
+            id: 14,
+            label: "Cap".into(),
+            size: [2, 2],
+            location: Location::Bag { column: 2, row: 0 },
+            art: Some("data/hd/global/ui/items/armor/helmet/cap.sprite".into()),
+            classic_art: None,
+            usable: false,
+            hover: Default::default(),
+        };
+
+        assert_eq!(panel_item_for(&sword, UiMode::Hd).icon, Some("items/weapon/sword/short_sword"));
+        assert_eq!(panel_item_for(&sword, classic).icon, Some("data/global/items/invssd"));
+        assert_eq!(panel_item_for(&hd_only, classic).icon, Some("items/armor/helmet/cap"));
+
+        assert_eq!(
+            socket_pictures_for(&sword, UiMode::Hd),
+            [P::Filled(Some("items/misc/gem/chipped_ruby")), P::Filled(Some("items/misc/gem/chipped_ruby")), P::Empty]
+        );
+        assert_eq!(
+            socket_pictures_for(&sword, classic),
+            [P::Filled(Some("data/global/items/invgsrc")), P::Filled(Some("items/misc/gem/chipped_ruby")), P::Empty]
+        );
+
+        let inv_view = InventoryView { size: [10, 4], items: vec![sword.clone(), hd_only.clone()] };
+        let inv = InventoryParts::new_for(Some(&inv_view), classic);
+        assert_eq!(
+            inv.inventory().items.iter().map(|i| i.icon).collect::<Vec<_>>(),
+            [Some("data/global/items/invssd"), Some("items/armor/helmet/cap")]
+        );
+
+        let stash_view = StashView { size: [10, 10], items: vec![sword], ..Default::default() };
+        let stash = StashParts::new_for(&stash_view, classic);
+        assert_eq!(stash.inventory().items[0].icon, Some("data/global/items/invssd"));
+
+        let tables = sample();
+        let belt_view = BeltView {
+            equipped: None,
+            items: vec![BeltItemView {
+                id: 21,
+                slot: 0,
+                label: "Healing Potion".into(),
+                art: Some("data/hd/global/ui/items/misc/potion/healing_potion.sprite".into()),
+                classic_art: Some("data/global/items/invhp1.dc6".into()),
+            }],
+            tips: Vec::new(),
+        };
+        let belt = BeltParts::new_for(Some(&belt_view), &tables, classic);
+        assert_eq!(belt.state().item(0).and_then(|i| i.icon), Some("data/global/items/invhp1"));
+
+        let cursor = CursorItemView {
+            id: 31,
+            label: "Short Sword".into(),
+            size: Some([1, 3]),
+            art: Some("data/hd/global/ui/items/weapon/sword/short_sword.sprite".into()),
+            classic_art: Some("data/global/items/invssd.dc6".into()),
+            ethereal: false,
+            quantity: None,
+        };
+        assert_eq!(cursor_item_for(&cursor, UiMode::Hd).icon, Some("items/weapon/sword/short_sword"));
+        assert_eq!(cursor_item_for(&cursor, classic).icon, Some("data/global/items/invssd"));
     }
 }

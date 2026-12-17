@@ -2171,7 +2171,7 @@ impl LiveItems {
             notes.push(format!("item code {}: no inventory size in its table row", code.as_str()));
             return None;
         };
-        let Named { label, art, base_name, status } = Self::label_and_art(catalog, entry, item, notes);
+        let Named { label, art, classic_art, base_name, status } = Self::label_and_art(catalog, entry, item, notes);
         let mut hover = hover_of(item, entry, self, base_name, status, notes);
         if let Some(&(spawn, broken)) = self.tooltip_broken.get(&id) && spawn == item.spawn {
             hover.broken = Some(broken);
@@ -2197,7 +2197,7 @@ impl LiveItems {
         }
         // A transmogrify item is right-click usable too (`wire::transmogrify`, 0x4C).
         let usable = usable == Some(true) || crate::wire::transmogrify::is_transmogrify(code.as_str());
-        Some(ItemView { id, label, size, location, art, usable, hover })
+        Some(ItemView { id, label, size, location, art, classic_art, usable, hover })
     }
 
     /// The fillers of `item` for its socket pictures ([`ItemHover::socket_items`]): one slot per socket of the decoded
@@ -2268,12 +2268,12 @@ impl LiveItems {
         let catalog = self.catalog.as_deref();
         match catalog.zip(child.code.as_ref()).and_then(|(c, code)| Some((c, c.resolve(code)?))) {
             Some((catalog, entry)) => {
-                let Named { label, art, .. } = Self::label_and_art(catalog, entry, child, notes);
-                HoverSocketItem { id: child.id, label, art }
+                let Named { label, art, classic_art, .. } = Self::label_and_art(catalog, entry, child, notes);
+                HoverSocketItem { id: child.id, label, art, classic_art }
             }
             None => {
                 notes.push(format!("socketed item {}: base code or catalog row unknown, no name or picture", child.id));
-                HoverSocketItem { id: child.id, label: String::new(), art: None }
+                HoverSocketItem { id: child.id, label: String::new(), art: None, classic_art: None }
             }
         }
     }
@@ -2312,8 +2312,8 @@ impl LiveItems {
                 notes.push(format!("item code {}: no row in the installed item tables", code.as_str()));
                 continue;
             };
-            let Named { label, art, .. } = Self::label_and_art(catalog, entry, item, &mut notes);
-            items.push(BeltItemView { id, slot, label, art });
+            let Named { label, art, classic_art, .. } = Self::label_and_art(catalog, entry, item, &mut notes);
+            items.push(BeltItemView { id, slot, label, art, classic_art });
             // The inventory's item view of the belt item (`ui::belt_tip`, its location unused)
             tips.extend(self.resolve_view(item, Location::Bag { column: slot % 4, row: slot / 4 }, &mut notes));
         }
@@ -2388,9 +2388,9 @@ impl LiveItems {
                     HoverField::Value(c) if c.current >= 0 => u32::try_from(c.current).ok(),
                     _ => None,
                 };
-                CursorItemView { id, label: v.label, size: Some(v.size), art: v.art, ethereal, quantity }
+                CursorItemView { id, label: v.label, size: Some(v.size), art: v.art, classic_art: v.classic_art, ethereal, quantity }
             }
-            None => CursorItemView { id, label: String::new(), size: None, art: None, ethereal: false, quantity: None },
+            None => CursorItemView { id, label: String::new(), size: None, art: None, classic_art: None, ethereal: false, quantity: None },
         };
         for note in notes {
             self.note(note);
@@ -2424,6 +2424,7 @@ impl LiveItems {
         };
         let picked = catalog.packet_icon(entry, &wire);
         let art = picked.icon.hd.path().map(str::to_owned);
+        let classic_art = picked.icon.classic.path().map(str::to_owned);
         if art.is_none() {
             notes.push(format!("item code {}: HD picture UNRESOLVED ({})", code.as_str(), picked.note));
         }
@@ -2508,7 +2509,7 @@ impl LiveItems {
         } else {
             (label, status)
         };
-        Named { label, art, base_name, status }
+        Named { label, art, classic_art, base_name, status }
     }
 
     /// Checks a panel move against the published state and returns the commands that perform it, in order. The
@@ -3064,6 +3065,7 @@ fn quality_number(q: ItemQuality) -> u8 {
 struct Named {
     label: String,
     art: Option<String>,
+    classic_art: Option<String>,
     /// The localized base name drawn under the label (unique / set / rare / crafted / runeword names).
     base_name: Option<String>,
     status: NameStatus,
@@ -4104,7 +4106,7 @@ Odd	odd	1	1	x
         assert_eq!(l.cursor_view(), None, "empty server cursor");
         let on_cursor = |c: &[u8; 4]| bits(F, ItemMode::OnCursor, stored(0, 0, None), code(c));
         l.apply(&world(ItemAction::GroundToCursor, 101, on_cursor(b"cap ")));
-        let cap = CursorItemView { id: 101, label: "Cap".into(), size: Some([2, 2]), art: Some("data/hd/global/ui/items/armor/helmet/cap.sprite".into()), ethereal: false, quantity: None };
+        let cap = CursorItemView { id: 101, label: "Cap".into(), size: Some([2, 2]), art: Some("data/hd/global/ui/items/armor/helmet/cap.sprite".into()), classic_art: None, ethereal: false, quantity: None };
         assert_eq!(l.cursor_view(), Some(cap));
         // The server places it: cleared.
         l.apply(&world(ItemAction::PutInContainer, 101, bits(F, ItemMode::Stored, stored(4, 0, Some(InvPage::Inventory)), code(b"cap "))));
@@ -4213,12 +4215,12 @@ Odd	odd	1	1	x
         let mut l = live();
         // Crown: catalog row and size, no stored HD picture -> art None (the window draws the name in the box).
         l.apply(&world(ItemAction::GroundToCursor, 120, bits(F, ItemMode::OnCursor, stored(0, 0, None), code(b"crn "))));
-        assert_eq!(l.cursor_view(), Some(CursorItemView { id: 120, label: "Crown".into(), size: Some([2, 2]), art: None, ethereal: false, quantity: None }));
+        assert_eq!(l.cursor_view(), Some(CursorItemView { id: 120, label: "Crown".into(), size: Some([2, 2]), art: None, classic_art: None, ethereal: false, quantity: None }));
         assert!(l.take_notes().iter().any(|n| n.contains("crn") && n.contains("UNRESOLVED")));
         // No inventory size in its row: published by id only, nothing drawn at the pointer.
         l.apply(&world(ItemAction::PutInContainer, 120, bits(F, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), code(b"crn "))));
         l.apply(&world(ItemAction::GroundToCursor, 121, bits(F, ItemMode::OnCursor, stored(0, 0, None), code(b"odd "))));
-        assert_eq!(l.cursor_view(), Some(CursorItemView { id: 121, label: String::new(), size: None, art: None, ethereal: false, quantity: None }));
+        assert_eq!(l.cursor_view(), Some(CursorItemView { id: 121, label: String::new(), size: None, art: None, classic_art: None, ethereal: false, quantity: None }));
     }
 
     #[test]
@@ -5176,7 +5178,7 @@ Odd	odd	1	1	x
     // Native hosts can already include the filler rolls. Check the hover inputs after
     // each receipt without opting the native stream into classic child aggregation.
     #[cfg(test)]
-    fn check_native_jewel_socket(live: &mut LiveItems, bytes: &[u8], row: u16, title: &str, art: &str) {
+    fn check_native_jewel_socket(live: &mut LiveItems, bytes: &[u8], row: u16, title: &str, art: &str, classic_art: Option<&str>) {
         const HOST: u32 = 92;
         const CHILD: u32 = 93;
         let mut cap = Bits::complete(F | ItemFlags::SOCKETED, b"cap ", 2, 1, 2);
@@ -5213,7 +5215,7 @@ Odd	odd	1	1	x
             live.apply(&owned(ItemAction::ItemInSocket, CHILD, (UNIT_ITEM, HOST), child));
         };
         let filled = HoverSocketSlot::Filled(HoverSocketItem {
-            id: CHILD, label: title.into(), art: Some(art.into()),
+            id: CHILD, label: title.into(), art: Some(art.into()), classic_art: classic_art.map(str::to_owned),
         });
         check(live, HoverSocketSlot::Unknown, 37);
         attach(live, bytes);
@@ -5485,7 +5487,8 @@ Odd	odd	1	1	x
             assert_eq!(&shown[4..], &[
                 "+4% to Experience Gained", "37% Extra Gold from Monsters", "23% Better Chance of Getting Magic Items",
             ], "{title}");
-            check_native_jewel_socket(&mut live, &bits.bytes, row, title, &path);
+            let classic = item.classic_art.clone();
+            check_native_jewel_socket(&mut live, &bits.bytes, row, title, &path, classic.as_deref());
         }
 
         // An unidentified update cannot disclose the unique. An ordinary jewel cannot use its row either.
@@ -6262,9 +6265,10 @@ Odd	odd	1	1	x
                 id,
                 label: "Chipped Ruby".into(),
                 art: Some("data/hd/global/ui/items/misc/gem/chipped_ruby.sprite".into()),
+                classic_art: None,
             })
         };
-        let el = HoverSocketSlot::Filled(HoverSocketItem { id: 211, label: "El Rune".into(), art: None });
+        let el = HoverSocketSlot::Filled(HoverSocketItem { id: 211, label: "El Rune".into(), art: None, classic_art: None });
         use HoverSocketSlot::{Empty, Unknown};
         assert_eq!(slots(&mut l, 200), HoverField::Value(vec![el, ruby(210)]), "by socket number, not by arrival or id");
         assert_eq!(l.socketed(200).iter().map(|i| i.id).collect::<Vec<_>>(), [211, 210]);
@@ -6509,6 +6513,75 @@ Odd	odd	1	1	x
         assert_eq!(l.get(206).unwrap().place, Place::Unplaced);
         l.apply(&world(ItemAction::PutInContainer, 207, bits(F, ItemMode::InBelt, stored(2, 0, None), code(b"hp1 "))));
         assert_eq!(l.get(207).unwrap().place, Place::Belt(2));
+    }
+
+    #[test]
+    fn classic_dc6_art_populates_item_belt_cursor_and_socket_views() {
+        use d2r_assets::item_catalog::{ITEMSTATCOST, ITEMTYPES};
+
+        let mut f = HashMap::new();
+        let head = "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\tstackable\tmaxstack\tgemsockets\tnodurability\tdurability\n";
+        f.insert(WEAPONS, format!("{head}Hand Axe\taxe\thax\thax\t1\t3\tinvhax\t0\t0\t0\t0\t0\n"));
+        let armor_head = format!("{}\thasinv\n", head.trim_end());
+        f.insert(ARMOR, format!("{armor_head}Cap\thelm\tcap\tcap\t2\t2\tinvcap\t0\t0\t2\t0\t12\t1\n"));
+        f.insert(MISC, format!("{head}Minor Healing Potion\thpot\thp1\thp1\t1\t1\tinvhp1\t0\t0\t0\t0\t0\nChipped Ruby\tgemr\tgcr\tgcr\t1\t1\tinvgsrc\t0\t0\t0\t0\t0\n"));
+        f.insert(
+            ITEMTYPES,
+            "Code\tEquiv1\tMaxSockets1\tMaxSocketsLevelThreshold1\tMaxSockets2\tMaxSocketsLevelThreshold2\tMaxSockets3\n\
+             helm\tarmo\t1\t25\t2\t40\t3\narmo\t\t0\t25\t0\t40\t0\n"
+                .to_owned(),
+        );
+        f.insert(
+            ITEMSTATCOST,
+            "Stat\t*ID\tSave Bits\tSave Add\tSave Param Bits\tValShift\top\top stat1\top stat2\top stat3\n\
+             armorclass\t31\t11\t10\t\t\t\t\t\t\ndurability\t72\t9\t0\t\t\t\t\t\t\nmaxdurability\t73\t8\t0\t\t\t\t\t\t\n\
+             item_numsockets\t194\t4\t0\t\t\t\t\t\t\n"
+                .to_owned(),
+        );
+        f.insert(ITEMS_JSON, r#"[{"hax":{"asset":"axe/hand_axe"}},{"cap":{"asset":"helmet/cap"}},{"hp1":{"asset":"potion/healing_potion_minor"}},{"gcr":{"asset":"gem/chipped_ruby"}}]"#.to_owned());
+        f.insert(STRING_FILES[0], r#"[{"Key":"hax","enUS":"Hand Axe"},{"Key":"cap","enUS":"Cap"},{"Key":"hp1","enUS":"Minor Healing Potion"},{"Key":"gcr","enUS":"Chipped Ruby"}]"#.to_owned());
+        let stored_files = [
+            "data/hd/global/ui/items/weapon/axe/hand_axe.sprite",
+            "data/hd/global/ui/items/armor/helmet/cap.sprite",
+            "data/hd/global/ui/items/misc/potion/healing_potion_minor.sprite",
+            "data/hd/global/ui/items/misc/gem/chipped_ruby.sprite",
+            "data/global/items/invhax.dc6",
+            "data/global/items/invcap.dc6",
+            "data/global/items/invhp1.dc6",
+            "data/global/items/invgsrc.dc6",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut l = LiveItems::new(Some(Arc::new(ItemCatalog::load(&Files(f, stored_files), "enUS"))));
+        l.set_player(ME);
+
+        let mut cap_bits = Bits::complete(F | ItemFlags::SOCKETED, b"cap ", 0, 1, 2);
+        cap_bits.put(3 + 10, 11).put(12, 8).put(12, 9).put(1, 4).put(511, 9);
+        l.apply(&world(ItemAction::PutInContainer, 1, d2_items::items::decode_item_bits(&cap_bits.bytes)));
+        l.apply(&owned(ItemAction::ItemInSocket, 2, (UNIT_ITEM, 1), bits(F | ItemFlags::COMPACT_SAVE, ItemMode::Socketed, stored(0, 0, None), code(b"gcr "))));
+        l.apply(&world(ItemAction::PutInContainer, 3, bits(F, ItemMode::InBelt, stored(0, 0, None), code(b"hp1 "))));
+        l.apply(&world(ItemAction::GroundToCursor, 4, bits(F, ItemMode::OnCursor, stored(0, 0, None), code(b"hax "))));
+
+        let bag = l.view();
+        let cap = bag.items.iter().find(|i| i.id == 1).unwrap();
+        assert_eq!(cap.classic_art.as_deref(), Some("data/global/items/invcap.dc6"));
+        let HoverField::Value(slots) = &cap.hover.socket_items else { panic!("expected socket list") };
+        assert_eq!(
+            slots,
+            &[HoverSocketSlot::Filled(HoverSocketItem {
+                id: 2,
+                label: "Chipped Ruby".into(),
+                art: Some("data/hd/global/ui/items/misc/gem/chipped_ruby.sprite".into()),
+                classic_art: Some("data/global/items/invgsrc.dc6".into()),
+            })]
+        );
+
+        let belt = l.belt_view();
+        assert_eq!(belt.items[0].classic_art.as_deref(), Some("data/global/items/invhp1.dc6"));
+
+        let cursor = l.cursor_view().unwrap();
+        assert_eq!(cursor.classic_art.as_deref(), Some("data/global/items/invhax.dc6"));
     }
 
 }

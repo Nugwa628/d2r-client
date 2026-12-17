@@ -1221,6 +1221,9 @@ struct UiState {
     /// stale `last_over_panel`).
     last_panel_rects: Vec<d2r_ui::draw::Rect>,
     last_frame_map: ([u32; 2], [u32; 2]),
+    active_ui_mode: d2r_ui::assets::UiMode,
+    world_legacy_ui_mode: Option<d2r_ui::assets::UiMode>,
+    classic_mini_menu_open: bool,
 }
 
 #[path = "trade_window.rs"]
@@ -1435,6 +1438,31 @@ impl UiState {
         }
     }
 
+    fn effective_ui_mode(&self, output: [u32; 2]) -> d2r_ui::assets::UiMode {
+        let opts = legacy::read_legacy_options(&self.overlay.options.store);
+        if !opts.active {
+            return d2r_ui::assets::UiMode::Hd;
+        }
+        self.world_legacy_ui_mode
+            .unwrap_or_else(|| legacy::classic_ui_mode_for_options(&opts, output))
+    }
+
+    fn sync_ui_mode(&mut self, config: &Config, mode: d2r_ui::assets::UiMode) {
+        let was_classic = self.active_ui_mode.is_classic();
+        self.active_ui_mode = mode;
+        if mode.is_classic() == was_classic {
+            return;
+        }
+        self.layout = InventoryLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
+        self.char_layout = CharacterPanelLayout::load_for(&self.overlay.assets, mode).ok();
+        self.tree_layout = SkillTreeLayout::load_for(&self.overlay.assets, mode).ok();
+        self.stash_layout = StashLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
+        self.stash.ensure_expansion_tabs_loaded_for(&self.overlay.assets, mode);
+        self.cube.reload_layout_for(&self.overlay.assets, mode);
+        self.vendor.reload_layouts_for(&self.overlay.assets, mode);
+        self.reset_panel_pointer = true;
+    }
+
     /// Apply `gameplay.large_font` immediately on the same frame without restart by swapping
     /// `overlay.assets` profile and reloading cached font-sensitive panel layouts when the toggle flips.
     fn sync_large_font(&mut self, config: &Config) {
@@ -1454,31 +1482,33 @@ impl UiState {
         }
         self.overlay.assets.set_large_font(want);
         let actual = self.overlay.assets.large_font();
+        let mode = self.active_ui_mode;
         self.panel_borders = d2r_ui::panel_slots::borders::PanelBorders::load(&self.overlay.assets);
-        self.layout = InventoryLayout::load(&self.overlay.assets, config.mode.inventory_variant()).ok();
-        self.char_layout = CharacterPanelLayout::load(&self.overlay.assets).ok();
+        self.layout = InventoryLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
+        self.char_layout = CharacterPanelLayout::load_for(&self.overlay.assets, mode).ok();
         self.target_layout = TargetLayout::load(&self.overlay.assets);
         self.adv_layout = AdvancedStatsLayout::load(&self.overlay.assets).ok();
-        self.tree_layout = SkillTreeLayout::load(&self.overlay.assets).ok();
+        self.tree_layout = SkillTreeLayout::load_for(&self.overlay.assets, mode).ok();
         self.quest_layout = QuestLogLayout::load(&self.overlay.assets, config.mode.quest_log_variant()).ok();
         if let Some(l) = &self.quest_layout {
             let _ = self.overlay.assets.prefetch_sheets(&l.sheet_files()); // ui (ZIP 47d bug D)
         }
-        self.stash_layout = StashLayout::load(&self.overlay.assets, config.mode.inventory_variant()).ok();
+        self.stash_layout = StashLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
         self.gold_layout = GoldDropLayout::load(&self.overlay.assets).ok();
         self.hireling.reload_layouts(&self.overlay.assets);
         self.ui.pets.reload_layout();
         self.ui.allies.reload_layout();
         self.npc_menu.reload_layouts();
-        self.vendor.reload_layouts(&self.overlay.assets);
+        self.vendor.reload_layouts_for(&self.overlay.assets, mode);
         self.chat_box.reload_layout(&self.overlay.assets);
         self.message_log.reload_layout(&self.overlay.assets);
         self.chat_window.reload_layouts(&self.overlay.assets);
         self.waypoint.reload_layout(&self.overlay.assets, config.mode.waypoints_variant());
-        self.cube.reload_layout(&self.overlay.assets);
+        self.cube.reload_layout_for(&self.overlay.assets, mode);
         self.party.reload_layout(&self.overlay.assets);
         self.trade.reload_layout(&self.overlay.assets);
         self.stash.tabs.reload_layout();
+        self.stash.ensure_expansion_tabs_loaded_for(&self.overlay.assets, mode);
         self.bank_gold_layouts = self.gold_layout.as_ref().map(|l| {
             [GoldTransfer::Withdraw, GoldTransfer::Deposit].map(|t| {
                 let mut l = l.clone();
@@ -2193,7 +2223,7 @@ impl UiState {
     /// stash (their pairing), so a stash carry holds the inventory too.
     fn open_panels(&self) -> Vec<OpenPanel> {
         let gold = self.gold.is_open();
-        let inv_parts = InventoryParts::new(self.snapshot.inventory.as_deref());
+        let inv_parts = InventoryParts::new_for(self.snapshot.inventory.as_deref(), self.active_ui_mode);
         let inv_carry = self.panel.is_open() && self.panel.selected_item(&inv_parts.inventory()).is_some();
         let visible = if let Some(named) = self.stash.tabs.selected_named() {
             self.snapshot.shared_bank.as_deref().and_then(|bank| bank.pages.get(usize::from(named.page)))
@@ -2203,7 +2233,7 @@ impl UiState {
                 _ => self.snapshot.stash.as_deref(),
             }
         };
-        let stash_parts = visible.map(StashParts::new);
+        let stash_parts = visible.map(|v| StashParts::new_for(v, self.active_ui_mode));
         let stash_carry = self.stash.is_open() && (self.page_carry.is_some() || stash_parts.as_ref().is_some_and(|s| self.stash.carrying(&s.inventory())));
         [
             (PanelKind::Character, self.char_panel.is_open(), false),
@@ -2523,6 +2553,9 @@ impl UiState {
         if ev.belt_arrow {
             self.toggle_belt();
         }
+        if ev.mini_menu_toggle {
+            self.classic_mini_menu_open = !self.classic_mini_menu_open;
+        }
         // The HUD's Run button toggles the Run Lock (`move_input`).
         if ev.run_toggle {
             self.moves.toggle_always_run(); // Saved across games (`move_input::always_run`)
@@ -2793,7 +2826,7 @@ impl UiState {
             self.stash_close_requested = None;
         }
         if self.belt_pointer.has_press() {
-            let belt = BeltParts::new(snapshot.belt.as_deref(), &self.tables);
+            let belt = BeltParts::new_for(snapshot.belt.as_deref(), &self.tables, self.active_ui_mode);
             let open = self.belt_pointer.panel(self.belt_panel).open;
             self.belt_pointer.follow(&belt.state(), open, snapshot.cursor_item.as_ref().map(|item| item.id));
         }
@@ -2882,8 +2915,8 @@ impl UiState {
     /// A belt key press as a belt intent: the bottom-row use of that column (Shift: the hireling) or the show-belt
     /// toggle; no use while any panel carries an item locally (HOST GUARD).
     fn belt_key(&self, key: BeltKey) -> Option<BeltIntent> {
-        let inv = InventoryParts::new(self.snapshot.inventory.as_deref());
-        let belt = BeltParts::new(self.snapshot.belt.as_deref(), &self.tables);
+        let inv = InventoryParts::new_for(self.snapshot.inventory.as_deref(), self.active_ui_mode);
+        let belt = BeltParts::new_for(self.snapshot.belt.as_deref(), &self.tables, self.active_ui_mode);
         let carried = self.panel.selected_item(&inv.inventory()).is_some()
             || self.stash.has_selection()
             || self.page_carry.is_some()
@@ -3455,7 +3488,7 @@ fn draw_death_banner(u: &mut Ui<'_>, lines: &[String], show_continue: bool, cont
     let spec = death_modal_spec(u.assets);
     if spec.draw_tint {
         let tint = d2r_ui::pause::darken(u);
-        u.fill(Rect::new(0.0, 0.0, u.w, u.h), tint);
+        u.fill(u.viewport(), tint);
     }
 
     if let Some(main_line) = lines.first() {
@@ -3851,6 +3884,9 @@ impl App {
             #[cfg(feature = "world")]
             run_bridge: Default::default(),
             last_frame_map: ([0, 0], [0, 0]),
+            active_ui_mode: d2r_ui::assets::UiMode::Hd,
+            world_legacy_ui_mode: None,
+            classic_mini_menu_open: false,
         })
     }
 
@@ -4228,6 +4264,7 @@ impl App {
                 ui.snapshot.world_level,
                 frame_cursor_px,
             );
+            ui.world_legacy_ui_mode = if legacy_opts.active { g.legacy_ui_mode() } else { None };
             if let Some(feed) = &self.config.world_casts {
                 feed.publish_fitted(world.as_ref().and_then(|_| g.fitted_whirlwind()));
             }
@@ -4585,6 +4622,8 @@ impl App {
         click_end: impl Fn(d2_gs::d2gs::Position, d2_gs::d2gs::Position) -> Option<Option<move_input::GroundEndpoint>>,
         mut request_redraw: impl FnMut(),
     ) -> d2r_ui::overlay::FrameOut {
+        let ui_mode = ui.effective_ui_mode([w, h]);
+        ui.sync_ui_mode(config, ui_mode);
         ui.layout_w = layout_width(w as f32, h as f32);
         // Live same-frame Large Font Mode apply without restart (`D2R_LIVE_LARGE_FONT=0` off).
         ui.sync_large_font(config);
@@ -4731,7 +4770,9 @@ impl App {
         let press_shift = pointer.map_or(ui.shift, |p| p.shift);
         let lazy_parts = ui_lazy_parts_on();
         let frame_cursor = super::world_view::frame_cursor(pointer.map_or(ui.cursor, |p| p.cursor), window_size, [w, h]);
-        let world_cursor = crate::world_pointer::window_cursor(frame_cursor, [w as f32, h as f32], !window_focused);
+        let ui_viewport = ui_viewport_for(ui_mode, [w as f32, h as f32]);
+        let world_cursor = crate::world_pointer::window_cursor(frame_cursor, [w as f32, h as f32], !window_focused)
+            .filter(|&c| ui_viewport.contains(c));
         let t_picks_end = ui_frame_trace_now();
         #[cfg(feature = "world")]
         let body_frame_some = body_frame.is_some();
@@ -4874,8 +4915,8 @@ impl App {
         let bank = ui.snapshot.shared_bank.clone().filter(|_| extended);
         if stash_was {
             ui.stash.tabs.set_caps(bank.as_deref().map_or_else(
-                super::panels::stash_caps,
-                |bank| super::panels::bank_caps(bank, &ui.overlay.assets),
+                || super::panels::stash_caps_for(ui_mode),
+                |bank| super::panels::bank_caps_for(bank, &ui.overlay.assets, ui_mode),
             ));
         }
         if crate::mods::has_active_mods() || !ui.stash.tabs.named_tabs().is_empty() {
@@ -4939,13 +4980,13 @@ impl App {
             || need_stash_parts(stash_was, ui.stash.has_selection())
             || ui.stash_press.is_some()
         {
-            stash_view.as_deref().map(StashParts::new)
+            stash_view.as_deref().map(|v| StashParts::new_for(v, ui_mode))
         } else {
             None
         };
         let stash_inv = stash_parts.as_ref().map(StashParts::inventory);
         let stash_cube_view = ui.snapshot.stash_cube.clone().filter(|_| stash_was);
-        let stash_cube_parts = stash_cube_view.as_deref().map(super::cube::CubeParts::new);
+        let stash_cube_parts = stash_cube_view.as_deref().map(|v| super::cube::CubeParts::new_for(v, ui_mode));
         let stash_cube_inv = stash_cube_parts.as_ref().map(super::cube::CubeParts::inventory);
         let stash_cube_red = stash_cube_view
             .as_deref()
@@ -4955,7 +4996,7 @@ impl App {
         // The modal blocks the inventory and the stash under it (shared dialog's HYPOTHESIS); a stash item on the
         // cursor blocks the inventory too (the stash hit-tests it, stash module note).
         // Clear the local selections before checking which panel carries an item or blocks inventory input.
-        let held = bind_confirmed_cursor(ui.snapshot.cursor_item.as_ref(), &mut ui.panel, &mut ui.stash, &mut ui.cube);
+        let held = bind_confirmed_cursor(ui.snapshot.cursor_item.as_ref(), ui_mode, &mut ui.panel, &mut ui.stash, &mut ui.cube);
         // The placement feedback: the panels record the verdict every frame; they draw it only with a style.
         ui.panel.set_feedback_style(PLACEMENT_FEEDBACK_STYLE);
         let act_id = ui.snapshot.world_identity.map(|world| world.act);
@@ -5020,7 +5061,7 @@ impl App {
         let cross = ui.page_carry.filter(|_| held.is_none() && !gold_was_open && !ui.panel.has_selection()
             && ui.snapshot.item_targeting.is_none() && selected.is_none());
         let cross_view = cross.and_then(|c| c.item(bank.as_deref()?, target?));
-        let cross_item = cross_view.map(model::panel_item);
+        let cross_item = cross_view.map(|v| model::panel_item_for(v, ui_mode));
         let cross_visual = cross_view.map(|v| {
             let ethereal = v.hover.ethereal == Some(true);
             let quantity = match v.hover.quantity {
@@ -5038,7 +5079,7 @@ impl App {
         // The transaction refusal box is modal over the shop, the inventory and the stash (`super::vendor` note).
         // The assign-all confirmation is modal over the world and the panels too.
         // The open reference panel is modal under its window: the panels and the world below do not see the pointer there.
-        let ref_window = crate::mods::with_reference_panels(|host| host.active_panel().is_some()).then(|| info_panels::ref_window([w, h]));
+        let ref_window = crate::mods::with_reference_panels(|host| host.active_panel().is_some()).then(|| info_panels::ref_window(ui_mode, [w, h]));
         let notice_modal = ui.vendor.notice_modal(ui.snapshot.vendor.as_deref())
             || ui.assign_all.is_open()
             || ref_window.is_some_and(|r| r.contains(input.cursor));
@@ -5081,7 +5122,7 @@ impl App {
         let extent = [w as f32, h as f32];
         let over_extra = ui.panel.is_open()
             && ui.layout.as_ref().is_some_and(|l| {
-                ui.inv_tabs.toggle_button_rect(l, extent).is_some_and(|r| r.contains(input.cursor))
+                ui.inv_tabs.toggle_button_rect_in_mode(&ui.overlay.assets, l, ui_mode, extent).is_some_and(|r| r.contains(input.cursor))
             });
         let side_page_open = ui.inv_tabs.is_side_panel_open();
         let send = crate::mods::stash_send_handle();
@@ -5128,7 +5169,7 @@ impl App {
                 ui.panel.has_selection() || ui.panel.selected_location().is_some() || held.is_some(),
                 ui.bag_pick.is_some(),
             );
-        let parts = InventoryParts::new(if inv_needed { displayed_inventory.as_deref() } else { None });
+        let parts = InventoryParts::new_for(if inv_needed { displayed_inventory.as_deref() } else { None }, ui_mode);
         let inventory = parts.inventory();
         let bag_births = ui.snapshot.bag_move_births.clone();
         let bag_births = bag_births.as_deref();
@@ -5167,7 +5208,7 @@ impl App {
             }
             _ => None,
         };
-        let extra_panel_items = extra_items.as_ref().map(extra_pages::PageItems::panel_items).unwrap_or_default();
+        let extra_panel_items = extra_items.as_ref().map(|p| p.panel_items_for(ui_mode)).unwrap_or_default();
         let extra_visuals = extra_items.as_ref().map(|page| model::item_visuals(&page.items));
         let extra_fill = ui.panel.fills().map(|fills| fills.stored);
         let extra_char_level = ui.snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied();
@@ -5262,10 +5303,11 @@ impl App {
         let skill_owner = hud.skill_owner;
         let picker_was = ui.picker.open;
         let mut pick = PickResult::default();
-        let belt = BeltParts::new(ui.snapshot.belt.as_deref(), &ui.tables);
+        let belt = BeltParts::new_for(ui.snapshot.belt.as_deref(), &ui.tables, ui_mode);
         let belt_state = belt.state();
         let belt_boxes = belt_state.boxes;
         let mut lower = model::lower_hud(&ui.snapshot, &ui.tables, &belt, &ui.belt_labels, open);
+        lower.mini_menu_open = ui.classic_mini_menu_open;
         lower.belt_counts = belt.column_counts(ui.belt_panel.open);
         lower.running = ui.moves.run_lock; // The Run button shows the Run Lock
         let (show_life_orb_text, show_mana_orb_text) = ui.overlay.options.store.read().map_or((false, false), |s| {
@@ -5437,6 +5479,15 @@ impl App {
         let mut waypoint_event = None;
         let (cube, cube_view) = (&mut ui.cube, ui.snapshot.cube.clone());
         let mut cube_event = None;
+        let vendor_refresh_handle = crate::mods::client_builtin_handles().vendor_refresh;
+        let external_refresh_pending = ui.snapshot.vendor.as_deref().is_some_and(|v| {
+            v.mode != d2r_ui::vendor_panel::VendorMode::Gamble
+                && vendor_refresh_handle.as_ref().is_some_and(|h| !h.can_reroll_at(now))
+        });
+        ui.vendor.set_external_refresh_pending(external_refresh_pending);
+        if let Some(overlays) = mod_overlays.as_mut() {
+            overlays.set_vendor_has_native_refresh(ui.vendor.has_footer_refresh_button(ui.snapshot.vendor.as_deref()));
+        }
         let (vendor, vendor_view) = (&mut ui.vendor, ui.snapshot.vendor.clone());
         let mut vendor_event = None;
         let (npc_menu, npc_menu_view) = (&mut ui.npc_menu, ui.snapshot.npc_menu.clone());
@@ -5518,6 +5569,7 @@ impl App {
         let _ = level_title_dump;
         let t_model_end = ui_frame_trace_now();
         let mut out = ui.overlay.custom(&input, w, h, |u| {
+            u.set_mode(ui_mode);
             if reset_panel_pointer {
                 u.st.active = None;
                 u.st.tip = None;
@@ -5545,7 +5597,11 @@ impl App {
                 trading,
                 message_log.is_expanded(),
             );
-            let border_catchers = panel_borders.map(|b| b.draw(u, [open.left, open.right])).unwrap_or_default();
+            let border_catchers = if u.mode.is_classic() {
+                Default::default()
+            } else {
+                panel_borders.map(|b| b.draw(u, [open.left, open.right])).unwrap_or_default()
+            };
             hud_events = d2r_ui::playtest_hud::draw_lower(u, &lower);
             d2r_ui::playtest_hud::draw_skill_binds(u, &binds);
             // The HUD consumed the button click, so the toggle does not close the panel in the same frame.
@@ -5592,9 +5648,31 @@ impl App {
                         right_selected,
                     ),
                 };
+                let classic_sheets: Vec<String> = if u.mode.is_classic() {
+                    (0..16)
+                        .map_while(|idx| d2r_ui::hud::classic_skill_icon_sheet(u.assets, u.mode, idx))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let classic_choices: Vec<d2r_ui::playtest_hud::Choice<'_>> = if u.mode.is_classic() && !classic_sheets.is_empty() {
+                    choices
+                        .iter()
+                        .map(|c| {
+                            let sheet = classic_skill_sheet_for(&classic_sheets, c.icon.sheet).unwrap_or(c.icon.sheet);
+                            d2r_ui::playtest_hud::Choice {
+                                icon: d2r_ui::playtest_hud::Icon { sheet, frame: c.icon.frame },
+                                ..*c
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let drawn_choices = if classic_choices.is_empty() { choices.as_slice() } else { classic_choices.as_slice() };
                 let range = ui.keys.skill_bind_range(&|key| u.assets.strings.get(key).cloned());
                 let bind_keys = range.as_ref().map(|(first, last)| (first.as_str(), last.as_str()));
-                pick = u.with_pointer_blocked(skill_pointer_blocked, |u| picker.draw(u, choices, selected, weapon_set, bind_keys));
+                pick = u.with_pointer_blocked(skill_pointer_blocked, |u| picker.draw(u, drawn_choices, selected, weapon_set, bind_keys));
             }
             // A tile still owns its release frame for pointer routing, even when it closes the picker.
             let over_picker = pick.hovered.is_some();
@@ -5661,7 +5739,7 @@ impl App {
             let occlusion = occlusion::Occlusion {
                 covered: covered_belt,
                 over_widget,
-                over_hud: d2r_ui::inventory::cursor_item::hud_covers(u.assets, [u.w, u.h], u.scale, u.input.cursor)
+                over_hud: d2r_ui::inventory::cursor_item::hud_covers_in_mode(u.assets, u.mode, [w as f32, h as f32], u.input.cursor)
                     || belt_panel.bounds(u, &belt_state).is_some_and(|r| r.contains(u.input.cursor)),
                 modal: world_modal(gold_was_open, notice_modal, npc_menu.is_open()),
             };
@@ -5676,6 +5754,12 @@ impl App {
             belt_hover = crate::ui::belt_tip::hovered(u, belt_panel.open, &belt_state, &occlusion.covered, belt_in.blocked || belt_in.carried);
             allies.0.hireling_tip(u, hireling_portrait, allies.2, &covered, belt_in.blocked || belt_in.carried, std::time::Instant::now()); // The hireling portrait tooltip
             portrait_press = allies.0.portrait_press(u, hireling_portrait, &covered, belt_in.blocked, belt_in.secondary_pressed, belt_in.cursor_item.is_some(), allies.3, hireling.is_open(), std::time::Instant::now()); // The hireling portrait presses
+            if clock_shown && u.mode.is_classic() {
+                let fmt = u.assets.strings.get(d2r_ui::hud::CLOCK_FORMAT_KEY).cloned().unwrap_or_default();
+                let (hour, min) = d2r_ui::hud::local_hm();
+                let text = d2r_ui::hud::format_time(&fmt, hour, min);
+                d2r_ui::hud::clock(u, &text);
+            }
             for (idx, info_line) in automap_info_lines.iter().enumerate() {
                 d2r_ui::hud::top_right_line(u, usize::from(clock_shown) + idx, info_line);
             }
@@ -5688,7 +5772,7 @@ impl App {
             {
                 let (med, high) = d2r_ui::hud::durability_thresholds(u);
                 let parts = equipped_durability_parts(inv_view, tables, med, high);
-                let top_offset = d2r_ui::hud::durability_top_offset_with_minimap(top_right_lines, automap_right_minimap);
+                let top_offset = d2r_ui::hud::durability_top_offset_in_mode(u.mode, top_right_lines, automap_right_minimap);
                 let _ = d2r_ui::hud::durability_warning(u, &parts, top_offset);
             }
             let overlay_panels = mod_overlays::PanelRects {
@@ -5720,7 +5804,7 @@ impl App {
             // live pointer (offline preview, no producer) the published target as supplied.
             // presentation-client: a modal holds the hover too, and the ground item target below takes the title's
             // pointer (`occlusion` note).
-            let cursor = window_focused.then(|| occlusion.world_cursor(u.input.cursor, [u.w, u.h])).flatten();
+            let cursor = window_focused.then(|| occlusion.world_cursor_in(u.input.cursor, u.viewport())).flatten();
             // automap: the ground item labels and the ground press target of this frame (`ground_pick::ground_frame`),
             // only from the boxes the renderer drew; painted under the HUD and the panels.
             #[cfg(d2r_world_host)]
@@ -5743,7 +5827,7 @@ impl App {
                     |s| {
                         let mut placed = d2r_ui::ground_labels::layout(u, &look, s);
                         if !d2r_ui::ground_labels::label_stack_on() {
-                            crate::ground_pick::deoverlap_labels_in_viewport(&mut placed, u.w, u.h);
+                            crate::ground_pick::deoverlap_labels_in_rect(&mut placed, u.viewport());
                         }
                         placed
                     },
@@ -6105,12 +6189,12 @@ impl App {
                     }
                 }
                 if let Some(item) = stash.hovered_item().filter(|_| sockets_free).and_then(|id| v.items.iter().find(|i| i.id == id)) {
-                    stash.draw_sockets(u, l, &frame, item.id, &model::socket_pictures(item));
+                    stash.draw_sockets(u, l, &frame, item.id, &model::socket_pictures_for(item, u.mode));
                 }
                 if let (Some(cv), Some(ci), Some(id)) = (stash_cube_view.as_deref(), stash_cube_inv.as_ref(), stash.hovered_cube_item().filter(|_| sockets_free))
                     && let Some(item) = cv.items.iter().find(|i| i.id == id)
                 {
-                    stash.draw_cube_sockets(u, l, ci, item.id, &model::socket_pictures(item));
+                    stash.draw_cube_sockets(u, l, ci, item.id, &model::socket_pictures_for(item, u.mode));
                 }
             }
             // ui: the Horadric Cube (left place) before the inventory; its moves are queued (`super::cube` note).
@@ -6138,7 +6222,7 @@ impl App {
             }
             // Auxiliary extra-page side panel (left place, alongside the right-side Inventory panel).
             if inv_tabs.is_side_panel_open() {
-                if inv_tabs.side_panel_bounds(u.assets, extent).is_some_and(|r| r.contains(u.input.cursor)) {
+                if inv_tabs.side_panel_bounds_for_ui(u).is_some_and(|r| r.contains(u.input.cursor)) {
                     over_panel = true;
                 }
                 let mut contents = extra_pages_contents(&extra_items, &extra_panel_items);
@@ -6160,7 +6244,7 @@ impl App {
                 // The bag item under the shop counts too while Ctrl blocks the panel's own hover.
                 let hovered = panel.hovered_item().or_else(|| vendor.hover(vendor_view.as_deref()).bag);
                 if let Some(item) = hovered.filter(|_| sockets_free).and_then(|id| inv_view?.items.iter().find(|i| i.id == id)) {
-                    panel.draw_sockets(u, l, &inventory, item.id, &model::socket_pictures(item));
+                    panel.draw_sockets(u, l, &inventory, item.id, &model::socket_pictures_for(item, u.mode));
                 }
                 if panel.is_open() && !inv_tabs.pages().is_empty() {
                     let blocked = chat_covers_trade || gold_was_open || notice_modal;
@@ -6493,7 +6577,7 @@ impl App {
                 if panel.is_open()
                     && let Some(l) = layout
                 {
-                    let transform = l.transform([u.w, u.h]);
+                    let transform = l.transform_for_ui(u);
                     for slot in &l.slots {
                         let r = transform.rect(slot.rect);
                         ui_targets.push((format!("eq:{}", slot.body_loc), [r.x + r.w * 0.5, r.y + r.h * 0.5]));
@@ -7196,7 +7280,7 @@ impl App {
         }
         if let Some(request) = ui.panel.take_send_to_stash() {
             if ui.snapshot.shared_negotiated {
-                ui.stash.ensure_expansion_tabs_loaded(&ui.overlay.assets);
+                ui.stash.ensure_expansion_tabs_loaded_for(&ui.overlay.assets, ui_mode);
             }
             let item_types: Option<Vec<&str>> = ui
                 .snapshot
@@ -7227,7 +7311,7 @@ impl App {
         }
         if ui.panel.take_send_all_to_stash() {
             if ui.snapshot.shared_negotiated {
-                ui.stash.ensure_expansion_tabs_loaded(&ui.overlay.assets);
+                ui.stash.ensure_expansion_tabs_loaded_for(&ui.overlay.assets, ui_mode);
             }
             let send_port = crate::mods::stash_send_handle();
             if send_port.available() {
@@ -7464,7 +7548,7 @@ impl App {
         let waypoint_dismissed_outside = waypoint_click_outside_on()
             && ui.waypoint.is_open()
             && window_focused
-            && world_pressed(&input, [w as f32, h as f32])
+            && world_pressed_in(&input, ui_viewport)
             && !out.consumed
             && !over_panel
             && !over_hud
@@ -7483,7 +7567,7 @@ impl App {
         let party_dismissed_outside = party_click_outside_on()
             && ui.party.is_open()
             && window_focused
-            && world_pressed(&input, [w as f32, h as f32])
+            && world_pressed_in(&input, ui_viewport)
             && !out.consumed
             && !over_panel
             && !over_hud
@@ -7513,11 +7597,20 @@ impl App {
         }
         // The shop's requests and its close are queued for the game state owner (drained below).
         if let Some(a) = vendor_event {
-            if vendor_qol && matches!(a, d2r_ui::vendor_panel::VendorAction::Sell { .. }) {
-                ui.panel.forget_press();
-                ui.panel.clear_local_selection();
+            if matches!(a, d2r_ui::vendor_panel::VendorAction::Refresh)
+                && let Some(v) = ui.snapshot.vendor.as_deref()
+                && v.mode != d2r_ui::vendor_panel::VendorMode::Gamble
+            {
+                if let Some(handle) = vendor_refresh_handle.as_ref() {
+                    let _ = handle.request_reroll_at(v.npc, now);
+                }
+            } else {
+                if vendor_qol && matches!(a, d2r_ui::vendor_panel::VendorAction::Sell { .. }) {
+                    ui.panel.forget_press();
+                    ui.panel.clear_local_selection();
+                }
+                ui.vendor.on_event_with(a, ui.snapshot.vendor.as_deref(), press_shift); // + Shift (c2s.32)
             }
-            ui.vendor.on_event_with(a, ui.snapshot.vendor.as_deref(), press_shift); // + Shift (c2s.32)
         }
         // A clicked NPC menu row, then the world click path (`super::npc_menu` note): an unconsumed left press over no
         // drawn panel, with nothing carried, no modal and no menu open, on a drawn talkable NPC.
@@ -7533,7 +7626,7 @@ impl App {
             && ui.drawn_quest.is_some()
             && ui.npc_menu.quest_shown()
             && window_focused
-            && world_pressed(&input, [w as f32, h as f32])
+            && world_pressed_in(&input, ui_viewport)
             && !out.consumed
             && !over_panel
             && !over_hud
@@ -7545,7 +7638,7 @@ impl App {
         // A free click while an object's talk scroll is shown closes it and is eaten (`super::object_scroll`).
         let object_scroll_click_eaten = ui.object_scroll.is_open()
             && window_focused
-            && world_pressed(&input, [w as f32, h as f32])
+            && world_pressed_in(&input, ui_viewport)
             && !out.consumed
             && !over_panel
             && !over_hud
@@ -7562,9 +7655,8 @@ impl App {
             && ui.npc_menu.is_open()
             && window_focused
             && npc_outside_press_dismisses(NpcOutsidePress {
-                left: world_pressed(&input, [w as f32, h as f32]),
-                right: secondary_pressed
-                    && crate::world_pointer::window_cursor(input.cursor, [w as f32, h as f32], false).is_some(),
+                left: world_pressed_in(&input, ui_viewport),
+                right: secondary_pressed && ui_viewport.contains(input.cursor),
                 talk_open: ui.npc_menu.is_talk_open(ui.snapshot.npc_menu.as_deref()),
                 quest_drawn: ui.drawn_quest.is_some(),
                 right_on: npc_right_outside_on(),
@@ -7583,7 +7675,7 @@ impl App {
         // service slot before the same press moves the hero. `D2R_NPC_WALK_CLOSES=0` disables this behavior.
         let npc_window_walk = npc_walk_closes_on()
             && window_focused
-            && world_pressed(&input, [w as f32, h as f32])
+            && world_pressed_in(&input, ui_viewport)
             && !out.consumed
             && !quest_click_eaten
             && !over_panel
@@ -7611,7 +7703,7 @@ impl App {
         ui.last_panel_rects = panel_rects_frame;
         ui.last_frame_map = (window_size, [w, h]);
         let press = WorldPress {
-            pressed: window_focused && world_pressed(&input, [w as f32, h as f32]),
+            pressed: window_focused && world_pressed_in(&input, ui_viewport),
             consumed: out.consumed || identify_stray_press || quest_click_eaten,
             over_panel,
             over_hud,
@@ -8456,7 +8548,7 @@ impl App {
                 let id = sample.selected?.id;
                 (id, bag.items.iter().find(|item| item.id == id)?.size)
             };
-            let (column, row) = ui.layout.as_ref()?.bag_target_at([w as f32, h as f32], bag.size, at, size)?;
+            let (column, row) = ui.layout.as_ref()?.bag_target_at_in_mode(ui_mode, [w as f32, h as f32], bag.size, at, size)?;
             Some((id, super::Location::Bag { column, row }))
         });
         match inv_event {
@@ -8572,7 +8664,9 @@ impl App {
             // Cancel sends nothing.
             _ => {}
         }
-        if let Some(clock) = speech_options_input.is_none().then(|| crate::ui::live::clock(&mut ui.overlay, input.dt, w, h)).flatten() { // Show Clock
+        if !ui_mode.is_classic()
+            && let Some(clock) = speech_options_input.is_none().then(|| crate::ui::live::clock(&mut ui.overlay, input.dt, w, h)).flatten()
+        {
             out.list.quads.extend(clock.list.quads);
         }
         if let Some(mut input) = speech_options_input {
@@ -10749,7 +10843,7 @@ impl App {
                                     shared_stash_gold: Some(123_456),
                                     advanced_cube: false,
                                 });
-                                ui.stash.tabs.set_caps(super::panels::stash_caps());
+                                ui.stash.tabs.set_caps(super::panels::stash_caps_for(ui.active_ui_mode));
                                 let ok = ui.stash.tabs.select(d2r_ui::stash_tabs::SHARED);
                                 ui.stash.tabs.set_page(1); // Shared Page 2 / 3
                                 eprintln!(
@@ -10762,7 +10856,7 @@ impl App {
                             _ => {
                                 // Restore 1.14d capabilities -> falls back to Personal cleanly.
                                 crate::server_caps::set(crate::server_caps::ServerCaps::default());
-                                ui.stash.tabs.set_caps(super::panels::stash_caps());
+                                ui.stash.tabs.set_caps(super::panels::stash_caps_for(ui.active_ui_mode));
                                 eprintln!(
                                     "hand: R50 Stash step=2 restored_114d tab={} page={}",
                                     ui.stash.tabs.tab(),
@@ -13228,6 +13322,7 @@ fn installed_95032_plain_tint_overrides_embedded_ground_colors() {
         key, arrival: 1, subtile: [0; 2], depth: 0., code: Some("brs".into()), label: Some("Stealth".into()),
         art: None, hover: Default::default(), action: ItemAction::OnGround, mode: Some(ItemMode::OnGround),
         held_drop: false, refusal_replay: false, table: None, amount: Default::default(), size: None,
+        quality: None, quality_row: None,
     };
     let facts = std::collections::BTreeMap::from([(key, Facts { name: "Stealth".into(), ..Default::default() })]);
     let mut loot = Runtime::default();
@@ -13629,8 +13724,8 @@ mod info_panels {
     }
 
     /// The window of the open reference panel (the panel's own layout at the HD scale).
-    pub(super) fn ref_window(size: [u32; 2]) -> Rect {
-        RefPanelLayout::new([size[0] as f32, size[1] as f32], PanelScale::Hd).window
+    pub(super) fn ref_window(mode: d2r_ui::assets::UiMode, size: [u32; 2]) -> Rect {
+        RefPanelLayout::new_in_mode(mode, [size[0] as f32, size[1] as f32], PanelScale::Hd).window
     }
 
     /// The live hero as the stat book reads it: the confirmed stat totals, then the base attributes the HUD holds.
@@ -14588,6 +14683,7 @@ fn ctrl_quick_move_routes_inventory_stash_cube_and_ground() {
         size: [w, h],
         location: Location::Bag { column: x, row: y },
         art: None,
+        classic_art: None,
         usable: false,
         hover: ItemHover::default(),
     };
@@ -14691,6 +14787,7 @@ fn shift_belt_quick_move_stacks_matching_column_then_empty() {
         size: [1, 1],
         location: Location::Bag { column: 0, row: 0 },
         art: None,
+        classic_art: None,
         usable: true,
         hover: ItemHover::default(),
     };
@@ -14707,8 +14804,8 @@ fn shift_belt_quick_move_stacks_matching_column_then_empty() {
     let belt = BeltView {
         equipped: Some("ulc".into()),
         items: vec![
-            BeltItemView { id: 1, slot: 0, label: "Super Mana Potion".into(), art: None },
-            BeltItemView { id: 2, slot: 2, label: "Full Rejuvenation Potion".into(), art: None },
+            BeltItemView { id: 1, slot: 0, label: "Super Mana Potion".into(), art: None, classic_art: None },
+            BeltItemView { id: 2, slot: 2, label: "Full Rejuvenation Potion".into(), art: None, classic_art: None },
         ],
         tips: Vec::new(),
     };
@@ -14741,6 +14838,7 @@ fn cube_full_guard_and_sparse_belt_stacking_all_types() {
         size: [w, h],
         location: Location::Bag { column: x, row: y },
         art: None,
+        classic_art: None,
         usable: true,
         hover: ItemHover::default(),
     };
@@ -14789,9 +14887,9 @@ fn cube_full_guard_and_sparse_belt_stacking_all_types() {
     let sparse_belt = BeltView {
         equipped: Some("ulc".into()),
         items: vec![
-            BeltItemView { id: 201, slot: 4, art: None, label: "Antidote Potion".into() },
-            BeltItemView { id: 202, slot: 2, art: None, label: "Full Rejuvenation Potion".into() },
-            BeltItemView { id: 203, slot: 3, art: None, label: "Scroll of Identify".into() },
+            BeltItemView { id: 201, slot: 4, art: None, classic_art: None, label: "Antidote Potion".into() },
+            BeltItemView { id: 202, slot: 2, art: None, classic_art: None, label: "Full Rejuvenation Potion".into() },
+            BeltItemView { id: 203, slot: 3, art: None, classic_art: None, label: "Scroll of Identify".into() },
         ],
         tips: Vec::new(),
     };
@@ -14885,6 +14983,7 @@ fn inventory_hover_uses_confirmed_title_precedence() {
         size: [1, 1],
         location: Location::Bag { column: 0, row: 0 },
         art: None,
+        classic_art: None,
         usable: false,
         hover,
     };
@@ -15237,6 +15336,7 @@ fn inventory_hover_draws_socket_rune_letters_gold_after_the_title() {
         size: [2, 2],
         location: Location::Bag { column: 0, row: 0 },
         art: None,
+        classic_art: None,
         usable: false,
         hover: ItemHover {
             quality: Some(HoverQuality::Normal),
@@ -15502,6 +15602,7 @@ fn hover_property_lines_inner(
 /// The same confirmed item supplies each panel's placement cursor and the one window sprite.
 fn bind_confirmed_cursor<'a>(
     view: Option<&'a CursorItemView>,
+    mode: d2r_ui::assets::UiMode,
     inventory: &mut InventoryPanel,
     stash: &mut StashPanel,
     cube: &mut CubePresenter,
@@ -15510,12 +15611,7 @@ fn bind_confirmed_cursor<'a>(
     inventory.set_server_cursor(server);
     stash.set_server_cursor(server);
     cube.set_server_cursor(server);
-    view.map(|item| CursorItem {
-        id: item.id,
-        label: &item.label,
-        size: item.size,
-        icon: item.art.as_deref().and_then(model::item_icon),
-    })
+    view.map(|item| model::cursor_item_for(item, mode))
 }
 
 fn identify_ux_on() -> bool {
@@ -15546,6 +15642,35 @@ fn draw_confirmed_cursor(ui: &mut d2r_ui::ui::Ui<'_>, item: Option<&CursorItem<'
     draw_confirmed_cursor_styled(ui, item, d2r_ui::inventory::ItemVisual::default());
 }
 
+fn ui_viewport_for(mode: d2r_ui::assets::UiMode, size: [f32; 2]) -> d2r_ui::draw::Rect {
+    match mode {
+        d2r_ui::assets::UiMode::Hd => d2r_ui::draw::Rect::new(0., 0., size[0], size[1]),
+        d2r_ui::assets::UiMode::Classic { viewport, .. } => viewport,
+    }
+}
+
+fn path_stem_str(path: &str) -> &str {
+    let tail = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    tail.strip_suffix(".sprite")
+        .or_else(|| tail.strip_suffix(".dc6"))
+        .or_else(|| tail.strip_suffix(".SPRITE"))
+        .or_else(|| tail.strip_suffix(".DC6"))
+        .unwrap_or(tail)
+}
+
+fn classic_skill_sheet_for<'a>(sheets: &'a [String], hd_sheet: &str) -> Option<&'a str> {
+    let stem = path_stem_str(hd_sheet);
+    sheets
+        .iter()
+        .find(|s| path_stem_str(s).eq_ignore_ascii_case(stem))
+        .map(String::as_str)
+}
+
+fn world_pressed_in(input: &Input, viewport: d2r_ui::draw::Rect) -> bool {
+    input.pressed && viewport.contains(input.cursor)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn world_pressed(input: &Input, size: [f32; 2]) -> bool {
     input.pressed && crate::world_pointer::window_cursor(input.cursor, size, false).is_some()
 }
@@ -15762,6 +15887,7 @@ mod confirmed_cursor_tests {
             size: SERVER_GRID,
             items: vec![ItemView { id: 3, label: items[0].label.into(), size: items[0].size,
                 location: Location::Bag { column: 0, row: 0 }, art: items[0].icon.map(str::to_owned),
+                classic_art: None,
                 usable: false, hover: Default::default() }],
             opened: 1, close_deferrals: 0, requests: true, transmute_ready: false,
         };
@@ -15770,9 +15896,10 @@ mod confirmed_cursor_tests {
         let cap = CursorItemView {
             id: 101, label: "Cap".into(), size: Some([2, 2]),
             art: Some(format!("data/hd/global/ui/{cap_icon}.sprite")),
+            classic_art: None,
             ethereal: false, quantity: None,
         };
-        let unresolved = CursorItemView { id: 102, label: String::new(), size: None, art: None, ethereal: false, quantity: None };
+        let unresolved = CursorItemView { id: 102, label: String::new(), size: None, art: None, classic_art: None, ethereal: false, quantity: None };
         let cube_layout = CubeLayout::load(&assets).unwrap();
         let (w, h) = (1920, 1080);
         let scale = h as f32 / LAYOUT_HEIGHT;
@@ -15785,7 +15912,7 @@ mod confirmed_cursor_tests {
             panel.set_open(true);
             stash.set_open(true);
             assert!(cube.follow(Some(&cube_view)));
-            assert!(bind_confirmed_cursor(None, &mut panel, &mut stash, &mut cube).is_none());
+            assert!(bind_confirmed_cursor(None, d2r_ui::assets::UiMode::Hd, &mut panel, &mut stash, &mut cube).is_none());
             panel.activate(&bag, from);
             stash.activate_stash(&stash_items, None, (2, 0));
             let cell = cube_layout.grid.footprint(0, 1, [1, 1]);
@@ -15803,7 +15930,7 @@ mod confirmed_cursor_tests {
             assert_eq!(panel.selected_item(&bag), Some(1));
             assert!(stash.carrying(&stash_items) && cube.carrying(Some(&cube_view)));
 
-            let held = bind_confirmed_cursor(Some(&cap), &mut panel, &mut stash, &mut cube);
+            let held = bind_confirmed_cursor(Some(&cap), d2r_ui::assets::UiMode::Hd, &mut panel, &mut stash, &mut cube);
             assert_eq!(panel.selected_item(&bag), None);
             let local_left = stash.carrying(&stash_items) || cube.carrying(Some(&cube_view));
             assert!(!local_left, "a confirmed cursor clears both local carries before the window checks its input gate");
@@ -15856,7 +15983,7 @@ mod confirmed_cursor_tests {
             assert!(matches!(&quads[0].tex, Tex::Sheet(s) if Arc::ptr_eq(s, &cap_sheet)));
             assert_eq!(world_drop(press, held.map(|item| item.id), None, None), Some(Action::DropCursorItem { item_id: cap.id }));
 
-            let replacement = bind_confirmed_cursor(Some(&unresolved), &mut panel, &mut stash, &mut cube);
+            let replacement = bind_confirmed_cursor(Some(&unresolved), d2r_ui::assets::UiMode::Hd, &mut panel, &mut stash, &mut cube);
             let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, w, h);
             draw_confirmed_cursor(&mut ui, replacement.as_ref());
             assert!(ui.finish().0.quads.is_empty(), "an unknown size has no sprite");
@@ -15864,7 +15991,7 @@ mod confirmed_cursor_tests {
             assert_eq!(world_pickup(press, Some(key), replacement.is_none(), false), None);
             assert_eq!(world_drop(press, replacement.map(|item| item.id), None, None), Some(Action::DropCursorItem { item_id: unresolved.id }));
 
-            assert!(bind_confirmed_cursor(None, &mut panel, &mut stash, &mut cube).is_none());
+            assert!(bind_confirmed_cursor(None, d2r_ui::assets::UiMode::Hd, &mut panel, &mut stash, &mut cube).is_none());
             assert_eq!(world_drop(press, None, None, None), None);
             assert_eq!(world_pickup(press, Some(key), true, false), Some(Action::PickUpGroundItem { item_id: 30, spawn: 1, to_cursor: false }));
             panel.set_open(true);
@@ -16438,6 +16565,7 @@ mod world_drop_tests {
             id,
             label: format!("item-{id}"),
             art: None,
+            classic_art: None,
             size: [2, 2],
             location: loc,
             usable: false,
@@ -16503,6 +16631,7 @@ mod world_drop_tests {
             id: 21,
             label: "Crown of Ages".into(),
             art: None,
+            classic_art: None,
             size: [2, 2],
             location: Location::Equipment(body_loc::HEAD),
             usable: false,
@@ -16520,6 +16649,7 @@ mod world_drop_tests {
             id: 22,
             label: "Ethereal Sacred Armor".into(),
             art: None,
+            classic_art: None,
             size: [2, 3],
             location: Location::Equipment(body_loc::TORSO),
             usable: false,
@@ -16585,6 +16715,7 @@ mod world_drop_tests {
             size: [2, 3],
             location: loc,
             art: None,
+            classic_art: None,
             usable: false,
             hover: ItemHover {
                 broken: Some(broken),
@@ -16803,6 +16934,7 @@ mod world_drop_tests {
             size: [1, 1],
             location: Location::Bag { column: 0, row: 0 },
             art: None,
+            classic_art: None,
             usable: true,
             hover: ItemHover::default(),
         };
@@ -16819,10 +16951,10 @@ mod world_drop_tests {
         let belt = BeltView {
             equipped: Some("ulc".into()),
             items: vec![
-                BeltItemView { id: 1, slot: 0, label: "Super Mana Potion".into(), art: None },
-                BeltItemView { id: 2, slot: 1, label: "Full Rejuvenation Potion".into(), art: None },
-                BeltItemView { id: 3, slot: 2, label: "Antidote Potion".into(), art: None },
-                BeltItemView { id: 4, slot: 3, label: "Thawing Potion".into(), art: None },
+                BeltItemView { id: 1, slot: 0, label: "Super Mana Potion".into(), art: None, classic_art: None },
+                BeltItemView { id: 2, slot: 1, label: "Full Rejuvenation Potion".into(), art: None, classic_art: None },
+                BeltItemView { id: 3, slot: 2, label: "Antidote Potion".into(), art: None, classic_art: None },
+                BeltItemView { id: 4, slot: 3, label: "Thawing Potion".into(), art: None, classic_art: None },
             ],
             tips: Vec::new(),
         };
@@ -17304,6 +17436,7 @@ mod slot_tests {
             size: [w, h],
             location: Location::Bag { column: x, row: y },
             art: None,
+            classic_art: None,
             usable: false,
             hover: ItemHover::default(),
         };
@@ -17558,6 +17691,7 @@ mod slot_tests {
             size: [1, 1],
             location,
             art: None,
+            classic_art: None,
             usable: false,
             hover: ItemHover { base_code: Some(code.into()), ..Default::default() },
         };
@@ -17734,6 +17868,7 @@ mod extra_page_summary_tests {
             size: [1, 1],
             location: Location::Bag { column: 0, row: 0 },
             art: None,
+            classic_art: None,
             usable: true,
             hover: ItemHover {
                 identified: Some(identified),
@@ -17877,13 +18012,16 @@ mod run_bridge_tests {
 #[cfg(d2r_world_host)]
 fn draw_loot_alerts(u: &mut Ui<'_>, alerts: &[String]) {
     use d2r_ui::{draw::Rect, text::{HAlign, VAlign}};
+    let vp = u.viewport();
+    let hd_ratio = u.mode.layout_height() / d2r_ui::ui::LAYOUT_HEIGHT;
     let look = d2r_ui::ground_labels::LabelLook::from_assets(u.assets);
     let mut style = look.tip.font.align(HAlign::Left, VAlign::Center);
+    style.size *= hd_ratio;
     style.color = look.tip.color(Tint::Unique);
-    let pad = u.px(8.);
+    let pad = u.px(8. * hd_ratio);
     let height = u.line_h(&style) + pad;
-    let left = u.w * 0.2;
-    let available = (u.w * 0.6 - 2. * pad).max(0.);
+    let left = vp.x + vp.w * 0.2;
+    let available = (vp.w * 0.6 - 2. * pad).max(0.);
     for (i, alert) in alerts.iter().enumerate() {
         let text = alert.replace(['\n', '\r'], " ");
         let mut runs = d2r_ui::item_tooltip::chat_runs(&text, style.color, &look.tip, &mut Vec::new());
@@ -17909,7 +18047,7 @@ fn draw_loot_alerts(u: &mut Ui<'_>, alerts: &[String]) {
             runs.truncate(keep);
         }
         let mut x = left + (available - width) / 2.;
-        let y = u.h * 0.1 + (height + 1.) * i as f32;
+        let y = vp.y + vp.h * 0.1 + (height + 1.) * i as f32;
         u.list.rect(Rect::new(x, y, width + 2. * pad, height), look.background);
         x += pad;
         for (s, color) in runs {
@@ -17919,5 +18057,161 @@ fn draw_loot_alerts(u: &mut Ui<'_>, alerts: &[String]) {
             x += w;
         }
         style.color = look.tip.color(Tint::Unique);
+    }
+}
+
+#[cfg(test)]
+mod classic_ui_mode_tests {
+    use super::*;
+    use d2r_ui::assets::UiMode;
+    use d2r_ui::draw::Rect;
+    use d2r_ui::inventory_tabs::{ExtraPageLayout, Tab};
+    use d2r_ui::options::store::{Store, display as disp_opts, gameplay};
+    use d2r_ui::stash_tabs::{SHARED, StashCaps};
+    use d2r_ui::stat_book::BookView;
+
+    fn test_ui_state() -> (UiState, Config) {
+        let settings = Arc::new(std::sync::RwLock::new(Store::memory()));
+        let config = Config { mode: super::super::GameMode::Expansion, ..Config::default() };
+        let ui = App::build_ui(config.mode, None, settings, None).expect("installed game files");
+        (ui, config)
+    }
+
+    #[test]
+    fn classic_ui_mode_hot_swap_preserves_panel_state_and_tabs() {
+        let (mut ui, config) = test_ui_state();
+        let hd_inv_w = ui.layout.as_ref().expect("HD inventory layout").rect.w;
+        let hd_char_w = ui.char_layout.as_ref().expect("HD character layout").rect.w;
+        assert!(hd_inv_w > 600., "expected HD inventory width, got {hd_inv_w}");
+
+        ui.panel.set_open(true);
+        ui.char_panel.set_open(true);
+        ui.stash.set_open(true);
+        ui.tree.open = true;
+        ui.classic_mini_menu_open = true;
+
+        ui.stash.tabs.set_caps(StashCaps { shared_pages: 3, ..StashCaps::default() });
+        assert!(ui.stash.tabs.select(SHARED));
+        ui.stash.tabs.set_page(1);
+
+        ui.stat_book.open();
+        let all_stats = ui.stat_book.tabs().all_stats();
+        assert!(ui.stat_book.select_tab(all_stats));
+        assert_eq!(ui.stat_book.view(), BookView::AllStats);
+
+        ui.inv_tabs.set_pages(vec![ExtraPageLayout {
+            page: 5,
+            cols: 10,
+            rows: 4,
+            name: "Page A".into(),
+            charm_rects: Vec::new(),
+        }]);
+        assert!(ui.inv_tabs.select_page(5));
+        ui.inv_tabs.set_side_panel_open(true);
+
+        let classic_800 = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        ui.sync_ui_mode(&config, classic_800);
+        assert_eq!(ui.active_ui_mode, classic_800);
+        assert!(ui.reset_panel_pointer);
+        let classic_inv_w = ui.layout.as_ref().expect("Classic inventory layout").rect.w;
+        let classic_char_w = ui.char_layout.as_ref().expect("Classic character layout").rect.w;
+        assert!(classic_inv_w < hd_inv_w, "expected classic width < HD ({classic_inv_w} vs {hd_inv_w})");
+        assert!(classic_char_w < hd_char_w, "expected classic char width < HD ({classic_char_w} vs {hd_char_w})");
+
+        assert!(ui.panel.is_open());
+        assert!(ui.char_panel.is_open());
+        assert!(ui.stash.is_open());
+        assert!(ui.tree.open);
+        assert!(ui.classic_mini_menu_open);
+        assert_eq!(ui.stash.tabs.tab(), SHARED);
+        assert_eq!(ui.stash.tabs.page(), 1);
+        assert_eq!(ui.stat_book.view(), BookView::AllStats);
+        assert_eq!(ui.inv_tabs.active(), Tab::Page(5));
+        assert!(ui.inv_tabs.is_side_panel_open());
+
+        ui.reset_panel_pointer = false;
+        let classic_wide = UiMode::classic(Rect::new(0., 0., 1920., 1080.), [1066., 600.]);
+        ui.sync_ui_mode(&config, classic_wide);
+        assert_eq!(ui.active_ui_mode, classic_wide);
+        assert!(!ui.reset_panel_pointer, "same-mode viewport resize must not reset pointer");
+
+        ui.sync_ui_mode(&config, UiMode::Hd);
+        assert_eq!(ui.active_ui_mode, UiMode::Hd);
+        assert!(ui.reset_panel_pointer);
+        assert_eq!(ui.layout.as_ref().expect("HD inventory layout").rect.w, hd_inv_w);
+        assert_eq!(ui.char_layout.as_ref().expect("HD character layout").rect.w, hd_char_w);
+        assert!(ui.panel.is_open());
+        assert!(ui.char_panel.is_open());
+        assert!(ui.stash.is_open());
+        assert!(ui.tree.open);
+        assert!(ui.classic_mini_menu_open);
+        assert_eq!(ui.stash.tabs.tab(), SHARED);
+        assert_eq!(ui.stash.tabs.page(), 1);
+        assert_eq!(ui.stat_book.view(), BookView::AllStats);
+        assert_eq!(ui.inv_tabs.active(), Tab::Page(5));
+        assert!(ui.inv_tabs.is_side_panel_open());
+    }
+
+    #[test]
+    fn sync_large_font_in_classic_mode_preserves_classic_layouts() {
+        let (mut ui, config) = test_ui_state();
+        let hd_inv_w = ui.layout.as_ref().expect("HD inventory layout").rect.w;
+        let classic = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        ui.sync_ui_mode(&config, classic);
+        let classic_inv_w = ui.layout.as_ref().expect("Classic inventory layout").rect.w;
+        let classic_char_w = ui.char_layout.as_ref().expect("Classic character layout").rect.w;
+        let classic_stash_w = ui.stash_layout.as_ref().expect("Classic stash layout").rect.w;
+        assert!(classic_inv_w < hd_inv_w);
+
+        let next_large = !ui.overlay.assets.large_font();
+        ui.overlay.options.store.write().unwrap().set(gameplay::ids::LARGE_FONT, serde_json::Value::Bool(next_large));
+        ui.sync_large_font(&config);
+
+        assert_eq!(ui.active_ui_mode, classic);
+        assert_eq!(ui.layout.as_ref().expect("Classic inventory layout").rect.w, classic_inv_w);
+        assert_eq!(ui.char_layout.as_ref().expect("Classic character layout").rect.w, classic_char_w);
+        assert_eq!(ui.stash_layout.as_ref().expect("Classic stash layout").rect.w, classic_stash_w);
+    }
+
+    #[test]
+    fn effective_ui_mode_prefers_world_legacy_mode_and_falls_back_to_options() {
+        let (mut ui, _) = test_ui_state();
+        let world_classic = UiMode::classic(Rect::new(160., 0., 960., 720.), UiMode::CLASSIC_REF_SIZE);
+        ui.world_legacy_ui_mode = Some(world_classic);
+
+        ui.overlay.options.store.write().unwrap().set(disp_opts::ids::LEGACY_ACTIVE, serde_json::Value::Bool(false));
+        assert_eq!(ui.effective_ui_mode([1920, 1080]), UiMode::Hd);
+
+        ui.overlay.options.store.write().unwrap().set(disp_opts::ids::LEGACY_ACTIVE, serde_json::Value::Bool(true));
+        assert_eq!(ui.effective_ui_mode([1920, 1080]), world_classic);
+
+        ui.world_legacy_ui_mode = Some(UiMode::Hd);
+        assert_eq!(ui.effective_ui_mode([1920, 1080]), UiMode::Hd);
+
+        ui.world_legacy_ui_mode = None;
+        let opts = legacy::read_legacy_options(&ui.overlay.options.store);
+        let expected = legacy::classic_ui_mode_for_options(&opts, [1920, 1080]);
+        assert!(expected.is_classic());
+        assert_eq!(ui.effective_ui_mode([1920, 1080]), expected);
+    }
+
+    #[test]
+    fn classic_viewport_press_and_skill_sheet_helpers_match_classic_bounds() {
+        let classic = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        let vp = ui_viewport_for(classic, [1920., 1080.]);
+        assert_eq!(vp, Rect::new(240., 0., 1440., 1080.));
+        assert!(!world_pressed_in(&Input { cursor: [100., 540.], pressed: true, ..Default::default() }, vp));
+        assert!(!world_pressed_in(&Input { cursor: [1700., 540.], pressed: true, ..Default::default() }, vp));
+        assert!(world_pressed_in(&Input { cursor: [960., 540.], pressed: true, ..Default::default() }, vp));
+
+        let sheets = vec!["SPELLS/AmSkillicon".to_string(), "SPELLS/SoSkillicon".to_string(), "SPELLS/Skillicon".to_string()];
+        assert_eq!(
+            classic_skill_sheet_for(&sheets, "data/hd/global/ui/spells/sorceress/soskillicon.sprite"),
+            Some("SPELLS/SoSkillicon")
+        );
+        assert_eq!(
+            classic_skill_sheet_for(&sheets, "data/hd/global/ui/spells/skillicon.sprite"),
+            Some("SPELLS/Skillicon")
+        );
     }
 }

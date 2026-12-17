@@ -26,6 +26,7 @@ fn installed_item_level_tooltips() {
         size: [2, 2],
         location,
         art: None,
+        classic_art: None,
         usable: false,
         hover: ItemHover {
             base_code: Some("cap".into()),
@@ -46,6 +47,7 @@ fn installed_item_level_tooltips() {
         size: [1, 1],
         location: Location::Bag { column: 2, row: 0 },
         art: None,
+        classic_art: None,
         usable: true,
         hover: ItemHover { name: NameStatus::Final, base_code: Some("hp1".into()), ..Default::default() },
     };

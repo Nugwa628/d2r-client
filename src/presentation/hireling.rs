@@ -38,7 +38,6 @@ use d2r_ui::hireling_panel::{HirelingEvent, HirelingLayout, HirelingPanel, Hirel
 use d2r_ui::inventory::Item;
 use d2r_ui::ui::Ui;
 
-use super::model::panel_item;
 use super::{side_panel_input::PanelPress, DeadHirelingStatus, HirelingView};
 
 /// Key file command id of the Mercenary Screen (`Cfghireling`). MEASURED: the host's default-set `asd.key` binds id
@@ -242,7 +241,7 @@ impl HirelingPresenter {
             return None;
         }
         self.panel.block_input(self.press.blocks(u.input) || self.modal_blocked);
-        let equipment: Vec<Item<'_>> = v.equipment.iter().map(panel_item).collect();
+        let equipment: Vec<Item<'_>> = v.equipment.iter().map(|i| super::model::panel_item_for(i, u.mode)).collect();
         let damage = match v.damage.as_slice() {
             [d] => Measured::One(*d),
             [a, b] => Measured::Two(*a, *b),
@@ -271,8 +270,8 @@ impl HirelingPresenter {
     pub fn draw_sockets(&self, u: &mut Ui<'_>, view: Option<&HirelingView>) -> usize {
         let (Some(l), Some(v), Some(id)) = (self.layout.as_ref(), view, self.hovered_item()) else { return 0 };
         let Some(item) = v.equipment.iter().find(|i| i.id == id) else { return 0 };
-        let equipment: Vec<Item<'_>> = v.equipment.iter().map(panel_item).collect();
-        self.panel.draw_sockets(u, l, &equipment, id, &super::model::socket_pictures(item))
+        let equipment: Vec<Item<'_>> = v.equipment.iter().map(|i| super::model::panel_item_for(i, u.mode)).collect();
+        self.panel.draw_sockets(u, l, &equipment, id, &super::model::socket_pictures_for(item, u.mode))
     }
 
     /// The panel's event after the frame (module note). Nothing is sent.

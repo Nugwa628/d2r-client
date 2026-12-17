@@ -392,6 +392,7 @@ mod tests {
             size: [1, 1],
             location: Location::Bag { column, row },
             art: None,
+            classic_art: None,
             usable: false,
             hover: Default::default(),
         }

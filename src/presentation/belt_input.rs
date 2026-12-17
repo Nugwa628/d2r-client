@@ -317,7 +317,7 @@ mod tests {
         };
         let mut belt_view = BeltView {
             items: [0, 4, 8, 12].map(|slot| BeltItemView {
-                id: u32::from(slot) + 1, slot, label: "Potion".to_owned(), art: None,
+                id: u32::from(slot) + 1, slot, label: "Potion".to_owned(), art: None, classic_art: None,
             }).to_vec(),
             ..Default::default()
         };

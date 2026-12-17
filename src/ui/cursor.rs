@@ -353,7 +353,7 @@ mod tests {
                 }
             }
         }
-        Sheet { name: "test".into(), frame_w: w, h, frames: n, stride: w, strip_w: w * n, rgba }
+        Sheet { name: "test".into(), frame_w: w, h, frames: n, stride: w, strip_w: w * n, rgba, frame_rects: Vec::new() }
     }
 
     #[test]

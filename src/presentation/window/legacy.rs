@@ -17,6 +17,81 @@ pub fn read_legacy_options(settings: &store::Shared) -> disp_opts::LegacyVideoOp
         .unwrap_or_default()
 }
 
+fn widescreen_aspect_from_env() -> bool {
+    matches!(
+        std::env::var("D2R_LEGACY_ASPECT").ok().as_deref(),
+        Some("widescreen" | "stretch" | "fit")
+    )
+}
+
+fn classic_ui_mode_for_options_with_aspect(
+    opts: &disp_opts::LegacyVideoOptions,
+    output: [u32; 2],
+    widescreen: bool,
+) -> d2r_ui::assets::UiMode {
+    if !opts.active {
+        return d2r_ui::assets::UiMode::Hd;
+    }
+    let (base_w, base_h) = if opts.resolution == "640x480" {
+        (640u32, 480u32)
+    } else {
+        (800u32, 600u32)
+    };
+    let (dst_w, dst_h) = (output[0], output[1]);
+    let (src_w, src_h) = if !widescreen || dst_w == 0 || dst_h == 0 {
+        (base_w, base_h)
+    } else {
+        let dst_aspect = (dst_w as f32) / (dst_h as f32);
+        let even_w = ((base_h as f32 * dst_aspect * 0.5).round() as u32).saturating_mul(2);
+        (even_w.clamp(base_w, 1920), base_h)
+    };
+    let viewport = if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        d2r_ui::draw::Rect::new(0.0, 0.0, 0.0, 0.0)
+    } else {
+        let (uv_scale, uv_offset) = if widescreen {
+            ([1.0f32, 1.0], [0.0f32, 0.0])
+        } else {
+            let src_aspect = (src_w as f32) / (src_h as f32);
+            let dst_aspect = (dst_w as f32) / (dst_h as f32);
+            if (dst_aspect - src_aspect).abs() < 1e-4 {
+                ([1.0, 1.0], [0.0, 0.0])
+            } else if dst_aspect > src_aspect {
+                let scale_x = dst_aspect / src_aspect;
+                ([scale_x, 1.0], [0.5 * (1.0 - scale_x), 0.0])
+            } else {
+                let scale_y = src_aspect / dst_aspect;
+                ([1.0, scale_y], [0.0, 0.5 * (1.0 - scale_y)])
+            }
+        };
+        let dw = dst_w as f32;
+        let dh = dst_h as f32;
+        let x0 = (-uv_offset[0] / uv_scale[0]) * dw;
+        let x1 = ((1.0 - uv_offset[0]) / uv_scale[0]) * dw;
+        let y0 = (-uv_offset[1] / uv_scale[1]) * dh;
+        let y1 = ((1.0 - uv_offset[1]) / uv_scale[1]) * dh;
+        d2r_ui::draw::Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    };
+    let ref_size = if !widescreen || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        [src_w as f32, src_h as f32]
+    } else {
+        let src_aspect = (src_w as f32) / (src_h as f32);
+        let dst_aspect = (dst_w as f32) / (dst_h as f32);
+        if (src_aspect - dst_aspect).abs() <= 0.02 {
+            [src_w as f32, src_h as f32]
+        } else {
+            [((src_h as f32) * dst_aspect).max(src_w as f32), src_h as f32]
+        }
+    };
+    d2r_ui::assets::UiMode::classic(viewport, ref_size)
+}
+
+pub fn classic_ui_mode_for_options(
+    opts: &disp_opts::LegacyVideoOptions,
+    output: [u32; 2],
+) -> d2r_ui::assets::UiMode {
+    classic_ui_mode_for_options_with_aspect(opts, output, widescreen_aspect_from_env())
+}
+
 /// Toggles `display.legacy_active` cleanly via `d2r_options::display::toggle_legacy_mode`
 /// without disturbing unrelated pending Options edits or HD video settings.
 pub fn toggle_legacy_mode_live(settings: &store::Shared, allowed: bool) -> Option<bool> {
@@ -98,17 +173,20 @@ pub use live::LegacyClientBridge;
 
 #[cfg(feature = "world")]
 mod live {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use d2_gs::d2gs::Position;
-    use d2r_render::d2r_legacy::cof::delta_to_dir64;
+    use d2r_render::d2r_legacy::cof::{delta_to_dir64, Component};
+    use d2r_render::equip::colour::{ColourItem, ColourTables};
     use d2r_render::locomotion::{HeroMotion, Locomotion};
+    use d2r_render::world_frame::unit_overlay::StagedOverlayOwner;
     use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose};
     use d2r_render::world_host::legacy::{
         LegacyFrameInput, LegacyFrameOutput, LegacyGroundItemInput, LegacyHeroInput,
         LegacyHeroMode, LegacyMissileInput, LegacyMonsterInput, LegacyObjectInput,
-        LegacyOtherPlayerInput, LegacyWorldView,
+        LegacyOtherPlayerInput, LegacyOverlayTracker, LegacyUiViewport, LegacyWorldView,
     };
     use d2r_ui::options::store::display::LegacyVideoOptions;
 
@@ -116,8 +194,18 @@ mod live {
     use crate::monster_motion::MonsterPath;
     use crate::monster_view::ActorKey;
     use crate::monsters::MonsterRank;
-    use crate::presentation::world_view::FrameBounds;
+    use crate::presentation::window::overhead::OverheadTarget;
+    use crate::presentation::world_view::{actor_of_supplier, FrameBounds};
     use crate::world_feed::{MissileView, UnitCommand, WorldIdentity};
+
+    struct GameFilesSource<'a>(&'a d2r_assets::gamefiles::GameFiles);
+
+    impl d2r_assets::source::AssetSource for GameFilesSource<'_> {
+        fn read(&mut self, original_path: &str) -> d2r_assets::Result<d2r_assets::source::AssetBytes> {
+            let bytes = self.0.read(original_path)?;
+            Ok(d2r_assets::source::AssetBytes::new(original_path, bytes))
+        }
+    }
 
     #[derive(Clone, Debug)]
     struct SyncedMonster {
@@ -151,8 +239,15 @@ mod live {
         duration_s: f32,
     }
 
-    /// Live client bridge attached to `WorldView` so toggling `G` switches instantaneously
-    /// between 3D HD and classic 2D without dropping or reloading the 3D scene.
+    #[derive(Clone, Copy, Debug)]
+    struct TrackedPeer {
+        subtile: [f32; 2],
+        dir64: u8,
+        mode: LegacyHeroMode,
+        mode_started: Instant,
+        last_cast_serial: Option<u32>,
+    }
+
     pub struct LegacyClientBridge {
         view: Option<LegacyWorldView>,
         init_failed: bool,
@@ -161,6 +256,12 @@ mod live {
         objects: HashMap<u64, SyncedObject>,
         revealed_missiles: Vec<MissileView>,
         cast_missiles: Vec<ActiveCastMissile>,
+        overlay_tracker: LegacyOverlayTracker,
+        overlay_durations_seeded: HashSet<u32>,
+        local_worn: Option<Vec<(u8, String)>>,
+        worn_colours: Option<Arc<BTreeMap<u32, Vec<(String, ColourItem)>>>>,
+        colour_tables: Option<ColourTables>,
+        peers: HashMap<(u32, u32), TrackedPeer>,
         last_hero_subtile: Option<[f32; 2]>,
         last_hero_dir64: u8,
         last_hero_mode: LegacyHeroMode,
@@ -181,6 +282,12 @@ mod live {
                 objects: HashMap::new(),
                 revealed_missiles: Vec::new(),
                 cast_missiles: Vec::new(),
+                overlay_tracker: LegacyOverlayTracker::new(),
+                overlay_durations_seeded: HashSet::new(),
+                local_worn: None,
+                worn_colours: None,
+                colour_tables: None,
+                peers: HashMap::new(),
                 last_hero_subtile: None,
                 last_hero_dir64: 0,
                 last_hero_mode: LegacyHeroMode::TownNeutral,
@@ -190,6 +297,166 @@ mod live {
                 last_opts: None,
             }
         }
+    }
+
+    pub(super) fn body_loc_of_slot(slot: &str) -> Option<u8> {
+        match slot.trim().to_ascii_lowercase().as_str() {
+            "head" => Some(1),
+            "tors" => Some(3),
+            "rarm" => Some(4),
+            "larm" => Some(5),
+            "srarm" | "rarm2" => Some(11),
+            "slarm" | "larm2" => Some(12),
+            _ => None,
+        }
+    }
+
+    pub(super) fn worn_to_body_locs(worn: &[(String, String)]) -> Vec<(u8, String)> {
+        worn.iter()
+            .filter_map(|(code, loc)| Some((body_loc_of_slot(loc)?, code.clone())))
+            .collect()
+    }
+
+    fn is_shield_item(tables: &ColourTables, code: &str) -> bool {
+        !tables.is_type(code, "weap")
+            && (tables.is_type(code, "shld")
+                || tables.is_type(code, "shie")
+                || tables.is_type(code, "ashd")
+                || tables.is_type(code, "head"))
+    }
+
+    fn resolve_component_colors(
+        colour_tables: Option<&ColourTables>,
+        worn_colours: Option<&BTreeMap<u32, Vec<(String, ColourItem)>>>,
+        player_id: u32,
+        equipment: &[(Component, String)],
+    ) -> Vec<(Component, u8)> {
+        let (Some(tables), Some(entries)) = (colour_tables, worn_colours.and_then(|m| m.get(&player_id))) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(Component, u8)> = Vec::new();
+        let mut push_color = |comp: Component, color: u8| {
+            if let Some((_, existing)) = out.iter_mut().find(|(c, _)| *c == comp) {
+                *existing = color;
+            } else {
+                out.push((comp, color));
+            }
+        };
+        let has_comp = |comp: Component| equipment.iter().any(|(c, _)| *c == comp);
+        let larm_has_weapon = entries.iter().any(|(loc, it)| {
+            loc.eq_ignore_ascii_case("larm") && !is_shield_item(tables, &it.code)
+        });
+        for (slot_loc, item) in entries {
+            let Some((_, color_row, _)) = tables.selector(item) else {
+                continue;
+            };
+            let Ok(color_idx) = u8::try_from(color_row) else {
+                continue;
+            };
+            match slot_loc.trim().to_ascii_lowercase().as_str() {
+                "head" => push_color(Component::Hd, color_idx),
+                "tors" => {
+                    for comp in [
+                        Component::Tr,
+                        Component::Lg,
+                        Component::Ra,
+                        Component::La,
+                        Component::S1,
+                        Component::S2,
+                    ] {
+                        push_color(comp, color_idx);
+                    }
+                }
+                "rarm" => {
+                    if is_shield_item(tables, &item.code) {
+                        push_color(Component::Sh, color_idx);
+                    } else if has_comp(Component::Rh) {
+                        push_color(Component::Rh, color_idx);
+                        if has_comp(Component::Lh) && !larm_has_weapon {
+                            push_color(Component::Lh, color_idx);
+                        }
+                    } else if has_comp(Component::Lh) {
+                        push_color(Component::Lh, color_idx);
+                    }
+                }
+                "larm" => {
+                    if is_shield_item(tables, &item.code) {
+                        push_color(Component::Sh, color_idx);
+                    } else if has_comp(Component::Lh) {
+                        push_color(Component::Lh, color_idx);
+                    } else if has_comp(Component::Rh) {
+                        push_color(Component::Rh, color_idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn monster_pose_at(m: &SyncedMonster, now: Instant) -> ([f32; 2], u8) {
+        let pos = m.path.as_ref().map_or(m.subtile, |p| {
+            let dt_ms = now.saturating_duration_since(m.path_synced_at).as_millis() as u64;
+            p.at(p.since_ms.saturating_add(dt_ms))
+        });
+        let dir64 = m
+            .destination
+            .and_then(|dst| {
+                let dx = dst[0] - pos[0];
+                let dy = dst[1] - pos[1];
+                (dx * dx + dy * dy > 0.04).then(|| delta_to_dir64(dx, dy))
+            })
+            .unwrap_or(m.dir64);
+        (pos, dir64)
+    }
+
+    pub(super) fn project_overhead_points(
+        roots: &[(usize, OverheadTarget, [f32; 3])],
+        out: &LegacyFrameOutput,
+        extent: [u32; 2],
+    ) -> Vec<(usize, [f32; 2])> {
+        if extent.contains(&0) {
+            return Vec::new();
+        }
+        let rect_on_screen = |r: [f32; 4]| {
+            r.iter().all(|v| v.is_finite())
+                && r[2] > 0.0
+                && r[3] > 0.0
+                && r[0] < extent[0] as f32
+                && r[1] < extent[1] as f32
+                && r[0] + r[2] > 0.0
+                && r[1] + r[3] > 0.0
+        };
+        roots
+            .iter()
+            .filter_map(|&(i, target, root)| {
+                if let OverheadTarget::Object(guid) = target {
+                    let &(_, pixel) = out.object_roots.iter().find(|(key, _)| *key as u32 == guid)?;
+                    let inside = pixel.iter().all(|v| v.is_finite())
+                        && pixel[0] >= 0.0
+                        && pixel[1] >= 0.0
+                        && pixel[0] < extent[0] as f32
+                        && pixel[1] < extent[1] as f32;
+                    return inside.then_some((i, pixel));
+                }
+                let drawn = match target {
+                    OverheadTarget::Local => true,
+                    OverheadTarget::OtherPlayer(id) => out
+                        .player_bounds
+                        .iter()
+                        .any(|&(pid, r)| pid == id && rect_on_screen(r)),
+                    OverheadTarget::Monster(key) => out.unit_bounds.iter().any(|&(supplier, r)| {
+                        actor_of_supplier(supplier) == Some(key) && rect_on_screen(r)
+                    }),
+                    OverheadTarget::Object(_) => false,
+                };
+                if !drawn || !root[0].is_finite() || !root[2].is_finite() {
+                    return None;
+                }
+                let (sx, sy) = out.viewport.world_to_screen(root[0], root[2]);
+                (sx.is_finite() && sy.is_finite()).then_some((i, [sx, sy]))
+            })
+            .collect()
     }
 
     fn supplier_key_of(key: ActorKey) -> u64 {
@@ -258,6 +525,159 @@ mod live {
     }
 
     impl LegacyClientBridge {
+        pub fn is_failed(&self) -> bool {
+            self.init_failed
+        }
+
+        pub fn last_ui_viewport(&self) -> Option<LegacyUiViewport> {
+            self.view
+                .as_ref()
+                .and_then(LegacyWorldView::last_ui_viewport)
+                .or_else(|| self.last_output.as_ref().map(|out| out.ui_viewport))
+        }
+
+        pub fn overlay_tracker_mut(&mut self) -> &mut LegacyOverlayTracker {
+            &mut self.overlay_tracker
+        }
+
+        pub fn clear_active_overlays(&mut self) {
+            self.overlay_tracker.clear_active();
+        }
+
+        pub fn set_local_worn(&mut self, worn: Option<&[(String, String)]>) {
+            self.local_worn = worn.map(worn_to_body_locs);
+        }
+
+        pub fn set_worn_colours(&mut self, colours: Arc<BTreeMap<u32, Vec<(String, ColourItem)>>>) {
+            self.worn_colours = Some(colours);
+        }
+
+        pub fn sync_overlay_poses(
+            &mut self,
+            now: Instant,
+            hero: Option<crate::connected_movement::ConfirmedHero>,
+            hero_subtile: Option<[f32; 2]>,
+            other_players: &[OtherPlayer],
+        ) {
+            self.overlay_tracker.set_now(now);
+            self.overlay_tracker.clear_poses();
+
+            if let Some(h) = hero {
+                let pos = hero_subtile.unwrap_or([f32::from(h.position.x), f32::from(h.position.y)]);
+                if let Some(prev) = self.last_hero_subtile {
+                    let dx = pos[0] - prev[0];
+                    let dy = pos[1] - prev[1];
+                    if dx * dx + dy * dy > 1e-4 {
+                        self.last_hero_dir64 = delta_to_dir64(dx, dy);
+                    }
+                }
+                self.last_hero_subtile = Some(pos);
+                self.overlay_tracker
+                    .set_owner_pose(StagedOverlayOwner::Local(h.player), pos, self.last_hero_dir64);
+            }
+
+            for (&sk, m) in &self.monsters {
+                let (pos, dir64) = monster_pose_at(m, now);
+                self.overlay_tracker.set_owner_pose(
+                    StagedOverlayOwner::Monster {
+                        id: sk as u32,
+                        spawn: (sk >> 32) as u32,
+                    },
+                    pos,
+                    dir64,
+                );
+            }
+
+            self.update_peers(now, hero, other_players);
+            for p in other_players {
+                let subtile = [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5];
+                let dir64 = self.peers.get(&(p.id, p.generation)).map_or(0, |t| t.dir64);
+                self.overlay_tracker.set_owner_pose(
+                    StagedOverlayOwner::Other {
+                        id: p.id,
+                        generation: p.generation,
+                    },
+                    subtile,
+                    dir64,
+                );
+            }
+        }
+
+        fn update_peers(
+            &mut self,
+            now: Instant,
+            hero: Option<crate::connected_movement::ConfirmedHero>,
+            other_players: &[OtherPlayer],
+        ) {
+            let live_keys: HashSet<(u32, u32)> =
+                other_players.iter().map(|p| (p.id, p.generation)).collect();
+            self.peers.retain(|k, _| live_keys.contains(k));
+            let local_id = hero.map(|h| h.player);
+
+            for p in other_players {
+                let key = (p.id, p.generation);
+                let subtile = [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5];
+                let mode = hero_mode_from_other(p.pose);
+                let cast_serial = match p.pose {
+                    OtherPlayerPose::Cast { serial, .. } => Some(serial),
+                    _ => None,
+                };
+                let cast_dir = match p.pose {
+                    OtherPlayerPose::Cast {
+                        target_hd: Some(tgt),
+                        ..
+                    } => {
+                        let dx = tgt[0] * 0.5 - subtile[0];
+                        let dy = tgt[1] * 0.5 - subtile[1];
+                        (dx * dx + dy * dy > 1e-4).then(|| delta_to_dir64(dx, dy))
+                    }
+                    _ => None,
+                };
+                let prev = self.peers.get(&key).copied();
+                let move_dir = prev.and_then(|old| {
+                    let dx = subtile[0] - old.subtile[0];
+                    let dy = subtile[1] - old.subtile[1];
+                    (dx * dx + dy * dy > 1e-4).then(|| delta_to_dir64(dx, dy))
+                });
+                let corpse_dir = prev.is_none().then(|| {
+                    p.corpse_of.and_then(|owner| {
+                        if local_id == Some(owner) {
+                            Some(self.last_hero_dir64)
+                        } else {
+                            self.peers
+                                .iter()
+                                .find(|((pid, _), _)| *pid == owner)
+                                .map(|(_, t)| t.dir64)
+                        }
+                    })
+                }).flatten();
+                let dir64 = cast_dir
+                    .or(move_dir)
+                    .or_else(|| prev.map(|t| t.dir64))
+                    .or(corpse_dir)
+                    .unwrap_or(0);
+                let restart = prev.is_none_or(|old| {
+                    old.mode != mode
+                        || (cast_serial.is_some() && cast_serial != old.last_cast_serial)
+                });
+                let mode_started = if restart {
+                    now
+                } else {
+                    prev.map_or(now, |old| old.mode_started)
+                };
+                self.peers.insert(
+                    key,
+                    TrackedPeer {
+                        subtile,
+                        dir64,
+                        mode,
+                        mode_started,
+                        last_cast_serial: cast_serial.or_else(|| prev.and_then(|old| old.last_cast_serial)),
+                    },
+                );
+            }
+        }
+
         /// Mirrors the session's drained `UnitCommand`s into the legacy entity table so
         /// switching to Legacy on any frame already has every live monster, NPC, and missile.
         pub fn sync_unit_commands(&mut self, commands: &[UnitCommand]) {
@@ -269,6 +689,9 @@ mod live {
                         self.objects.clear();
                         self.revealed_missiles.clear();
                         self.cast_missiles.clear();
+                        self.peers.clear();
+                        self.overlay_tracker.clear_active();
+                        self.overlay_tracker.clear_poses();
                     }
                     UnitCommand::Despawn(key) => {
                         self.monsters.remove(&supplier_key_of(*key));
@@ -439,6 +862,7 @@ mod live {
             hero_life: Option<crate::play::movement::LifeState>,
             ground_items: Option<&[GroundItemView]>,
             other_players: &[OtherPlayer],
+            overhead_roots: &[(usize, OverheadTarget, [f32; 3])],
             cursor_px: Option<[f32; 2]>,
         ) -> Option<FrameBounds> {
             if self.init_failed {
@@ -449,6 +873,11 @@ mod live {
                     Ok(v) => {
                         self.view = Some(v);
                         self.last_opts = Some(opts.clone());
+                        if self.colour_tables.is_none() {
+                            if let Some(gf) = d2r_assets::gamefiles::active() {
+                                self.colour_tables = ColourTables::load(&mut GameFilesSource(gf)).ok();
+                            }
+                        }
                     }
                     Err(e) => {
                         eprintln!("d2r-client legacy: failed to open LegacyWorldView: {e}");
@@ -474,10 +903,31 @@ mod live {
 
             let now = Instant::now();
             let now_s = now.saturating_duration_since(self.epoch).as_secs_f32();
-
             let in_town = matches!(level_id.unwrap_or(identity.area), 1 | 40 | 75 | 103 | 109);
 
-            // Hero input with smooth facing from movement deltas & cast pose.
+            if let Some(view) = self.view.as_mut() {
+                if self.last_opts.as_ref() != Some(opts) {
+                    view.apply_options(opts);
+                    self.last_opts = Some(opts.clone());
+                }
+            }
+
+            let mut overlays = self.overlay_tracker.collect_inputs(now);
+            if let Some(view) = self.view.as_mut() {
+                let mut seeded_any = false;
+                for ov in &overlays {
+                    if self.overlay_durations_seeded.insert(ov.overlay_id) {
+                        if let Some(dur) = view.overlay_duration_s(ov.overlay_id) {
+                            self.overlay_tracker.set_overlay_duration(ov.overlay_id, dur);
+                            seeded_any = true;
+                        }
+                    }
+                }
+                if seeded_any {
+                    overlays = self.overlay_tracker.collect_inputs(now);
+                }
+            }
+
             let hero_input = hero.map(|h| {
                 let pos = hero_subtile.unwrap_or([f32::from(h.position.x), f32::from(h.position.y)]);
                 if let Some(prev) = self.last_hero_subtile {
@@ -494,34 +944,33 @@ mod live {
                     self.last_hero_mode = mode;
                     self.hero_mode_started = now;
                 }
+                let (weapon_class, equipment) = match (self.view.as_ref(), self.local_worn.as_deref()) {
+                    (Some(view), Some(worn)) => view.resolve_classic_worn_equipment(h.class, worn),
+                    _ => (String::new(), Vec::new()),
+                };
+                let component_colors = resolve_component_colors(
+                    self.colour_tables.as_ref(),
+                    self.worn_colours.as_deref(),
+                    h.player,
+                    &equipment,
+                );
                 LegacyHeroInput {
                     class: h.class,
                     subtile: pos,
                     dir64: self.last_hero_dir64,
                     mode,
-                    weapon_class: String::new(),
-                    equipment: Vec::new(),
+                    weapon_class,
+                    equipment,
+                    component_colors,
                     anim_time_s: now.saturating_duration_since(self.hero_mode_started).as_secs_f32(),
                 }
             });
 
-            // Monsters & Town NPCs.
             let monsters: Vec<LegacyMonsterInput> = self
                 .monsters
                 .iter()
                 .map(|(&sk, m)| {
-                    let pos = m.path.as_ref().map_or(m.subtile, |p| {
-                        let dt_ms = now.saturating_duration_since(m.path_synced_at).as_millis() as u64;
-                        p.at(p.since_ms.saturating_add(dt_ms))
-                    });
-                    let dir64 = m
-                        .destination
-                        .and_then(|dst| {
-                            let dx = dst[0] - pos[0];
-                            let dy = dst[1] - pos[1];
-                            (dx * dx + dy * dy > 0.04).then(|| delta_to_dir64(dx, dy))
-                        })
-                        .unwrap_or(m.dir64);
+                    let (pos, dir64) = monster_pose_at(m, now);
                     LegacyMonsterInput {
                         supplier_key: sk,
                         class_id: m.class_id,
@@ -536,7 +985,6 @@ mod live {
                 })
                 .collect();
 
-            // Server Objects.
             let objects: Vec<LegacyObjectInput> = self
                 .objects
                 .iter()
@@ -550,7 +998,6 @@ mod live {
                 })
                 .collect();
 
-            // Ground items.
             let items: Vec<LegacyGroundItemInput> = ground_items
                 .unwrap_or_default()
                 .iter()
@@ -564,24 +1011,50 @@ mod live {
                         code,
                         subtile: [f32::from(it.subtile[0]), f32::from(it.subtile[1])],
                         is_gold,
+                        quality: it.quality,
+                        quality_row: it.quality_row,
+                        transform_color: None,
                     })
                 })
                 .collect();
 
-            // Other players.
+            self.update_peers(now, hero, other_players);
             let peers: Vec<LegacyOtherPlayerInput> = other_players
                 .iter()
-                .map(|p| LegacyOtherPlayerInput {
-                    player_id: p.id,
-                    class: p.class,
-                    subtile: [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5],
-                    dir64: 0,
-                    mode: hero_mode_from_other(p.pose),
-                    anim_time_s: now_s,
+                .map(|p| {
+                    let subtile = [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5];
+                    let tracked = self.peers.get(&(p.id, p.generation));
+                    let dir64 = tracked.map_or(0, |t| t.dir64);
+                    let mode = tracked.map_or_else(|| hero_mode_from_other(p.pose), |t| t.mode);
+                    let anim_time_s = tracked.map_or(now_s, |t| {
+                        now.saturating_duration_since(t.mode_started).as_secs_f32()
+                    });
+                    let worn_locs = worn_to_body_locs(&p.worn);
+                    let (weapon_class, equipment) = if let Some(view) = self.view.as_ref() {
+                        view.resolve_classic_worn_equipment(p.class, &worn_locs)
+                    } else {
+                        (String::new(), Vec::new())
+                    };
+                    let component_colors = resolve_component_colors(
+                        self.colour_tables.as_ref(),
+                        self.worn_colours.as_deref(),
+                        p.id,
+                        &equipment,
+                    );
+                    LegacyOtherPlayerInput {
+                        player_id: p.id,
+                        class: p.class,
+                        subtile,
+                        dir64,
+                        mode,
+                        weapon_class,
+                        equipment,
+                        component_colors,
+                        anim_time_s,
+                    }
                 })
                 .collect();
 
-            // Revealed server missiles + active cast projectiles.
             self.revealed_missiles.retain(|m| m.expires > now);
             self.cast_missiles.retain(|m| {
                 now.saturating_duration_since(m.started).as_secs_f32() < m.duration_s
@@ -614,11 +1087,6 @@ mod live {
             }
 
             let view = self.view.as_mut()?;
-            if self.last_opts.as_ref() != Some(opts) {
-                view.apply_options(opts);
-                self.last_opts = Some(opts.clone());
-            }
-
             let input = LegacyFrameInput {
                 act: identity.act,
                 level_id: level_id.or(Some(identity.area)),
@@ -630,10 +1098,16 @@ mod live {
                 ground_items: items,
                 other_players: peers,
                 missiles,
+                overlays,
             };
 
             match view.render_and_present(device, queue, swap, &input) {
                 Ok(out) => {
+                    let overhead_points = project_overhead_points(
+                        overhead_roots,
+                        &out,
+                        [swap.width(), swap.height()],
+                    );
                     let bounds = FrameBounds {
                         waypoint_frame: None,
                         units: out.unit_bounds.clone(),
@@ -645,7 +1119,7 @@ mod live {
                         items: out.item_bounds.clone(),
                         item_flights: Vec::new(),
                         players: out.player_bounds.clone(),
-                        overhead_points: Vec::new(),
+                        overhead_points,
                     };
                     self.last_output = Some(out);
                     Some(bounds)
@@ -772,16 +1246,94 @@ mod tests {
         assert!(!sched.poll(true, t0 + std::time::Duration::from_millis(20_000)));
     }
 
+    #[test]
+    fn classic_ui_mode_for_options_handles_hd_pillarbox_and_widescreen() {
+        use d2r_ui::assets::UiMode;
+
+        let mut opts = disp_opts::LegacyVideoOptions::default();
+        opts.active = false;
+        assert_eq!(classic_ui_mode_for_options(&opts, [1920, 1080]), UiMode::Hd);
+        assert_eq!(
+            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], true),
+            UiMode::Hd
+        );
+
+        opts.active = true;
+        opts.resolution = "800x600".into();
+        let UiMode::Classic { viewport, ref_size } =
+            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], false)
+        else {
+            panic!("expected Classic mode for 800x600 pillarbox");
+        };
+        assert!((viewport.x - 240.0).abs() < 1e-2);
+        assert!(viewport.y.abs() < 1e-2);
+        assert!((viewport.w - 1440.0).abs() < 1e-2);
+        assert!((viewport.h - 1080.0).abs() < 1e-2);
+        assert_eq!(ref_size, [800.0, 600.0]);
+
+        let UiMode::Classic { viewport, ref_size } =
+            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], true)
+        else {
+            panic!("expected Classic mode for 800x600 widescreen");
+        };
+        assert_eq!([viewport.x, viewport.y, viewport.w, viewport.h], [0.0, 0.0, 1920.0, 1080.0]);
+        assert_eq!(ref_size, [1066.0, 600.0]);
+
+        opts.resolution = "640x480".into();
+        let UiMode::Classic { viewport, ref_size } =
+            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], false)
+        else {
+            panic!("expected Classic mode for 640x480 pillarbox");
+        };
+        assert!((viewport.x - 240.0).abs() < 1e-2);
+        assert!((viewport.w - 1440.0).abs() < 1e-2);
+        assert_eq!(ref_size, [640.0, 480.0]);
+
+        let UiMode::Classic { viewport, ref_size } =
+            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], true)
+        else {
+            panic!("expected Classic mode for 640x480 widescreen");
+        };
+        assert_eq!([viewport.x, viewport.y, viewport.w, viewport.h], [0.0, 0.0, 1920.0, 1080.0]);
+        assert_eq!(ref_size, [854.0, 480.0]);
+    }
+
     #[cfg(feature = "world")]
     #[test]
     fn zero_reload_legacy_hd_roundtrip_preserves_bridge_state() {
         use d2r_render::d2r_legacy::blit::LegacyAspectMode;
-        use d2r_render::d2r_legacy::renderer::LegacyViewport;
+        use d2r_render::d2r_legacy::renderer::{LegacyResolution, LegacyViewport};
+        use d2r_render::world_host::legacy::LegacyUiViewport;
+        use d2r_ui::assets::UiMode;
 
-        // Verify screen <-> world roundtrip across both aspect modes and both classic resolutions.
-        for src in [(640, 480), (800, 600)] {
+        for (res_str, res) in [
+            ("640x480", LegacyResolution::Res640x480),
+            ("800x600", LegacyResolution::Res800x600),
+        ] {
             for aspect in [LegacyAspectMode::Pillarbox4x3, LegacyAspectMode::WidescreenFit] {
+                let src = res.effective_size((1920, 1080), aspect);
                 let vp = LegacyViewport::new(src, (1920, 1080), aspect, (157.0, 82.0));
+                let ui_vp = LegacyUiViewport::from_viewport(&vp);
+                let mut opts = disp_opts::LegacyVideoOptions::default();
+                opts.active = true;
+                opts.resolution = res_str.into();
+                let mode = classic_ui_mode_for_options_with_aspect(
+                    &opts,
+                    [1920, 1080],
+                    aspect == LegacyAspectMode::WidescreenFit,
+                );
+                assert_eq!(
+                    mode,
+                    UiMode::classic(
+                        d2r_ui::draw::Rect::new(
+                            ui_vp.rect[0],
+                            ui_vp.rect[1],
+                            ui_vp.rect[2],
+                            ui_vp.rect[3],
+                        ),
+                        ui_vp.ref_size,
+                    )
+                );
                 for (wx, wy) in [(157.0, 82.0), (162.5, 79.25), (150.0, 88.0)] {
                     let (sx, sy) = vp.world_to_screen(wx, wy);
                     let (rwx, rwy) = vp.screen_to_world(sx, sy).expect("in-bounds world point");
@@ -792,5 +1344,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn legacy_bridge_tracks_peer_facing_overlays_and_overhead_projection() {
+        use d2r_render::d2r_legacy::blit::LegacyAspectMode;
+        use d2r_render::d2r_legacy::cof::delta_to_dir64;
+        use d2r_render::d2r_legacy::renderer::LegacyViewport;
+        use d2r_render::locomotion::{HeroMotion, Locomotion};
+        use d2r_render::world_frame::unit_overlay::{StagedOverlayOwner, StagedOverlays};
+        use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose};
+        use d2r_render::world_host::legacy::{LegacyFrameOutput, LegacyUiViewport};
+
+        let mut bridge = LegacyClientBridge::default();
+        let t0 = Instant::now();
+        let peer_a = OtherPlayer {
+            id: 9,
+            generation: 1,
+            class: 1,
+            ground_hd: [300.0, 200.0],
+            pose: OtherPlayerPose::Loco(HeroMotion { mode: Locomotion::Run, rate: 1.0 }),
+            worn: vec![("cap".into(), "head".into()), ("sst".into(), "rarm".into())],
+            corpse_of: None,
+        };
+        assert_eq!(
+            live::worn_to_body_locs(&peer_a.worn),
+            vec![(1, "cap".into()), (4, "sst".into())]
+        );
+        bridge.sync_overlay_poses(t0, None, None, std::slice::from_ref(&peer_a));
+        let mut peer_b = peer_a.clone();
+        peer_b.ground_hd = [308.0, 208.0];
+        bridge.sync_overlay_poses(
+            t0 + std::time::Duration::from_millis(50),
+            None,
+            None,
+            std::slice::from_ref(&peer_b),
+        );
+        let owner = StagedOverlayOwner::Other { id: 9, generation: 1 };
+        let pose = bridge.overlay_tracker_mut().overlay_pose(owner).expect("peer pose");
+        assert!((pose.at[0] - 154.0).abs() < 1e-3 && (pose.at[2] - 104.0).abs() < 1e-3);
+        let serial = bridge.overlay_tracker_mut().start_overlay(26, pose).expect("start overlay");
+        assert!(bridge.overlay_tracker_mut().overlay_playing(serial));
+        let collected = bridge
+            .overlay_tracker_mut()
+            .collect_inputs(t0 + std::time::Duration::from_millis(100));
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].dir64, delta_to_dir64(4.0, 4.0));
+
+        let vp = LegacyViewport::new((800, 600), (1920, 1080), LegacyAspectMode::Pillarbox4x3, (154.0, 104.0));
+        let out = LegacyFrameOutput {
+            viewport: vp,
+            ui_viewport: LegacyUiViewport::from_viewport(&vp),
+            unit_bounds: Vec::new(),
+            unit_name_anchors: Vec::new(),
+            object_bounds: Vec::new(),
+            object_roots: vec![(77, [960.0, 500.0])],
+            stash_root: None,
+            item_bounds: Vec::new(),
+            player_bounds: vec![(9, [920.0, 480.0, 80.0, 120.0])],
+        };
+        let roots = vec![
+            (0, super::super::overhead::OverheadTarget::OtherPlayer(9), [154.0, 0.0, 104.0]),
+            (1, super::super::overhead::OverheadTarget::Object(77), [f32::NAN; 3]),
+        ];
+        let pts = live::project_overhead_points(&roots, &out, [1920, 1080]);
+        assert_eq!(pts.len(), 2);
+        assert_eq!(pts[0].0, 0);
+        assert!((pts[0].1[0] - 960.0).abs() < 1e-2 && (pts[0].1[1] - 540.0).abs() < 1e-2);
+        assert_eq!(pts[1], (1, [960.0, 500.0]));
     }
 }

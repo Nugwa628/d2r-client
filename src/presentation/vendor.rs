@@ -55,7 +55,7 @@
 //!     ([`super::vendor_buy_verify`], D2R parity unconfirmed). Repair always asks for confirmation
 //!     ([`super::vendor_repair`]). Both dialogs block the underlying panels.
 
-use d2r_ui::assets::Assets;
+use d2r_ui::assets::{Assets, UiMode};
 use d2r_ui::draw::Rect;
 use d2r_ui::text::{HAlign, VAlign};
 use d2r_ui::ui::id;
@@ -69,7 +69,7 @@ use d2r_ui::vendor_panel::{
 
 use crate::merchant_trade::TradeNotice;
 
-use super::model::panel_item;
+use super::model::{panel_item_for, socket_pictures_for};
 use super::vendor_buy_verify::BuyVerify;
 use super::vendor_repair::RepairCursor;
 use super::{Action, ItemView, VendorView};
@@ -172,6 +172,7 @@ pub struct VendorPresenter {
     drop_press: bool,
     /// Gamble refresh already requested for `(opened, at)`: blocks double-clicks until reopen or cooldown expiry.
     refresh_sent: Option<(u32, std::time::Instant)>,
+    external_refresh_pending: bool,
 }
 
 /// The hovered item's shop lines (module note).
@@ -188,7 +189,11 @@ pub struct VendorTip<'v> {
 
 impl VendorPresenter {
     pub fn load(assets: &Assets) -> Self {
-        let layout = VendorLayout::load(assets).map_err(|e| eprintln!("d2r-client presentation: vendor layout not read: {e}")).ok();
+        Self::load_for(assets, UiMode::Hd)
+    }
+
+    pub fn load_for(assets: &Assets, mode: UiMode) -> Self {
+        let layout = VendorLayout::load_for(assets, mode).map_err(|e| eprintln!("d2r-client presentation: vendor layout not read: {e}")).ok();
         let confirm = ConfirmLayout::load(assets).map_err(|e| eprintln!("d2r-client presentation: vendor confirm layout not read: {e}")).ok();
         let dismiss_label = load_dismiss_label(assets);
         Self { layout, confirm, dismiss_label, ..Self::default() }
@@ -196,9 +201,28 @@ impl VendorPresenter {
 
     /// Reload Vendor panel & confirmation modal layouts live when Large Font Mode toggles.
     pub fn reload_layouts(&mut self, assets: &Assets) {
-        self.layout = VendorLayout::load(assets).ok();
-        self.confirm = ConfirmLayout::load(assets).ok();
-        self.dismiss_label = load_dismiss_label(assets);
+        self.reload_layouts_for(assets, UiMode::Hd);
+    }
+
+    pub fn reload_layouts_for(&mut self, assets: &Assets, mode: UiMode) {
+        if let Ok(layout) = VendorLayout::load_for(assets, mode) {
+            self.layout = Some(layout);
+        }
+        if let Ok(confirm) = ConfirmLayout::load(assets) {
+            self.confirm = Some(confirm);
+        }
+        if let Some(label) = load_dismiss_label(assets) {
+            self.dismiss_label = Some(label);
+        }
+    }
+
+    pub fn has_footer_refresh_button(&self, view: Option<&VendorView>) -> bool {
+        let (Some(layout), Some(v)) = (self.layout.as_ref(), view) else { return false };
+        layout.footer_refresh_button(v.mode).is_some()
+    }
+
+    pub fn set_external_refresh_pending(&mut self, pending: bool) {
+        self.external_refresh_pending = pending;
     }
 
     pub fn is_open(&self) -> bool {
@@ -361,11 +385,12 @@ impl VendorPresenter {
     /// The owner's pending item into the panel (module note): every frame, so tabs never drop it.
     fn sync_pending(&mut self, view: &VendorView) {
         self.panel.set_pending(view.pending());
-        let refresh_busy = view.mode == super::VendorMode::Gamble
+        let gamble_busy = view.mode == super::VendorMode::Gamble
             && (self.refresh_in_flight(view.opened, std::time::Instant::now())
                 || view.notice.is_some()
                 || self.server_cursor.is_some());
-        self.panel.set_refresh_pending(refresh_busy);
+        let external_busy = view.mode != super::VendorMode::Gamble && self.external_refresh_pending;
+        self.panel.set_refresh_pending(gamble_busy || external_busy);
     }
 
     /// The transaction box (module note): the owner's waiting text, or its refusal with one button.
@@ -498,7 +523,7 @@ impl VendorPresenter {
         let Some(v) = self.shown_view(view) else { return None };
         self.sync_pending(v);
         let Some(layout) = self.layout.as_ref() else { return None };
-        let store: Vec<StoreItem<'_>> = v.items.iter().map(|s| StoreItem { tab: s.tab, item: panel_item(&s.item) }).collect();
+        let store: Vec<StoreItem<'_>> = v.items.iter().map(|s| StoreItem { tab: s.tab, item: panel_item_for(&s.item, u.mode) }).collect();
         let frame = VendorFrame {
             mode: v.mode,
             title: v.title.as_deref(),
@@ -563,7 +588,7 @@ impl VendorPresenter {
         let (Some(layout), Some(v), Some(tab)) = (self.layout.as_ref(), view, self.panel.tab()) else {
             return Vec::new();
         };
-        let transform = layout.transform([u.w, u.h]);
+        let transform = layout.transform_for_ui(u);
         v.items
             .iter()
             .filter(|s| usize::from(s.tab) == tab)
@@ -582,8 +607,8 @@ impl VendorPresenter {
             return 0;
         };
         let Some(s) = v.items.iter().find(|s| s.item.id == item_id) else { return 0 };
-        let store = [StoreItem { tab: s.tab, item: panel_item(&s.item) }];
-        self.panel.draw_sockets(u, layout, &store, SERVER_GRID, item_id, &super::model::socket_pictures(&s.item))
+        let store = [StoreItem { tab: s.tab, item: panel_item_for(&s.item, u.mode) }];
+        self.panel.draw_sockets(u, layout, &store, SERVER_GRID, item_id, &socket_pictures_for(&s.item, u.mode))
     }
 
     /// Screen footprint of the hovered store or bag item from the last drawn frame.
@@ -863,7 +888,7 @@ mod tests {
             tab: 3, price: None,
             item: ItemView {
                 id: 99, label: assets.strings["hp1"].clone(), size: [1, 1],
-                location: Location::Bag { column: 0, row: 0 }, art: None,
+                location: Location::Bag { column: 0, row: 0 }, art: None, classic_art: None,
                 usable: false, hover: Default::default(),
             },
         });
@@ -1149,7 +1174,7 @@ mod tests {
         use d2r_ui::merchant_prices::Transaction;
 
         let (mut p, mut v) = shown();
-        let item = ItemView { id: 5, label: "Stamina Potion".into(), size: [1, 1], location: Location::Bag { column: 0, row: 0 }, art: None, usable: true, hover: Default::default() };
+        let item = ItemView { id: 5, label: "Stamina Potion".into(), size: [1, 1], location: Location::Bag { column: 0, row: 0 }, art: None, classic_art: None, usable: true, hover: Default::default() };
         v.items = vec![StoreItemView { tab: 3, item, price: Some(ComputedPrice { gold: 22, transaction: Transaction::Buy }) }];
         p.on_event(VendorAction::BuyAsk { item_id: 5, tab: 3 }, Some(&v));
         assert!(p.take_requests().is_empty() && !p.notice_modal(Some(&v)), "no dialog layout: nothing asked");
@@ -1232,5 +1257,121 @@ mod tests {
         assert!(!p.panel.refresh_pending());
         p.on_event(VendorAction::Refresh, Some(&reopened));
         assert_eq!(p.take_requests(), [Action::VendorRefresh { npc: 31 }]);
+    }
+
+    fn vendor_mode_assets() -> Assets {
+        use d2r_ui::jsonc;
+        use d2r_ui::vendor_panel::{CLASSIC_LAYOUT_FILE, LAYOUT_FILE};
+
+        let mut assets = Assets::synthetic(Default::default(), vec![], Default::default());
+        assets.strings.insert("strOk".into(), "OK".into());
+        assets.insert_layout(
+            LAYOUT_FILE,
+            jsonc::parse(r#"{
+                "type": "VendorPanel",
+                "fields": {"rect": {"x": 236, "y": -651, "width": 1162, "height": 1507}},
+                "children": [
+                    {"name": "tabs", "fields": {"rect": {"x": 82, "y": 162}, "tabSize": {"x": 249, "y": 75}}},
+                    {"name": "grid", "fields": {"rect": {"x": 91, "y": 233}, "cellCount": {"x": 10, "y": 10}, "cellSize": {"x": 98, "y": 98}}},
+                    {"name": "button_refresh", "type": "ButtonWidget", "fields": {"rect": {"x": 877, "y": 1277}, "filename": "refresh", "onClickMessage": "VendorPanelMessage:RefreshAll"}}
+                ]
+            }"#).unwrap(),
+        );
+        assets.insert_layout(
+            CLASSIC_LAYOUT_FILE,
+            jsonc::parse(r#"{
+                "type": "VendorPanel",
+                "fields": {"rect": {"x": 80, "y": 60, "width": 320, "height": 432}},
+                "children": [
+                    {"name": "tabs", "fields": {"rect": {"x": 16, "y": 64}, "tabSize": {"x": 72, "y": 24}}},
+                    {"name": "grid", "fields": {"rect": {"x": 16, "y": 96}, "cellCount": {"x": 10, "y": 10}, "cellSize": {"x": 29, "y": 29}}},
+                    {"name": "button_refresh", "type": "ButtonWidget", "fields": {"rect": {"x": 200, "y": 392}, "filename": "refresh", "onClickMessage": "VendorPanelMessage:RefreshAll"}},
+                    {"name": "vendor_refresh_slot", "fields": {"rect": {"x": 152, "y": 392, "width": 32, "height": 32}}}
+                ]
+            }"#).unwrap(),
+        );
+        assets
+    }
+
+    #[test]
+    fn has_footer_refresh_button_tracks_layout_and_mode() {
+        let trade = VendorView { npc: 31, opened: 1, ..VendorView::empty(VendorMode::Trade) };
+        let repair = VendorView { npc: 31, opened: 1, ..VendorView::empty(VendorMode::Repair) };
+        let gamble = VendorView { npc: 31, opened: 1, ..VendorView::empty(VendorMode::Gamble) };
+
+        let empty = VendorPresenter::default();
+        assert!(!empty.has_footer_refresh_button(None));
+        assert!(!empty.has_footer_refresh_button(Some(&trade)));
+        assert!(!empty.has_footer_refresh_button(Some(&gamble)));
+
+        let assets = vendor_mode_assets();
+        let mut p = VendorPresenter::load(&assets);
+        assert!(!p.has_footer_refresh_button(None));
+        assert!(!p.has_footer_refresh_button(Some(&trade)));
+        assert!(!p.has_footer_refresh_button(Some(&repair)));
+        assert!(p.has_footer_refresh_button(Some(&gamble)));
+
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        p.reload_layouts_for(&assets, classic);
+        assert!(!p.has_footer_refresh_button(None));
+        assert!(p.has_footer_refresh_button(Some(&trade)));
+        assert!(p.has_footer_refresh_button(Some(&repair)));
+        assert!(p.has_footer_refresh_button(Some(&gamble)));
+    }
+
+    #[test]
+    fn reload_layouts_for_preserves_open_tab_state_and_confirm_layout() {
+        use d2r_ui::jsonc::{self, Profile};
+
+        let assets = vendor_mode_assets();
+        let mut p = VendorPresenter::load(&assets);
+        let confirm_tree = jsonc::parse(r#"{
+            "type": "ConfirmationModal",
+            "children": [
+                {"name": "Frame", "fields": {"filename": "fixture"}},
+                {"name": "Prompt", "fields": {}},
+                {"name": "Confirm", "fields": {"filename": "fixture"}},
+                {"name": "Dismiss", "fields": {"filename": "fixture"}}
+            ]
+        }"#).unwrap();
+        p.confirm = Some(ConfirmLayout::from_tree(&confirm_tree, &Profile::default()).unwrap());
+
+        let v = VendorView { npc: 31, opened: 1, ..VendorView::empty(VendorMode::Trade) };
+        assert!(p.follow(Some(&v)));
+        assert!(p.select_tab(2, Some(&v)));
+        assert_eq!(p.layout.as_ref().unwrap().rect.w, 1162.);
+
+        let classic = UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE);
+        p.reload_layouts_for(&assets, classic);
+        assert_eq!(p.layout.as_ref().unwrap().rect.w, 320.);
+        assert!(p.is_open());
+        assert_eq!(p.shown, Some((31, 1)));
+        assert_eq!(p.panel.tab(), Some(2));
+        assert!(p.confirm.is_some());
+        assert_eq!(p.dismiss_label.as_deref(), Some("@strOk"));
+
+        p.reload_layouts(&assets);
+        assert_eq!(p.layout.as_ref().unwrap().rect.w, 1162.);
+        assert!(p.is_open());
+        assert_eq!(p.panel.tab(), Some(2));
+    }
+
+    #[test]
+    fn external_refresh_pending_gates_trade_and_repair_without_conflicting_with_gamble() {
+        let (mut p, trade) = shown();
+        let repair = VendorView { mode: VendorMode::Repair, ..trade.clone() };
+        let gamble = VendorView { mode: VendorMode::Gamble, ..trade.clone() };
+
+        p.set_external_refresh_pending(true);
+        p.sync_pending(&trade);
+        assert!(p.panel.refresh_pending());
+        p.sync_pending(&repair);
+        assert!(p.panel.refresh_pending());
+        p.sync_pending(&gamble);
+        assert!(!p.panel.refresh_pending(), "external cooldown must not disable Gamble refresh");
+
+        p.set_external_refresh_pending(false);
+        p.sync_pending(&trade);
+        assert!(!p.panel.refresh_pending());
     }
 }

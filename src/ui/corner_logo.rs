@@ -77,7 +77,7 @@ pub fn scaled_sheet(sheet: &Sheet, size: [u32; 2]) -> Sheet {
             rgba[dst..dst + w as usize * 4].copy_from_slice(&frame[y * w as usize * 4..(y + 1) * w as usize * 4]);
         }
     }
-    Sheet { name: format!("{}@{w}x{h}", sheet.name), frame_w: w, h, frames: sheet.frames, stride: w, strip_w: w * sheet.frames, rgba }
+    Sheet { name: format!("{}@{w}x{h}", sheet.name), frame_w: w, h, frames: sheet.frames, stride: w, strip_w: w * sheet.frames, rgba, frame_rects: Vec::new() }
 }
 
 /// The fade-in alpha `t` after the logo first showed.

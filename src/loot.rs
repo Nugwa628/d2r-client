@@ -346,6 +346,8 @@ mod tests {
             table: None,
             amount: Default::default(),
             size: None,
+            quality: None,
+            quality_row: None,
         }
     }
 

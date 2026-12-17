@@ -904,7 +904,7 @@ mod tests {
     use super::*;
 
     fn item(id: u32, location: Location, size: [u8; 2], usable: bool) -> presentation::ItemView {
-        presentation::ItemView { id, label: String::new(), size, location, art: None, usable, hover: Default::default() }
+        presentation::ItemView { id, label: String::new(), size, location, art: None, classic_art: None, usable, hover: Default::default() }
     }
 
     /// The fullbag mode drops the largest bag item no body location takes, blocks its top cell with a worn

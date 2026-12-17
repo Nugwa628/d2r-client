@@ -743,6 +743,7 @@ pub struct CursorItemView {
     pub size: Option<[u8; 2]>,
     /// Resolved HD inventory picture, as [`ItemView::art`]; None: UNRESOLVED, the label is drawn in the box.
     pub art: Option<String>,
+    pub classic_art: Option<String>,
     /// True when the carried item has the Ethereal flag (drawn translucent on the cursor).
     pub ethereal: bool,
     /// Confirmed stack / tome / key quantity of the carried item, if stackable.
@@ -770,6 +771,7 @@ pub struct BeltItemView {
     pub label: String,
     /// Resolved HD inventory picture, as [`ItemView::art`].
     pub art: Option<String>,
+    pub classic_art: Option<String>,
 }
 
 /// The monster whose title is shown.
@@ -850,6 +852,7 @@ pub struct ItemView {
     /// (`data/hd/global/ui/items/<weapon|armor|misc>/<asset>.sprite`) or its layout sprite name (`items/...`).
     /// None or an unresolvable path: the panel draws the label in the footprint instead (a visible gap).
     pub art: Option<String>,
+    pub classic_art: Option<String>,
     /// The item table row's `useable` column: a right-click on it in the bag sends [`Action::UseItem`].
     pub usable: bool,
     /// Decoded facts for the hover description beyond [`ItemView::label`].
@@ -1084,6 +1087,7 @@ pub struct HoverSocketItem {
     pub label: String,
     /// `None`: picture UNRESOLVED (a note says why).
     pub art: Option<String>,
+    pub classic_art: Option<String>,
 }
 
 /// One item's own stat lists (`live_items::OwnStats`).
@@ -1890,6 +1894,7 @@ pub fn offline_snapshot() -> Snapshot {
         size: [1, 1],
         location: Location::Bag { column, row: 0 },
         art: Some(art.into()),
+        classic_art: None,
         usable,
         hover: ItemHover::default(),
     };
@@ -1902,6 +1907,7 @@ pub fn offline_snapshot() -> Snapshot {
         slot,
         label: label.into(),
         art: Some(format!("data/hd/global/ui/items/misc/potion/{file}.sprite")),
+        classic_art: None,
     };
     // No belt equipped: the default 4 boxes, so the belt does not open (one row).
     let belt = BeltView {
@@ -1937,6 +1943,7 @@ pub fn offline_snapshot() -> Snapshot {
             size: [1, 1],
             location: Location::Bag { column, row },
             art: Some(art.into()),
+            classic_art: None,
             usable: false,
             hover: ItemHover::default(),
         };
@@ -1965,6 +1972,7 @@ pub fn offline_snapshot() -> Snapshot {
             size: [1, 1],
             location: Location::Bag { column, row },
             art: Some(art.into()),
+            classic_art: None,
             usable: false,
             hover: ItemHover::default(),
         };
@@ -2083,6 +2091,7 @@ pub fn offline_snapshot() -> Snapshot {
                     size: [1, 1],
                     location: Location::Bag { column, row: 0 },
                     art: Some("data/hd/global/ui/items/misc/potion/healing_potion.sprite".into()),
+                    classic_art: None,
                     usable: false,
                     hover: ItemHover::default(),
                 },
@@ -2239,6 +2248,7 @@ mod tests {
             size: [1, 1],
             location: Location::Bag { column: 4, row: 2 },
             art: Some(art.into()),
+            classic_art: None,
             usable: true,
             hover: ItemHover::default(),
         };

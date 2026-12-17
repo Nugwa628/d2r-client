@@ -128,6 +128,7 @@ pub(super) struct ModOverlays {
     vendor: Option<VendorRefreshHandle>,
     belt: Option<BeltRefillPlugin>,
     dev_menu: Option<DevMenu>,
+    vendor_has_native_refresh: bool,
     /// Rectangles that took the pointer in the last drawn frame.
     hits: Vec<Rect>,
 }
@@ -151,6 +152,7 @@ impl ModOverlays {
             vendor: None,
             belt: None,
             dev_menu: None,
+            vendor_has_native_refresh: false,
             hits: Vec::new(),
         }
     }
@@ -186,6 +188,11 @@ impl ModOverlays {
     /// The `dev-menu` handle while that package is active; the entry still needs a host seat.
     pub fn set_dev_menu(&mut self, menu: Option<DevMenu>) {
         self.dev_menu = menu;
+    }
+
+    /// Suppresses the overlay reroll button while the vendor panel provides a native footer refresh button.
+    pub fn set_vendor_has_native_refresh(&mut self, active: bool) {
+        self.vendor_has_native_refresh = active;
     }
 
     /// Whether a focused panel text box owns the keyboard, so game hotkeys must stay quiet.
@@ -236,7 +243,7 @@ impl ModOverlays {
         if !self.enabled {
             return;
         }
-        let screen = Rect::new(0., 0., ui.w, ui.h);
+        let screen = ui.viewport();
         let anchors = frame.panels.anchors(screen);
         self.draw_hud(ui, frame, &anchors);
     }
@@ -247,7 +254,7 @@ impl ModOverlays {
             return false;
         }
         self.hits.clear();
-        let screen = Rect::new(0., 0., ui.w, ui.h);
+        let screen = ui.viewport();
         let anchors = frame.panels.anchors(screen);
         self.sync_panels();
         let over_panel = self.draw_panels(ui);
@@ -266,7 +273,8 @@ impl ModOverlays {
         let hud_frame = HudFrame { frame_index: self.frame_index, screen_w: ui.w as u32, screen_h: ui.h as u32, area_id: frame.area_id };
         self.hud.tick(now_ms, Duration::from_secs_f32(ui.input.dt.max(0.)), hud_frame);
         if self.hud.has_active_work() {
-            self.hud.draw(ui, anchors, frame.project, now_ms);
+            let ratio = hd_ratio(ui);
+            ui.scaled(ratio, |ui| self.hud.draw(ui, anchors, frame.project, now_ms));
         }
     }
 
@@ -318,8 +326,11 @@ impl ModOverlays {
     }
 
     fn draw_vendor_button(&mut self, ui: &mut Ui<'_>, frame: &OverlayFrame<'_>, anchors: &AnchorRects) -> bool {
+        if self.vendor_has_native_refresh {
+            return false;
+        }
         let (Some(handle), Some(vendor), Some(npc)) = (&self.vendor, anchors.vendor, frame.vendor_npc) else { return false };
-        let rect = vendor_button_rect(vendor, anchors.screen, ui.scale);
+        let rect = vendor_button_rect(vendor, anchors.screen, ui.scale * hd_ratio(ui));
         let remaining = handle.cooldown_remaining_at(frame.now);
         let ready = handle.can_reroll_at(frame.now);
         let label = if remaining.is_zero() { "Reroll".to_owned() } else { format!("Reroll {:.1}s", remaining.as_secs_f32()) };
@@ -338,8 +349,10 @@ impl ModOverlays {
         if !self.belt.as_ref().is_some_and(BeltRefillPlugin::enabled) {
             return;
         }
-        let rect = belt_indicator_rect(belt, anchors.screen, ui.scale);
-        let style = Style { shadow: Some(SHADOW), ..Style::new(FACE, INDICATOR_PT, INDICATOR_TEXT).align(HAlign::Left, VAlign::Center) };
+        let ratio = hd_ratio(ui);
+        let rect = belt_indicator_rect(belt, anchors.screen, ui.scale * ratio);
+        let shadow = (SHADOW.0, [SHADOW.1[0] * ratio, SHADOW.1[1] * ratio]);
+        let style = Style { shadow: Some(shadow), ..Style::new(FACE, INDICATOR_PT * ratio, INDICATOR_TEXT).align(HAlign::Left, VAlign::Center) };
         ui.text("Auto-Refill", &style, rect);
     }
 
@@ -348,7 +361,7 @@ impl ModOverlays {
             return false;
         }
         let Some(menu) = &self.dev_menu else { return false };
-        let rect = dev_button_rect(screen, ui.scale);
+        let rect = dev_button_rect(screen, ui.scale * hd_ratio(ui));
         let resp = ui.interact(id(&["mod-overlay", "dev-menu"]), rect, true);
         paint_button(ui, rect, "Dev", resp, true);
         if resp.clicked {
@@ -397,6 +410,10 @@ pub(super) fn dev_button_rect(screen: Rect, k: f32) -> Rect {
     Rect::new(screen.x + m, screen.y + m, DEV_BUTTON_W * k, BUTTON_H * k)
 }
 
+fn hd_ratio(ui: &Ui<'_>) -> f32 {
+    ui.mode.layout_height() / d2r_ui::ui::LAYOUT_HEIGHT
+}
+
 fn paint_button(ui: &mut Ui<'_>, rect: Rect, label: &str, resp: Resp, enabled: bool) {
     let fill = match (enabled, resp) {
         (false, _) => BUTTON_OFF,
@@ -404,7 +421,8 @@ fn paint_button(ui: &mut Ui<'_>, rect: Rect, label: &str, resp: Resp, enabled: b
         (_, r) if r.hovered => BUTTON_HOVER,
         _ => BUTTON_FILL,
     };
-    let edge = (EDGE * ui.scale).round().max(1.);
+    let ratio = hd_ratio(ui);
+    let edge = (EDGE * ui.scale * ratio).round().max(1.);
     ui.fill(rect, fill);
     for b in [
         Rect::new(rect.x, rect.y, rect.w, edge),
@@ -415,7 +433,7 @@ fn paint_button(ui: &mut Ui<'_>, rect: Rect, label: &str, resp: Resp, enabled: b
         ui.fill(b, BUTTON_EDGE);
     }
     let color = if enabled { TEXT } else { TEXT_DISABLED };
-    ui.text(label, &Style::new(FACE, BUTTON_PT, color).align(HAlign::Center, VAlign::Center), rect);
+    ui.text(label, &Style::new(FACE, BUTTON_PT * ratio, color).align(HAlign::Center, VAlign::Center), rect);
 }
 
 #[cfg(test)]
@@ -1005,5 +1023,99 @@ mod tests {
             assert!(ui.list.quads.len() > after_vendor, "Reroll quads must emit after the vendor panel");
         }
         assert_eq!(sent(&recorder), 1, "Reroll click fires even after vendor click_catcher ran first");
+    }
+
+    #[test]
+    fn classic_viewport_places_and_scales_overlays_inside_pillarbox() {
+        let mut rig = Rig::new();
+        let (_, recorder) = attached_vendor(&mut rig);
+        rig.overlays.set_belt_refill(Some(belt_plugin(true)));
+        dev_menu_with(&mut rig, SessionPolicy::SinglePlayer);
+        rig.hud
+            .set_layer("p", "l", 0, vec![HudCommand::Rect { pos: AnchoredPos::new(Anchor::TopLeft, 20., 10.), w: 100., h: 40., fill: 0xFFFFFFFF, border: 0, border_width: 0. }])
+            .unwrap();
+
+        let viewport = Rect::new(240., 0., 1440., 1080.);
+        let mode = d2r_ui::assets::UiMode::classic(viewport, [800., 600.]);
+        let hd_ratio = 600. / d2r_ui::ui::LAYOUT_HEIGHT;
+        let k = mode.scale() * hd_ratio;
+        assert!((k - 0.5).abs() < 1e-4, "expected 1080p-proportional scale, got {k}");
+
+        let vendor = Rect::new(384., 108., 576., 778.);
+        let belt = Rect::new(1000., 1000., 230., 58.);
+        let panels = PanelRects { vendor: Some(vendor), belt: Some(belt), ..PanelRects::default() };
+        let project = |_: f32, _: f32| None;
+        let input = hover([0., 0.]);
+        let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, 1920, 1080).with_mode(mode);
+        let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project };
+        rig.overlays.draw(&mut ui, &frame);
+        let (list, _, _) = ui.finish();
+        assert!(!list.quads.is_empty());
+        for q in &list.quads {
+            assert!(
+                q.dst[0] >= viewport.x - 1e-2 && q.dst[0] + q.dst[2] <= viewport.right() + 1e-2 && q.dst[1] >= viewport.y - 1e-2 && q.dst[1] + q.dst[3] <= viewport.bottom() + 1e-2,
+                "overlay quad {:?} escaped classic viewport {viewport:?}",
+                q.dst
+            );
+        }
+        assert!(
+            list.quads.iter().any(|q| (q.dst[0] - 250.).abs() < 0.05 && (q.dst[1] - 5.).abs() < 0.05 && (q.dst[2] - 50.).abs() < 0.05 && (q.dst[3] - 20.).abs() < 0.05),
+            "HUD layer rect must anchor to viewport origin and scale by hd_ratio"
+        );
+
+        let expected_reroll = vendor_button_rect(vendor, viewport, k);
+        let expected_dev = dev_button_rect(viewport, k);
+        let expected_belt = belt_indicator_rect(belt, viewport, k);
+        assert_eq!(rig.overlays.hits, vec![expected_reroll, expected_dev]);
+        assert!((expected_dev.x - 252.).abs() < 0.05 && (expected_dev.w - 55.).abs() < 0.05 && (expected_dev.h - 26.).abs() < 0.05, "{expected_dev:?}");
+        assert!((expected_reroll.w - 95.).abs() < 0.05 && (expected_reroll.h - 26.).abs() < 0.05, "{expected_reroll:?}");
+        assert!((expected_belt.w - 120.).abs() < 0.05 && (expected_belt.h - 18.).abs() < 0.05, "{expected_belt:?}");
+        assert!(expected_belt.x >= viewport.x && expected_belt.right() <= viewport.right() && expected_belt.y >= viewport.y && expected_belt.bottom() <= belt.y);
+
+        // Clicking the left pillarbox bar never hits Dev; clicking inside the Classic viewport hits Reroll.
+        let bar_click = Input { cursor: [20., 20.], pressed: true, down: true, ..Input::default() };
+        let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &bar_click, &mut rig.st, 1920, 1080).with_mode(mode);
+        assert!(!rig.overlays.draw(&mut ui, &frame));
+
+        let reroll_at = center(expected_reroll);
+        for (pressed, down, released) in [(true, true, false), (false, false, true)] {
+            let click = Input { cursor: reroll_at, pressed, down, released, ..Input::default() };
+            let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &click, &mut rig.st, 1920, 1080).with_mode(mode);
+            assert!(rig.overlays.draw(&mut ui, &frame));
+        }
+        assert_eq!(sent(&recorder), 1);
+    }
+
+    #[test]
+    fn vendor_reroll_suppressed_when_native_footer_refresh_is_active() {
+        let mut rig = Rig::new();
+        let (_, recorder) = attached_vendor(&mut rig);
+        let viewport = Rect::new(240., 0., 1440., 1080.);
+        let mode = d2r_ui::assets::UiMode::classic(viewport, [800., 600.]);
+        let k = mode.scale() * (600. / d2r_ui::ui::LAYOUT_HEIGHT);
+        let vendor = Rect::new(384., 108., 576., 778.);
+        let panels = PanelRects { vendor: Some(vendor), ..PanelRects::default() };
+        let at = center(vendor_button_rect(vendor, viewport, k));
+        let project = |_: f32, _: f32| None;
+
+        rig.overlays.set_vendor_has_native_refresh(true);
+        for (pressed, down, released) in [(true, true, false), (false, false, true)] {
+            let input = Input { cursor: at, pressed, down, released, ..Input::default() };
+            let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, 1920, 1080).with_mode(mode);
+            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project };
+            assert!(!rig.overlays.draw(&mut ui, &frame));
+            assert!(ui.finish().0.quads.is_empty());
+        }
+        assert!(rig.overlays.hits.is_empty());
+        assert_eq!(sent(&recorder), 0);
+
+        rig.overlays.set_vendor_has_native_refresh(false);
+        for (pressed, down, released) in [(true, true, false), (false, false, true)] {
+            let input = Input { cursor: at, pressed, down, released, ..Input::default() };
+            let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, 1920, 1080).with_mode(mode);
+            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project };
+            assert!(rig.overlays.draw(&mut ui, &frame));
+        }
+        assert_eq!(sent(&recorder), 1);
     }
 }

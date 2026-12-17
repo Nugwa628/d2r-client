@@ -153,6 +153,8 @@ pub struct GroundItemView {
     pub amount: GroundAmount,
     /// Item inventory footprint `[w, h]` from catalog, for full-bag pickup guard.
     pub size: Option<[u8; 2]>,
+    pub quality: Option<u8>,
+    pub quality_row: Option<u32>,
 }
 
 /// The amount carried by a ground item.
@@ -251,6 +253,11 @@ pub fn ground_items(items: &LiveItems) -> Vec<GroundItemView> {
                 arrival: items.ground_arrival(item.id).unwrap_or(0),
                 amount: amount_of(item, items.entry(item)),
                 size: items.size_of(item),
+                quality: item.quality.and_then(crate::worn_colour::quality_number),
+                quality_row: match item.quality_row {
+                    d2r_assets::item_catalog::WireRow::Row(r) => Some(u32::from(r)),
+                    _ => None,
+                },
                 art: view.and_then(|v| v.art),
             })
         })
@@ -575,6 +582,10 @@ pub fn deoverlap_labels(placed: &mut [Placed<GroundKey>], viewport_h: f32) {
 }
 
 pub fn deoverlap_labels_in_viewport(placed: &mut [Placed<GroundKey>], viewport_w: f32, viewport_h: f32) {
+    deoverlap_labels_in_rect(placed, Rect::new(0.0, 0.0, viewport_w, viewport_h));
+}
+
+pub fn deoverlap_labels_in_rect(placed: &mut [Placed<GroundKey>], viewport: Rect) {
     if placed.is_empty() || !stack_ground_labels_on() {
         return;
     }
@@ -582,22 +593,24 @@ pub fn deoverlap_labels_in_viewport(placed: &mut [Placed<GroundKey>], viewport_w
     let overlaps = |a: Rect, b: Rect| {
         a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
     };
-    // Keep stacked labels strictly inside the viewport and above the lower HUD bar (~12% of full-size height).
-    let max_bottom = if viewport_h >= 400.0 { viewport_h * 0.88 } else { viewport_h };
-    // clamp every label (including index 0) into the safe viewport first so edge drops never clip.
+    let min_x = viewport.x;
+    let min_y = viewport.y;
+    let vp_right = viewport.right();
+    // Reserve the lower HUD band (~12% of viewport height) when tall enough.
+    let max_bottom = if viewport.h >= 400.0 { viewport.y + viewport.h * 0.88 } else { viewport.bottom() };
     for p in placed.iter_mut() {
-        let max_x = (viewport_w - p.rect.w).max(0.0);
-        let max_y = (max_bottom - p.rect.h).max(0.0);
-        p.rect.x = p.rect.x.clamp(0.0, max_x);
-        p.rect.y = p.rect.y.clamp(0.0, max_y);
+        let max_x = (vp_right - p.rect.w).max(min_x);
+        let max_y = (max_bottom - p.rect.h).max(min_y);
+        p.rect.x = p.rect.x.clamp(min_x, max_x);
+        p.rect.y = p.rect.y.clamp(min_y, max_y);
     }
     if placed.len() <= 1 {
         return;
     }
     for i in 1..placed.len() {
         let orig = placed[i].rect;
-        let max_y = (max_bottom - orig.h).max(0.0);
-        let max_x = (viewport_w - orig.w).max(0.0);
+        let max_y = (max_bottom - orig.h).max(min_y);
+        let max_x = (vp_right - orig.w).max(min_x);
         let mut r = orig;
         let try_column = |cand: &mut Rect| -> bool {
             let mut going_down = false;
@@ -607,7 +620,7 @@ pub fn deoverlap_labels_in_viewport(placed: &mut [Placed<GroundKey>], viewport_w
                 };
                 if !going_down {
                     let up = hit.y - cand.h - GAP;
-                    if up >= 0.0 {
+                    if up >= min_y {
                         cand.y = up;
                     } else {
                         going_down = true;
@@ -630,16 +643,15 @@ pub fn deoverlap_labels_in_viewport(placed: &mut [Placed<GroundKey>], viewport_w
             placed[..i].iter().all(|p| !overlaps(*cand, p.rect))
         };
         if !try_column(&mut r) {
-            // Crowded column full: fan alternating right / left columns inside the viewport so zero labels collide.
             let step_x = orig.w.max(80.0) + GAP * 2.0;
             let mut placed_ok = false;
             for ring in 1..=12 {
                 for dir in [1.0f32, -1.0f32] {
                     let x = orig.x + dir * step_x * ring as f32;
-                    if x < 0.0 || x > max_x {
+                    if x < min_x || x > max_x {
                         continue;
                     }
-                    let mut alt = Rect::new(x, orig.y.clamp(0.0, max_y), orig.w, orig.h);
+                    let mut alt = Rect::new(x, orig.y.clamp(min_y, max_y), orig.w, orig.h);
                     if try_column(&mut alt) {
                         r = alt;
                         placed_ok = true;
@@ -650,11 +662,10 @@ pub fn deoverlap_labels_in_viewport(placed: &mut [Placed<GroundKey>], viewport_w
                     break;
                 }
             }
-            if !placed_ok && max_x > 0.0 {
-                // Edge fallback: sweep clamped columns across the full viewport width so corner piles never overlap.
-                let mut x = 0.0f32;
+            if !placed_ok && max_x > min_x {
+                let mut x = min_x;
                 while x <= max_x + 0.5 {
-                    let mut alt = Rect::new(x.min(max_x), orig.y.clamp(0.0, max_y), orig.w, orig.h);
+                    let mut alt = Rect::new(x.min(max_x), orig.y.clamp(min_y, max_y), orig.w, orig.h);
                     if try_column(&mut alt) {
                         r = alt;
                         placed_ok = true;
@@ -664,12 +675,12 @@ pub fn deoverlap_labels_in_viewport(placed: &mut [Placed<GroundKey>], viewport_w
                 }
             }
             if !placed_ok {
-                r.x = r.x.clamp(0.0, max_x);
-                r.y = r.y.clamp(0.0, max_y);
+                r.x = r.x.clamp(min_x, max_x);
+                r.y = r.y.clamp(min_y, max_y);
             }
         }
-        r.x = r.x.clamp(0.0, max_x);
-        r.y = r.y.clamp(0.0, max_y);
+        r.x = r.x.clamp(min_x, max_x);
+        r.y = r.y.clamp(min_y, max_y);
         placed[i].rect = r;
     }
 }
@@ -1710,6 +1721,8 @@ pub(crate) mod tests {
                 label: Some(label.into()),
                 amount,
                 size: None,
+                quality: if unique { Some(7) } else { Some(2) },
+                quality_row: None,
                 hover,
             }
         };
@@ -1844,6 +1857,8 @@ pub(crate) mod tests {
             label: Some("Spirit".into()),
             amount: GroundAmount::None,
             size: None,
+            quality: None,
+            quality_row: None,
             hover: broken_rw,
         }];
         let drawn = drawn_items(&[boxed(key, [400., 500., 20., 20.])]);
@@ -1885,6 +1900,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(amt),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let non_gold = GroundItemView {
@@ -2000,6 +2017,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(amount),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2054,6 +2073,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount,
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2121,6 +2142,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(amount),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2174,6 +2197,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(amount),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2338,6 +2363,8 @@ pub(crate) mod tests {
             label: Some("Gold".into()),
             amount: GroundAmount::Gold(100 + id),
             size: None,
+            quality: None,
+            quality_row: None,
             hover: ItemHover::default(),
         };
         let gate = AutoGoldGate { enabled: true, alive: true, cursor_empty: true, modal_open: false, gold_full: false };
@@ -2429,6 +2456,7 @@ pub(crate) mod tests {
                     location: Location::Bag { column: col, row },
                     size: [1, 1],
                     art: None,
+                    classic_art: None,
                     label: "Charm".into(),
                     usable: false,
                     hover: ItemHover::default(),
@@ -2451,6 +2479,8 @@ pub(crate) mod tests {
             arrival: 1,
             amount: GroundAmount::None,
             size: Some([1, 3]),
+            quality: None,
+            quality_row: None,
         };
         assert!(bag_has_no_room(&axe, false, Some(&full_inv), true), "full bag blocks closed-inventory pickup");
         assert!(
@@ -2478,5 +2508,94 @@ pub(crate) mod tests {
         assert!(picker.per_item_ms.is_empty(), "removed gold pile pruned from AutoGoldPicker");
         let drawn = drawn_items(&[boxed(gold.key, [400., 300., 20., 20.])]);
         assert!(labels_with_gold(&items_after, &drawn, |_| Tint::Default).is_empty(), "zero ghost labels after gold removal");
+    }
+
+    #[test]
+    fn deoverlap_labels_in_rect_clamps_pillarbox_4x3_and_widescreen_16x9() {
+        let pillarbox = Rect::new(240.0, 0.0, 1440.0, 1080.0);
+        let widescreen = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        for (tag, vp) in [("pillarbox", pillarbox), ("widescreen", widescreen)] {
+            let mut pile: Vec<_> = (1..=20)
+                .map(|id| {
+                    let (x, y) = if id <= 10 {
+                        (vp.x - 120.0, vp.bottom() - 10.0)
+                    } else {
+                        (vp.right() + 40.0, vp.y - 30.0)
+                    };
+                    Placed { key: GroundKey { id, spawn: 1 }, rect: Rect::new(x, y, 180.0, 28.0) }
+                })
+                .collect();
+            deoverlap_labels_in_rect(&mut pile, vp);
+            let max_bottom = vp.y + vp.h * 0.88;
+            for (i, p) in pile.iter().enumerate() {
+                assert!(
+                    p.rect.x >= vp.x && p.rect.x + p.rect.w <= vp.right() + 0.5,
+                    "{tag} label {i} escaped horizontal viewport {vp:?}: {:?}",
+                    p.rect
+                );
+                assert!(
+                    p.rect.y >= vp.y && p.rect.y + p.rect.h <= max_bottom + 0.5,
+                    "{tag} label {i} escaped vertical safe band {vp:?}: {:?}",
+                    p.rect
+                );
+                for (j, q) in pile.iter().enumerate().skip(i + 1) {
+                    let (a, b) = (p.rect, q.rect);
+                    let hit = a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                    assert!(!hit, "{tag} labels {i} and {j} overlapped: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ground_items_carries_classic_quality_and_quality_row() {
+        use d2_items::items::{CompleteHeader, ItemQuality, QualityData, QualityRow};
+
+        let mut l = live();
+        let mut uniq = bits(F, ItemMode::OnGround, ItemLocation::Ground { x: 5001, y: 5100 }, code(b"hax "));
+        uniq.complete = Some(CompleteHeader {
+            sockets_filled: 0,
+            item_level: 85,
+            quality: ItemQuality::Unique,
+            inv_gfx: None,
+            auto_affix: None,
+        });
+        uniq.quality_data = Some(QualityData::Unique(QualityRow::Row(250)));
+        l.apply(&ItemPacket {
+            opcode: 0x9c,
+            action: ItemAction::AddToGround,
+            length: 0,
+            component: 0,
+            item_id: 401,
+            owner: None,
+            item: uniq,
+        });
+
+        let mut set_item = bits(F, ItemMode::OnGround, ItemLocation::Ground { x: 5002, y: 5100 }, code(b"cap "));
+        set_item.complete = Some(CompleteHeader {
+            sockets_filled: 0,
+            item_level: 70,
+            quality: ItemQuality::Set,
+            inv_gfx: None,
+            auto_affix: None,
+        });
+        set_item.quality_data = Some(QualityData::Set(QualityRow::Row(79)));
+        l.apply(&ItemPacket {
+            opcode: 0x9c,
+            action: ItemAction::AddToGround,
+            length: 0,
+            component: 0,
+            item_id: 402,
+            owner: None,
+            item: set_item,
+        });
+
+        let items = ground_items(&l);
+        let u = items.iter().find(|g| g.key.id == 401).expect("unique ground item");
+        assert_eq!(u.quality, Some(7));
+        assert_eq!(u.quality_row, Some(250));
+        let s = items.iter().find(|g| g.key.id == 402).expect("set ground item");
+        assert_eq!(s.quality, Some(5));
+        assert_eq!(s.quality_row, Some(79));
     }
 }
