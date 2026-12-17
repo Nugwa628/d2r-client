@@ -1009,6 +1009,10 @@ struct UiState {
     stash_press: Option<crate::inventory_actions::StashClick>,
     char_layout: Option<CharacterPanelLayout>,
     char_panel: CharacterPanel,
+    /// The stat book's tabs over the character panel; plain until a mod supplies a `statbook.txt`.
+    stat_book: d2r_ui::stat_book::StatBookState,
+    /// The mod generation the stat book and the reference panel host were last synced to.
+    info_generation: Option<u64>,
     stat_spend_press: stat_spend_press::StatSpendPress,
     /// The Shift (assign all) stat spend confirmation (`assign_all`).
     assign_all: assign_all::AssignAllConfirm,
@@ -1241,6 +1245,7 @@ impl UiState {
             crate::mods::reap_disabled_plugins();
             self.sync_mod_keybinds();
         }
+        self.sync_info_panels();
         self.sync_dev_menu_policy(handles.dev_menu.as_ref());
         if let Some(belt) = &handles.belt_refill {
             let name = &self.snapshot.hud.character_name;
@@ -1273,12 +1278,66 @@ impl UiState {
     fn wind_down_mods(&mut self) {
         crate::mods::reap_disabled_plugins();
         self.sync_mod_keybinds();
+        self.sync_info_panels();
         if let Some(overlays) = self.mod_overlays.as_mut() {
             overlays.set_vendor_refresh(None);
             overlays.set_belt_refill(None);
             overlays.set_dev_menu(None);
         }
         crate::mods::set_hud_camera(None);
+    }
+
+    /// The reference panels and the stat book follow the enabled mods (re-read when the set changes); finished panel loads are logged every frame.
+    fn sync_info_panels(&mut self) {
+        let generation = crate::mods::mod_state_generation();
+        if self.info_generation != Some(generation) {
+            self.info_generation = Some(generation);
+            crate::mods::sync_reference_panels();
+            let text = crate::mods::current_statbook_text();
+            self.load_stat_book(text.as_deref());
+        }
+        crate::mods::poll_reference_panels();
+    }
+
+    /// Replaces the stat book's pages with a mod's `statbook.txt`; none or an unusable one leaves the plain book.
+    fn load_stat_book(&mut self, text: Option<&str>) {
+        let (fresh, rejected) = d2r_ui::stat_book::StatBookState::from_mod_text(text);
+        if let Some(err) = rejected {
+            crate::mods::record_startup_warning(format!("mod {}: {err}", crate::mods::STATBOOK_FILE));
+        }
+        self.stat_book.set_book(fresh.book().clone());
+    }
+
+    /// A key for the open reference panel, or a manifest hotkey that opens or closes one; `hotkeys_free`: no text box owns the keyboard.
+    fn reference_panel_key(&mut self, vk: Option<u16>, key: Option<&d2r_ui::search_list::Key>, hotkeys_free: bool) -> bool {
+        use crate::ui::ref_panel_host::Toggle;
+        let plain = !(self.ctrl || self.alt || self.shift);
+        crate::mods::with_reference_panels(|host| {
+            if host.any_open() {
+                if let Some(panel) = host.active_panel_mut() {
+                    if key.is_some_and(|key| panel.key(key)) {
+                        return true;
+                    }
+                } else if matches!(key, Some(d2r_ui::search_list::Key::Escape)) {
+                    host.close_all();
+                    return true;
+                }
+            }
+            if host.captures_keyboard() || !(hotkeys_free || host.any_open()) || !plain {
+                return false;
+            }
+            let Some(name) = vk.and_then(info_panels::vk_key_name) else { return false };
+            !matches!(host.toggle_by_key(&name), Toggle::Unknown)
+        })
+    }
+
+    /// A key for the stat book while the character panel shows it: tab stepping, page scrolling and the All Stats search.
+    fn stat_book_key(&mut self, key: &d2r_ui::search_list::Key) -> bool {
+        let open = self.char_panel.is_open();
+        if open != self.stat_book.is_open() {
+            if open { self.stat_book.open() } else { self.stat_book.close() }
+        }
+        info_panels::book_wants(open, self.stat_book.view(), self.stat_book.captures_keyboard(), key) && self.stat_book.key(key)
     }
 
     /// The dev menu follows the session owner; a menu (re)created by an enable starts server-managed until synced.
@@ -3618,6 +3677,8 @@ impl App {
             stash_press: None,
             char_layout,
             char_panel: CharacterPanel::default(),
+            stat_book: d2r_ui::stat_book::StatBookState::plain(),
+            info_generation: None,
             stat_spend_press: stat_spend_press::StatSpendPress::default(),
             assign_all: Default::default(),
             adv_layout,
@@ -4898,7 +4959,11 @@ impl App {
         ui.cube.set_feedback_style(PLACEMENT_FEEDBACK_STYLE);
         // The transaction refusal box is modal over the shop, the inventory and the stash (`super::vendor` note).
         // The assign-all confirmation is modal over the world and the panels too.
-        let notice_modal = ui.vendor.notice_modal(ui.snapshot.vendor.as_deref()) || ui.assign_all.is_open();
+        // The open reference panel is modal under its window: the panels and the world below do not see the pointer there.
+        let ref_window = crate::mods::with_reference_panels(|host| host.active_panel().is_some()).then(|| info_panels::ref_window([w, h]));
+        let notice_modal = ui.vendor.notice_modal(ui.snapshot.vendor.as_deref())
+            || ui.assign_all.is_open()
+            || ref_window.is_some_and(|r| r.contains(input.cursor));
         // Right-click (`RMB`) while in single-item smith Repair cursor mode cancels the repair
         // cursor cleanly and consumes that right press so it never buys a shop item or casts a right-hand skill.
         let cancel_repair_rmb = vendor_repair_rmb_cancel_on()
@@ -5219,6 +5284,7 @@ impl App {
         #[cfg(test)]
         let mut cards_drawn: Vec<item_hints::DrawnCard> = Vec::new();
         let (panel, layout, char_panel, char_layout) = (&mut ui.panel, ui.layout.as_ref(), &mut ui.char_panel, ui.char_layout.as_ref());
+        let stat_book = &mut ui.stat_book;
         let (pinned_belt, target_layout, target_strings) = (ui.belt_panel, &ui.target_layout, &ui.target_strings);
         let gold_layout = match (gold_for, ui.bank_gold_layouts.as_ref()) {
             (None, _) => ui.gold_layout.as_ref(),
@@ -5484,6 +5550,10 @@ impl App {
             }
             let stats_layout = adv_layout.filter(|_| adv_descs.is_some());
             covered.extend(character_catchers(u, char_panel, char_layout, adv, stats_layout).into_iter().flatten());
+            // The stat book's folder tabs sit above the character panel; its body is the panel's own place.
+            let book_layout = char_layout.filter(|_| char_panel.is_open()).map(|l| info_panels::book_layout(stat_book, CharacterPanel::bounds(u, l), u.h));
+            covered.extend(book_layout.as_ref().map(|b| b.tab_strip));
+            covered.extend(ref_window);
             if let Some(l) = quest_layout.filter(|_| quest_log.is_open()) {
                 covered.push(QuestLogPanel::bounds(u, l));
             }
@@ -5596,7 +5666,18 @@ impl App {
                 d2r_ui::ground_labels::paint(u, &look, &shown, &frame.placed, frame.selected.filter(|_| !pointer_moved_after_press), labels_under);
                 ground_target = ground_target_with_nopickup(frame.target, nopickup, show_all);
             }
-            if !fast_frame && let Some(l) = char_layout {
+            // Tab clicks and the page wheel first; the character panel draws only under its own tab.
+            if book_layout.is_some() != stat_book.is_open() {
+                if book_layout.is_some() { stat_book.open() } else { stat_book.close() }
+            }
+            if let Some(layout) = &book_layout {
+                let idle = Input { cursor: [-1., -1.], dt: u.input.dt, ..Default::default() };
+                let input = if gold_was_open || notice_modal { &idle } else { u.input };
+                let style = d2r_ui::text::Style::new(d2r_ui::mod_panel::PanelTheme::default().face, layout.line_h * 0.62 / u.scale.max(f32::EPSILON), [1.; 4]);
+                stat_book.pointer(layout, input, u.st.time, &|s| u.text_width(s, &style));
+            }
+            let sheet_view = book_layout.is_none() || stat_book.view() == d2r_ui::stat_book::BookView::Sheet;
+            if !fast_frame && sheet_view && let Some(l) = char_layout {
                 char_event = char_panel.draw(u, l, &sheet);
             }
             let pick_cursor = occlusion::title_cursor(cursor, ground_target.is_some());
@@ -5788,8 +5869,11 @@ impl App {
                     }
                 }
             }
-            with_character_pointer(u, gold_was_open || notice_modal, char_panel, adv, |u, char_panel, adv| {
-                if let Some(l) = char_layout {
+            let book_tabs_hover = book_layout.as_ref().is_some_and(|b| b.tab_strip.contains(u.input.cursor));
+            with_character_pointer(u, gold_was_open || notice_modal || book_tabs_hover, char_panel, adv, |u, char_panel, adv| {
+                if !sheet_view {
+                    char_panel.cancel_pointer();
+                } else if let Some(l) = char_layout {
                     let press_frame = u.input.pressed;
                     let gesture = press_frame || u.input.down || u.input.released;
                     char_event = char_panel.draw_with_stat_spending(u, l, &sheet, |attr| {
@@ -5816,6 +5900,12 @@ impl App {
                     });
                 }
             });
+            // The stat book over the character panel: the folder tabs, and the page or All Stats list under any tab but the sheet.
+            if let Some(layout) = &book_layout {
+                let hero = info_panels::HeroStats { snapshot: &ui.snapshot, tables: &ui.tables, strings: &u.assets.strings };
+                let frame = stat_book.snapshot(layout, &hero);
+                info_panels::paint_book(u, layout, &frame);
+            }
             // The character panel's place (module note). No dialogue, fixed icon frames; confirmed progress only.
             if let (Some(l), Some(names)) = (quest_layout, quest_names) {
                 let quest_t0 = std::time::Instant::now(); // ui (ZIP 47d bug D): a slow open is logged
@@ -5990,6 +6080,10 @@ impl App {
             }));
             if drawn_quest.is_none() {
                 npc_choice = npc_menu.draw(u, npc_menu_view.as_deref());
+            }
+            // The open mod reference panel over the panels; its window took the pointer under it (`notice_modal`).
+            if crate::mods::with_reference_panels(|host| host.active_panel_mut().map(|panel| panel.draw(u))).is_some_and(|frame| frame.consumed) {
+                over_panel = true;
             }
             // Top layer: the hovered item's description while nothing is carried (the panel reports no hover while
             // blocked by the drop gold dialog).
@@ -12064,6 +12158,15 @@ impl App {
                     }
                     return;
                 }
+                // The reference panels and the stat book take their keys before any game binding; a hotkey waits for a free keyboard.
+                let panel_key = overlay_key(&event, ui.ctrl);
+                let hotkeys_free = !text_input_owns_keys(ui);
+                if ui.reference_panel_key(key_vk(&event), panel_key.as_ref(), hotkeys_free)
+                    || panel_key.as_ref().is_some_and(|key| ui.stat_book_key(key))
+                {
+                    self.redraw();
+                    return;
+                }
                 // Open mod panels and their text boxes see the key before any game binding.
                 if let Some(overlays) = ui.mod_overlays.as_mut()
                     && let Some(panel_key) = overlay_key(&event, ui.ctrl)
@@ -13030,6 +13133,305 @@ fn extra_pages_contents<'a>(
     items.as_ref().map(|page| d2r_ui::inventory_tabs::PageContents::new(page.page, panel_items))
 }
 
+/// The native info panels' wiring: the stat book's folder tabs over the character panel and the mod reference panels.
+mod info_panels {
+    use super::{Snapshot, Tables};
+    use d2r_ui::draw::Rect;
+    use d2r_ui::mod_panel::{PanelScale, PanelTheme};
+    use d2r_ui::ref_panel::RefPanelLayout;
+    use d2r_ui::search_list::Key as PanelKey;
+    use d2r_ui::stat_book::{
+        BLOCK_RATE_STAT, BodySnapshot, BookView, Line, StatBookLayout, StatBookSnapshot, StatBookState, StatProvider, Tone,
+    };
+    use d2r_ui::text::{HAlign, Style, VAlign};
+    use d2r_ui::ui::Ui;
+
+    /// Folder tab height and page line height as fractions of the output height.
+    const TAB_HEIGHT: f32 = 0.028;
+    const LINE_HEIGHT: f32 = 0.024;
+    /// Fixed-point stats (itemstatcost `ValShift`) are shifted down by this many bits; every installed one uses 8.
+    const VALUE_SHIFT: u32 = 8;
+
+    /// The stat book's panel: the folder tabs sit above the character panel when there is room, else over its top edge.
+    pub(super) fn book_layout(book: &StatBookState, character: Rect, screen_h: f32) -> StatBookLayout {
+        let tab_h = (screen_h * TAB_HEIGHT).round().max(1.);
+        let panel = if character.y >= tab_h { Rect::new(character.x, character.y - tab_h, character.w, character.h + tab_h) } else { character };
+        book.layout(panel, tab_h, (screen_h * LINE_HEIGHT).round().max(1.))
+    }
+
+    /// The window of the open reference panel (the panel's own layout at the HD scale).
+    pub(super) fn ref_window(size: [u32; 2]) -> Rect {
+        RefPanelLayout::new([size[0] as f32, size[1] as f32], PanelScale::Hd).window
+    }
+
+    /// The live hero as the stat book reads it: the confirmed stat totals, then the base attributes the HUD holds.
+    pub(super) struct HeroStats<'a> {
+        pub snapshot: &'a Snapshot,
+        pub tables: &'a Tables,
+        pub strings: &'a std::collections::HashMap<String, String>,
+    }
+
+    impl StatProvider for HeroStats<'_> {
+        fn value(&self, stat: u16, class_param: bool) -> i32 {
+            // A class parameter needs a per-class total, which the snapshot does not carry.
+            if class_param {
+                return 0;
+            }
+            // The chance to block is not in the snapshot; the item to-block total (stat 20) is the confirmed part of it.
+            let stat = if stat == BLOCK_RATE_STAT { 20 } else { stat };
+            let total = match self.snapshot.stat_totals.binary_search_by_key(&stat, |&(id, _)| id) {
+                Ok(at) => self.snapshot.stat_totals[at].1,
+                Err(_) => self.snapshot.hud.attributes.get(&stat).map_or(0, |&v| i32::try_from(v).unwrap_or(i32::MAX)),
+            };
+            if self.tables.stat_is_shifted(stat) { total >> VALUE_SHIFT } else { total }
+        }
+
+        fn stat_text(&self, stat: u16, value: i32) -> Option<String> {
+            self.tables.stat_descriptions()?.line(stat, value)
+        }
+
+        fn text(&self, key: &str, english: &str) -> String {
+            self.strings.get(key).cloned().unwrap_or_else(|| english.to_owned())
+        }
+    }
+
+    /// The manifest key name of a Windows virtual key: `F1`..`F24`, `A`..`Z`, `0`..`9`.
+    pub(super) fn vk_key_name(vk: u16) -> Option<String> {
+        match vk {
+            0x70..=0x87 => Some(format!("F{}", vk - 0x6F)),
+            0x41..=0x5A | 0x30..=0x39 => char::from_u32(u32::from(vk)).map(String::from),
+            _ => None,
+        }
+    }
+
+    /// Whether the stat book takes `key`: typing and every key while its search box has the keyboard, else tab stepping and page scrolling.
+    pub(super) fn book_wants(open: bool, view: BookView, captures_keyboard: bool, key: &PanelKey) -> bool {
+        if !open {
+            return false;
+        }
+        if captures_keyboard {
+            return true;
+        }
+        match key {
+            PanelKey::Left | PanelKey::Right => true,
+            PanelKey::Up | PanelKey::Down | PanelKey::PageUp | PanelKey::PageDown | PanelKey::Home | PanelKey::End | PanelKey::Enter => view != BookView::Sheet,
+            _ => false,
+        }
+    }
+
+    /// Draws the folder tabs and, for a themed page or All Stats, the book's body over the character panel's place.
+    pub(super) fn paint_book(u: &mut Ui<'_>, layout: &StatBookLayout, snapshot: &StatBookSnapshot) {
+        let theme = PanelTheme::default();
+        let size = layout.line_h * 0.62 / u.scale.max(f32::EPSILON);
+        let base = Style::new(theme.face, size, theme.text);
+        let center = base.align(HAlign::Center, VAlign::Center);
+        let left = base.align(HAlign::Left, VAlign::Center);
+        let right = base.align(HAlign::Right, VAlign::Center);
+        for tab in &snapshot.tabs {
+            let fill = if tab.active { theme.tab_selected } else if tab.hovered { theme.button_hover } else { theme.tab };
+            u.fill(tab.rect, fill);
+            u.text(&tab.label, &center, tab.rect);
+        }
+        let body = layout.body;
+        let pad = (layout.line_h * 0.4).round();
+        if !matches!(snapshot.body, BodySnapshot::Sheet) {
+            u.fill(body, theme.window);
+            let edge = (layout.line_h / 12.).round().max(1.);
+            for b in [Rect::new(body.x, body.y, body.w, edge), Rect::new(body.x, body.bottom() - edge, body.w, edge), Rect::new(body.x, body.y, edge, body.h), Rect::new(body.right() - edge, body.y, edge, body.h)] {
+                u.fill(b, theme.border);
+            }
+        }
+        match &snapshot.body {
+            BodySnapshot::Sheet => {}
+            BodySnapshot::Page(page) => {
+                u.push_clip(body);
+                for line in &page.lines {
+                    let r = line.rect;
+                    let cell = |u: &mut Ui<'_>, cell: &d2r_ui::stat_book::Cell, r: Rect| {
+                        let inner = Rect::new(r.x + pad, r.y, (r.w - 2. * pad).max(0.), r.h);
+                        u.text(&cell.label, &left.color(Tone::Grey.rgba()), inner);
+                        u.text(&cell.value, &right.color(cell.tone.rgba()), inner);
+                    };
+                    match &line.line {
+                        Line::Empty => {}
+                        Line::Heading(text) => {
+                            u.text(text, &left.color(Tone::Gold.rgba()), Rect::new(r.x + pad, r.y, (r.w - 2. * pad).max(0.), r.h));
+                        }
+                        Line::Full(c) => cell(u, c, r),
+                        Line::Pair { left: l, right: rt } => {
+                            let half = r.w * 0.5;
+                            cell(u, l, Rect::new(r.x, r.y, half, r.h));
+                            if let Some(rt) = rt {
+                                cell(u, rt, Rect::new(r.x + half, r.y, r.w - half, r.h));
+                            }
+                        }
+                    }
+                }
+                u.pop_clip();
+            }
+            BodySnapshot::AllStats(all) => {
+                let search = d2r_ui::search_list::SearchTheme::default();
+                if let Some(rect) = all.search_rect {
+                    u.fill(rect, search.fill);
+                    let edge = (rect.h / 24.).round().max(1.);
+                    let border = if all.search_focused { search.border_focused } else { search.border };
+                    for b in [Rect::new(rect.x, rect.y, rect.w, edge), Rect::new(rect.x, rect.bottom() - edge, rect.w, edge), Rect::new(rect.x, rect.y, edge, rect.h), Rect::new(rect.right() - edge, rect.y, edge, rect.h)] {
+                        u.fill(b, border);
+                    }
+                    let inner = Rect::new(rect.x + pad, rect.y, (rect.w - 2. * pad).max(0.), rect.h);
+                    let (text, style) = if all.query.is_empty() && !all.search_focused { ("Search", left.color(search.hint)) } else { (all.query.as_str(), left) };
+                    u.text(text, &style, inner);
+                    u.text(&all.count_text(), &right.color(Tone::Grey.rgba()), inner);
+                }
+                u.push_clip(body);
+                for row in &all.rows {
+                    if row.selected {
+                        u.fill(row.rect, [0.84, 0.73, 0.48, 0.35]);
+                    } else if row.hovered {
+                        u.fill(row.rect, [1., 1., 1., 0.10]);
+                    }
+                    let inner = Rect::new(row.rect.x + pad, row.rect.y, (row.rect.w - 2. * pad).max(0.), row.rect.h);
+                    if row.heading {
+                        u.text(&row.text, &left.color(Tone::Gold.rgba()), inner);
+                        continue;
+                    }
+                    u.text(&row.text, &left, inner);
+                    if row.match_range.is_some() {
+                        u.text(row.hit(), &left.color(Tone::Gold.rgba()), inner);
+                        u.text(row.pre(), &left, inner);
+                    }
+                }
+                u.pop_clip();
+                if let Some(thumb) = all.scroll_thumb {
+                    u.fill(thumb, [0.55, 0.47, 0.3, 1.]);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::ui::ref_panel_host::{RefPanelHost, Toggle};
+        use d2_mod::data_patch::ReferencePanelDecl;
+        use d2r_ui::stat_book::{Cell, StatBookEvent};
+
+        fn live_snapshot() -> Snapshot {
+            let mut snapshot = Snapshot::default();
+            snapshot.stat_totals = vec![(17, 40), (20, 35), (39, 25)];
+            snapshot.hud.attributes.insert(0, 30);
+            snapshot.hud.attributes.insert(17, 1);
+            snapshot
+        }
+
+        #[test]
+        fn function_and_letter_keys_map_to_manifest_key_names() {
+            let names: Vec<_> = [0x70u16, 0x7B, 0x87, 0x41, 0x5A, 0x30, 0x39].into_iter().map(vk_key_name).collect();
+            assert_eq!(names, ["F1", "F12", "F24", "A", "Z", "0", "9"].map(|n| Some(n.to_owned())));
+            for vk in [0x00u16, 0x0D, 0x1B, 0x20, 0x6F, 0x88, 0xBA] {
+                assert_eq!(vk_key_name(vk), None, "{vk:#x} names no manifest key");
+            }
+        }
+
+        fn wait_ready(host: &mut RefPanelHost) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while host.panels().iter().any(|p| matches!(p.status, crate::ui::ref_panel_host::PanelStatus::Loading)) {
+                assert!(std::time::Instant::now() < deadline, "the panel load did not finish");
+                host.poll_ready();
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn a_pressed_virtual_key_toggles_the_panel_whose_manifest_key_it_names() {
+            let dir = std::env::temp_dir().join(format!("d2r_client_info_keys_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("help.tsv"), "V\t1\nC\tc\tCategory\nE\tc\tEntry\tsub\tentry\nL\twhite\tbody\n").unwrap();
+            let decl = |id: &str, key: Option<&str>| ReferencePanelDecl { id: id.into(), title: id.into(), file: "help.tsv".into(), key: key.map(str::to_owned) };
+            let mut host = RefPanelHost::new();
+            assert!(host.register_mod("keys", &dir, &[decl("help", Some("f1")), decl("plain", None), decl("lore", Some("L"))]).is_empty());
+            let toggle = |host: &mut RefPanelHost, vk: u16| vk_key_name(vk).map_or(Toggle::Unknown, |name| host.toggle_by_key(&name));
+
+            assert_eq!(toggle(&mut host, 0x71), Toggle::Unknown, "F2 is no panel's key");
+            assert_eq!(toggle(&mut host, 0x0D), Toggle::Unknown, "a key without a name opens nothing");
+            assert_eq!(toggle(&mut host, 0x70), Toggle::Loading, "F1 reaches the panel declared with key 'f1' while it loads");
+            wait_ready(&mut host);
+            assert!(host.any_open() && host.active_panel_mut().is_some(), "the panel opens as soon as its table is ready");
+            assert_eq!(toggle(&mut host, 0x4C), Toggle::Opened, "L swaps to the other panel");
+            assert_eq!(host.active_id(), Some(("keys", "lore")));
+            assert_eq!(toggle(&mut host, 0x4C), Toggle::Closed);
+            assert!(!host.any_open());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn the_book_takes_typing_only_while_its_search_has_the_keyboard() {
+            use d2r_ui::search_list::Key as K;
+            let sheet = BookView::Sheet;
+            assert!(!book_wants(false, BookView::AllStats, true, &K::Char('a')), "a closed book takes nothing");
+            assert!(book_wants(true, sheet, false, &K::Left) && book_wants(true, sheet, false, &K::Right), "the arrows step the tabs under any tab");
+            assert!(!book_wants(true, sheet, false, &K::Down), "the sheet scrolls nothing");
+            assert!(book_wants(true, BookView::Page(0), false, &K::PageDown) && book_wants(true, BookView::AllStats, false, &K::End));
+            assert!(!book_wants(true, BookView::AllStats, false, &K::Char('i')), "an unfocused search leaves hotkeys alone");
+            assert!(book_wants(true, BookView::AllStats, true, &K::Char('i')) && book_wants(true, BookView::AllStats, true, &K::Escape));
+        }
+
+        #[test]
+        fn the_hero_adapter_reads_totals_then_the_hud_attributes() {
+            let (snapshot, tables, strings) = (live_snapshot(), Tables::default(), std::collections::HashMap::from([("k".to_owned(), "Localized".to_owned())]));
+            let stats = HeroStats { snapshot: &snapshot, tables: &tables, strings: &strings };
+            assert_eq!(stats.value(17, false), 40, "the confirmed total wins over the HUD's base value");
+            assert_eq!(stats.value(0, false), 30, "a stat without a total reads the HUD attribute");
+            assert_eq!(stats.value(999, false), 0, "an unknown stat is 0");
+            assert_eq!(stats.value(17, true), 0, "a class parameter has no per-class total");
+            assert_eq!(stats.value(BLOCK_RATE_STAT, false), 35, "the block pseudo stat reads the item to-block total");
+            assert_eq!(stats.text("k", "English"), "Localized");
+            assert_eq!(stats.text("missing", "English"), "English");
+            assert_eq!(stats.stat_text(17, 40), None, "no installed wording: no line");
+        }
+
+        #[test]
+        fn a_page_of_the_book_shows_the_live_hero_stats() {
+            let (snapshot, tables, strings) = (live_snapshot(), Tables::default(), Default::default());
+            let values = HeroStats { snapshot: &snapshot, tables: &tables, strings: &strings };
+            let mut book = StatBookState::plain();
+            book.open();
+            let layout = book_layout(&book, Rect::new(100., 300., 800., 700.), 1080.);
+            assert!(book.select_tab(1), "the first themed page is tab 1");
+            assert!(book.take_events().contains(&StatBookEvent::TabChanged { tab: 1 }));
+            let BodySnapshot::Page(page) = book.snapshot(&layout, &values).body else { panic!("tab 1 is a themed page") };
+            let cells: Vec<&Cell> = page
+                .lines
+                .iter()
+                .flat_map(|l| match &l.line {
+                    Line::Full(c) => vec![c],
+                    Line::Pair { left, right } => std::iter::once(left).chain(right).collect(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            let value_of = |label: &str| cells.iter().find(|c| c.label == label).map(|c| c.value.clone());
+            assert_eq!(value_of("Strength").as_deref(), Some("30"), "from the HUD attribute");
+            assert_eq!(value_of("Dexterity").as_deref(), Some("0"));
+            book.select_tab(book.tabs().all_stats());
+            let BodySnapshot::AllStats(all) = book.snapshot(&layout, &values).body else { panic!("the last tab is All Stats") };
+            assert!(all.total_rows > 0 && all.rows.iter().any(|r| !r.heading), "All Stats lists rows for the live totals");
+        }
+
+        #[test]
+        fn the_tab_strip_sits_above_the_character_panel_when_there_is_room() {
+            let book = StatBookState::plain();
+            let tab_h = (1080. * TAB_HEIGHT).round();
+            let roomy = book_layout(&book, Rect::new(100., 300., 800., 700.), 1080.);
+            assert_eq!(roomy.tab_strip.y, 300. - tab_h);
+            assert_eq!(roomy.body, Rect::new(100., 300., 800., 700.), "the body is the character panel's own place");
+            let tight = book_layout(&book, Rect::new(100., 4., 800., 700.), 1080.);
+            assert_eq!(tight.tab_strip.y, 4., "without room the strip covers the panel's top edge");
+            assert_eq!(tight.tabs.len(), book.tabs().count() as usize);
+        }
+    }
+}
+
 /// The panel key of a window key event, if it is one the mod panels' text boxes and lists understand.
 fn overlay_key(event: &winit::event::KeyEvent, ctrl: bool) -> Option<d2r_ui::search_list::Key> {
     use d2r_ui::search_list::Key as K;
@@ -13096,6 +13498,8 @@ fn text_input_owns_keys(ui: &UiState) -> bool {
         || ui.trade.gold_open()
         || (ui.overlay.screen == Screen::Bestiary && ui.overlay.bestiary.search_owns_keys())
         || ui.mod_overlays.as_ref().is_some_and(|overlays| overlays.captures_keyboard())
+        || (ui.char_panel.is_open() && ui.stat_book.captures_keyboard())
+        || crate::mods::with_reference_panels(|host| host.any_open())
 }
 
 /// Classifies a bag item label into a belt-stacking category (`None` = not belt-eligible).

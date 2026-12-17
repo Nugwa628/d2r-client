@@ -36,6 +36,7 @@ use crate::mods::stash_send::StashSend;
 use crate::mods::stash_tabs::{StashTabsHandle, StashTabsPlugin};
 use crate::mods::vendor_refresh::{VendorRefreshHandle, VendorRefreshPlugin};
 use crate::ui::mod_panel_bridge::PanelHost;
+use crate::ui::ref_panel_host::{LoadEvent, RefPanelHost, RegisterIssue};
 
 /// Environment variable selecting the client mods directory.
 pub const MODS_DIR_ENV: &str = "D2R_MODS_DIR";
@@ -436,6 +437,7 @@ pub fn teardown_plugin(plugin_id: &str) {
     }
     panel_host().clear_plugin(plugin_id);
     telemetry_handle().remove_subscriber(plugin_id);
+    unregister_reference_panels(plugin_id);
 }
 
 static LAST_ENABLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -628,6 +630,7 @@ fn register_bundled_showcase_mods(
 /// zero overhead and zero active hooks on unmodded runs.
 pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     clear_diagnostics();
+    clear_reference_panels();
     {
         let mut cfg_slot = ACTIVE_STARTUP_CONFIG
             .lock()
@@ -737,21 +740,153 @@ pub fn ensure_host_bridges() {
     crate::ui::mod_panel_bridge::register_host_services(d2_mod::global_hooks(), &panel_host());
 }
 
-/// Publishes what the mod manifests declare to the host: default loot filters, and keybinds for the Controls rows.
+/// Publishes what the mod manifests declare to the host: default loot filters, reference panels, and keybinds for the Controls rows.
 fn install_declared_assets(manager: &ModManager) {
-    let (filters, rejected) = mod_loot_filters(&directory_manifests(manager, true));
+    let enabled = directory_manifests(manager, true);
+    let (filters, rejected) = mod_loot_filters(&enabled);
     for (mod_id, err) in rejected {
         record_mod_load_error(&mod_id, err);
     }
     for err in crate::loot::store::set_mod_filter_files(filters) {
         record_startup_warning(format!("mod loot filter rejected: {err}"));
     }
+    register_reference_panels(&enabled);
     let declared = directory_manifests(manager, false)
         .into_iter()
         .filter(|(manifest, _)| !manifest.keybinds.is_empty())
         .map(|(manifest, _)| (manifest.id, manifest.keybinds))
         .collect();
     *DECLARED_KEYBINDS.lock().unwrap_or_else(|e| e.into_inner()) = declared;
+}
+
+#[derive(Default)]
+struct ReferencePanels {
+    host: RefPanelHost,
+    registered: BTreeSet<String>,
+}
+
+static REFERENCE_PANELS: OnceLock<Mutex<ReferencePanels>> = OnceLock::new();
+
+fn reference_panels() -> std::sync::MutexGuard<'static, ReferencePanels> {
+    REFERENCE_PANELS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `f` on the process-wide reference panel host the window toggles, keys and draws; never call [`with_manager`] inside `f`.
+pub fn with_reference_panels<R>(f: impl FnOnce(&mut RefPanelHost) -> R) -> R {
+    f(&mut reference_panels().host)
+}
+
+fn report_reference_issues(issues: Vec<RegisterIssue>) {
+    for issue in issues {
+        let message = format!("reference panel {}: {}", issue.panel_id, issue.message);
+        if issue.rejected {
+            record_mod_load_error(&issue.mod_id, message);
+        } else {
+            record_startup_warning(format!("mod {}: {message}", issue.mod_id));
+        }
+    }
+}
+
+/// Registers the `[[reference_panels]]` of the given enabled mods that are not registered yet and drops the panels of mods no longer in the list.
+fn register_reference_panels(enabled: &[(ModManifest, PathBuf)]) {
+    let issues = {
+        let mut panels = reference_panels();
+        let ReferencePanels { host, registered } = &mut *panels;
+        let stale: Vec<String> = registered.iter().filter(|id| !enabled.iter().any(|(m, _)| &m.id == *id)).cloned().collect();
+        for id in stale {
+            host.unregister_mod(&id);
+            registered.remove(&id);
+        }
+        let fresh: Vec<(ModManifest, PathBuf)> =
+            enabled.iter().filter(|(m, _)| !m.reference_panels.is_empty() && registered.insert(m.id.clone())).cloned().collect();
+        host.register_from_manifests(&fresh)
+    };
+    report_reference_issues(issues);
+}
+
+/// Registers the reference panels of the mods enabled now (the window calls it when the enabled set changed).
+pub fn sync_reference_panels() {
+    if let Some(enabled) = with_manager(|manager| directory_manifests(manager, true)) {
+        register_reference_panels(&enabled);
+    }
+}
+
+fn unregister_reference_panels(mod_id: &str) {
+    let mut panels = reference_panels();
+    panels.host.unregister_mod(mod_id);
+    panels.registered.remove(mod_id);
+}
+
+/// Drops every registered reference panel (startup, shutdown).
+pub fn clear_reference_panels() {
+    let mut panels = reference_panels();
+    panels.host.clear();
+    panels.registered.clear();
+}
+
+/// Records the failed reference panel loads in the Mods diagnostics and logs the finished ones.
+pub fn record_reference_load_events(events: &[LoadEvent]) {
+    for event in events {
+        match &event.result {
+            Ok(entries) => eprintln!("d2r-client: mod '{}' reference panel '{}' ready ({entries} entries)", event.mod_id, event.panel_id),
+            Err(why) => {
+                eprintln!("d2r-client: mod '{}' reference panel '{}' failed to load: {why}", event.mod_id, event.panel_id);
+                record_mod_runtime_error(&event.mod_id, format!("reference panel {}: {why}", event.panel_id));
+            }
+        }
+    }
+}
+
+/// Collects the reference panel loads that finished since the last call (never blocks) and records them.
+pub fn poll_reference_panels() {
+    let events = with_reference_panels(RefPanelHost::poll_ready);
+    record_reference_load_events(&events);
+}
+
+/// File a mod supplies at its root to replace the stat book's pages.
+pub const STATBOOK_FILE: &str = "statbook.txt";
+const MAX_STATBOOK_BYTES: u64 = 1024 * 1024;
+
+fn read_confined_text(mod_dir: &Path, rel: &str, limit: u64) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let file = match d2_mod::confined_fs::open_confined_file(mod_dir, rel, true) {
+        Ok(file) => file,
+        Err(d2_mod::confined_fs::ConfinedOpenError::NotFound) => return Ok(None),
+        Err(err) => return Err(format!("{rel}: {err}")),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("{rel}: cannot read: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{rel}: larger than {limit} bytes"));
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| format!("{rel}: not valid UTF-8"))
+}
+
+/// The `statbook.txt` of the last enabled mod (load order) that has one, with the mods whose file was unreadable.
+fn statbook_text_of(manifests: &[(ModManifest, PathBuf)]) -> (Option<String>, Vec<(String, String)>) {
+    let (mut text, mut rejected) = (None, Vec::new());
+    for (manifest, dir) in manifests {
+        match read_confined_text(dir, STATBOOK_FILE, MAX_STATBOOK_BYTES) {
+            Ok(Some(found)) => text = Some(found),
+            Ok(None) => {}
+            Err(err) => rejected.push((manifest.id.clone(), err)),
+        }
+    }
+    (text, rejected)
+}
+
+/// The stat book text an enabled mod supplies (`None`: no mod does, the window keeps the plain book); unreadable files are recorded per mod.
+pub fn read_statbook_text(manager: &ModManager) -> Option<String> {
+    let (text, rejected) = statbook_text_of(&directory_manifests(manager, true));
+    for (mod_id, err) in rejected {
+        record_mod_load_error(&mod_id, format!("stat book {err}"));
+    }
+    text
+}
+
+/// [`read_statbook_text`] for the active client manager.
+pub fn current_statbook_text() -> Option<String> {
+    with_manager(|manager| read_statbook_text(manager)).flatten()
 }
 
 static ASSET_OVERLAYS_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -954,6 +1089,7 @@ fn activate_wanted_resilient(
 
 /// Dispatches `lifecycle.shutdown` and disables all active mods cleanly on process exit.
 pub fn shutdown(reason: &str) {
+    clear_reference_panels();
     let taken = CLIENT_MOD_MANAGER.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(mut manager) = taken else {
         return;
@@ -2582,6 +2718,114 @@ value = "25"
         filters[0].2.read_to_string(&mut body).unwrap();
         assert_eq!((filters[0].0.as_str(), body.as_str()), ("Name alpha", "x"));
         assert_eq!(rejected.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["alpha", "alpha", "beta"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn info_fixture(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("d2r_client_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in ["a/docs", "b/docs"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["a/docs/one.tsv", "a/docs/two.tsv", "b/docs/three.tsv"] {
+            std::fs::write(root.join(file), "V\t1\nC\tc\tCategory\nE\tc\tEntry\tsub\tentry\nL\twhite\tbody\n").unwrap();
+        }
+        root
+    }
+
+    fn info_manifest(id: &str, panels: &[(&str, &str, Option<&str>)]) -> ModManifest {
+        let mut manifest = ModManifest::parse_toml(&format!("id = '{id}'\nname = 'Name {id}'\nversion = '1.0.0'\n")).unwrap();
+        manifest.reference_panels = panels
+            .iter()
+            .map(|(panel, file, key)| d2_mod::data_patch::ReferencePanelDecl {
+                id: (*panel).to_owned(),
+                title: format!("Title {panel}"),
+                file: (*file).to_owned(),
+                key: key.map(str::to_owned),
+            })
+            .collect();
+        manifest
+    }
+
+    fn registered_panels(mod_ids: &[&str]) -> Vec<(String, String, Option<String>)> {
+        with_reference_panels(|host| {
+            host.panels().into_iter().filter(|p| mod_ids.contains(&p.mod_id.as_str())).map(|p| (p.mod_id, p.id, p.key)).collect()
+        })
+    }
+
+    #[test]
+    fn reference_panels_register_report_issues_and_tear_down_with_their_mod() {
+        let root = info_fixture("ref_panels");
+        let mods = vec![
+            (
+                info_manifest(
+                    "refwire-a",
+                    &[("help", "docs/one.tsv", Some("F1")), ("bad", "../escape.tsv", None), ("again", "docs/two.tsv", Some("f1"))],
+                ),
+                root.join("a"),
+            ),
+            (info_manifest("refwire-b", &[("other", "docs/three.tsv", None)]), root.join("b")),
+        ];
+        register_reference_panels(&mods);
+        let ids = ["refwire-a", "refwire-b"];
+        let panels = registered_panels(&ids);
+        assert_eq!(panels.len(), 3, "the escaping declaration is not registered: {panels:?}");
+        assert!(panels.contains(&("refwire-a".into(), "help".into(), Some("F1".into()))));
+        assert!(panels.contains(&("refwire-a".into(), "again".into(), None)), "a key another panel holds is dropped, the panel stays");
+        assert!(panels.contains(&("refwire-b".into(), "other".into(), None)));
+        let diagnostics = diagnostics_snapshot();
+        assert!(diagnostics.load_errors.get("refwire-a").is_some_and(|e| e.contains("bad")), "a rejected declaration is a load error");
+        assert!(diagnostics.startup_warnings.iter().any(|w| w.contains("refwire-a") && w.contains("key F1 is already used")));
+
+        register_reference_panels(&mods);
+        assert_eq!(registered_panels(&ids).len(), 3, "registering the same mods again adds nothing");
+
+        teardown_plugin("refwire-a");
+        assert_eq!(registered_panels(&ids), [("refwire-b".to_owned(), "other".to_owned(), None)], "a disabled mod takes its panels with it");
+
+        register_reference_panels(&[]);
+        assert!(registered_panels(&ids).is_empty(), "a mod that left the enabled list loses its panels");
+
+        register_reference_panels(&mods);
+        assert_eq!(registered_panels(&ids).len(), 3);
+        clear_reference_panels();
+        assert!(with_reference_panels(|host| host.is_empty()), "shutdown clears the host");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_reference_loads_reach_the_mod_diagnostics() {
+        record_reference_load_events(&[
+            LoadEvent { mod_id: "refwire-load".into(), panel_id: "ok".into(), result: Ok(3) },
+            LoadEvent { mod_id: "refwire-load".into(), panel_id: "broken".into(), result: Err("cannot open".into()) },
+        ]);
+        let errors = diagnostics_snapshot().runtime_errors.get("refwire-load").cloned().unwrap_or_default();
+        assert_eq!(errors, ["reference panel broken: cannot open"], "only the failed load is an error");
+    }
+
+    #[test]
+    fn statbook_text_comes_from_the_last_mod_that_has_one_and_stays_confined() {
+        let root = info_fixture("statbook");
+        let mods = vec![
+            (info_manifest("refwire-a", &[]), root.join("a")),
+            (info_manifest("refwire-b", &[]), root.join("b")),
+        ];
+        assert_eq!(statbook_text_of(&mods), (None, Vec::new()), "no mod supplies one: the plain book stays");
+        std::fs::write(root.join("a").join(STATBOOK_FILE), "statbook\t1\n").unwrap();
+        assert_eq!(statbook_text_of(&mods).0.as_deref(), Some("statbook\t1\n"));
+        std::fs::write(root.join("b").join(STATBOOK_FILE), "statbook\t1\npage\tp\tP\n").unwrap();
+        assert_eq!(statbook_text_of(&mods).0.as_deref(), Some("statbook\t1\npage\tp\tP\n"), "the later mod in load order wins");
+
+        std::fs::write(root.join("b").join(STATBOOK_FILE), vec![b'x'; MAX_STATBOOK_BYTES as usize + 1]).unwrap();
+        let (text, rejected) = statbook_text_of(&mods);
+        assert_eq!(text.as_deref(), Some("statbook\t1\n"), "an oversized file is refused and the earlier book stays");
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].0, "refwire-b");
+        std::fs::write(root.join("b").join(STATBOOK_FILE), [0xff, 0xfe]).unwrap();
+        assert!(statbook_text_of(&mods).1[0].1.contains("UTF-8"));
+
+        assert!(read_confined_text(&root.join("a"), "../b/statbook.txt", 64).is_err(), "no path leaves the mod directory");
+        assert_eq!(read_confined_text(&root.join("a"), "missing.txt", 64), Ok(None));
         let _ = std::fs::remove_dir_all(root);
     }
 
