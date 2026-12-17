@@ -135,6 +135,8 @@ impl Target {
             if grid.opened != opened || grid.size != [10, 10] {
                 return None;
             }
+        } else if !panel.tabs.is_advanced(tab) {
+            return None;
         }
         Some(target)
     }
@@ -315,12 +317,48 @@ impl Target {
         }
     }
 
-    pub(super) fn withdraw(self, snapshot: &Snapshot, click: AdvancedClick, size: [u8; 2]) -> Option<Action> {
-        if self.view != (click.tab, 0) || !(2..=4).contains(&click.tab) {
+    pub(super) fn deposit_carried(
+        self,
+        snapshot: &Snapshot,
+        tabs: &StashTabs,
+        bag_item_id: u32,
+    ) -> Option<Action> {
+        if self.view.0 <= SHARED || !tabs.is_advanced(self.view.0) {
+            return None;
+        }
+        let inv = snapshot.inventory.as_deref()?;
+        let item = inv.items.iter().find(|i| i.id == bag_item_id)?;
+        let Location::Bag { column: x, row: y } = item.location else {
+            return None;
+        };
+        if x >= 10 || y >= 4 {
+            return None;
+        }
+        let code = item.hover.base_code.as_deref()?;
+        if code.trim().eq_ignore_ascii_case("box") || !tabs.has_material_slot(code) {
+            return None;
+        }
+        self.wrap(
+            snapshot,
+            Request::Deposit {
+                from: Slot {
+                    tab: Tab::Backpack,
+                    x,
+                    y,
+                },
+            },
+        )
+    }
+
+    pub(super) fn withdraw(self, snapshot: &Snapshot, tabs: &StashTabs, click: AdvancedClick, size: [u8; 2]) -> Option<Action> {
+        if self.view != (click.tab, 0) || click.tab <= SHARED || !tabs.is_advanced(click.tab) {
             return None;
         }
         let bank: &SharedBank = snapshot.shared_bank.as_deref()?;
-        let (_, index, available) = bank.materials.iter().find(|(code, _, _)| code == &click.code)?;
+        let (_, index, available) = bank
+            .materials
+            .iter()
+            .find(|(code, _, _)| code.trim().eq_ignore_ascii_case(click.code.trim()))?;
         if *available == 0 {
             return None;
         }
@@ -625,7 +663,7 @@ mod tests {
             shift: false,
         };
         assert_eq!(
-            target.withdraw(&snapshot, click.clone(), [1, 1]),
+            target.withdraw(&snapshot, &panel.tabs, click.clone(), [1, 1]),
             expected(Request::Move {
                 from: Slot {
                     tab: Tab::Materials,
@@ -651,9 +689,9 @@ mod tests {
             })
         );
         assert_eq!(target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), None);
-        assert_eq!(target.withdraw(&snapshot, click.clone(), [10, 4]), None);
+        assert_eq!(target.withdraw(&snapshot, &panel.tabs, click.clone(), [10, 4]), None);
         Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).materials[0].2 = 0;
-        assert_eq!(target.withdraw(&snapshot, click, [1, 1]), None);
+        assert_eq!(target.withdraw(&snapshot, &panel.tabs, click, [1, 1]), None);
     }
 
     #[test]
@@ -681,14 +719,14 @@ mod tests {
         let click = AdvancedClick { tab: 2, code: "xyz".into(), ctrl: true, shift: false };
         let mut image = snapshot.shared_bank.take().unwrap();
         assert_eq!(Target::current(&snapshot, &panel), None);
-        assert_eq!(old.withdraw(&snapshot, click.clone(), [1, 1]), None);
+        assert_eq!(old.withdraw(&snapshot, &panel.tabs, click.clone(), [1, 1]), None);
         let bank = Arc::make_mut(&mut image);
         bank.generation += 1;
         bank.materials = vec![("xyz".into(), 42, 99)];
         snapshot.shared_bank = Some(image);
-        assert_eq!(old.withdraw(&snapshot, click.clone(), [1, 1]), None);
+        assert_eq!(old.withdraw(&snapshot, &panel.tabs, click.clone(), [1, 1]), None);
         let ready = Target::current(&snapshot, &panel).unwrap();
-        let Some(Action::SharedBank { opened: 4, generation, action }) = ready.withdraw(&snapshot, click, [1, 1]) else {
+        let Some(Action::SharedBank { opened: 4, generation, action }) = ready.withdraw(&snapshot, &panel.tabs, click, [1, 1]) else {
             panic!("expected a material withdrawal");
         };
         assert_eq!(generation, 78);
@@ -790,5 +828,165 @@ mod tests {
             bag_item.hover.quality = Some(HoverQuality::Unique);
         }
         assert!(shared_target.movement(&snapshot, move_to_shared).is_some(), "distinct unique cm2 allowed");
+    }
+
+    fn seven_tab_layout_tree() -> serde_json::Value {
+        let slot = |code: &str, x: i32, y: i32| {
+            serde_json::json!({
+                "type": "AdvancedStashSlotWidget",
+                "fields": { "rect": { "x": x, "y": y, "width": 98, "height": 98 }, "itemCode": code }
+            })
+        };
+        let overlay = |name: &str, file: &str| {
+            serde_json::json!({
+                "type": "ImageWidget",
+                "name": name,
+                "fields": { "rect": { "x": 86, "y": 212 }, "filename": file, "visible": false }
+            })
+        };
+        let selector = |name: &str, label: &str| {
+            serde_json::json!({
+                "type": "ImageWidget",
+                "name": name,
+                "fields": { "rect": { "x": 98, "y": 1236, "width": 250, "height": 150 }, "filename": "sel_bg", "visible": false },
+                "children": [
+                    { "type": "TextBoxWidget", "fields": { "rect": { "x": 0, "y": 0, "width": 250, "height": 40 }, "text": label } },
+                    { "type": "ButtonWidget", "fields": { "rect": { "x": 45, "y": 74, "width": 64, "height": 64 }, "filename": "left", "onClickMessage": "PanelManager:OpenPanel:SubPage" } },
+                    { "type": "ButtonWidget", "fields": { "rect": { "x": 141, "y": 74, "width": 64, "height": 64 }, "filename": "right", "onClickMessage": "PanelManager:OpenPanel:SubPage" } }
+                ]
+            })
+        };
+        serde_json::json!({
+            "type": "BankPanel",
+            "fields": { "backgroundFile": ["personal", "shared", "gems", "materials", "runes"] },
+            "children": [
+                {
+                    "type": "TabBarWidget",
+                    "name": "BankTabs",
+                    "fields": {
+                        "textStrings": ["Personal", "Shared", "Gems", "Materials", "Runes", "Relics", "Orbs"]
+                    }
+                },
+                {
+                    "type": "Widget",
+                    "name": "advancedstash_gems",
+                    "children": [slot("gcv", 100, 220)]
+                },
+                overlay("mat_ov", "ov_mat"),
+                {
+                    "type": "Widget",
+                    "name": "advancedstash_materials",
+                    "children": [
+                        slot("rvs", 200, 500),
+                        slot("m01", 100, 220)
+                    ]
+                },
+                overlay("relics_ov", "ov_relics"),
+                overlay("orbs_ov", "ov_orbs"),
+                {
+                    "type": "Widget",
+                    "name": "advancedstash_runes",
+                    "children": [
+                        slot("r01", 100, 220),
+                        slot("A0+", 100, 220),
+                        slot("!_B", 100, 220)
+                    ]
+                },
+                selector("sel_p0", "Page 1"),
+                selector("sel_p1", "Page 2")
+            ]
+        })
+    }
+
+    fn seven_tab_fixture() -> (Snapshot, StashPanel) {
+        let (mut snapshot, mut panel) = fixture();
+        panel.tabs.reload_layout();
+        panel.tabs.load(seven_tab_layout_tree, &Default::default());
+        panel.tabs.normalize_codes(|code| matches!(code, "!@B" | "A0+" | "gcv" | "rvs" | "m01" | "r01"));
+        let bank = Arc::make_mut(snapshot.shared_bank.as_mut().unwrap());
+        bank.materials = vec![
+            ("a0+".into(), 0x0205, 4),
+            ("!@b".into(), 0x0306, 2),
+            ("m01".into(), 0x0103, 9),
+        ];
+        (snapshot, panel)
+    }
+
+    #[test]
+    fn extended_advanced_tabs_withdraw_case_insensitively() {
+        let (snapshot, mut panel) = seven_tab_fixture();
+        assert!(panel.tabs.select(5));
+        let tab5 = Target::current(&snapshot, &panel).unwrap();
+        let click5 = AdvancedClick { tab: 5, code: "A0+".into(), ctrl: false, shift: false };
+        assert_eq!(
+            tab5.withdraw(&snapshot, &panel.tabs, click5.clone(), [1, 1]),
+            expected(Request::Move {
+                from: Slot::material(0x0205),
+                to: Slot { tab: Tab::Backpack, x: 0, y: 1 },
+                count: 1,
+            })
+        );
+        assert!(panel.tabs.select(6));
+        let tab6 = Target::current(&snapshot, &panel).unwrap();
+        let click6 = AdvancedClick { tab: 6, code: "!@B".into(), ctrl: false, shift: false };
+        assert_eq!(
+            tab6.withdraw(&snapshot, &panel.tabs, click6, [1, 1]),
+            expected(Request::Move {
+                from: Slot::material(0x0306),
+                to: Slot { tab: Tab::Backpack, x: 0, y: 1 },
+                count: 1,
+            })
+        );
+        assert_eq!(tab6.withdraw(&snapshot, &panel.tabs, click5, [1, 1]), None);
+        let invalid = AdvancedClick { tab: 7, code: "A0+".into(), ctrl: false, shift: false };
+        assert_eq!(tab6.withdraw(&snapshot, &panel.tabs, invalid, [1, 1]), None);
+    }
+
+    #[test]
+    fn deposit_carried_deposits_stackable_items_and_ignores_non_stackable() {
+        let (mut snapshot, mut panel) = seven_tab_fixture();
+        let mut non_stack = item(4, 1, 0);
+        non_stack.hover.base_code = Some("swd".into());
+        let mut cube = item(5, 2, 0);
+        cube.hover.base_code = Some("box".into());
+        let mut equipped = item(6, 0, 0);
+        equipped.location = Location::Equipment(1);
+        equipped.hover.base_code = Some("a0+".into());
+        {
+            let inv = Arc::make_mut(snapshot.inventory.as_mut().unwrap());
+            inv.items[0].hover.base_code = Some("!@b".into());
+            inv.items.extend([non_stack, cube, equipped]);
+        }
+        let from = Slot { tab: Tab::Backpack, x: 0, y: 0 };
+        for tab in [2, 3, 4, 5, 6] {
+            assert!(panel.tabs.select(tab));
+            let target = Target::current(&snapshot, &panel).unwrap();
+            assert_eq!(target.deposit_carried(&snapshot, &panel.tabs, 3), expected(Request::Deposit { from }));
+            assert_eq!(target.deposit_carried(&snapshot, &panel.tabs, 4), None);
+            assert_eq!(target.deposit_carried(&snapshot, &panel.tabs, 5), None);
+            assert_eq!(target.deposit_carried(&snapshot, &panel.tabs, 6), None);
+        }
+        assert!(panel.tabs.select(PERSONAL));
+        let personal = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(personal.deposit_carried(&snapshot, &panel.tabs, 3), None);
+    }
+
+    #[test]
+    fn ctrl_shortcut_deposits_across_extended_tabs_and_sub_pages() {
+        let (mut snapshot, mut panel) = seven_tab_fixture();
+        Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0].hover.base_code = Some("m01".into());
+        let from = Slot { tab: Tab::Backpack, x: 0, y: 0 };
+
+        assert!(panel.tabs.select(3));
+        panel.tabs.set_sub_page(3, 1);
+        assert_eq!(panel.tabs.sub_page(3), 1);
+        let mat_p1 = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(mat_p1.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), expected(Request::Deposit { from }));
+
+        for tab in [5, 6] {
+            assert!(panel.tabs.select(tab));
+            let target = Target::current(&snapshot, &panel).unwrap();
+            assert_eq!(target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), expected(Request::Deposit { from }));
+        }
     }
 }

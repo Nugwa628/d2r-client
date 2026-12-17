@@ -6409,6 +6409,22 @@ impl App {
                     }
                     compare_drawn = Some((item.id, drawn.cycle.is_some()));
                 }
+            } else if nothing_carried
+                && let Some((code, slot_rect)) = stash.hovered_slot()
+                && let Some(label) = super::panels::bank_slot_label(code, u.assets)
+            {
+                let count = stash.tabs.slot_count(code);
+                let mut lines = vec![item_tooltip::Line::new(label, Tint::Default)];
+                if count > 0 {
+                    lines.push(item_tooltip::Line::new(format!("Quantity: {count}"), Tint::Default));
+                }
+                let look = item_tooltip::Look::from_assets(u.assets);
+                let card = item_tooltip::Card::new(lines, Vec::new());
+                let drawn_rect = item_tooltip::draw_card(u, &look, slot_rect, &card);
+                #[cfg(test)]
+                if let Some(rect) = drawn_rect {
+                    cards_drawn.push(item_hints::DrawnCard::of(&card.body, &card.hints, rect));
+                }
             }
             // Draw deferred HUD Skill Picker & Skill Bar Button tooltips on the top tooltip layer
             // so open Character Sheet / Inventory / Skill Tree panels never clip them.
@@ -6715,16 +6731,32 @@ impl App {
         if let Some(event) = navigation {
             ui.page_carry = selected.or(ui.page_carry).and_then(|c| c.navigate(&ui.snapshot, &ui.stash, event));
         }
+        let advanced_drop_click = ui.stash.take_advanced_drop_click();
         let mut bank_action = None;
         if navigation.is_none() && let Some(t) = target {
             if bank_shortcut {
                 bank_action = t.shortcut(
                     &ui.snapshot, &ui.stash.tabs, ui.panel.hovered_item(), ui.stash.hovered_item(), bank_ctrl, press_shift,
                 );
-            } else if let Some(click) = advanced && ui.panel.selected_item(&inventory).is_none()
-                && !stash_carrying && !cube_carrying && ui.snapshot.item_targeting.is_none()
+            } else if advanced_drop_click
+                && let Some(selected_item_id) = ui.panel.selected_item(&inventory)
+                && !stash_carrying
+                && !cube_carrying
+                && ui.snapshot.item_targeting.is_none()
             {
-                bank_action = super::panels::bank_item_size(&click.code).and_then(|size| t.withdraw(&ui.snapshot, click, size));
+                if let Some(action) = t.deposit_carried(&ui.snapshot, &ui.stash.tabs, selected_item_id) {
+                    bank_action = Some(action);
+                    ui.panel.clear_local_selection();
+                    ui.panel.forget_press();
+                }
+            } else if let Some(click) = advanced
+                && ui.panel.selected_item(&inventory).is_none()
+                && !stash_carrying
+                && !cube_carrying
+                && ui.snapshot.item_targeting.is_none()
+            {
+                bank_action = super::panels::bank_item_size(&click.code)
+                    .and_then(|size| t.withdraw(&ui.snapshot, &ui.stash.tabs, click, size));
             }
         }
         let press_ctrl = item_ctrl || pointer.is_some_and(|p| p.bank_ctrl);
@@ -7128,6 +7160,9 @@ impl App {
             ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
         }
         if let Some(request) = ui.panel.take_send_to_stash() {
+            if ui.snapshot.shared_negotiated {
+                ui.stash.ensure_expansion_tabs_loaded(&ui.overlay.assets);
+            }
             let item_types: Option<Vec<&str>> = ui
                 .snapshot
                 .inventory

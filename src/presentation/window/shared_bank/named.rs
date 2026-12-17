@@ -324,6 +324,19 @@ pub(in crate::presentation::window) fn send_to_stash(
     if !port.available() {
         return Err(SendRefusal::Send(SendError::Unavailable));
     }
+    let bag_item = snapshot.inventory.as_deref().and_then(|inv| {
+        inv.items
+            .iter()
+            .find(|item| item.id == request.item && matches!(item.location, Location::Bag { .. }))
+    });
+    if snapshot.shared_negotiated
+        && tabs.selected_named().is_none()
+        && let Some(item) = bag_item
+        && item.hover.base_code.as_deref().is_some_and(|code| tabs.layout_has_material_slot(code))
+    {
+        port.send(request.item, TAB_MATERIALS).map_err(SendRefusal::Send)?;
+        return Ok((request.item, TAB_MATERIALS));
+    }
     let stackable_pages = port.stackable_pages();
     let tab = if let Some(chosen) = tabs.selected_named() {
         chosen
@@ -333,10 +346,7 @@ pub(in crate::presentation::window) fn send_to_stash(
         send_tab(tabs, request).ok_or(SendRefusal::NoNamedTab)?
     };
     let wire = wire_send_page(tab)?;
-    let in_bag = snapshot.inventory.as_deref().is_some_and(|inv| {
-        inv.items.iter().any(|item| item.id == request.item && matches!(item.location, Location::Bag { .. }))
-    });
-    if !in_bag {
+    if bag_item.is_none() {
         return Err(SendRefusal::ItemNotInBag);
     }
     if item_types.is_some_and(|types| !tab_permits(tab, types)) {

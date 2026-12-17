@@ -183,10 +183,16 @@ fn bank_slots(assets: &d2r_ui::assets::Assets) -> &'static [d2r_ui::stash_tabs::
     static SLOTS: OnceLock<Vec<AdvancedCount>> = OnceLock::new();
     SLOTS.get_or_init(|| {
         let tree = merged(assets, d2r_ui::stash_panel::layout_file(Variant::Expansion), 0);
-        let Ok(layout) = StashTabsLayout::from_tree(&tree, &assets.profile) else { return Vec::new() };
-        layout.slots.into_iter().flatten().map(|slot| AdvancedCount {
-            icon: item_icon(&slot.code), code: slot.code, count: 0,
-        }).collect()
+        let Ok(mut layout) = StashTabsLayout::from_tree(&tree, &assets.profile) else { return Vec::new() };
+        layout.normalize_codes(|code| bank_item(code).is_some());
+        layout
+            .all_slots()
+            .map(|slot| AdvancedCount {
+                icon: item_icon(&slot.code),
+                code: slot.code.clone(),
+                count: 0,
+            })
+            .collect()
     })
 }
 
@@ -203,7 +209,11 @@ fn bank_counts(
     }
     let mut entries = slots.to_vec();
     for entry in &mut entries {
-        if let Some((_, _, count)) = bank.materials.iter().find(|(code, ..)| code == &entry.code) {
+        if let Some((_, _, count)) = bank
+            .materials
+            .iter()
+            .find(|(code, ..)| code.trim().eq_ignore_ascii_case(entry.code.trim()))
+        {
             entry.count = *count;
         }
     }
@@ -224,6 +234,21 @@ pub fn bank_caps(bank: &super::SharedBank, assets: &d2r_ui::assets::Assets) -> d
 pub(super) fn item_icon(code: &str) -> Option<String> {
     let entry = bank_item(code)?;
     super::model::item_icon(entry.base_icon.hd.path()?).map(str::to_owned)
+}
+
+pub fn bank_slot_label(code: &str, assets: &d2r_ui::assets::Assets) -> Option<String> {
+    if let Some(entry) = bank_item(code) {
+        if let Some(name) = entry.display_name.as_deref().filter(|s| !s.is_empty()) {
+            return Some(name.to_owned());
+        }
+        if let Some(name) = assets.strings.get(&entry.name_key).filter(|s| !s.is_empty()) {
+            return Some(name.clone());
+        }
+        if !entry.row_name.is_empty() {
+            return Some(entry.row_name.clone());
+        }
+    }
+    assets.strings.get(code.trim()).filter(|s| !s.is_empty()).cloned()
 }
 
 pub fn bank_item_size(code: &str) -> Option<[u8; 2]> {
@@ -265,6 +290,30 @@ mod tests {
         bank.pending = false;
         bank.materials.clear();
         assert_eq!(bank_counts(&slots, &bank), slots);
+    }
+
+    #[test]
+    fn bank_counts_match_codes_case_insensitively() {
+        use d2r_ui::stash_tabs::AdvancedCount;
+        let slots = [
+            AdvancedCount { code: "A0+".into(), icon: Some("first".into()), count: 0 },
+            AdvancedCount { code: "!@B".into(), icon: Some("second".into()), count: 0 },
+            AdvancedCount { code: "r01 ".into(), icon: None, count: 0 },
+        ];
+        let bank = super::super::SharedBank {
+            materials: vec![
+                ("a0+".into(), 10, 7),
+                ("!@b".into(), 11, 3),
+                ("R01".into(), 12, 99),
+            ],
+            ..Default::default()
+        };
+        let counts = bank_counts(&slots, &bank);
+        assert_eq!(counts[0].count, 7);
+        assert_eq!(counts[1].count, 3);
+        assert_eq!(counts[2].count, 99);
+        assert_eq!(counts[0].icon.as_deref(), Some("first"));
+        assert_eq!(counts[1].icon.as_deref(), Some("second"));
     }
 
     #[test]

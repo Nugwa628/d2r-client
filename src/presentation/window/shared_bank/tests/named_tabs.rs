@@ -422,3 +422,63 @@ fn named_tab_sends_route_to_backing_shared_page_not_named_tab_index() {
     );
     assert_eq!(*port.sent.borrow(), [(3, 3), (3, 4), (3, 3), (3, 4)]);
 }
+
+#[test]
+fn send_to_stash_routes_slotted_codes_to_materials_without_named_tabs() {
+    use crate::mods::stash_send::TAB_MATERIALS;
+
+    let (mut snapshot, mut panel) = seven_tab_fixture();
+    panel.set_open(false);
+    assert!(panel.tabs.named_tabs().is_empty());
+
+    let mut upper = item(10, 1, 0);
+    upper.hover.base_code = Some("a0+".into());
+    let mut symbol = item(11, 2, 0);
+    symbol.hover.base_code = Some("!@b".into());
+    let mut subpage = item(12, 3, 0);
+    subpage.hover.base_code = Some("M01".into());
+    let mut sword = item(13, 4, 0);
+    sword.hover.base_code = Some("swd".into());
+    Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items.extend([upper, symbol, subpage, sword]);
+
+    let port = FakeSend::new(true);
+    assert_eq!(send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 10, tab: 0 }, None, &port), Ok((10, TAB_MATERIALS)));
+    assert_eq!(send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 11, tab: 0 }, None, &port), Ok((11, TAB_MATERIALS)));
+    assert_eq!(send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 12, tab: 0 }, None, &port), Ok((12, TAB_MATERIALS)));
+    assert_eq!(
+        send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 13, tab: 0 }, Some(&["weap"]), &port),
+        Err(SendRefusal::NoNamedTab)
+    );
+    assert_eq!(*port.sent.borrow(), [(10, TAB_MATERIALS), (11, TAB_MATERIALS), (12, TAB_MATERIALS)]);
+
+    snapshot.shared_negotiated = false;
+    assert_eq!(
+        send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 10, tab: 0 }, None, &port),
+        Err(SendRefusal::NoNamedTab)
+    );
+}
+
+#[test]
+fn send_all_to_stash_routes_slotted_codes_without_named_tabs() {
+    use crate::mods::stash_send::TAB_MATERIALS;
+
+    let (mut snapshot, mut panel) = seven_tab_fixture();
+    panel.set_open(false);
+    assert!(panel.tabs.named_tabs().is_empty());
+
+    let mut upper = item(20, 1, 0);
+    upper.hover.base_code = Some("a0+".into());
+    let mut symbol = item(21, 2, 0);
+    symbol.hover.base_code = Some("!@b".into());
+    let mut subpage = item(22, 3, 0);
+    subpage.hover.base_code = Some("M01".into());
+    let mut sword = item(23, 4, 0);
+    sword.hover.base_code = Some("swd".into());
+    Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items = vec![upper, symbol, subpage, sword];
+
+    let port = FakeSend::new(true);
+    let is_material = |code: &str| panel.tabs.layout_has_material_slot(code);
+    let outcome = send_all_to_stash(&snapshot, &panel.tabs, |_| None, is_material, |_| false, &port).unwrap();
+    assert_eq!(outcome, BulkSendOutcome { sent: 3, rate_limited: false });
+    assert_eq!(*port.sent.borrow(), [(20, TAB_MATERIALS), (21, TAB_MATERIALS), (22, TAB_MATERIALS)]);
+}
