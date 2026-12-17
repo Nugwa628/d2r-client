@@ -4,6 +4,9 @@ use d2_gs::stash::{Action as Request, Slot, Tab};
 use d2r_ui::stash_panel::{GoldTransfer, StashMove, StashPanel, StashPlace};
 use d2r_ui::stash_tabs::{AdvancedClick, PERSONAL, SHARED, StashTabs, shared_stash_item_allowed};
 
+#[allow(dead_code)] // the window host and `m4-cl-wiring` consume these
+pub(super) mod named;
+
 /// Enforces Shared Stash item rules (no Horadric Cube, no duplicate unique charms per shared tab).
 fn shared_item_allowed(item: &ItemView, dest: &StashView) -> bool {
     let is_unique = item.hover.quality == Some(HoverQuality::Unique);
@@ -116,7 +119,8 @@ impl Target {
     pub(super) fn current(snapshot: &Snapshot, panel: &StashPanel) -> Option<Self> {
         let (opened, true, image) = epoch(snapshot)? else { return None };
         let (generation, pending) = image?;
-        if pending || !panel.is_open() {
+        // A chosen named tab reads as Personal to the panel; its moves never take a stock stash action.
+        if pending || !panel.is_open() || panel.tabs.selected_named().is_some() {
             return None;
         }
         let tab = panel.tabs.tab();
@@ -330,6 +334,7 @@ impl Target {
 #[cfg(test)]
 mod tests {
     mod cross_page;
+    mod named_tabs;
     use super::*;
     use crate::presentation::{InventoryView, ItemView};
     use d2r_ui::stash_tabs::StashCaps;
