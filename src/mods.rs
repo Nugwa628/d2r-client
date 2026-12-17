@@ -464,34 +464,43 @@ fn enabled_fingerprint(manager: &ModManager) -> u64 {
     hasher.finish()
 }
 
-/// Records `now` as the enabled set and tears down every plugin that left it or transitioned through
-/// disable (`extra_disabled`); bumps [`mod_state_generation`] and records pending keybind resets.
-fn settle_enabled_set(now: Vec<String>, extra_disabled: Vec<String>) -> Vec<String> {
-    let mut gone: Vec<String> = {
+/// Synchronous teardown invoked by `ModManager::disable_mod` at the exact disable transition,
+/// before any subsequent `enable_mod` in the same closure can initialize a replacement instance.
+fn on_plugin_disabled_now(plugin_id: &str) {
+    teardown_plugin(plugin_id);
+    PENDING_KEYBIND_RESETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(plugin_id.to_owned());
+    MOD_STATE_GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Records `now` as the enabled set and tears down any plugin that left it without already being
+/// torn down synchronously via [`on_plugin_disabled_now`].
+fn settle_enabled_set(now: Vec<String>, already_disabled: Vec<String>) -> Vec<String> {
+    let gone: Vec<String> = {
         let mut last = LAST_ENABLED.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == now && extra_disabled.is_empty() {
+        if *last == now {
             return Vec::new();
         }
         let gone = last.iter().filter(|id| !now.contains(id)).cloned().collect();
         *last = now;
         gone
     };
-    for id in extra_disabled {
-        if !gone.contains(&id) {
-            gone.push(id);
-        }
-    }
     MOD_STATE_GENERATION.fetch_add(1, Ordering::AcqRel);
-    if !gone.is_empty() {
-        let mut resets = PENDING_KEYBIND_RESETS.lock().unwrap_or_else(|e| e.into_inner());
-        for id in &gone {
-            resets.insert(id.clone());
+    let mut torn = Vec::new();
+    for id in gone {
+        if already_disabled.contains(&id) {
+            continue;
         }
+        PENDING_KEYBIND_RESETS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone());
+        teardown_plugin(&id);
+        torn.push(id);
     }
-    for id in &gone {
-        teardown_plugin(id);
-    }
-    gone
+    torn
 }
 
 /// Tears down every plugin that left the enabled set since the last settle; returns their ids.
@@ -657,6 +666,7 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
 
     let hooks = Arc::clone(d2_mod::global_hooks());
     let mut manager = ModManager::new(Arc::clone(&hooks));
+    manager.set_on_plugin_disabled(Arc::new(on_plugin_disabled_now));
     manager.set_asset_reader(Arc::new(GameFilesAssetReader));
     manager.set_logger(Arc::new(ClientModLogger));
     manager.set_net_sender(crate::play::mod_net::global_sender());

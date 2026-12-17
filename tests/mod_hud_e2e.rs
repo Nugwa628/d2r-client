@@ -775,7 +775,7 @@ fn a_disable_and_re_enable_between_two_frames_does_not_keep_the_old_state() {
 #[test]
 fn a_disable_and_re_enable_inside_one_manager_closure_still_tears_down_and_resets_keys() {
     let env = Env::start("probe-hud", REWRITE);
-    let (host, panels, _telemetry) = show_everything(&env);
+    let (host, panels, telemetry) = show_everything(&env);
     let _ = mods::take_pending_keybind_resets();
     let generation = mods::mod_state_generation();
 
@@ -789,6 +789,13 @@ fn a_disable_and_re_enable_inside_one_manager_closure_still_tears_down_and_reset
     assert!(mods::take_pending_keybind_resets().contains("probe-hud"), "the disable transition is queued for keybind reset");
     assert_eq!((host.layer_count(), host.plugin_float_count("probe-hud"), panels.is_open(PANEL)), (0, 0, false), "old state was torn down despite matching enabled-set fingerprints");
     assert!(panels.open_panels("probe-hud").is_empty());
+    assert_eq!(telemetry.active_streams(), STREAM_BUFFS | STREAM_DAMAGE, "the replacement instance's on_enable telemetry subscription survived");
+
+    // Verify the replacement instance still receives live telemetry and renders new HUD state.
+    env.server_frame(&timers_frame());
+    env.server_frame(&damage_frame());
+    drive(1);
+    assert_eq!((host.layer_count(), host.plugin_float_count("probe-hud")), (1, 1), "replacement instance actively handles post-reload telemetry");
 }
 
 #[test]
