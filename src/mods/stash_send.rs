@@ -1,6 +1,6 @@
 //! Client side of the `stash-send` feature package: rate-limited send requests over the mod channel and decoded replies for the message log.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -103,6 +103,8 @@ struct State {
     attached: Option<Arc<dyn ModNetSender>>,
     bucket: Option<TokenBucket>,
     messages: VecDeque<String>,
+    stackable_pages: BTreeSet<u8>,
+    stackable_codes: BTreeSet<String>,
 }
 
 impl State {
@@ -169,6 +171,26 @@ impl StashSend {
         if state.enabled {
             state.attached = state.host_sender.clone();
         }
+    }
+
+    /// Sets the configured stackable target pages and eligible item base codes from `[config.stash-send]`.
+    pub fn set_rules(&self, pages: BTreeSet<u8>, codes: BTreeSet<String>) {
+        let mut state = self.lock();
+        state.stackable_pages = pages;
+        state.stackable_codes = codes.into_iter().map(|c| c.trim().to_ascii_lowercase()).filter(|c| !c.is_empty()).collect();
+    }
+
+    pub fn stackable_pages(&self) -> Vec<u8> {
+        self.lock().stackable_pages.iter().copied().collect()
+    }
+
+    pub fn has_code_rules(&self) -> bool {
+        !self.lock().stackable_codes.is_empty()
+    }
+
+    pub fn is_stackable_code(&self, code: &str) -> bool {
+        let key = code.trim().to_ascii_lowercase();
+        !key.is_empty() && self.lock().stackable_codes.contains(&key)
     }
 
     /// Whether a send request can go out: the package is active and its channel is attached and assigned.
@@ -252,6 +274,8 @@ impl ModPlugin for StashSendPlugin {
         state.enabled = false;
         state.package.unbind();
         state.host_sender = None;
+        state.stackable_pages.clear();
+        state.stackable_codes.clear();
         state.clear_session();
         Ok(())
     }
@@ -510,5 +534,19 @@ mod tests {
         let rig = rig(None);
         assert_eq!(rig.plugin.metadata().id.as_str(), MOD_ID);
         assert_eq!(SendError::RateLimited.to_string(), "Too many send requests, wait a moment.");
+    }
+
+    #[test]
+    fn stackable_rules_match_codes_case_insensitively_and_survive_world_leave() {
+        let mut rig = rig(Some(Recorder::new(CHANNEL)));
+        rig.enable();
+        rig.handle.set_rules([3, 4].into_iter().collect(), ["R01".to_owned(), " &01 ".to_owned()].into_iter().collect());
+        assert!(rig.handle.has_code_rules());
+        assert_eq!(rig.handle.stackable_pages(), vec![3, 4]);
+        assert!(rig.handle.is_stackable_code("r01"));
+        assert!(rig.handle.is_stackable_code("&01"));
+        assert!(!rig.handle.is_stackable_code("hax"));
+        rig.leave_world();
+        assert!(rig.handle.is_stackable_code("r01"), "manifest rules persist across world sessions");
     }
 }

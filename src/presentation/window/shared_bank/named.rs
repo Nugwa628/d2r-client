@@ -30,6 +30,15 @@ impl TabsPort for StashTabsHandle {
 pub(in crate::presentation::window) trait SendPort {
     fn available(&self) -> bool;
     fn send(&self, guid: u32, tab: u8) -> Result<(), SendError>;
+    fn stackable_pages(&self) -> Vec<u8> {
+        Vec::new()
+    }
+    fn has_code_rules(&self) -> bool {
+        false
+    }
+    fn is_stackable_code(&self, _code: &str) -> bool {
+        false
+    }
 }
 
 impl SendPort for StashSend {
@@ -39,6 +48,18 @@ impl SendPort for StashSend {
 
     fn send(&self, guid: u32, tab: u8) -> Result<(), SendError> {
         StashSend::send(self, guid, tab)
+    }
+
+    fn stackable_pages(&self) -> Vec<u8> {
+        StashSend::stackable_pages(self)
+    }
+
+    fn has_code_rules(&self) -> bool {
+        StashSend::has_code_rules(self)
+    }
+
+    fn is_stackable_code(&self, code: &str) -> bool {
+        StashSend::is_stackable_code(self, code)
     }
 }
 
@@ -247,6 +268,43 @@ fn send_tab(tabs: &StashTabs, request: SendToStash) -> Option<&NamedTab> {
     }
 }
 
+fn route_named_tab<'a>(
+    tabs: &'a StashTabs,
+    item_types: Option<&[&str]>,
+    stackable_pages: &[u8],
+) -> Option<&'a NamedTab> {
+    let matches_page = |named: &NamedTab| {
+        stackable_pages.is_empty()
+            || u8::try_from(named.tab).is_ok_and(|t| stackable_pages.contains(&t))
+    };
+    if let Some(types) = item_types {
+        if let Some(named) = tabs.named_tabs().iter().find(|n| matches_page(n) && tab_permits(n, types)) {
+            return Some(named);
+        }
+        return tabs.named_tabs().iter().find(|n| tab_permits(n, types));
+    }
+    tabs.selected_named()
+        .or_else(|| tabs.named_tabs().iter().find(|n| matches_page(n)))
+        .or_else(|| tabs.named_tabs().first())
+}
+
+/// Summary of a bulk Send-to-Stash click over the backpack.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::presentation::window) struct BulkSendOutcome {
+    pub sent: usize,
+    pub rate_limited: bool,
+}
+
+impl BulkSendOutcome {
+    pub fn summary(self) -> String {
+        if self.sent > 0 {
+            format!("Sent {} item(s) to stash.", self.sent)
+        } else {
+            "No storable items to send.".to_owned()
+        }
+    }
+}
+
 /// Handles a drained [`SendToStash`]: resolves the active named tab and sends through `stash-send` when it is available.
 /// Returns the sent (item, server tab); `item_types` is the item's type chain when the caller knows it.
 pub(in crate::presentation::window) fn send_to_stash(
@@ -259,7 +317,14 @@ pub(in crate::presentation::window) fn send_to_stash(
     if !port.available() {
         return Err(SendRefusal::Send(SendError::Unavailable));
     }
-    let tab = send_tab(tabs, request).ok_or(SendRefusal::NoNamedTab)?;
+    let stackable_pages = port.stackable_pages();
+    let tab = if let Some(chosen) = tabs.selected_named() {
+        chosen
+    } else if item_types.is_some() {
+        route_named_tab(tabs, item_types, &stackable_pages).or_else(|| send_tab(tabs, request)).ok_or(SendRefusal::NoNamedTab)?
+    } else {
+        send_tab(tabs, request).ok_or(SendRefusal::NoNamedTab)?
+    };
     let wire = u8::try_from(tab.tab).map_err(|_| SendRefusal::TabOutOfRange(tab.tab))?;
     let in_bag = snapshot.inventory.as_deref().is_some_and(|inv| {
         inv.items.iter().any(|item| item.id == request.item && matches!(item.location, Location::Bag { .. }))
@@ -272,4 +337,57 @@ pub(in crate::presentation::window) fn send_to_stash(
     }
     port.send(request.item, wire).map_err(SendRefusal::Send)?;
     Ok((request.item, wire))
+}
+
+/// Bulk-sends all eligible bag items to their configured named stash tabs via `stash-send` (up to burst/rate limit).
+pub(in crate::presentation::window) fn send_all_to_stash<'a>(
+    snapshot: &Snapshot,
+    tabs: &StashTabs,
+    mut item_types_of: impl FnMut(&str) -> Option<Vec<&'a str>>,
+    mut skip_item: impl FnMut(&ItemView) -> bool,
+    port: &impl SendPort,
+) -> Result<BulkSendOutcome, SendRefusal> {
+    if !port.available() {
+        return Err(SendRefusal::Send(SendError::Unavailable));
+    }
+    let Some(inv) = snapshot.inventory.as_deref() else {
+        return Ok(BulkSendOutcome::default());
+    };
+    let stackable_pages = port.stackable_pages();
+    let check_codes = port.has_code_rules();
+    let mut out = BulkSendOutcome::default();
+    for item in &inv.items {
+        if !matches!(item.location, Location::Bag { .. }) || skip_item(item) {
+            continue;
+        }
+        let code = item.hover.base_code.as_deref();
+        if check_codes && !code.is_some_and(|c| port.is_stackable_code(c)) {
+            continue;
+        }
+        let owned_types = code.and_then(&mut item_types_of);
+        let types_slice = owned_types.as_deref();
+        let Some(target) = route_named_tab(tabs, types_slice, &stackable_pages) else {
+            continue;
+        };
+        if types_slice.is_some_and(|types| !tab_permits(target, types)) {
+            continue;
+        }
+        let Ok(wire) = u8::try_from(target.tab) else {
+            continue;
+        };
+        match port.send(item.id, wire) {
+            Ok(()) => out.sent += 1,
+            Err(SendError::RateLimited) => {
+                out.rate_limited = true;
+                break;
+            }
+            Err(err) => {
+                if out.sent == 0 {
+                    return Err(SendRefusal::Send(err));
+                }
+                break;
+            }
+        }
+    }
+    Ok(out)
 }

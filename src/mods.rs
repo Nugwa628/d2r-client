@@ -752,12 +752,38 @@ fn install_declared_assets(manager: &ModManager) {
         record_startup_warning(format!("mod loot filter rejected: {err}"));
     }
     register_reference_panels(&enabled);
+    sync_stash_send_rules(&enabled);
     let declared = directory_manifests(manager, false)
         .into_iter()
         .filter(|(manifest, _)| !manifest.keybinds.is_empty())
         .map(|(manifest, _)| (manifest.id, manifest.keybinds))
         .collect();
     *DECLARED_KEYBINDS.lock().unwrap_or_else(|e| e.into_inner()) = declared;
+}
+
+fn sync_stash_send_rules(enabled: &[(ModManifest, PathBuf)]) {
+    let mut pages = BTreeSet::new();
+    let mut codes = BTreeSet::new();
+    for (manifest, _) in enabled {
+        if manifest.builtin_plugin.as_deref() != Some(stash_send::MOD_ID) {
+            continue;
+        }
+        if let Some(arr) = manifest.config.get("stash-send.stackable_pages").and_then(|v| v.as_array()) {
+            for val in arr {
+                if let Some(p) = val.as_integer().and_then(|n| u8::try_from(n).ok()) {
+                    pages.insert(p);
+                }
+            }
+        }
+        if let Some(arr) = manifest.config.get("stash-send.stackable_codes").and_then(|v| v.as_array()) {
+            for val in arr {
+                if let Some(code) = val.as_str() {
+                    codes.insert(code.to_owned());
+                }
+            }
+        }
+    }
+    stash_send_handle().set_rules(pages, codes);
 }
 
 #[derive(Default)]

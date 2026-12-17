@@ -174,6 +174,10 @@ impl Target {
         })
     }
 
+    pub(super) fn deposit_all(self, snapshot: &Snapshot) -> Option<Action> {
+        self.wrap(snapshot, Request::DepositAll)
+    }
+
     pub(super) fn gold(self, snapshot: &Snapshot, direction: GoldTransfer, amount: u32) -> Option<Action> {
         if amount == 0 || amount > self.limit(snapshot, direction)? {
             return None;

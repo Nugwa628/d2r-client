@@ -2241,6 +2241,10 @@ impl UiState {
             }
             return false;
         }
+        // Opening any other left-side panel closes the auxiliary extra-page side panel.
+        if !matches!(opening, PanelKind::Inventory | PanelKind::SkillTree) {
+            self.inv_tabs.set_side_panel_open(false);
+        }
         // Opening any other panel closes the waypoint menu at once (retail, `super::waypoint` note).
         if opening != PanelKind::Waypoints && self.waypoint.is_open() && super::waypoint::close_rules_on() {
             self.waypoint.dismiss();
@@ -2291,6 +2295,38 @@ impl UiState {
         }
     }
 
+    /// Toggles the separate left-side extra-page panel, closing competing left-side panels when opening.
+    fn toggle_extra_side_panel(&mut self) {
+        if self.inv_tabs.pages().is_empty() || self.trade_holds_panels() {
+            return;
+        }
+        if self.inv_tabs.is_side_panel_open() {
+            self.inv_tabs.set_side_panel_open(false);
+            return;
+        }
+        let open = self.open_panels();
+        let left_kinds = [
+            PanelKind::Character,
+            PanelKind::AdvancedStats,
+            PanelKind::QuestLog,
+            PanelKind::Stash,
+            PanelKind::Hireling,
+            PanelKind::Party,
+            PanelKind::Waypoints,
+            PanelKind::Cube,
+            PanelKind::Vendor,
+        ];
+        if open.iter().any(|p| left_kinds.contains(&p.kind) && p.modal) {
+            return;
+        }
+        for p in open {
+            if left_kinds.contains(&p.kind) {
+                self.close_panel(p.kind);
+            }
+        }
+        self.inv_tabs.set_side_panel_open(true);
+    }
+
     fn item_slot_open(&self) -> bool {
         self.snapshot.wire.as_deref().is_some_and(|w| w.item_slot.state != crate::wire::item_slot::SlotState::Closed)
     }
@@ -2300,6 +2336,7 @@ impl UiState {
             || self.quest_log.is_open() || self.stash.is_open() || self.hireling.is_open()
             || self.party.is_open() || self.waypoint.is_open() || self.cube.is_open()
             || self.vendor.is_open() || self.npc_menu.is_open() || self.object_scroll.is_open()
+            || self.inv_tabs.is_side_panel_open()
             || self.message_log.is_expanded()
             || (npc_service_safety_on() && wire_any_panel_open(self.snapshot.wire.as_deref()))
     }
@@ -2341,6 +2378,7 @@ impl UiState {
         self.imbue.escape(self.snapshot.wire.as_deref().map(|v| &v.item_slot));
         self.vendor.dismiss(self.snapshot.vendor.as_deref());
         self.set_inventory_open(false);
+        self.inv_tabs.set_side_panel_open(false);
         self.quest_log.set_open(false);
         self.set_character_open(false);
         self.adv.set_open(false);
@@ -5034,10 +5072,9 @@ impl App {
         let extent = [w as f32, h as f32];
         let over_extra = ui.panel.is_open()
             && ui.layout.as_ref().is_some_and(|l| {
-                ui.inv_tabs.page_bounds(l, extent).is_some_and(|r| r.contains(input.cursor))
-                    || ui.inv_tabs.tab_rects(l, extent).iter().any(|(_, r)| r.contains(input.cursor))
+                ui.inv_tabs.toggle_button_rect(l, extent).is_some_and(|r| r.contains(input.cursor))
             });
-        let extra_page_active = ui.panel.is_open() && ui.inv_tabs.active_page().is_some();
+        let side_page_open = ui.inv_tabs.is_side_panel_open();
         let send = crate::mods::stash_send_handle();
         ui.panel.set_send_to_stash_available(crate::mods::has_active_mods() && send.available());
         ui.panel.set_stash_open(ui.stash.is_open());
@@ -5109,20 +5146,13 @@ impl App {
         let mut belt_intent = None;
         let mut bag_belt_destination = None;
         let belt_pointer = &mut ui.belt_pointer;
-        // An active extra page covers the bag: the vanilla grid draws no bag items under it.
-        let equipment_only: Vec<d2r_ui::inventory::Item<'_>> = if extra_page_active {
-            inventory.items.iter().filter(|item| matches!(item.location, d2r_ui::inventory::Location::Equipment(_))).copied().collect()
-        } else {
-            Vec::new()
-        };
-        let page_inventory = d2r_ui::inventory::Inventory { size: inventory.size, equipment: inventory.equipment, items: &equipment_only };
         let panel_frame = PanelFrame {
-            inventory: if extra_page_active { &page_inventory } else { &inventory },
+            inventory: &inventory,
             gold: ui.snapshot.gold,
             weapon_set: ui.snapshot.weapon_set,
         };
         let extra_items = match ui.inv_tabs.active() {
-            d2r_ui::inventory_tabs::Tab::Page(page) if extra_page_active => {
+            d2r_ui::inventory_tabs::Tab::Page(page) if side_page_open => {
                 let views = ui.snapshot.extra_pages.as_deref().and_then(|pages| pages.iter().find(|(id, _)| *id == page)).map(|(_, views)| views.clone());
                 Some(extra_pages::PageItems::from_views(&pages_handle, page, views.unwrap_or_default()))
             }
@@ -5131,9 +5161,21 @@ impl App {
         let extra_panel_items = extra_items.as_ref().map(extra_pages::PageItems::panel_items).unwrap_or_default();
         let extra_visuals = extra_items.as_ref().map(|page| model::item_visuals(&page.items));
         let extra_fill = ui.panel.fills().map(|fills| fills.stored);
+        let extra_char_level = ui.snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied();
+        let extra_summary = if side_page_open {
+            build_extra_page_summary(
+                extra_items.as_ref(),
+                ui.inv_tabs.summary_mode(),
+                &ui.tables,
+                extra_char_level,
+            )
+        } else {
+            Vec::new()
+        };
         let mod_overlays = &mut ui.mod_overlays;
         let inv_tabs = &mut ui.inv_tabs;
-        let mut inv_tabs_event = None;
+        let mut side_panel_event = None;
+        let mut inv_toggle_clicked = false;
         let mut named_nav = None;
         if bow_quiver_red_on() && (!fast_frame || ui.panel.is_open()) {
             let (red_mask, ghost_slot) = bow_quiver_slot_feedback(
@@ -5194,7 +5236,8 @@ impl App {
                 || ui.party.is_open()
                 || ui.waypoint.is_open()
                 || ui.cube.is_open()
-                || ui.vendor.is_open(),
+                || ui.vendor.is_open()
+                || inv_tabs.is_side_panel_open(),
             right: ui.panel.is_open() || tree_visible,
         };
         let quest_was = ui.quest_log.is_open();
@@ -6062,6 +6105,21 @@ impl App {
                     tables.skill_tooltips.draw(u, target, damage);
                 }
             }
+            // Auxiliary extra-page side panel (left place, alongside the right-side Inventory panel).
+            if inv_tabs.is_side_panel_open() {
+                if inv_tabs.side_panel_bounds(u.assets, extent).is_some_and(|r| r.contains(u.input.cursor)) {
+                    over_panel = true;
+                }
+                let mut contents = extra_pages_contents(&extra_items, &extra_panel_items);
+                if let (Some(contents), Some(visuals)) = (contents.as_mut(), extra_visuals.as_ref()) {
+                    *contents = contents.visuals(visuals);
+                    if let Some(fill) = extra_fill {
+                        *contents = contents.stored_fill(fill);
+                    }
+                }
+                let blocked = chat_covers_trade || gold_was_open || notice_modal;
+                side_panel_event = u.with_pointer_blocked(blocked, |u| inv_tabs.draw_side_panel(u, contents.as_slice(), &extra_summary));
+            }
             if let Some(l) = layout {
                 let panel_input = PanelInput { secondary_pressed: secondary_pressed && !chat_covers_trade, ..panel_input };
                 inv_event = u.with_pointer_blocked(chat_covers_trade, |u| panel.draw_with_input(u, l, &panel_frame, panel_input));
@@ -6074,15 +6132,8 @@ impl App {
                     panel.draw_sockets(u, l, &inventory, item.id, &model::socket_pictures(item));
                 }
                 if panel.is_open() && !inv_tabs.pages().is_empty() {
-                    let mut contents = extra_pages_contents(&extra_items, &extra_panel_items);
-                    if let (Some(contents), Some(visuals)) = (contents.as_mut(), extra_visuals.as_ref()) {
-                        *contents = contents.visuals(visuals);
-                        if let Some(fill) = extra_fill {
-                            *contents = contents.stored_fill(fill);
-                        }
-                    }
                     let blocked = chat_covers_trade || gold_was_open || notice_modal;
-                    inv_tabs_event = u.with_pointer_blocked(blocked, |u| inv_tabs.draw(u, l, contents.as_slice()));
+                    inv_toggle_clicked = u.with_pointer_blocked(blocked, |u| inv_tabs.draw_toggle_button(u, l));
                 }
             }
             // Last: the modal is drawn over the inventory.
@@ -6149,9 +6200,12 @@ impl App {
             // The shop's store item, or the bag item under it while Ctrl blocks the inventory panel's hover.
             let tip = vendor.hover(vendor_view.as_deref());
             let vendor_bag = || tip.bag.and_then(|id| inv_view?.items.iter().find(|i| i.id == id));
+            let side_hover = inv_tabs.hovered_side_item();
+            let side_hover_item = side_hover.and_then(|(_, id, _)| extra_items.as_ref()?.items.iter().find(|i| i.id == id));
             let hovered_inv_item = panel.hovered_item().and_then(|id| inv_view?.items.iter().find(|i| i.id == id));
             let hovered_from_hireling = hovered_inv_item.is_none() && stash_hover().is_none() && cube_hover().is_none() && hireling_hover_item.is_some();
             if let Some(item) = hovered_inv_item
+                .or(side_hover_item)
                 .or_else(stash_hover)
                 .or_else(cube_hover)
                 .or(hireling_hover_item)
@@ -6282,6 +6336,7 @@ impl App {
                     layout
                         .and_then(|l| panel.hovered_bag_tooltip_anchor(u, l, &inventory, item.id))
                         .or_else(|| layout.and_then(|l| panel.hovered_equipment_tooltip_anchor(u, l, &inventory, item.id)))
+                        .or_else(|| side_hover.filter(|(_, id, _)| *id == item.id).map(|(_, _, area)| area))
                         .or_else(|| cube.hovered_tooltip_anchor(item.id))
                         .or_else(|| hireling.hovered_tooltip_anchor(item.id))
                         .or_else(|| trade.hovered_tooltip_anchor(item.id))
@@ -7070,30 +7125,150 @@ impl App {
             ui.message_log.push_local(error.to_string(), 1);
         }
         if let Some(request) = ui.panel.take_send_to_stash() {
-            let outcome = shared_bank::named::send_to_stash(&ui.snapshot, &ui.stash.tabs, request, None, &crate::mods::stash_send_handle());
+            let item_types: Option<Vec<&str>> = ui
+                .snapshot
+                .inventory
+                .as_deref()
+                .and_then(|inv| inv.items.iter().find(|i| i.id == request.item))
+                .and_then(|item| item.hover.base_code.as_deref())
+                .and_then(|code| ui.tables.item_types(code))
+                .map(|chain| chain.iter().map(String::as_str).collect());
+            let outcome = shared_bank::named::send_to_stash(
+                &ui.snapshot,
+                &ui.stash.tabs,
+                request,
+                item_types.as_deref(),
+                &crate::mods::stash_send_handle(),
+            );
             if let Err(refusal) = outcome {
                 ui.message_log.push_local(refusal.to_string(), 1);
             }
         }
-        if let Some(event) = inv_tabs_event {
-            match event {
-                d2r_ui::inventory_tabs::TabsEvent::TabSelected(_) => {
-                    ui.panel.forget_press();
-                    ui.panel.clear_local_selection();
+        if ui.panel.take_send_all_to_stash() {
+            let mut deposited_materials = 0usize;
+            if extended && ui.stash.is_open()
+                && let Some(t) = target
+                && let Some(inv) = ui.snapshot.inventory.as_deref()
+            {
+                let count = inv
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        matches!(item.location, d2r_ui::inventory::Location::Bag { .. })
+                            && item.hover.base_code.as_deref().is_some_and(|code| ui.stash.tabs.has_material_slot(code))
+                    })
+                    .count();
+                if count > 0 && let Some(action) = t.deposit_all(&ui.snapshot) {
+                    bank_action = Some(action);
+                    deposited_materials = count;
                 }
-                d2r_ui::inventory_tabs::TabsEvent::Cell(click) => {
+            }
+            let skip_materials = |item: &super::ItemView| {
+                deposited_materials > 0
+                    && item.hover.base_code.as_deref().is_some_and(|code| ui.stash.tabs.has_material_slot(code))
+            };
+            let types_of = |code: &str| {
+                ui.tables.item_types(code).map(|chain| chain.iter().map(String::as_str).collect())
+            };
+            match shared_bank::named::send_all_to_stash(
+                &ui.snapshot,
+                &ui.stash.tabs,
+                types_of,
+                skip_materials,
+                &crate::mods::stash_send_handle(),
+            ) {
+                Ok(mut outcome) => {
+                    outcome.sent += deposited_materials;
+                    ui.message_log.push_local(outcome.summary(), 1);
+                }
+                Err(_) if deposited_materials > 0 => {
+                    ui.message_log.push_local(format!("Sent {deposited_materials} item(s) to stash."), 1);
+                }
+                Err(refusal) => {
+                    ui.message_log.push_local(refusal.to_string(), 1);
+                }
+            }
+        }
+        // Ctrl + left click on a backpack item while the side extra-page panel is open auto-fits it into that page.
+        if input.pressed
+            && press_ctrl
+            && !inv_toggle_clicked
+            && ui.panel.is_open()
+            && ui.inv_tabs.is_side_panel_open()
+            && !ui.stash.is_open()
+            && !ui.cube.is_open()
+            && !ui.vendor.is_open()
+            && !ui.trade.ui_flag
+            && held.is_none()
+            && !bag_carrying_before_draw
+            && let Some(hovered_id) = ui.panel.hovered_item()
+            && let Some(item) = ui.snapshot.inventory.as_deref().and_then(|inv| {
+                inv.items.iter().find(|i| i.id == hovered_id && matches!(i.location, d2r_ui::inventory::Location::Bag { .. }))
+            })
+            && let Some(items) = extra_items.as_ref()
+        {
+            match extra_pages::ctrl_click_fit(&pages_handle, &ui.inv_tabs, items, item.id, item.size) {
+                extra_pages::Outcome::Failed(error) => ui.message_log.push_local(error.to_string(), 1),
+                extra_pages::Outcome::Sent(_) | extra_pages::Outcome::Idle(_) => {}
+            }
+            ui.panel.forget_press();
+            ui.panel.clear_local_selection();
+        }
+        if let Some(event) = side_panel_event {
+            match event {
+                d2r_ui::inventory_tabs::SidePanelEvent::Close => {}
+                d2r_ui::inventory_tabs::SidePanelEvent::PageSelected(_)
+                | d2r_ui::inventory_tabs::SidePanelEvent::SummaryMode(_) => {}
+                d2r_ui::inventory_tabs::SidePanelEvent::Cell(click) => {
                     let items = extra_items.clone().unwrap_or_else(|| extra_pages::PageItems::empty(click.page));
-                    let outcome = match held.as_ref() {
-                        Some(carried) if item_ctrl && carried.size.is_some() => {
-                            extra_pages::ctrl_click_fit(&pages_handle, &ui.inv_tabs, &items, carried.id, carried.size.unwrap_or([1, 1]))
+                    let local_carry = ui.panel.selected_item(&inventory);
+                    let carried_id = held.as_ref().map(|c| c.id).or(local_carry);
+                    let carried_size = held
+                        .as_ref()
+                        .and_then(|c| c.size)
+                        .or_else(|| local_carry.and_then(|id| inventory.items.iter().find(|i| i.id == id).map(|i| i.size)));
+                    let outcome = if let Some(cid) = carried_id {
+                        if item_ctrl && carried_size.is_some() {
+                            extra_pages::ctrl_click_fit(&pages_handle, &ui.inv_tabs, &items, cid, carried_size.unwrap_or([1, 1]))
+                        } else {
+                            extra_pages::left_click(&pages_handle, &items, Some(cid), click)
                         }
-                        carried => extra_pages::left_click(&pages_handle, &items, carried.map(|c| c.id), click),
+                    } else if item_ctrl
+                        && let Some(clicked_item) = items.items.iter().find(|i| {
+                            let d2r_ui::inventory::Location::Bag { column, row } = i.location else { return false };
+                            let (w, h) = (i.size[0].max(1), i.size[1].max(1));
+                            click.x >= column && click.x < column.saturating_add(w) && click.y >= row && click.y < row.saturating_add(h)
+                        })
+                        && let Some(inv) = ui.snapshot.inventory.as_deref()
+                        && let Some([bx, by]) = item_hints::bag_cell_for(inv, clicked_item.size, &[], None)
+                    {
+                        match pages_handle.request_move(clicked_item.id, 0, bx, by) {
+                            Ok(seq) => extra_pages::Outcome::Sent(extra_pages::Sent {
+                                seq,
+                                guid: clicked_item.id,
+                                page: 0,
+                                x: bx,
+                                y: by,
+                                kind: extra_pages::SendKind::AutoFit,
+                            }),
+                            Err(err) => extra_pages::Outcome::Failed(err),
+                        }
+                    } else {
+                        extra_pages::left_click(&pages_handle, &items, None, click)
                     };
+                    if matches!(outcome, extra_pages::Outcome::Sent(_)) && local_carry.is_some() {
+                        ui.panel.clear_local_selection();
+                        ui.panel.forget_press();
+                    }
                     if let extra_pages::Outcome::Failed(error) = outcome {
                         ui.message_log.push_local(error.to_string(), 1);
                     }
                 }
             }
+        }
+        if inv_toggle_clicked {
+            ui.toggle_extra_side_panel();
+            ui.panel.forget_press();
         }
         let named_plan = named_route.as_ref().zip(match &stash_event {
             Some(StashEvent::Move(request)) => Some(*request),
@@ -11636,6 +11811,17 @@ impl App {
                 } else {
                     ui.mod_key_event(vk, false)
                 };
+                if pressed
+                    && ui.overlay.screen == Screen::Closed
+                    && !text_input_owns_keys(ui)
+                    && crate::mods::player_pages_handle().take_toggle_request()
+                {
+                    let is_stock_inv = ui.keys.command_of(KeyInput::Key(vk), &KEY_COMMANDS) == Some(G::Inventory);
+                    if !is_stock_inv {
+                        ui.toggle_extra_side_panel();
+                        mod_key_taken = true;
+                    }
+                }
                 #[cfg(d2r_world_host)]
                 if pressed && ui.loot_reveal.owns(loot_keys::Source::Keyboard(key.physical_key)) {
                     // Modifier changes and remaps during a hold must not reroute its repeats.
@@ -13191,6 +13377,65 @@ fn extra_pages_contents<'a>(
     panel_items: &'a [d2r_ui::inventory::Item<'a>],
 ) -> Option<d2r_ui::inventory_tabs::PageContents<'a>> {
     items.as_ref().map(|page| d2r_ui::inventory_tabs::PageContents::new(page.page, panel_items))
+}
+
+/// Builds the side extra-page panel's top stat summary lines (summed across items or grouped per item).
+fn build_extra_page_summary(
+    items: Option<&extra_pages::PageItems>,
+    mode: d2r_ui::inventory_tabs::SummaryMode,
+    tables: &Tables,
+    char_level: Option<u32>,
+) -> Vec<d2r_ui::inventory_tabs::SummaryLine> {
+    use d2r_ui::inventory_tabs::{SummaryLine, SummaryLineKind, SummaryMode};
+    let Some(page) = items else { return Vec::new() };
+    if page.items.is_empty() {
+        return Vec::new();
+    }
+    let viewer = item_stat_lines::Viewer { level: char_level };
+    match mode {
+        SummaryMode::All => {
+            let mut totals: std::collections::BTreeMap<(u16, u32), i64> = std::collections::BTreeMap::new();
+            for item in &page.items {
+                if item.hover.identified == Some(false) {
+                    continue;
+                }
+                if let super::HoverField::Value(lists) = &item.hover.stats {
+                    for s in lists.base.iter().chain(&lists.runeword) {
+                        *totals.entry((s.id, s.param)).or_insert(0) += s.value;
+                    }
+                }
+            }
+            if totals.is_empty() {
+                return Vec::new();
+            }
+            let stats: Vec<StatValue> = totals
+                .into_iter()
+                .filter(|&(_, v)| v != 0)
+                .map(|((id, param), value)| StatValue { id, param, value })
+                .collect();
+            let source = StatSource::Lists { stats, complete: true };
+            let lines = item_stat_lines::property_lines_with_level(tables.item_stat_text(), tables.item_skill_names(), &source, viewer.level);
+            item_stat_lines::tooltip_lines(tables.item_stat_text(), &lines)
+                .into_iter()
+                .map(|line| SummaryLine { text: line.text.into_owned(), kind: SummaryLineKind::Stat })
+                .collect()
+        }
+        SummaryMode::ByItem => {
+            let mut out = Vec::new();
+            for item in &page.items {
+                out.push(SummaryLine { text: item.label.clone(), kind: SummaryLineKind::Header });
+                if item.hover.identified == Some(false) {
+                    out.push(SummaryLine { text: "  Unidentified".to_owned(), kind: SummaryLineKind::Muted });
+                    continue;
+                }
+                let raw = hover_property_lines_inner(&item.hover, tables, viewer, true);
+                for line in item_stat_lines::tooltip_lines(tables.item_stat_text(), &raw) {
+                    out.push(SummaryLine { text: format!("  {}", line.text), kind: SummaryLineKind::Stat });
+                }
+            }
+            out
+        }
+    }
 }
 
 /// The native info panels' wiring: the stat book's folder tabs over the character panel and the mod reference panels.

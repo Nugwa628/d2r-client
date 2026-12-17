@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use d2_mod::net::builtin_wire::pages::{
     self, Layout, MoveDone, MoveMsg, MoveResult, PageEntry, Reader, Verdict, Welcome,
 };
+use d2_mod::hooks::InputAction;
 use d2_mod::{
     HookFlow, LifecycleFrameTick, LifecycleWorldEnter, LifecycleWorldLeave, ModContext, ModError,
     ModNetSender, ModNetTarget, ModPlugin, ModResult, Phase, PluginMetadata,
@@ -17,6 +18,8 @@ use super::package::PackageId;
 
 /// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "player-pages";
+/// Manifest `[[keybinds]]` action id that toggles the auxiliary extra-page panel.
+pub const OPEN_CHARM_TAB_ACTION: &str = "open-charm-tab";
 
 const MAX_PENDING_MOVES: usize = 64;
 const MAX_QUEUED_MESSAGES: usize = 64;
@@ -68,6 +71,7 @@ struct State {
     next_seq: u32,
     pending: BTreeMap<u32, MoveMsg>,
     messages: Vec<String>,
+    toggle_requested: bool,
     package: PackageId,
 }
 
@@ -88,6 +92,7 @@ impl State {
         self.assembly = None;
         self.pages.clear();
         self.pending.clear();
+        self.toggle_requested = false;
     }
 
     /// Re-reads the channel id; a detach or re-bind ends the session.
@@ -339,6 +344,11 @@ impl PlayerPagesHandle {
         std::mem::take(&mut self.state().messages)
     }
 
+    /// Drains a pending keybind toggle request emitted by the `open-charm-tab` action.
+    pub fn take_toggle_request(&self) -> bool {
+        std::mem::take(&mut self.state().toggle_requested)
+    }
+
     /// Asks the server to move item `guid` to cell `x`, `y` of `page`; returns the request's `seq`.
     pub fn request_move(&self, guid: u32, page: u8, x: u8, y: u8) -> Result<u32, MoveError> {
         self.state().request_move(guid, page, x, y)
@@ -396,6 +406,16 @@ impl ModPlugin for PlayerPagesPlugin {
         let handle = self.handle.clone();
         ctx.register_hook::<LifecycleFrameTick, _>(Phase::After, 0, move |_| {
             handle.state().poll();
+            HookFlow::Continue
+        });
+        let handle = self.handle.clone();
+        ctx.register_hook::<InputAction, _>(Phase::Before, 0, move |payload| {
+            if payload.pressed && payload.action == OPEN_CHARM_TAB_ACTION {
+                let mut state = handle.state();
+                if state.package.matches(MOD_ID, payload.mod_id.as_deref()) && state.is_accepted() && !state.pages.is_empty() {
+                    state.toggle_requested = true;
+                }
+            }
             HookFlow::Continue
         });
         Ok(())
@@ -878,5 +898,23 @@ mod tests {
         plugin.handle().state().next_seq = 41;
         assert_eq!(PlayerPagesHandle::global().state().next_seq, 41);
         plugin.handle().state().next_seq = 0;
+    }
+
+    #[test]
+    fn open_charm_tab_input_action_requests_toggle_when_accepted() {
+        let mut rig = Rig::new(Some(CHANNEL));
+        let mut payload = d2_mod::hooks::InputActionPayload {
+            action: OPEN_CHARM_TAB_ACTION.to_owned(),
+            pressed: true,
+            mod_id: Some(MOD_ID.to_owned()),
+            consumed: false,
+        };
+        rig.hooks.dispatch::<InputAction>(&mut payload);
+        assert!(!rig.handle.take_toggle_request(), "ignored before session acceptance");
+        rig.enter();
+        rig.accept(&layout(&[entry(5, "Charms", 0)]));
+        rig.hooks.dispatch::<InputAction>(&mut payload);
+        assert!(rig.handle.take_toggle_request(), "toggle queued once accepted with pages");
+        assert!(!rig.handle.take_toggle_request(), "toggle request drains on read");
     }
 }
