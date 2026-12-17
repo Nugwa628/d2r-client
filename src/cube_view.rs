@@ -59,6 +59,7 @@ pub fn build(items: &mut LiveItems, size: [u8; 2]) -> CubeView {
 #[derive(Default)]
 pub struct CubeViews {
     cache: Option<((u64, u32, u32, bool), Arc<CubeView>)>,
+    embedded_cache: Option<((u64, u32, bool), Arc<CubeView>)>,
 }
 
 impl CubeViews {
@@ -81,6 +82,26 @@ impl CubeViews {
         });
         self.cache = Some((key, view.clone()));
         Some(view)
+    }
+
+    /// The published cube for the embedded Stash Cube while Stash is open and the player owns a cube.
+    pub fn publish_embedded(&mut self, stash_opened: u32, items: &mut LiveItems, transmute_ready: bool) -> Arc<CubeView> {
+        let key = (items.revision(), stash_opened, transmute_ready);
+        if let Some((k, view)) = &self.embedded_cache
+            && *k == key
+        {
+            return view.clone();
+        }
+        let grid = items.cube_grid();
+        let view = Arc::new(CubeView {
+            opened: stash_opened,
+            close_deferrals: 0,
+            requests: true,
+            transmute_ready,
+            ..build(items, grid)
+        });
+        self.embedded_cache = Some((key, view.clone()));
+        view
     }
 }
 

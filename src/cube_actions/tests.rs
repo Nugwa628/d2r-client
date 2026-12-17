@@ -512,3 +512,50 @@ fn polished_transmute_cooldown_and_stash_to_cube_open_handoff() {
     assert_eq!(g.buttons.tick(true, &g.items, 2_000 + TRANSMUTE_SILENT_TIMEOUT_MS), Some(TransmuteEnd::NoRecipe));
     assert!(g.buttons.transmute_ready(&g.facts()));
 }
+
+#[test]
+fn embedded_stash_cube_moves_cursor_place_and_transmute_work_while_stash_holds_open_page() {
+    use d2_gs::item_commands::GridCell;
+    let mut g = Game::new();
+    g.stash_open = true;
+    g.sync();
+    g.actions.set_stash_cube_open(true);
+    assert_eq!(open_page(g.stash_open, g.session.is_open()), Some(StoragePage::Stash));
+
+    // Embedded view publishes own cube items and caches by revision, open id, and arming.
+    let v1 = g.views.publish_embedded(1, &mut g.items, true);
+    let v2 = g.views.publish_embedded(1, &mut g.items, true);
+    assert!(Arc::ptr_eq(&v1, &v2) && v1.items.len() == 1 && v1.transmute_ready);
+
+    // Bag -> Cube move succeeds while open_page stays Stash.
+    let move_in = CubeMove {
+        item_id: CAP,
+        from: CubePlace::Inventory(Location::Bag { column: 0, row: 0 }),
+        to: CubePlace::Cube { column: 1, row: 0 },
+    };
+    let step1 = g.request(move_in).expect("bag -> embedded cube starts");
+    assert_eq!(step1.send, Some(ItemCommand::PickUpStoredItem { item: ItemGuid(CAP) }));
+    let step2 = g.server(packet(0x9d, ItemAction::RemoveFromContainer, CAP, b"cap ", ItemMode::OnCursor, stored(0, 0, InvPage::Inventory)));
+    assert_eq!(
+        step2.send,
+        Some(ItemCommand::PlaceCursorItem { item: ItemGuid(CAP), cell: GridCell { x: 1, y: 0 }, page: StoragePage::Cube })
+    );
+    let done = g.server(packet(0x9c, ItemAction::PutInContainer, CAP, b"cap ", ItemMode::Stored, stored(1, 0, InvPage::Cube)));
+    assert!(done.report.is_some());
+
+    // Server cursor -> embedded Cube page 3 place also succeeds while Stash holds open_page.
+    g.server(packet(0x9d, ItemAction::RemoveFromContainer, CAP, b"cap ", ItemMode::OnCursor, stored(1, 0, InvPage::Cube)));
+    let place = g.cursor_place(CAP, 1, 2).expect("cursor -> embedded cube");
+    assert_eq!(
+        place.send,
+        Some(ItemCommand::PlaceCursorItem { item: ItemGuid(CAP), cell: GridCell { x: 1, y: 2 }, page: StoragePage::Cube })
+    );
+    g.server(packet(0x9c, ItemAction::PutInContainer, CAP, b"cap ", ItemMode::Stored, stored(1, 2, InvPage::Cube)));
+
+    // Transmute arms and completes against embedded stash cube state without standalone cube open.
+    let facts = CubeButtons::facts(true, false, g.actions.busy(), &g.items);
+    assert_eq!(g.buttons.transmute(&facts, &g.items, 1_000), Ok(CubeCommand::Transmute));
+    g.server(packet(0x9d, ItemAction::RemoveFromContainer, CAP, b"cap ", ItemMode::Stored, stored(1, 2, InvPage::Cube)));
+    g.items.remove(CAP);
+    assert_eq!(g.buttons.tick(true, &g.items, 1_100), Some(TransmuteEnd::Transmuted));
+}

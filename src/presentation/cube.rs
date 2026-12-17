@@ -36,17 +36,17 @@ use super::model::panel_item;
 
 /// The published cube as the shared panel's `Inventory`: the server grid, the items at their cube cells by the bag's
 /// picture rule, no equipment slots.
-pub(super) struct CubeParts<'a> {
+pub struct CubeParts<'a> {
     size: [u8; 2],
     items: Vec<Item<'a>>,
 }
 
 impl<'a> CubeParts<'a> {
-    pub(super) fn new(view: &'a CubeView) -> Self {
+    pub fn new(view: &'a CubeView) -> Self {
         Self { size: view.size, items: view.items.iter().map(panel_item).collect() }
     }
 
-    pub(super) fn inventory(&self) -> Inventory<'_> {
+    pub fn inventory(&self) -> Inventory<'_> {
         Inventory { size: self.size, equipment: &[], items: &self.items }
     }
 }

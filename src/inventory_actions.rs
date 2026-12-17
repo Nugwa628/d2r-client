@@ -373,6 +373,8 @@ pub struct InventoryActions {
     stash_unequip_refusal: Option<(u64, u32, StashMove)>,
     /// ui: the guard's open page is the cube (the server's 0x77 21, `crate::cube_actions::open_page`).
     cube_open: bool,
+    open_page: Option<StoragePage>,
+    stash_cube_open: bool,
     /// Item id of a pending gold pickup
     /// (base code `gld`, read at send time). Its 0x0A removal waits [`GOLD_UPDATE_GRACE_MS`] for the gold update.
     gold_pickup: Option<u32>,
@@ -745,9 +747,40 @@ impl InventoryActions {
     }
 
     pub fn set_open_page(&mut self, page: Option<StoragePage>) {
+        self.open_page = page;
         self.stash_open = page == Some(StoragePage::Stash);
         self.cube_open = page == Some(StoragePage::Cube);
         self.guard.set_open_page(page);
+    }
+
+    pub fn set_stash_cube_open(&mut self, open: bool) {
+        self.stash_cube_open = open;
+    }
+
+    fn cube_accessible(&self) -> bool {
+        self.cube_open || self.stash_cube_open
+    }
+
+    fn request_guard(
+        &mut self,
+        command: ItemCommand,
+        now_ms: u64,
+        timeout_ms: Option<u64>,
+    ) -> Result<ItemCommand, d2_gs::item_commands::Refusal> {
+        let temp_cube = self.stash_cube_open
+            && !self.cube_open
+            && matches!(command, ItemCommand::PlaceCursorItem { page: StoragePage::Cube, .. });
+        if temp_cube {
+            self.guard.set_open_page(Some(StoragePage::Cube));
+        }
+        let result = match timeout_ms {
+            Some(t) => self.guard.request_with_timeout(command, now_ms, Some(t)),
+            None => self.guard.request(command, now_ms),
+        };
+        if temp_cube {
+            self.guard.set_open_page(self.open_page);
+        }
+        result
     }
 
     /// The confirmed local player's unit id (`ClientWorld::player_id`, never another player's assignment).
@@ -1485,6 +1518,7 @@ impl InventoryActions {
         use d2r_ui::horadric_cube_panel::CubePlace;
         if fast_stash_drop_on() {
             // Fast click while pre-sent bag 0x19 is still in flight: chain page-3 0x18 onto plan.rest.
+            let cube_ok = self.cube_accessible();
             if let Some(plan) = self.plan.as_mut()
                 && let Request::PickBag { birth } = plan.request
                 && plan.stage == Stage::PickUp
@@ -1492,7 +1526,7 @@ impl InventoryActions {
                 && request.item_id == birth.id
                 && request.from == CubePlace::Inventory(Location::Bag { column: birth.cell[0], row: birth.cell[1] })
             {
-                if !self.cube_open {
+                if !cube_ok {
                     return Err(Rejected::Cube(CubeMoveRejected::CubeClosed));
                 }
                 let steps = plan_cube_move(items, request, grid).map_err(Rejected::Cube)?;
@@ -1513,7 +1547,7 @@ impl InventoryActions {
         if self.plan.is_some() {
             return Err(Rejected::Busy);
         }
-        if !self.cube_open {
+        if !self.cube_accessible() {
             return Err(Rejected::Cube(CubeMoveRejected::CubeClosed));
         }
         let steps = plan_cube_move(items, request, grid).map_err(Rejected::Cube)?;
@@ -1582,7 +1616,7 @@ impl InventoryActions {
         if self.plan.is_some() {
             return Err(Rejected::Busy);
         }
-        if !self.cube_open {
+        if !self.cube_accessible() {
             return Err(Rejected::Cube(CubeMoveRejected::CubeClosed));
         }
         let command = plan_cube_cursor_place(items, item_id, column, row, grid).map_err(Rejected::Cube)?;
@@ -1600,7 +1634,7 @@ impl InventoryActions {
         }
         let mut rest = VecDeque::from(steps);
         let Some(first) = rest.pop_front() else { return Ok(Step::default()) };
-        let send = self.guard.request_with_timeout(first, now_ms, timeout_ms).map_err(Rejected::Refused)?;
+        let send = self.request_guard(first, now_ms, timeout_ms).map_err(Rejected::Refused)?;
         let stage = match request {
             Request::Move(_) | Request::PickBagForBelt { .. } | Request::PickBag { .. } | Request::PickEquipment { .. } | Request::Stash(_) | Request::PickStash { .. } | Request::PickUpGround { .. } | Request::DropItem { .. } => Stage::PickUp,
             Request::Use { .. } => Stage::Use,
@@ -1773,7 +1807,7 @@ impl InventoryActions {
             };
             plan.bag_drop = Some(bag_drop::Pending { drop, written: false });
         }
-        match self.guard.request(next.1, now_ms) {
+        match self.request_guard(next.1, now_ms, None) {
             Ok(send) => {
                 (plan.stage, plan.current) = (next.0, send);
                 self.plan = Some(plan);

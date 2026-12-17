@@ -4944,6 +4944,13 @@ impl App {
             None
         };
         let stash_inv = stash_parts.as_ref().map(StashParts::inventory);
+        let stash_cube_view = ui.snapshot.stash_cube.clone().filter(|_| stash_was);
+        let stash_cube_parts = stash_cube_view.as_deref().map(super::cube::CubeParts::new);
+        let stash_cube_inv = stash_cube_parts.as_ref().map(super::cube::CubeParts::inventory);
+        let stash_cube_red = stash_cube_view
+            .as_deref()
+            .map_or_else(Vec::new, |c| unusable_slice_ids(&c.items, item_requirements.as_deref()));
+        let stash_cube_visuals = stash_cube_view.as_deref().map_or_else(Default::default, |c| model::item_visuals(&c.items));
         let gold_was_open = ui.gold.is_open() || ui.trade.gold_open(); // + the trade gold dialog
         // The modal blocks the inventory and the stash under it (shared dialog's HYPOTHESIS); a stash item on the
         // cursor blocks the inventory too (the stash hit-tests it, stash module note).
@@ -5023,7 +5030,8 @@ impl App {
             d2r_ui::inventory::ItemVisual { ethereal, quantity }
         });
         ui.page_carry = cross.filter(|_| cross_item.is_some());
-        let stash_carrying = cross_item.is_some() || stash_inv.as_ref().is_some_and(|s| ui.stash.carrying(s));
+        let stash_cube_carrying = stash_cube_inv.as_ref().is_some_and(|c| ui.stash.carrying_cube(c));
+        let stash_carrying = cross_item.is_some() || stash_inv.as_ref().is_some_and(|s| ui.stash.carrying(s)) || stash_cube_carrying;
         // ui: a cube item on the cursor blocks the inventory like the stash's (the cube panel hit-tests it).
         let cube_carrying = ui.cube.carrying(ui.snapshot.cube.as_deref());
         ui.cube.set_feedback_style(PLACEMENT_FEEDBACK_STYLE);
@@ -5388,6 +5396,8 @@ impl App {
         let mut quest_event = None;
         let (stash, stash_layout) = (&mut ui.stash, ui.stash_layout.as_ref());
         let mut stash_event = None;
+        let mut stash_cube_event = None;
+        let mut stash_cube_cursor_place = None;
         let (hireling, hireling_view, tables) = (&mut ui.hireling, ui.snapshot.hireling.clone(), &ui.tables);
         let pets = (&ui.ui.pets, ui.snapshot.pets.clone()); // Summon portraits
         let allies = (&ui.ui.allies, ui.snapshot.allies.clone(), ui.keys.by_id(crate::ui::allies::HIRELING_COMMAND), ui.snapshot.expansion == Some(true)); // Party players, hireling tooltip and presses
@@ -6041,8 +6051,11 @@ impl App {
             }
             // Each panel draws the hovered item's socket pictures right after itself, only while
             // nothing is carried (the item description's rule; `model::socket_pictures`, ui `inventory` note).
-            let sockets_free =
-                held.is_none() && panel.selected_item(&inventory).is_none() && !stash_inv.as_ref().is_some_and(|s| stash.carrying(s)) && !cube_carrying;
+            let sockets_free = held.is_none()
+                && panel.selected_item(&inventory).is_none()
+                && !stash_inv.as_ref().is_some_and(|s| stash.carrying(s))
+                && !stash_cube_inv.as_ref().is_some_and(|c| stash.carrying_cube(c))
+                && !cube_carrying;
             if sockets_free {
                 hireling.draw_sockets(u, hireling_view.as_deref());
             }
@@ -6058,21 +6071,33 @@ impl App {
             if let (Some(l), Some(s), Some(v)) = (stash_layout, stash_inv.as_ref(), stash_view.as_deref()) {
                 let carried = panel.selected_item(&inventory).and_then(|id| inventory.items.iter().find(|i| i.id == id).copied());
                 let frame = StashFrame { stash: s, gold_bank: v.gold_bank, carried: cross_item.or(carried), inventory: layout.filter(|_| panel.is_open()).map(|l| (l, &inventory)) };
+                let embedded_cube = match (stash_cube_view.as_deref(), stash_cube_inv.as_ref()) {
+                    (Some(cv), Some(ci)) => Some(d2r_ui::stash_panel::EmbeddedCubeFrame {
+                        cube: ci,
+                        carried,
+                        transmute_ready: cv.transmute_ready,
+                        red_items: &stash_cube_red,
+                        item_visuals: &stash_cube_visuals,
+                    }),
+                    _ => None,
+                };
                 stash.set_confirmed_pickup(stash_clicks.is_some());
                 stash_event = if extended {
                     let confirmed = target.map(|t| t.view).or_else(|| {
                         named_view.map(|(idx, _)| (d2r_ui::stash_tabs::NAMED_TAB_VIEW, u8::try_from(idx).unwrap_or(u8::MAX)))
                     });
-                    let event = stash.draw_confirmed(u, l, &frame, confirmed, item_ctrl, press_shift);
+                    let event = stash.draw_confirmed_with_cube(u, l, &frame, embedded_cube.as_ref(), confirmed, item_ctrl, press_shift);
                     navigation = stash.take_navigation();
                     named_nav = navigation;
                     advanced = stash.take_advanced_click();
                     event
                 } else {
-                    let event = stash.draw(u, l, &frame);
+                    let event = stash.draw_with_cube(u, l, &frame, embedded_cube.as_ref());
                     named_nav = stash.take_navigation();
                     event
                 };
+                stash_cube_event = stash.take_cube_event();
+                stash_cube_cursor_place = stash.take_cube_cursor_place();
                 if stash_clicks.is_some() {
                     stash_hit = stash.hovered_item();
                     if u.input.released && stash_event.is_none() {
@@ -6081,6 +6106,11 @@ impl App {
                 }
                 if let Some(item) = stash.hovered_item().filter(|_| sockets_free).and_then(|id| v.items.iter().find(|i| i.id == id)) {
                     stash.draw_sockets(u, l, &frame, item.id, &model::socket_pictures(item));
+                }
+                if let (Some(cv), Some(ci), Some(id)) = (stash_cube_view.as_deref(), stash_cube_inv.as_ref(), stash.hovered_cube_item().filter(|_| sockets_free))
+                    && let Some(item) = cv.items.iter().find(|i| i.id == id)
+                {
+                    stash.draw_cube_sockets(u, l, ci, item.id, &model::socket_pictures(item));
                 }
             }
             // ui: the Horadric Cube (left place) before the inventory; its moves are queued (`super::cube` note).
@@ -6187,9 +6217,11 @@ impl App {
             let nothing_carried = held.is_none()
                 && panel.selected_item(&inventory).is_none()
                 && !stash_inv.as_ref().is_some_and(|s| stash.carrying(s))
+                && !stash_cube_inv.as_ref().is_some_and(|c| stash.carrying_cube(c))
                 && !cube.carrying(cube_view.as_deref());
             let stash_hover = || stash.hovered_item().and_then(|id| stash_view.as_deref()?.items.iter().find(|i| i.id == id));
-            let cube_hover = || cube.hovered_item().and_then(|id| cube_view.as_deref()?.items.iter().find(|i| i.id == id));
+            let stash_cube_hover = || stash.hovered_cube_item().and_then(|id| stash_cube_view.as_deref()?.items.iter().find(|i| i.id == id));
+            let cube_hover = || cube.hovered_item().and_then(|id| cube_view.as_deref()?.items.iter().find(|i| i.id == id)).or_else(stash_cube_hover);
             let hireling_hover_item = hireling.hovered_item().and_then(|id| hireling_view.as_deref()?.equipment.iter().find(|i| i.id == id));
             let trade_hover = || {
                 trade_tooltip_on().then(|| {
@@ -6339,6 +6371,7 @@ impl App {
                         .or_else(|| layout.and_then(|l| panel.hovered_equipment_tooltip_anchor(u, l, &inventory, item.id)))
                         .or_else(|| side_hover.filter(|(_, id, _)| *id == item.id).map(|(_, _, area)| area))
                         .or_else(|| cube.hovered_tooltip_anchor(item.id))
+                        .or_else(|| stash.hovered_cube_tooltip_anchor(item.id))
                         .or_else(|| hireling.hovered_tooltip_anchor(item.id))
                         .or_else(|| trade.hovered_tooltip_anchor(item.id))
                         .or_else(|| vendor.hovered_tooltip_anchor(item.id))
@@ -6681,7 +6714,8 @@ impl App {
         let identify_ux = identify_ux_on();
         let identify_hovered = ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten()
             .or_else(|| (identify_ux && !extended && ui.stash.is_open()).then(|| ui.stash.hovered_item()).flatten())
-            .or_else(|| (identify_ux && ui.cube.is_open()).then(|| ui.cube.hovered_item()).flatten());
+            .or_else(|| (identify_ux && ui.cube.is_open()).then(|| ui.cube.hovered_item()).flatten())
+            .or_else(|| (identify_ux && ui.stash.is_open()).then(|| ui.stash.hovered_cube_item()).flatten());
         let identify_target = ui.snapshot.item_targeting
             .filter(|_| input.pressed && inv_event.is_none() && ui.snapshot.cursor_item.is_none())
             .and_then(|used| identify_hovered.filter(|target| *target != used).map(|target| (target, used)));
@@ -6726,7 +6760,7 @@ impl App {
             && !gold_was_open && !notice_modal && !ui.npc_menu.is_open() && !ui.vendor.is_open()
             && !ui.trade.ui_flag && held.is_none() && ui.snapshot.item_targeting.is_none()
             && !bag_carrying_before_draw && !stash_carrying && !cube_carrying
-            && inv_event.is_none() && stash_event.is_none() && cube_event.is_none()
+            && inv_event.is_none() && stash_event.is_none() && stash_cube_event.is_none() && cube_event.is_none()
             && (ui.panel.hovered_item().is_some() || ui.stash.hovered_item().is_some());
         if let Some(event) = navigation {
             ui.page_carry = selected.or(ui.page_carry).and_then(|c| c.navigate(&ui.snapshot, &ui.stash, event));
@@ -6983,6 +7017,7 @@ impl App {
             || ui.panel.selected_item(&inventory).is_some()
             || ui.page_carry.is_some()
             || stash_inv.as_ref().is_some_and(|stash| ui.stash.carrying(stash))
+            || stash_cube_inv.as_ref().is_some_and(|c| ui.stash.carrying_cube(c))
             || ui.cube.carrying(ui.snapshot.cube.as_deref());
         let final_cursor_mode = if speech_options_input.is_some()
             || gold_was_open
@@ -7465,6 +7500,16 @@ impl App {
         // ui: the cube's move and local close are queued for the game state owner (drained below).
         if let Some(e) = cube_event {
             ui.cube.on_event(e, ui.snapshot.cube.as_deref(), ui.trace);
+        }
+        if let Some(e) = stash_cube_event {
+            match e {
+                d2r_ui::horadric_cube_panel::CubeEvent::Move(m) => sent.push(Action::MoveCubeItem(m)),
+                d2r_ui::horadric_cube_panel::CubeEvent::Transmute => sent.push(Action::CubeTransmute),
+                d2r_ui::horadric_cube_panel::CubeEvent::Close => {}
+            }
+        }
+        if let Some(p) = stash_cube_cursor_place {
+            sent.push(Action::PlaceCursorInCube { item_id: p.item_id, column: p.column, row: p.row });
         }
         // The shop's requests and its close are queued for the game state owner (drained below).
         if let Some(a) = vendor_event {

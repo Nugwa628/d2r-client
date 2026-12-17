@@ -3166,6 +3166,7 @@ impl Network {
                         equip_gate(rules, items, sockets, id, stats, &quality)
                     }
                 };
+                self.inventory.set_stash_cube_open(self.embedded_stash_cube_open());
                 let cube_grid = self.world.items.cube_grid();
                 match self.inventory.on_cube_move(request, &self.world.items, cube_grid, now, &gate) {
                     Ok(step) => self.handle(step),
@@ -3190,6 +3191,7 @@ impl Network {
                 }
             }
             Action::PlaceCursorInCube { item_id, column, row } => {
+                self.inventory.set_stash_cube_open(self.embedded_stash_cube_open());
                 let cube_grid = self.world.items.cube_grid();
                 match self.inventory.on_cube_cursor_place(item_id, column, row, &self.world.items, cube_grid, now) {
                     Ok(step) => self.handle(step),
@@ -3737,7 +3739,7 @@ impl Network {
             // Transmute sends 0x4F with action 24. `CubeButtons::tick` checks the cube page for completion.
             // Retail D2R parity remains unverified.
             Action::CubeTransmute => {
-                let facts = self.cube_facts();
+                let facts = self.transmute_facts();
                 match self.cube_buttons.transmute_polished(&facts, &self.world.items, now, cube_belt_polish_on()) {
                     Ok(command) => {
                         if let Err(e) = self.session.send_cube(&command) {
@@ -9326,12 +9328,30 @@ impl Network {
         CubeButtons::facts(self.cube.is_open(), self.ui.trading(), self.inventory.busy() || self.belt.busy(), &self.world.items)
     }
 
+    fn has_cube_item(&self) -> bool {
+        self.world.items.items().any(|item| {
+            matches!(item.place, crate::live_items::Place::Bag { .. } | crate::live_items::Place::Stash { .. })
+                && self.world.items.is_local(item)
+                && item.code.as_ref().is_some_and(|code| code.as_str() == crate::cube_actions::CUBE_CODE)
+        })
+    }
+
+    fn embedded_stash_cube_open(&self) -> bool {
+        self.stash.is_open() && self.has_cube_item()
+    }
+
+    fn transmute_facts(&self) -> d2_gs::cube_commands::CubeFacts {
+        let open = self.cube.is_open() || self.embedded_stash_cube_open();
+        CubeButtons::facts(open, self.ui.trading(), self.inventory.busy() || self.belt.busy(), &self.world.items)
+    }
+
     /// The item guard's open page follows the stash session, else the cube session (ui `crate::cube_actions`).
     fn sync_stash_page(&mut self) {
         if !self.stash.is_open() {
             self.stash_gold_pair.clear();
         }
         self.inventory.set_stash_generation(self.stash.opened());
+        self.inventory.set_stash_cube_open(self.embedded_stash_cube_open());
         self.inventory.set_open_page(
             crate::cube_actions::open_page(self.stash.is_open(), self.cube.is_open())
                 // Our trade grid while the trade screen shows it (`crate::trade_actions`).
@@ -9372,7 +9392,8 @@ impl Network {
         self.stash_done(stash_tick, now);
         self.stash_gold_pair.tick(now);
         // ui: a waiting transmute ends by the cube page's item updates, a timeout or the cube's close.
-        match self.cube_buttons.tick(self.cube.is_open(), &self.world.items, now) {
+        let transmute_open = self.cube.is_open() || self.embedded_stash_cube_open();
+        match self.cube_buttons.tick(transmute_open, &self.world.items, now) {
             // The original's feedback is the server's own: the items, and its 0x2C event 4 (`item_sounds`).
             Some(TransmuteEnd::Transmuted) | None => {}
             Some(TransmuteEnd::NoRecipe) if cube_belt_polish_on() => {
@@ -10273,6 +10294,10 @@ impl PlayNetwork {
                 // `CubeButtons::transmute_ready`); None while closed. One Arc per item revision, server open and arming.
                 let transmute_ready = net.cube_buttons.transmute_ready(&net.cube_facts());
                 let cube = net.cube_views.publish(&net.cube, &mut net.world.items, transmute_ready);
+                let stash_cube_ready = net.cube_buttons.transmute_ready(&net.transmute_facts());
+                let stash_cube = net.embedded_stash_cube_open().then(|| {
+                    net.cube_views.publish_embedded(net.stash.opened().unwrap_or(0), &mut net.world.items, stash_cube_ready)
+                });
                 let world_identity = net.pointer.identity();
                 #[cfg(feature = "world")]
                 let unit_overlay_world = net.pointer.unit_overlay_world();
@@ -10373,7 +10398,7 @@ impl PlayNetwork {
                     (max_gold_drop, stat_point_offers),
                     skills.clone(),
                     (stash_publication_key(stash.as_ref(), shared_negotiated, shared_bank.as_deref()),
-                     chronicle_publication_key(chronicle.as_deref()), cube.as_ref().map(Arc::as_ptr), stash_unequip_refusal),
+                     chronicle_publication_key(chronicle.as_deref()), cube.as_ref().map(Arc::as_ptr), stash_cube.as_ref().map(Arc::as_ptr), stash_unequip_refusal),
                     (hireling.as_ref().map(presentation::HirelingView::key), hireling_dead.clone()),
                     (quests.as_ref().map(Arc::as_ptr), party_view.as_ref().map(Arc::as_ptr), party_automap.clone(), net.altar_display.line()),
                     (waypoint.as_ref().map(Arc::as_ptr), (pets.clone(), allies.clone())), // + summon portraits, party players
@@ -10446,6 +10471,7 @@ impl PlayNetwork {
                         chronicle,
                         // ui: Some only while the server keeps the cube open (0x77 21; `crate::cube_view`).
                         cube,
+                        stash_cube,
                         difficulty: Some(difficulty),
                         difficulty_scaling: net.difficulty_scaling,
                         expansion: Some(expansion),

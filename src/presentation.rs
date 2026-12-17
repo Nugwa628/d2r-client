@@ -167,6 +167,8 @@ pub struct Snapshot {
     /// `d2_gs::cube_commands::CubeSession`; `crate::cube_view`); None: closed or not confirmed, the cube
     /// panel stays closed. No key opens it.
     pub cube: Option<Arc<CubeView>>,
+    /// Horadric Cube page contents while Stash is open and the local player owns a Horadric Cube.
+    pub stash_cube: Option<Arc<CubeView>>,
     /// The game's difficulty (0 Normal, 1 Nightmare, 2 Hell) and Expansion flag as the server confirmed them at join
     /// (game flags message, `d2_gs::d2gs::Session::flags`); None: not confirmed, the resistance boxes stay
     /// blank.
@@ -2027,6 +2029,7 @@ pub fn offline_snapshot() -> Snapshot {
         })),
         stash,
         cube,
+        stash_cube: None,
         // Offline: no server game flags and no totals producer, so the resistance boxes stay blank.
         difficulty: None,
         difficulty_scaling: None,
