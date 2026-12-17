@@ -48,7 +48,18 @@ pub fn take_started() -> Option<String> {
 pub fn line(speaker: &str, key: &str) -> Option<String> {
     use crate::hero_speech as speech;
     let format = crate::wire::strings::ClassicStrings::installed().key("DialogSpeakerFormatString");
-    speech::speech_line(format, speaker, speech::vo_strings().key(key))
+    line_with(d2_mod::global_hooks(), format, speaker, key, speech::vo_strings().key(key))
+}
+
+/// [`line`] from explicit texts and hooks: the subtitle goes through the `ui.subtitle` hooks, which may drop or rewrite it.
+pub(crate) fn line_with(
+    hooks: &d2_mod::HookRegistry,
+    format: Option<&str>,
+    speaker: &str,
+    key: &str,
+    vo_text: Option<&str>,
+) -> Option<String> {
+    crate::hero_speech::subtitle_line(hooks, format, speaker, Some(key), vo_text)
 }
 
 #[cfg(test)]
@@ -70,6 +81,27 @@ mod tests {
         note_started("vo/eax/player-dialog_sd", "act1/sorceress/x.flac");
         assert_eq!(take_started().as_deref(), Some("andarieltaunt1"));
         assert_eq!(take_started(), None);
+    }
+
+    #[test]
+    fn the_taunt_subtitle_runs_the_ui_subtitle_hooks() {
+        use d2_mod::hooks::UiSubtitle;
+        use d2_mod::{HookFlow, HookRegistry, Phase};
+        let f = Some("%s says: %s");
+        let hooks = HookRegistry::new();
+        assert_eq!(line_with(&hooks, f, "Baal", "baallaugh", Some("Ha!")).as_deref(), Some("Baal says: Ha!"));
+        let seen = std::sync::Arc::new(Mutex::new(None));
+        let slot = std::sync::Arc::clone(&seen);
+        hooks.register::<UiSubtitle, _>("t", Phase::Before, 0, move |p| {
+            *slot.lock().unwrap() = Some((p.voice_key.clone(), p.speaker.clone()));
+            p.text = p.text.replace("Ha!", "Hee!");
+            HookFlow::Continue
+        });
+        assert_eq!(line_with(&hooks, f, "Baal", "baallaugh", Some("Ha!")).as_deref(), Some("Baal says: Hee!"));
+        assert_eq!(seen.lock().unwrap().take(), Some((Some("baallaugh".to_owned()), Some("Baal".to_owned()))));
+        let cancel = HookRegistry::new();
+        cancel.register::<UiSubtitle, _>("t", Phase::Before, 0, |_| HookFlow::Cancel);
+        assert_eq!(line_with(&cancel, f, "Baal", "baallaugh", Some("Ha!")), None);
     }
 
     #[test]

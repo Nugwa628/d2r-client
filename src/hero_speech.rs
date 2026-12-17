@@ -20,6 +20,9 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use d2_mod::hooks::{UiSubtitle, UiSubtitlePayload};
+use d2_mod::{HookPoint, HookRegistry};
+
 use crate::wire::strings::{format, ClassicStrings, LANGUAGE};
 
 /// Suppress repeat speech and chat during this interval.
@@ -89,9 +92,47 @@ pub fn speech_line(speaker_format: Option<&str>, name: &str, line: Option<&str>)
     (!name.is_empty()).then(|| format(template, &[name, line]))
 }
 
+/// Runs the `ui.subtitle` hooks over one subtitle line; None when a hook cancelled, suppressed or blanked it.
+///
+/// With no `ui.subtitle` hook registered it returns `text` untouched, without building a payload.
+pub fn hooked_subtitle(hooks: &HookRegistry, voice_key: &str, speaker: &str, text: String) -> Option<String> {
+    if !hooks.has_hooks(UiSubtitle::ID) {
+        return Some(text);
+    }
+    let mut payload = UiSubtitlePayload {
+        text,
+        speaker: Some(speaker.to_owned()),
+        duration_ms: 0,
+        suppress: false,
+        voice_key: Some(voice_key.to_owned()),
+    };
+    let report = hooks.dispatch::<UiSubtitle>(&mut payload);
+    if !report.errors.is_empty() {
+        crate::mods::record_dispatch_errors(&report);
+    }
+    (!report.cancelled && !payload.suppress && !payload.text.trim().is_empty()).then_some(payload.text)
+}
+
+/// The chat line of a voice subtitle after the `ui.subtitle` hooks: [`speech_line`] of `vo_text` (the `vo.json` text of
+/// `voice_key`), then [`hooked_subtitle`]. None without the key, the text or the format, or when a hook dropped it.
+pub fn subtitle_line(
+    hooks: &HookRegistry,
+    speaker_format: Option<&str>,
+    name: &str,
+    voice_key: Option<&str>,
+    vo_text: Option<&str>,
+) -> Option<String> {
+    let key = voice_key?;
+    let text = speech_line(speaker_format, name, vo_text)?;
+    hooked_subtitle(hooks, key, name.trim(), text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use d2_mod::{HookFlow, Phase};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn the_cooldown_lets_one_line_through_every_two_seconds() {
@@ -132,5 +173,83 @@ mod tests {
         for cls in ["ama", "ass", "bar", "dru", "nec", "pal", "sor", "war"] {
             assert_eq!(vo.key(&format!("{cls}_overburdened")), Some("I am overburdened."), "{cls}");
         }
+    }
+
+    #[test]
+    fn no_subtitle_hook_returns_the_text_without_a_payload() {
+        let hooks = HookRegistry::new();
+        assert_eq!(hooked_subtitle(&hooks, "k", "Liz", "Hi.".to_owned()).as_deref(), Some("Hi."));
+        // A hook on another point leaves the fast path alone.
+        let other = HookRegistry::new();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&seen);
+        other.register::<d2_mod::hooks::InputAction, _>("t", Phase::Before, 0, move |_| {
+            n.fetch_add(1, Ordering::Relaxed);
+            HookFlow::Continue
+        });
+        assert_eq!(hooked_subtitle(&other, "k", "Liz", "Hi.".to_owned()).as_deref(), Some("Hi."));
+        assert_eq!(seen.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_payload_carries_voice_key_speaker_and_text() {
+        let hooks = HookRegistry::new();
+        let seen = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&seen);
+        hooks.register::<UiSubtitle, _>("t", Phase::Before, 0, move |p| {
+            *slot.lock().unwrap() = Some(p.clone());
+            HookFlow::Continue
+        });
+        assert_eq!(hooked_subtitle(&hooks, "sor_overburdened", "Liz", "Liz says: x".to_owned()).as_deref(), Some("Liz says: x"));
+        let p = seen.lock().unwrap().take().expect("hook ran");
+        assert_eq!(p.voice_key.as_deref(), Some("sor_overburdened"));
+        assert_eq!(p.speaker.as_deref(), Some("Liz"));
+        assert_eq!((p.text.as_str(), p.duration_ms, p.suppress), ("Liz says: x", 0, false));
+    }
+
+    #[test]
+    fn cancel_or_suppress_or_a_blank_text_drops_the_line() {
+        let cancel = HookRegistry::new();
+        cancel.register::<UiSubtitle, _>("t", Phase::Before, 0, |_| HookFlow::Cancel);
+        assert_eq!(hooked_subtitle(&cancel, "k", "Liz", "Hi.".to_owned()), None);
+
+        let suppress = HookRegistry::new();
+        suppress.register::<UiSubtitle, _>("t", Phase::Before, 0, |p| {
+            p.suppress = true;
+            HookFlow::Continue
+        });
+        assert_eq!(hooked_subtitle(&suppress, "k", "Liz", "Hi.".to_owned()), None);
+
+        let blank = HookRegistry::new();
+        blank.register::<UiSubtitle, _>("t", Phase::Before, 0, |p| {
+            p.text = "  ".to_owned();
+            HookFlow::Continue
+        });
+        assert_eq!(hooked_subtitle(&blank, "k", "Liz", "Hi.".to_owned()), None);
+    }
+
+    #[test]
+    fn a_hook_replaces_the_displayed_text() {
+        let hooks = HookRegistry::new();
+        hooks.register::<UiSubtitle, _>("t", Phase::Before, 0, |p| {
+            p.text = p.text.to_uppercase();
+            HookFlow::Continue
+        });
+        assert_eq!(hooked_subtitle(&hooks, "k", "Liz", "Hi.".to_owned()).as_deref(), Some("HI."));
+    }
+
+    #[test]
+    fn the_subtitle_line_needs_key_text_and_format_then_runs_the_hooks() {
+        let hooks = HookRegistry::new();
+        let f = Some("%s says: %s");
+        assert_eq!(subtitle_line(&hooks, f, "Liz", Some("k"), Some("Hi.")).as_deref(), Some("Liz says: Hi."));
+        assert_eq!(subtitle_line(&hooks, f, "Liz", None, Some("Hi.")), None);
+        assert_eq!(subtitle_line(&hooks, f, "Liz", Some("k"), None), None);
+        assert_eq!(subtitle_line(&hooks, None, "Liz", Some("k"), Some("Hi.")), None);
+        hooks.register::<UiSubtitle, _>("t", Phase::Before, 0, |p| {
+            p.text = format!("{}!", p.text);
+            HookFlow::Continue
+        });
+        assert_eq!(subtitle_line(&hooks, f, " Liz ", Some("k"), Some("Hi.")).as_deref(), Some("Liz says: Hi.!"));
     }
 }

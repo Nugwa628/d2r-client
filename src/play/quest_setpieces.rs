@@ -616,7 +616,18 @@ pub fn cain_gibbet_subtitle(vo_key: &str) -> Option<String> {
     let strings = crate::wire::strings::ClassicStrings::installed();
     let format = strings.key("DialogSpeakerFormatString");
     let speaker = strings.key(CAIN_GIBBET_SPEAKER_KEY)?;
-    crate::hero_speech::speech_line(format, speaker, crate::hero_speech::vo_strings().key(vo_key))
+    cain_gibbet_line(d2_mod::global_hooks(), format, speaker, vo_key, crate::hero_speech::vo_strings().key(vo_key))
+}
+
+/// [`cain_gibbet_subtitle`] from explicit texts and hooks: the line goes through the `ui.subtitle` hooks.
+fn cain_gibbet_line(
+    hooks: &d2_mod::HookRegistry,
+    format: Option<&str>,
+    speaker: &str,
+    vo_key: &str,
+    vo_text: Option<&str>,
+) -> Option<String> {
+    crate::hero_speech::subtitle_line(hooks, format, speaker, Some(vo_key), vo_text)
 }
 
 /// Whether the Den of Evil (quest index 1) is still uncleared in this game.
@@ -818,6 +829,34 @@ mod tests {
         qs.on_world_event(&open, &monsters, &mut sounds, 20_000);
         assert_eq!(qs.tick_cain_gibbet_cry(Some(LEVEL_TRISTRAM), near, &mut sounds, true, 50_000), None);
         assert_eq!(sounds.resolved_sounds().len(), 1);
+    }
+
+    #[test]
+    fn cain_gibbet_subtitle_runs_the_ui_subtitle_hooks() {
+        use d2_mod::hooks::UiSubtitle;
+        use d2_mod::{HookFlow, HookRegistry, Phase};
+        let f = Some("%s says: %s");
+        let hooks = HookRegistry::new();
+        assert_eq!(
+            cain_gibbet_line(&hooks, f, "Deckard Cain", CAIN_GIBBET_CRY_VO_KEY, Some("Help!")).as_deref(),
+            Some("Deckard Cain says: Help!")
+        );
+        hooks.register::<UiSubtitle, _>("t", Phase::Before, 0, |p| {
+            assert_eq!(p.voice_key.as_deref(), Some(CAIN_GIBBET_CRY_VO_KEY));
+            assert_eq!(p.speaker.as_deref(), Some("Deckard Cain"));
+            p.text = "Deckard Cain says: Over here!".to_owned();
+            HookFlow::Continue
+        });
+        assert_eq!(
+            cain_gibbet_line(&hooks, f, "Deckard Cain", CAIN_GIBBET_CRY_VO_KEY, Some("Help!")).as_deref(),
+            Some("Deckard Cain says: Over here!")
+        );
+        let suppress = HookRegistry::new();
+        suppress.register::<UiSubtitle, _>("t", Phase::Before, 0, |p| {
+            p.suppress = true;
+            HookFlow::Continue
+        });
+        assert_eq!(cain_gibbet_line(&suppress, f, "Deckard Cain", CAIN_GIBBET_CRY_VO_KEY, Some("Help!")), None);
     }
 
     #[test]

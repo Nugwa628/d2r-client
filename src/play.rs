@@ -1952,14 +1952,14 @@ impl Network {
         let key = speech::subtitle_key(&path);
         let format = crate::wire::strings::ClassicStrings::installed().key("DialogSpeakerFormatString");
         let line = key.and_then(|k| speech::vo_strings().key(k));
-        match speech::speech_line(format, &self.world.hud.character_name, line) {
+        match full_bag_chat_line(d2_mod::global_hooks(), format, &self.world.hud.character_name, key, line) {
             Some(text) => {
                 eprintln!("hero speech: {path} -> {text:?}");
                 let now = self.now_ms();
                 self.wire.log.push_local_speech(text, speech::SPEECH_COLOR, now);
                 self.wire.bump_for_notice();
             }
-            None => eprintln!("hero speech: {path}: subtitle {key:?} or the speaker format is not installed, no chat line"),
+            None => eprintln!("hero speech: {path}: subtitle {key:?} or the speaker format is not installed, or a ui.subtitle hook dropped it: no chat line"),
         }
     }
 
@@ -10677,6 +10677,54 @@ pub(crate) fn hireling_alive_for_potion(
         Some(false) => false,
         Some(true) => true,
         None => h.life[0].is_some_and(|hp| hp > 0) || h.life_percent.is_some_and(|pct| pct > 0),
+    }
+}
+
+/// The hero's full-bag chat line "<name> says: <line>" for the voice `key`, after the `ui.subtitle` hooks.
+fn full_bag_chat_line(
+    hooks: &d2_mod::HookRegistry,
+    format: Option<&str>,
+    name: &str,
+    key: Option<&str>,
+    vo_text: Option<&str>,
+) -> Option<String> {
+    crate::hero_speech::subtitle_line(hooks, format, name, key, vo_text)
+}
+
+#[cfg(test)]
+mod full_bag_subtitle_tests {
+    use super::full_bag_chat_line;
+    use d2_mod::hooks::UiSubtitle;
+    use d2_mod::{HookFlow, HookRegistry, Phase};
+
+    const FORMAT: Option<&str> = Some("%s says: %s");
+
+    #[test]
+    fn without_a_hook_the_line_is_the_speaker_format() {
+        let hooks = HookRegistry::new();
+        assert_eq!(
+            full_bag_chat_line(&hooks, FORMAT, "Liz", Some("sor_overburdened"), Some("I am overburdened.")).as_deref(),
+            Some("Liz says: I am overburdened.")
+        );
+        assert_eq!(full_bag_chat_line(&hooks, FORMAT, "Liz", None, Some("x")), None);
+    }
+
+    #[test]
+    fn a_hook_sees_the_voice_key_and_may_rewrite_or_drop_the_line() {
+        let hooks = HookRegistry::new();
+        hooks.register::<UiSubtitle, _>("t", Phase::Before, 0, |p| {
+            assert_eq!(p.voice_key.as_deref(), Some("sor_overburdened"));
+            assert_eq!(p.speaker.as_deref(), Some("Liz"));
+            p.text.push_str(" (really)");
+            HookFlow::Continue
+        });
+        assert_eq!(
+            full_bag_chat_line(&hooks, FORMAT, "Liz", Some("sor_overburdened"), Some("I am overburdened.")).as_deref(),
+            Some("Liz says: I am overburdened. (really)")
+        );
+        let cancel = HookRegistry::new();
+        cancel.register::<UiSubtitle, _>("t", Phase::Before, 0, |_| HookFlow::Cancel);
+        assert_eq!(full_bag_chat_line(&cancel, FORMAT, "Liz", Some("sor_overburdened"), Some("I am overburdened.")), None);
     }
 }
 

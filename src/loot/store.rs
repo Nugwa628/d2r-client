@@ -1,10 +1,13 @@
 //! Client-wide loot preferences. The script and item.filter are read-only inputs.
 use super::{advanced::Script, native::Profile};
+use d2_mod::data_patch::LootFilterFormat;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+#[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Mutex, PoisonError};
 
 const PROFILE: &str = "loot.fltr";
 const FLAGS: &str = "loot-settings.json";
@@ -22,6 +25,10 @@ pub struct Settings {
     pub profiles: Vec<Profile>,
     pub advanced: Script,
     pub plugin: Option<Plugin>,
+    /// Mod that supplied `advanced` as a read-only default; `None` for the user's own file.
+    pub advanced_source: Option<String>,
+    /// Mod that supplied `plugin` as a read-only default; `None` for the user's own file.
+    pub plugin_source: Option<String>,
     pub enabled: bool,
     pub advanced_enabled: bool,
     // Each cloned editing session must retain its own last successful save.
@@ -58,11 +65,21 @@ pub enum Plugin {
 }
 
 impl Plugin {
+    fn source(bytes: &[u8]) -> Result<(&[u8], &str), String> {
+        let source = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let text = std::str::from_utf8(source).map_err(|e| format!("item.filter requires UTF-8: {e}"))?;
+        Ok((source, text))
+    }
+
+    /// Parse as BH regardless of content, for a filter a mod declares as BH.
+    fn parse_bh(bytes: &[u8]) -> Result<Self, String> {
+        super::bh::Filter::parse(Self::source(bytes)?.0).map(Self::Bh)
+    }
+
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, String> {
         // Match BH's UTF-8 whitespace and BOM handling. Inspect only the start
         // of a directive so comments and PlugY labels cannot switch parsers.
-        let source = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-        let text = std::str::from_utf8(source).map_err(|e| format!("item.filter requires UTF-8: {e}"))?;
+        let (source, text) = Self::source(bytes)?;
         if text.trim_start_matches('\u{feff}').lines().any(|line| {
             line.trim_start()
                 .strip_prefix("ItemDisplay")
@@ -98,7 +115,80 @@ pub(super) fn directory() -> Result<PathBuf, String> {
 }
 
 pub fn load() -> Result<Settings, String> {
-    load_in(&directory()?)
+    load_with(&directory()?, &mod_defaults())
+}
+
+// Parsed filters from enabled mods. Defaults only: the user's own files always win.
+#[derive(Clone, Debug, Default)]
+struct ModDefaults {
+    advanced: Option<(String, Script)>,
+    plugin: Option<(String, Plugin)>,
+}
+
+static MOD_DEFAULTS: Mutex<ModDefaults> = Mutex::new(ModDefaults { advanced: None, plugin: None });
+
+fn mod_defaults() -> ModDefaults {
+    MOD_DEFAULTS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+impl ModDefaults {
+    // Fill only the slots the user has no file for. Never persisted: save_in
+    // writes neither advanced.json nor item.filter.
+    fn fill(&self, settings: &mut Settings, user_advanced: bool, user_plugin: bool) {
+        if let (false, Some((from, script))) = (user_advanced, &self.advanced) {
+            settings.advanced = script.clone();
+            settings.advanced_source = Some(from.clone());
+        }
+        if let (false, Some((from, plugin))) = (user_plugin, &self.plugin) {
+            settings.plugin = Some(plugin.clone());
+            settings.plugin_source = Some(from.clone());
+        }
+    }
+}
+
+fn read_mod_filter(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Not a regular file".into());
+    }
+    bounded(&file).map_err(|e| e.to_string())
+}
+
+// Read each file with the user-file size cap. A rejected filter is reported
+// and skipped. Within one format the first valid entry wins.
+fn build_mod_defaults(filters: Vec<(String, LootFilterFormat, PathBuf)>) -> (ModDefaults, Vec<String>) {
+    let mut defaults = ModDefaults::default();
+    let mut errors = Vec::new();
+    for (name, format, path) in filters {
+        let bytes = match read_mod_filter(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                errors.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let parsed = match format {
+            LootFilterFormat::Advanced => Script::parse(&bytes).map(|script| {
+                defaults.advanced.get_or_insert((name.clone(), script));
+            }),
+            LootFilterFormat::Bh => Plugin::parse_bh(&bytes).map(|plugin| {
+                defaults.plugin.get_or_insert((name.clone(), plugin));
+            }),
+        };
+        if let Err(e) = parsed {
+            errors.push(format!("{name}: {e}"));
+        }
+    }
+    (defaults, errors)
+}
+
+/// Replace the read-only default filters supplied by enabled mods, as (mod name,
+/// format, absolute file path). An empty list clears them. Takes effect on the
+/// next `load`. Returns one message per rejected filter; the rest stay installed.
+pub fn set_mod_filters(filters: Vec<(String, LootFilterFormat, PathBuf)>) -> Vec<String> {
+    let (defaults, errors) = build_mod_defaults(filters);
+    *MOD_DEFAULTS.lock().unwrap_or_else(PoisonError::into_inner) = defaults;
+    errors
 }
 
 pub fn save(settings: &Settings) -> Result<(), String> {
@@ -179,24 +269,27 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     contents(open_input(path, false)?.as_ref())
 }
 
-fn contents(file: Option<&File>) -> io::Result<Option<Vec<u8>>> {
-    let Some(file) = file else { return Ok(None) };
+fn bounded(file: &File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES {
         return Err(io::Error::other("Loot file exceeds 1 MiB"));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
-fn optional<T: Default>(
+fn contents(file: Option<&File>) -> io::Result<Option<Vec<u8>>> {
+    file.map(bounded).transpose()
+}
+
+fn optional<T>(
     dir: &Path,
     name: &str,
     parse: impl FnOnce(&[u8]) -> Result<T, String>,
-) -> Result<T, String> {
+) -> Result<Option<T>, String> {
     read(&dir.join(name))
         .map_err(|e| e.to_string())
-        .and_then(|bytes| bytes.as_deref().map_or_else(|| Ok(T::default()), parse))
+        .and_then(|bytes| bytes.as_deref().map(parse).transpose())
         .map_err(|e| format!("{name}: {e}"))
 }
 
@@ -332,14 +425,23 @@ fn writer(dir: &Path) -> Result<File, String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 fn load_in(dir: &Path) -> Result<Settings, String> {
+    load_with(dir, &ModDefaults::default())
+}
+
+fn load_with(dir: &Path, mods: &ModDefaults) -> Result<Settings, String> {
     let _guards = match pin(dir, false) {
         // Successfully observed an empty store. None is reserved for a
         // fallback that never established a trustworthy disk baseline.
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings {
-            baseline: Some(Baseline::default()).into(),
-            ..Settings::default()
-        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut settings = Settings {
+                baseline: Some(Baseline::default()).into(),
+                ..Settings::default()
+            };
+            mods.fill(&mut settings, false, false);
+            return Ok(settings);
+        }
         result => result.map_err(|e| e.to_string())?,
     };
     // Loading remains read-only. Pin both existing files simultaneously against
@@ -366,15 +468,21 @@ fn load_in(dir: &Path) -> Result<Settings, String> {
         .map_err(|e| format!("{PROFILE}: {e}"))?.unwrap_or_default();
     let flags = switches.as_deref().map(flags).transpose()
         .map_err(|e| format!("{FLAGS}: {e}"))?.unwrap_or_default();
-    Ok(Settings {
+    let advanced = optional(dir, ADVANCED, Script::parse)?;
+    let plugin = optional(dir, PLUGIN, Plugin::parse)?;
+    let (user_advanced, user_plugin) = (advanced.is_some(), plugin.is_some());
+    let mut settings = Settings {
         baseline: Some(Baseline::new(raw, switches.is_some(), &flags)).into(),
         native,
         profiles: flags.profiles,
-        advanced: optional(dir, ADVANCED, Script::parse)?,
-        plugin: optional(dir, PLUGIN, |bytes| Plugin::parse(bytes).map(Some))?,
+        advanced: advanced.unwrap_or_default(),
+        plugin,
         enabled: flags.enabled,
         advanced_enabled: flags.advanced_enabled,
-    })
+        ..Settings::default()
+    };
+    mods.fill(&mut settings, user_advanced, user_plugin);
+    Ok(settings)
 }
 
 fn save_in(dir: &Path, settings: &Settings) -> Result<(), String> {
@@ -1312,5 +1420,215 @@ mod tests {
         assert!(old.native.name.is_empty());
         assert_eq!(fs::read_to_string(occupied).unwrap(), "occupied");
         assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+    }
+
+    const MOD_SCRIPT: &[u8] = br#"{"rules":[{"when":{},"show":false}]}"#;
+    const USER_SCRIPT: &[u8] = br#"{"rules":[{"when":{},"show":true}]}"#;
+    const MOD_BH: &[u8] = b"ItemDisplay[rin]: Mod\r\n";
+    const USER_BH: &[u8] = b"ItemDisplay[rin]: User\r\n";
+
+    fn mod_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn standard_mod(dir: &Path) -> (ModDefaults, Vec<String>) {
+        build_mod_defaults(vec![
+            ("alpha".into(), LootFilterFormat::Advanced, mod_file(dir, "a.json", MOD_SCRIPT)),
+            ("beta".into(), LootFilterFormat::Bh, mod_file(dir, "b.filter", MOD_BH)),
+        ])
+    }
+
+    fn rin() -> crate::loot::Facts {
+        crate::loot::Facts { code: "rin".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn mod_filters_load_as_defaults_in_missing_and_empty_stores() {
+        let mods = Scratch::new();
+        let (defaults, errors) = standard_mod(&mods.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        let root = Scratch::new();
+        for dir in [root.0.join("absent"), root.0.clone()] {
+            let settings = load_with(&dir, &defaults).unwrap();
+            assert_eq!(settings.advanced, Script::parse(MOD_SCRIPT).unwrap());
+            assert_eq!(settings.advanced_source.as_deref(), Some("alpha"));
+            let plugin = settings.plugin.as_ref().unwrap();
+            assert!(matches!(plugin, Plugin::Bh(_)));
+            assert_eq!(plugin.evaluate(&rin()).unwrap().name.as_deref(), Some("Mod"));
+            assert_eq!(settings.plugin_source.as_deref(), Some("beta"));
+            assert!(settings.baseline.borrow().is_some());
+        }
+        assert!(!root.0.join("absent").exists());
+    }
+
+    #[test]
+    fn user_files_win_per_slot_and_a_broken_user_file_is_never_masked() {
+        let mods = Scratch::new();
+        let (defaults, _) = standard_mod(&mods.0);
+        let root = Scratch::new();
+        let dir = &root.0;
+        fs::write(dir.join(ADVANCED), USER_SCRIPT).unwrap();
+        let settings = load_with(dir, &defaults).unwrap();
+        assert_eq!(settings.advanced, Script::parse(USER_SCRIPT).unwrap());
+        assert_eq!(settings.advanced_source, None);
+        assert_eq!(settings.plugin_source.as_deref(), Some("beta"));
+
+        fs::write(dir.join(PLUGIN), USER_BH).unwrap();
+        let settings = load_with(dir, &defaults).unwrap();
+        let plugin = settings.plugin.as_ref().unwrap();
+        assert_eq!(plugin.evaluate(&rin()).unwrap().name.as_deref(), Some("User"));
+        assert_eq!((settings.advanced_source, settings.plugin_source), (None, None));
+
+        // An empty user script is still the user's file.
+        fs::write(dir.join(ADVANCED), br#"{"rules":[]}"#).unwrap();
+        let settings = load_with(dir, &defaults).unwrap();
+        assert!(settings.advanced == Script::default() && settings.advanced_source.is_none());
+
+        fs::write(dir.join(ADVANCED), "{").unwrap();
+        assert!(load_with(dir, &defaults).unwrap_err().contains(ADVANCED));
+        fs::write(dir.join(ADVANCED), USER_SCRIPT).unwrap();
+        fs::write(dir.join(PLUGIN), b"ItemDisplay[").unwrap();
+        assert!(load_with(dir, &defaults).unwrap_err().contains(PLUGIN));
+    }
+
+    #[test]
+    fn mod_filters_are_read_only_and_never_persisted_by_save() {
+        let mods = Scratch::new();
+        let (defaults, _) = standard_mod(&mods.0);
+        for name in ["a.json", "b.filter"] {
+            let path = mods.0.join(name);
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+        let root = Scratch::new();
+        let dir = &root.0;
+        let mut settings = load_with(dir, &defaults).unwrap();
+        settings.native.name = "Edited".into();
+        settings.enabled = true;
+        settings.advanced_enabled = true;
+        save_in(dir, &settings).unwrap();
+        assert!(!dir.join(ADVANCED).exists() && !dir.join(PLUGIN).exists());
+        assert_eq!(fs::read(mods.0.join("a.json")).unwrap(), MOD_SCRIPT);
+        assert_eq!(fs::read(mods.0.join("b.filter")).unwrap(), MOD_BH);
+
+        let reloaded = load_with(dir, &defaults).unwrap();
+        assert_eq!(reloaded.native.name, "Edited");
+        assert_eq!(reloaded.advanced_source.as_deref(), Some("alpha"));
+        // Without the mod, nothing of its filters was written for the user.
+        let plain = load_in(dir).unwrap();
+        assert!(plain.advanced == Script::default() && plain.plugin.is_none());
+        assert_eq!((plain.advanced_source, plain.plugin_source), (None, None));
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn mod_filters_share_the_user_size_cap_and_report_rejections() {
+        let mods = Scratch::new();
+        let dir = &mods.0;
+        let over = |first: &[u8]| {
+            let mut bytes = first.to_vec();
+            bytes.resize(MAX_BYTES + 1, b' ');
+            bytes
+        };
+        let (defaults, errors) = build_mod_defaults(vec![
+            ("big-script".into(), LootFilterFormat::Advanced, mod_file(dir, "a.json", &over(MOD_SCRIPT))),
+            ("big-bh".into(), LootFilterFormat::Bh, mod_file(dir, "b.filter", &over(MOD_BH))),
+        ]);
+        assert!(defaults.advanced.is_none() && defaults.plugin.is_none());
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].starts_with("big-script:") && errors[0].contains("1 MiB"), "{errors:?}");
+        assert!(errors[1].starts_with("big-bh:") && errors[1].contains("1 MiB"), "{errors:?}");
+
+        // Inside the shared read cap, each parser keeps its own tighter limit.
+        let mut under = MOD_BH.to_vec();
+        under.resize(MAX_BYTES, b' ');
+        let (_, errors) = build_mod_defaults(vec![
+            ("cap".into(), LootFilterFormat::Bh, mod_file(dir, "c.filter", &under)),
+        ]);
+        assert_eq!(errors.len(), 1);
+        assert!(!errors[0].contains("1 MiB"), "{errors:?}");
+    }
+
+    #[test]
+    fn rejected_mod_filters_do_not_block_valid_ones_or_user_settings() {
+        let mods = Scratch::new();
+        let dir = &mods.0;
+        fs::create_dir(dir.join("folder")).unwrap();
+        let (defaults, errors) = build_mod_defaults(vec![
+            ("missing".into(), LootFilterFormat::Advanced, dir.join("nope.json")),
+            ("folder".into(), LootFilterFormat::Bh, dir.join("folder")),
+            ("garbled".into(), LootFilterFormat::Advanced, mod_file(dir, "g.json", b"{")),
+            ("binary".into(), LootFilterFormat::Bh, mod_file(dir, "x.filter", &[0xff, 0xfe])),
+            ("good".into(), LootFilterFormat::Advanced, mod_file(dir, "a.json", MOD_SCRIPT)),
+        ]);
+        let names: Vec<_> = errors.iter().map(|e| e.split(':').next().unwrap()).collect();
+        assert_eq!(names, ["missing", "folder", "garbled", "binary"]);
+        assert_eq!(defaults.advanced.as_ref().unwrap().0, "good");
+        assert!(defaults.plugin.is_none());
+        let root = Scratch::new();
+        let settings = load_with(&root.0, &defaults).unwrap();
+        assert_eq!(settings.advanced_source.as_deref(), Some("good"));
+        assert!(settings.plugin.is_none() && settings.plugin_source.is_none());
+    }
+
+    #[test]
+    fn first_valid_mod_filter_of_a_format_wins() {
+        let mods = Scratch::new();
+        let dir = &mods.0;
+        let (defaults, errors) = build_mod_defaults(vec![
+            ("bad".into(), LootFilterFormat::Bh, mod_file(dir, "0.filter", b"ItemDisplay[")),
+            ("first".into(), LootFilterFormat::Bh, mod_file(dir, "1.filter", MOD_BH)),
+            ("second".into(), LootFilterFormat::Bh, mod_file(dir, "2.filter", USER_BH)),
+            ("one".into(), LootFilterFormat::Advanced, mod_file(dir, "1.json", MOD_SCRIPT)),
+            ("two".into(), LootFilterFormat::Advanced, mod_file(dir, "2.json", USER_SCRIPT)),
+        ]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(defaults.plugin.as_ref().unwrap().0, "first");
+        assert_eq!(defaults.advanced.as_ref().unwrap().0, "one");
+    }
+
+    #[test]
+    fn a_bh_declaration_is_parsed_as_bh_even_without_directives() {
+        let mods = Scratch::new();
+        let (defaults, errors) = build_mod_defaults(vec![
+            ("bh".into(), LootFilterFormat::Bh, mod_file(&mods.0, "n.filter", b"\xef\xbb\xbfHide\n")),
+        ]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("BH line 1"), "{errors:?}");
+        assert!(defaults.plugin.is_none());
+    }
+
+    #[test]
+    fn set_mod_filters_replaces_updates_and_clears() {
+        let mods = Scratch::new();
+        let dir = &mods.0;
+        let a = mod_file(dir, "a.json", MOD_SCRIPT);
+        let b = mod_file(dir, "b.filter", MOD_BH);
+        let installed = || {
+            let d = mod_defaults();
+            (d.advanced.map(|x| x.0), d.plugin.map(|x| x.0))
+        };
+        let both = vec![
+            ("alpha".to_owned(), LootFilterFormat::Advanced, a.clone()),
+            ("beta".to_owned(), LootFilterFormat::Bh, b),
+        ];
+        assert!(set_mod_filters(both).is_empty());
+        assert_eq!(installed(), (Some("alpha".into()), Some("beta".into())));
+
+        let renamed = mod_file(dir, "c.json", USER_SCRIPT);
+        let errors = set_mod_filters(vec![
+            ("gamma".into(), LootFilterFormat::Advanced, renamed),
+            ("gone".into(), LootFilterFormat::Bh, dir.join("gone.filter")),
+        ]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(installed(), (Some("gamma".into()), None));
+
+        assert!(set_mod_filters(Vec::new()).is_empty());
+        assert_eq!(installed(), (None, None));
+        let settings = load_with(&dir.join("absent"), &mod_defaults()).unwrap();
+        assert!(settings.advanced_source.is_none() && settings.plugin.is_none());
     }
 }
