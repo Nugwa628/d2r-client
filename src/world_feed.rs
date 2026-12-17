@@ -412,7 +412,7 @@ impl WorldFeed {
         #[cfg(feature = "world")]
         {
             crate::ui::automap_wasm_bridge::publish_live_monsters(&self.actors, now_ms);
-            crate::ui::mod_hud_bridge::publish_live_units(|| hud_units(&self.actors));
+            crate::ui::mod_hud_bridge::publish_live_units_raw_and_projected(|| hud_units_raw_and_projected(&self.actors));
         }
     }
 
@@ -434,11 +434,10 @@ impl WorldFeed {
     }
 }
 
-/// The live monsters as the HUD host serves them, projected with the window's camera; empty before the window set one.
+/// Live monsters as raw unprojected snapshots plus HD-projected snapshots (empty projected list before an HD camera exists).
 #[cfg(feature = "world")]
-fn hud_units(actors: &ActorSync) -> Vec<d2_mod::ui_abi::HudUnitSnapshot> {
+fn hud_units_raw_and_projected(actors: &ActorSync) -> (Vec<d2_mod::ui_abi::HudUnitSnapshot>, Vec<d2_mod::ui_abi::HudUnitSnapshot>) {
     use crate::monsters::MonsterRank;
-    let Some(view) = crate::mods::hud_view() else { return Vec::new() };
     let rarity = |rank: Option<MonsterRank>| match rank {
         Some(MonsterRank::Normal) | None => 0,
         Some(MonsterRank::Champion) => 1,
@@ -446,7 +445,7 @@ fn hud_units(actors: &ActorSync) -> Vec<d2_mod::ui_abi::HudUnitSnapshot> {
         Some(MonsterRank::SuperUnique) => 3,
         Some(MonsterRank::Minion) => 4,
     };
-    let mut units: Vec<d2_mod::ui_abi::HudUnitSnapshot> = actors
+    let raw: Vec<d2_mod::ui_abi::HudUnitSnapshot> = actors
         .actors()
         .filter(|a| !(a.class.npc || a.class.interact || a.class.pet_presence))
         .map(|a| {
@@ -475,8 +474,14 @@ fn hud_units(actors: &ActorSync) -> Vec<d2_mod::ui_abi::HudUnitSnapshot> {
             }
         })
         .collect();
-    crate::ui::mod_hud_bridge::project_units(&view, &mut units);
-    units
+    let projected = if let Some(view) = crate::mods::hud_view() {
+        let mut units = raw.clone();
+        crate::ui::mod_hud_bridge::project_units(&view, &mut units);
+        units
+    } else {
+        Vec::new()
+    };
+    (raw, projected)
 }
 
 #[cfg(feature = "world")]

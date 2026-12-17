@@ -1148,7 +1148,19 @@ mod live {
             })
         }
 
-        /// Returns all drawn classic 2D unit supplier keys whose projected sprite box contains `pixel`.
+        pub fn world_to_screen(&self, subtile: [f32; 2]) -> Option<[f32; 2]> {
+            if !subtile[0].is_finite() || !subtile[1].is_finite() {
+                return None;
+            }
+            let out = self.last_output.as_ref()?;
+            let (sx, sy) = out.viewport.world_to_screen(subtile[0], subtile[1]);
+            if !sx.is_finite() || !sy.is_finite() {
+                return None;
+            }
+            let [vx, vy, vw, vh] = out.ui_viewport.rect;
+            (sx >= vx && sx <= vx + vw && sy >= vy && sy <= vy + vh).then_some([sx, sy])
+        }
+
         pub fn cursor_hits_units(&self, pixel: [f32; 2]) -> Vec<u64> {
             let Some(out) = self.last_output.as_ref() else {
                 return Vec::new();
@@ -1156,13 +1168,20 @@ mod live {
             out.unit_bounds
                 .iter()
                 .filter(|(_, r)| {
-                    pixel[0] >= r[0]
+                    r[2] > 0.0
+                        && r[3] > 0.0
+                        && pixel[0] >= r[0]
                         && pixel[0] <= r[0] + r[2]
                         && pixel[1] >= r[1]
                         && pixel[1] <= r[1] + r[3]
                 })
                 .map(|&(k, _)| k)
                 .collect()
+        }
+
+        #[cfg(test)]
+        pub(super) fn set_last_output_for_test(&mut self, out: LegacyFrameOutput) {
+            self.last_output = Some(out);
         }
     }
 }
@@ -1413,5 +1432,84 @@ mod tests {
         assert_eq!(pts[0].0, 0);
         assert!((pts[0].1[0] - 960.0).abs() < 1e-2 && (pts[0].1[1] - 540.0).abs() < 1e-2);
         assert_eq!(pts[1], (1, [960.0, 500.0]));
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn legacy_world_to_screen_and_unit_hover_stay_inside_viewport() {
+        use crate::monster_view::ActorKey;
+        use crate::presentation::world_view::{actor_of_supplier, frame_picks, FrameBounds};
+        use crate::presentation::{TargetRank, TargetView};
+        use crate::world_pointer::{cursor_picks, frame_target_with_corpse, PointerSnapshot, PointerUnit};
+        use d2_gs::d2gs::Position;
+        use d2_gs::monsters::ServerUnitId;
+        use d2r_render::d2r_legacy::blit::LegacyAspectMode;
+        use d2r_render::d2r_legacy::renderer::LegacyViewport;
+        use d2r_render::world_host::legacy::{LegacyFrameOutput, LegacyUiViewport};
+
+        let mut bridge = LegacyClientBridge::default();
+        assert_eq!(bridge.world_to_screen([150.0, 90.0]), None);
+
+        let vp = LegacyViewport::new((800, 600), (800, 450), LegacyAspectMode::Pillarbox4x3, (150.0, 90.0));
+        let ui_vp = LegacyUiViewport::from_viewport(&vp);
+        let [vx, vy, vw, vh] = ui_vp.rect;
+        assert!((vx - 100.0).abs() < 1e-2 && (vw - 600.0).abs() < 1e-2 && (vh - 450.0).abs() < 1e-2);
+
+        let key = ActorKey { id: ServerUnitId(42), spawn: 3 };
+        let supplier = (u64::from(key.spawn) << 32) | u64::from(key.id.0);
+        let enemy_rect = vp.world_box_to_screen(152.0, 91.0, [-18, -56, 18, 4]);
+        bridge.set_last_output_for_test(LegacyFrameOutput {
+            viewport: vp,
+            ui_viewport: ui_vp,
+            unit_bounds: vec![(supplier, enemy_rect)],
+            unit_name_anchors: vec![(supplier, [enemy_rect[0] + enemy_rect[2] * 0.5, enemy_rect[1]])],
+            object_bounds: Vec::new(),
+            object_roots: Vec::new(),
+            stash_root: None,
+            item_bounds: Vec::new(),
+            player_bounds: Vec::new(),
+        });
+
+        let center = bridge.world_to_screen([150.0, 90.0]).expect("camera center projects");
+        assert!((center[0] - 400.0).abs() < 1e-2 && (center[1] - 225.0).abs() < 1e-2);
+
+        let near = bridge.world_to_screen([152.0, 91.0]).expect("nearby enemy projects inside viewport");
+        assert!(near[0] >= vx && near[0] <= vx + vw && near[1] >= vy && near[1] <= vy + vh);
+        assert_eq!(bridge.world_to_screen([500.0, 90.0]), None, "off-screen / pillarbox point rejected");
+        assert_eq!(bridge.world_to_screen([f32::NAN, 90.0]), None);
+
+        let hover_px = [enemy_rect[0] + enemy_rect[2] * 0.5, enemy_rect[1] + enemy_rect[3] * 0.5];
+        let hits: Vec<ActorKey> = bridge.cursor_hits_units(hover_px).into_iter().filter_map(actor_of_supplier).collect();
+        assert_eq!(hits, vec![key]);
+
+        let pointer = PointerSnapshot {
+            player: Some(Position { x: 150, y: 90 }),
+            units: vec![PointerUnit {
+                key,
+                depth: 243.0,
+                hoverable: true,
+                corpse: false,
+                allied_pet: false,
+                owned_pet_assignment: None,
+                pet: false,
+                interact: false,
+                title: Some(TargetView {
+                    name: "Skeleton".into(),
+                    life: 0.75,
+                    rank: TargetRank::Normal,
+                    corpse: false,
+                    descriptor: None,
+                    immunity_masks: [0; 3],
+                }),
+            }],
+            ..Default::default()
+        };
+        let bounds = FrameBounds { units: vec![(supplier, enemy_rect)], ..Default::default() };
+        let mut picks = (*frame_picks(Some(&pointer), Some(&bounds), [800.0, 450.0]).unwrap()).clone();
+        cursor_picks(&mut picks, hover_px, &hits);
+        let target = frame_target_with_corpse(Some(&pointer), Some(&picks), Some(hover_px), &[], None, false)
+            .expect("hovered skeleton populates native monster target");
+        assert_eq!(target.name, "Skeleton");
+        assert!((target.life - 0.75).abs() < 1e-4);
     }
 }

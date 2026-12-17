@@ -77,6 +77,7 @@ pub struct HudFrame {
 struct State {
     layers: Vec<HudLayer>,
     floats: HashMap<String, FloatTextPool>,
+    raw_units: Vec<HudUnitSnapshot>,
     units: Vec<HudUnitSnapshot>,
     hero: Option<HudHeroSnapshot>,
     /// Plugins that set layers through a service call, and whether a hook of theirs was ever seen registered.
@@ -209,9 +210,8 @@ pub fn float_projector(view: &GameplayView) -> impl Fn(f32, f32) -> Option<[f32;
     move |x, y| world_to_screen(view, [x, y], 0.)
 }
 
-/// Fills `screen_x` / `screen_y` of every unit from its subtile and drops the units the view cannot project.
-pub fn project_units(view: &GameplayView, units: &mut Vec<HudUnitSnapshot>) {
-    units.retain_mut(|u| match world_to_screen(view, [u.world_x as f32, u.world_y as f32], 0.) {
+pub fn project_units_with(units: &mut Vec<HudUnitSnapshot>, mut project: impl FnMut([f32; 2]) -> Option<[f32; 2]>) {
+    units.retain_mut(|u| match project([u.world_x as f32, u.world_y as f32]) {
         Some([x, y]) if x.is_finite() && y.is_finite() => {
             u.screen_x = x;
             u.screen_y = y;
@@ -219,6 +219,11 @@ pub fn project_units(view: &GameplayView, units: &mut Vec<HudUnitSnapshot>) {
         }
         _ => false,
     });
+}
+
+/// Fills `screen_x` / `screen_y` of every unit from its subtile and drops the units the view cannot project.
+pub fn project_units(view: &GameplayView, units: &mut Vec<HudUnitSnapshot>) {
+    project_units_with(units, |subtile| world_to_screen(view, subtile, 0.));
 }
 
 /// The `mod:hud.*` host: five `Phase::Replace` sync services on one [`HookRegistry`] over one retained HUD state.
@@ -311,7 +316,37 @@ impl HudHost {
     /// Publishes the units the world projected this frame, at most [`MAX_QUERY_UNITS`]; call only while [`Self::has_active_work`].
     pub fn publish_unit_snapshot(&self, mut units: Vec<HudUnitSnapshot>) {
         units.truncate(MAX_QUERY_UNITS);
-        self.shared.with_state(|st| st.units = units);
+        self.shared.with_state(|st| {
+            st.raw_units.clone_from(&units);
+            st.units = units;
+        });
+    }
+
+    /// Publishes raw unprojected units and pre-projected units together so Legacy 2D never loses units culled by HD 3D.
+    pub fn publish_unit_snapshot_raw_and_projected(&self, mut raw: Vec<HudUnitSnapshot>, mut projected: Vec<HudUnitSnapshot>) {
+        raw.truncate(MAX_QUERY_UNITS);
+        projected.truncate(MAX_QUERY_UNITS);
+        self.shared.with_state(|st| {
+            st.raw_units = raw;
+            st.units = projected;
+        });
+    }
+
+    pub fn sync_frame_units(&self, project: &dyn Fn(f32, f32) -> Option<[f32; 2]>, hovered_unit_id: Option<u32>) {
+        self.shared.with_state(|st| Self::project_state_units(st, project, hovered_unit_id));
+    }
+
+    fn project_state_units(st: &mut State, project: &dyn Fn(f32, f32) -> Option<[f32; 2]>, hovered_unit_id: Option<u32>) {
+        if st.raw_units.is_empty() {
+            st.units.clear();
+            return;
+        }
+        let mut projected = st.raw_units.clone();
+        project_units_with(&mut projected, |[x, y]| project(x, y));
+        for u in &mut projected {
+            u.hovered = hovered_unit_id == Some(u.unit_id);
+        }
+        st.units = projected;
     }
 
     /// Publishes the local hero (None before the server places it); call only while [`Self::has_active_work`].
@@ -404,16 +439,51 @@ impl HudHost {
 
     /// Draws the retained layers back to front, then every plugin's floats; `project` maps a float's world anchor to pixels.
     pub fn draw(&self, ui: &mut Ui<'_>, anchors: &AnchorRects, project: &dyn Fn(f32, f32) -> Option<[f32; 2]>, now_ms: u64) {
+        self.draw_projected(ui, anchors, project, None, false, now_ms);
+    }
+
+    /// Draws layers and floats; when `reproject_units` is true, refreshes unit projection and hover under the draw lock
+    /// so a concurrent `publish_unit_snapshot` from the session thread cannot clobber the frame's coordinates or hover state.
+    pub fn draw_projected(
+        &self,
+        ui: &mut Ui<'_>,
+        anchors: &AnchorRects,
+        project: &dyn Fn(f32, f32) -> Option<[f32; 2]>,
+        hovered_unit_id: Option<u32>,
+        reproject_units: bool,
+        now_ms: u64,
+    ) {
         if self.shared.work.load(Ordering::Relaxed) == 0 {
             return;
         }
         self.shared.with_state(|st| {
+            if reproject_units {
+                Self::project_state_units(st, project, hovered_unit_id);
+            }
             let units = unit_screen_infos(&st.units);
             draw_layers(ui, &st.layers, anchors, &units, now_ms);
-            for pool in st.floats.values_mut() {
-                pool.draw(ui, &units, project, now_ms);
+            if !st.floats.is_empty() {
+                let mut float_units = units;
+                if let Some(hero) = st.hero.as_ref()
+                    && !float_units.iter().any(|u| u.unit_id == hero.unit_id)
+                    && let Some([x, y]) = project(hero.world_x as f32, hero.world_y as f32)
+                    && x.is_finite()
+                    && y.is_finite()
+                {
+                    float_units.push(UnitScreenInfo {
+                        unit_id: hero.unit_id,
+                        x,
+                        y,
+                        life_frac: if hero.max_hp > 0 { (hero.hp as f32 / hero.max_hp as f32).clamp(0., 1.) } else { 0. },
+                        rarity: 0,
+                        hovered: false,
+                    });
+                }
+                for pool in st.floats.values_mut() {
+                    pool.draw(ui, &float_units, project, now_ms);
+                }
+                st.prune_floats(now_ms);
             }
-            st.prune_floats(now_ms);
         });
     }
 }
@@ -481,6 +551,14 @@ pub fn live_host() -> Option<&'static HudHost> {
 pub fn publish_live_units(build: impl FnOnce() -> Vec<HudUnitSnapshot>) {
     if let Some(host) = live_host().filter(|h| h.has_active_work()) {
         host.publish_unit_snapshot(build());
+    }
+}
+
+/// Publishes raw unprojected units alongside HD-projected units so Legacy 2D re-projection keeps all live monsters.
+pub fn publish_live_units_raw_and_projected(build: impl FnOnce() -> (Vec<HudUnitSnapshot>, Vec<HudUnitSnapshot>)) {
+    if let Some(host) = live_host().filter(|h| h.has_active_work()) {
+        let (raw, projected) = build();
+        host.publish_unit_snapshot_raw_and_projected(raw, projected);
     }
 }
 
@@ -928,5 +1006,47 @@ mod tests {
         host.with_float_pool("native", |pool| pool.clear());
         assert_eq!(host.float_count(), 0);
         assert!(!host.has_active_work());
+    }
+
+    #[test]
+    fn sync_frame_units_reprojects_and_tracks_hover_without_losing_offscreen_units() {
+        let (_hooks, host) = host();
+        let base = golden::query_units_response().units[0].clone();
+        let u1 = HudUnitSnapshot { unit_id: 10, world_x: 150, world_y: 90, screen_x: 999., screen_y: 999., hovered: false, ..base.clone() };
+        let u2 = HudUnitSnapshot { unit_id: 20, world_x: 200, world_y: 90, screen_x: 999., screen_y: 999., hovered: false, ..base };
+        host.publish_unit_snapshot(vec![u1, u2]);
+
+        let legacy_project_a = |x: f32, y: f32| {
+            let sx = 400.0 + (x - 150.0) * 16.0;
+            let sy = 225.0 + (y - 90.0) * 8.0;
+            (100.0..=700.0).contains(&sx).then_some([sx, sy])
+        };
+        host.sync_frame_units(&legacy_project_a, Some(10));
+        let hovered = host.query_units(&QueryUnitsRequest { max_units: 16, include_corpses: false, hovered_only: true });
+        assert_eq!(hovered.units.len(), 1);
+        assert_eq!(hovered.units[0].unit_id, 10);
+        assert_eq!([hovered.units[0].screen_x, hovered.units[0].screen_y], [400.0, 225.0]);
+        assert!(hovered.units[0].hovered);
+
+        let legacy_project_b = |x: f32, y: f32| {
+            let sx = 400.0 + (x - 200.0) * 16.0;
+            let sy = 225.0 + (y - 90.0) * 8.0;
+            (100.0..=700.0).contains(&sx).then_some([sx, sy])
+        };
+        host.sync_frame_units(&legacy_project_b, Some(20));
+        let hovered_b = host.query_units(&QueryUnitsRequest { max_units: 16, include_corpses: false, hovered_only: true });
+        assert_eq!(hovered_b.units.len(), 1);
+        assert_eq!(hovered_b.units[0].unit_id, 20);
+        assert_eq!([hovered_b.units[0].screen_x, hovered_b.units[0].screen_y], [400.0, 225.0]);
+
+        // Raw + empty HD-projected snapshot (e.g. session publish while HD view is absent) preserves raw units for Legacy 2D.
+        let raw = vec![HudUnitSnapshot { unit_id: 30, world_x: 200, world_y: 90, screen_x: 0., screen_y: 0., hovered: false, ..golden::query_units_response().units[0].clone() }];
+        host.publish_unit_snapshot_raw_and_projected(raw, Vec::new());
+        assert!(host.query_units(&QueryUnitsRequest { max_units: 16, include_corpses: false, hovered_only: false }).units.is_empty());
+        host.sync_frame_units(&legacy_project_b, Some(30));
+        let reprojected = host.query_units(&QueryUnitsRequest { max_units: 16, include_corpses: false, hovered_only: true });
+        assert_eq!(reprojected.units.len(), 1);
+        assert_eq!(reprojected.units[0].unit_id, 30);
+        assert_eq!([reprojected.units[0].screen_x, reprojected.units[0].screen_y], [400.0, 225.0]);
     }
 }

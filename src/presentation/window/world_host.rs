@@ -796,6 +796,37 @@ fn world_ui_mode(
     }
 }
 
+#[derive(Default)]
+struct Legacy2dGate(bool);
+
+impl Legacy2dGate {
+    fn enter(&mut self) {
+        self.0 = true;
+        d2r_render::map_particles::castspawn::set_legacy_2d(true);
+    }
+
+    fn exit(&mut self) {
+        if std::mem::replace(&mut self.0, false) {
+            d2r_render::map_particles::castspawn::set_legacy_2d(false);
+        }
+    }
+}
+
+impl Drop for Legacy2dGate {
+    fn drop(&mut self) {
+        self.exit();
+    }
+}
+
+// Feed the frame watchdog, bypass 3D residency waits, and pause pending 3D uploads while Legacy 2D renders.
+fn note_legacy_frame_presented(gate: &mut Legacy2dGate, was_legacy: bool, pause_scene: impl FnOnce()) {
+    d2r_render::world_limits::heartbeat_beat();
+    gate.enter();
+    if !was_legacy {
+        pause_scene();
+    }
+}
+
 /// An open engine world and its one-time logs.
 pub(super) struct WorldView {
     unit_overlay_lease: Option<crate::world_feed::UnitOverlayLease>,
@@ -846,6 +877,7 @@ pub(super) struct WorldView {
     legacy: super::legacy::LegacyClientBridge,
     /// True while the last presented frame used classic 2D Legacy mode (routes 2D cursor picking).
     legacy_active: bool,
+    legacy_gate: Legacy2dGate,
     last_hero_motion: Option<d2r_render::locomotion::HeroMotion>,
     last_hero_life: Option<crate::play::movement::LifeState>,
     last_other_players: Vec<d2r_render::world_frame::OtherPlayer>,
@@ -1358,7 +1390,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, unshowable: false, frame_presentation: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_active: false, last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
+        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, unshowable: false, frame_presentation: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(gfx) => {
                 let unshowable = matches!(&gfx.world, WorldSlot::Open(view) if view.unshowable);
@@ -1682,6 +1714,11 @@ impl Gfx {
     pub fn legacy_ui_mode(&self) -> Option<d2r_ui::assets::UiMode> {
         let WorldSlot::Open(world) = &self.world else { return None };
         Some(world_ui_mode(world.legacy_active, world.legacy.last_ui_viewport()))
+    }
+
+    pub(super) fn legacy_bridge(&self) -> Option<&super::legacy::LegacyClientBridge> {
+        let WorldSlot::Open(world) = &self.world else { return None };
+        world.legacy_active.then_some(&world.legacy)
     }
 
     pub(super) fn player_busy(&self) -> bool {
@@ -2145,6 +2182,8 @@ impl Gfx {
             return None;
         };
         if snapshot_world != Some(world.identity) || !source.live() || source != &world.object_input {
+            world.legacy_active = false;
+            world.legacy_gate.exit();
             world.unit_overlay_lease = None;
             world.hide_frame_inputs();
             return None;
@@ -2155,6 +2194,8 @@ impl Gfx {
             let Some((commands, overlays)) = inbox.drain_scoped_overlay_frame(
                 source, world.identity, unit_overlay_world, !world.unshowable && focus.is_some(), &mut world.unit_overlay_lease,
             ) else {
+                world.legacy_active = false;
+                world.legacy_gate.exit();
                 world.hide_frame_inputs();
                 return None;
             };
@@ -2180,6 +2221,8 @@ impl Gfx {
         // A surface the present plan refused shows no world frame at all (format or copy usage); per-frame extent and
         // format are checked again in the present callback.
         let Some(focus) = focus.filter(|_| !world.unshowable) else {
+            world.legacy_active = false;
+            world.legacy_gate.exit();
             world.hide_frame_inputs();
             return None;
         };
@@ -2223,6 +2266,17 @@ impl Gfx {
                 if world.unit_overlay_lease.is_some() {
                     world.unit_overlay_slots.commit_legacy(&overlay_commands);
                 }
+                note_legacy_frame_presented(&mut world.legacy_gate, was_legacy, || {
+                    if let Some((scene, _)) = world.host.bestiary_scene() {
+                        scene.pause_for_legacy_2d();
+                    }
+                });
+                if was_legacy
+                    && let Some((scene, _)) = world.host.bestiary_scene()
+                    && scene.has_pending_uploads()
+                {
+                    scene.pause_for_legacy_2d();
+                }
                 world.ready |= !crate::ui::spawn_waiting();
                 return Some(WorldDraw {
                     copied_scene: None,
@@ -2236,11 +2290,13 @@ impl Gfx {
                 });
             }
             world.legacy_active = false;
+            world.legacy_gate.exit();
             world
                 .unit_overlay_slots
                 .clear_legacy(world.legacy.overlay_tracker_mut(), overlay_assignment);
             world.legacy.clear_active_overlays();
         } else if was_legacy {
+            world.legacy_gate.exit();
             world
                 .unit_overlay_slots
                 .clear_legacy(world.legacy.overlay_tracker_mut(), overlay_assignment);
@@ -3023,5 +3079,63 @@ mod tests {
         assert_eq!(world_ui_mode(false, Some(vp)), UiMode::Hd);
         assert_eq!(world_ui_mode(false, None), UiMode::Hd);
         assert_eq!(world_ui_mode(true, None), UiMode::Hd);
+    }
+
+    static LEGACY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn legacy_2d_frame_refreshes_the_frame_watchdog_heartbeat() {
+        use d2r_render::world_limits::{heartbeat_beat, heartbeat_ms};
+        use std::time::Duration;
+
+        let _guard = LEGACY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        heartbeat_beat();
+        let armed = heartbeat_ms();
+        assert_ne!(armed, 0);
+        std::thread::sleep(Duration::from_millis(30));
+        let mut gate = Legacy2dGate::default();
+        note_legacy_frame_presented(&mut gate, true, || {});
+        assert!(heartbeat_ms() >= armed + 30, "{} after {armed}", heartbeat_ms());
+    }
+
+    #[test]
+    fn legacy_2d_travel_and_respawn_clears_loadscreen_pauses_uploads_and_resumes_hd() {
+        use d2r_render::map_particles::castspawn;
+
+        let _guard = LEGACY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        castspawn::set_legacy_2d(false);
+        castspawn::terrain([1246.0, 926.0], true);
+        castspawn::terrain([306.0, 536.0], false);
+        assert!(castspawn::travelling());
+        assert!(crate::ui::spawn_waiting());
+
+        let mut gate = Legacy2dGate::default();
+        let mut pauses = 0usize;
+        note_legacy_frame_presented(&mut gate, false, || pauses += 1);
+        assert_eq!(pauses, 1);
+        assert!(!castspawn::travelling());
+        assert!(!crate::ui::spawn_waiting());
+
+        note_legacy_frame_presented(&mut gate, true, || pauses += 1);
+        assert_eq!(pauses, 1);
+        assert!(!crate::ui::spawn_waiting());
+
+        gate.exit();
+        assert!(!castspawn::legacy_2d());
+        assert!(!castspawn::travelling());
+        assert!(!crate::ui::spawn_waiting());
+
+        castspawn::terrain([306.0, 536.0], true);
+        castspawn::terrain([1500.0, 900.0], false);
+        assert!(castspawn::travelling());
+        castspawn::terrain([1500.0, 900.0], true);
+        assert!(!castspawn::travelling());
+
+        {
+            let mut scoped = Legacy2dGate::default();
+            scoped.enter();
+            assert!(castspawn::legacy_2d());
+        }
+        assert!(!castspawn::legacy_2d(), "dropping Legacy2dGate restores HD gating");
     }
 }

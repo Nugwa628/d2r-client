@@ -100,6 +100,9 @@ pub(super) struct OverlayFrame<'a> {
     pub now: Instant,
     /// Maps a float's world anchor (server subtile) to output pixels.
     pub project: &'a dyn Fn(f32, f32) -> Option<[f32; 2]>,
+    pub reproject_units: bool,
+    pub hovered_unit_id: Option<u32>,
+    pub modal_open: bool,
 }
 
 /// One input event for [`ModOverlays::input`].
@@ -258,23 +261,36 @@ impl ModOverlays {
         let anchors = frame.panels.anchors(screen);
         self.sync_panels();
         let over_panel = self.draw_panels(ui);
+        let panel_hit_end = self.hits.len();
         let mut taken = over_panel;
         ui.with_pointer_blocked(over_panel, |ui| {
             taken |= self.draw_vendor_button(ui, frame, &anchors);
             self.draw_belt_indicator(ui, &anchors);
-            taken |= self.draw_dev_entry(ui, screen);
+            taken |= self.draw_dev_entry(ui, frame, screen, panel_hit_end);
         });
         taken
     }
 
     fn draw_hud(&mut self, ui: &mut Ui<'_>, frame: &OverlayFrame<'_>, anchors: &AnchorRects) {
+        if frame.reproject_units && self.hud.has_active_work() {
+            self.hud.sync_frame_units(frame.project, frame.hovered_unit_id);
+        }
         let now_ms = u64::try_from(frame.now.saturating_duration_since(self.started).as_millis()).unwrap_or(u64::MAX);
         self.frame_index += 1;
         let hud_frame = HudFrame { frame_index: self.frame_index, screen_w: ui.w as u32, screen_h: ui.h as u32, area_id: frame.area_id };
         self.hud.tick(now_ms, Duration::from_secs_f32(ui.input.dt.max(0.)), hud_frame);
         if self.hud.has_active_work() {
             let ratio = hd_ratio(ui);
-            ui.scaled(ratio, |ui| self.hud.draw(ui, anchors, frame.project, now_ms));
+            let clip_classic = ui.mode.is_classic();
+            if clip_classic {
+                ui.push_clip(ui.viewport());
+            }
+            ui.scaled(ratio, |ui| {
+                self.hud.draw_projected(ui, anchors, frame.project, frame.hovered_unit_id, frame.reproject_units, now_ms);
+            });
+            if clip_classic {
+                ui.pop_clip();
+            }
         }
     }
 
@@ -356,12 +372,17 @@ impl ModOverlays {
         ui.text("Auto-Refill", &style, rect);
     }
 
-    fn draw_dev_entry(&mut self, ui: &mut Ui<'_>, screen: Rect) -> bool {
-        if !self.dev_entry_visible() {
+    fn draw_dev_entry(&mut self, ui: &mut Ui<'_>, frame: &OverlayFrame<'_>, screen: Rect, panel_hit_end: usize) -> bool {
+        if !self.dev_entry_visible() || frame.modal_open {
             return false;
         }
         let Some(menu) = &self.dev_menu else { return false };
         let rect = dev_button_rect(screen, ui.scale * hd_ratio(ui));
+        let panel_blocks_dev = self.slots.keys().any(|id| id != crate::mods::dev_menu::PANEL_ID)
+            || self.hits[..panel_hit_end].iter().any(|&w| rects_overlap(w, rect) || w.h >= screen.h * 0.75);
+        if panel_blocks_dev {
+            return false;
+        }
         let resp = ui.interact(id(&["mod-overlay", "dev-menu"]), rect, true);
         paint_button(ui, rect, "Dev", resp, true);
         if resp.clicked {
@@ -370,6 +391,10 @@ impl ModOverlays {
         self.hits.push(rect);
         swallowed(resp, ui.input)
     }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && a.right() > b.x && a.y < b.bottom() && a.bottom() > b.y
 }
 
 fn list_ids<'a>(node: &'a PanelNode, out: &mut Vec<&'a str>) {
@@ -593,7 +618,7 @@ mod tests {
         fn frame_at(&mut self, input: &Input, rects: PanelRects, npc: Option<u32>, at: Duration) -> (DrawList, bool) {
             let mut ui = Ui::new(&self.assets, &mut self.fonts, input, &mut self.st, W, H);
             let project = |_: f32, _: f32| None;
-            let frame = OverlayFrame { panels: rects, vendor_npc: npc, area_id: 1, now: self.t0 + at, project: &project };
+            let frame = OverlayFrame { panels: rects, vendor_npc: npc, area_id: 1, now: self.t0 + at, project: &project, reproject_units: false, hovered_unit_id: None, modal_open: false };
             let taken = self.overlays.draw(&mut ui, &frame);
             assert_eq!(ui.consumed, taken, "Ui::consumed follows the overlays' verdict");
             (ui.finish().0, taken)
@@ -1014,7 +1039,7 @@ mod tests {
         for (pressed, down, released) in [(true, true, false), (false, false, true)] {
             let input = Input { cursor: at, pressed, down, released, ..Input::default() };
             let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, W, H);
-            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project };
+            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project, reproject_units: false, hovered_unit_id: None, modal_open: false };
             rig.overlays.draw_hud_layer(&mut ui, &frame);
             ui.interact(id(&["vendor", "click_catcher"]), vendor, true);
             ui.fill(vendor, [0.1, 0.1, 0.1, 1.]);
@@ -1047,7 +1072,7 @@ mod tests {
         let project = |_: f32, _: f32| None;
         let input = hover([0., 0.]);
         let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, 1920, 1080).with_mode(mode);
-        let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project };
+        let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project, reproject_units: false, hovered_unit_id: None, modal_open: false };
         rig.overlays.draw(&mut ui, &frame);
         let (list, _, _) = ui.finish();
         assert!(!list.quads.is_empty());
@@ -1102,7 +1127,7 @@ mod tests {
         for (pressed, down, released) in [(true, true, false), (false, false, true)] {
             let input = Input { cursor: at, pressed, down, released, ..Input::default() };
             let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, 1920, 1080).with_mode(mode);
-            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project };
+            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project, reproject_units: false, hovered_unit_id: None, modal_open: false };
             assert!(!rig.overlays.draw(&mut ui, &frame));
             assert!(ui.finish().0.quads.is_empty());
         }
@@ -1113,9 +1138,106 @@ mod tests {
         for (pressed, down, released) in [(true, true, false), (false, false, true)] {
             let input = Input { cursor: at, pressed, down, released, ..Input::default() };
             let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, 1920, 1080).with_mode(mode);
-            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project };
+            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project, reproject_units: false, hovered_unit_id: None, modal_open: false };
             assert!(rig.overlays.draw(&mut ui, &frame));
         }
         assert_eq!(sent(&recorder), 1);
+    }
+
+    #[test]
+    fn dev_entry_suppressed_when_ref_panel_or_mod_panel_is_open() {
+        let mut rig = Rig::new();
+        dev_menu_with(&mut rig, SessionPolicy::SinglePlayer);
+        let screen = Rect::new(0., 0., W as f32, H as f32);
+        let dev_rect = dev_button_rect(screen, K);
+        let at = center(dev_rect);
+        let project = |_: f32, _: f32| None;
+
+        let input = hover([0., 0.]);
+        let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, W, H);
+        let frame_modal = OverlayFrame { panels: PanelRects::default(), vendor_npc: None, area_id: 1, now: rig.t0, project: &project, reproject_units: false, hovered_unit_id: None, modal_open: true };
+        assert!(!rig.overlays.draw(&mut ui, &frame_modal));
+        assert!(ui.finish().0.quads.is_empty(), "RefPanel modal suppresses Dev button quads");
+        assert!(!rig.overlays.hits.contains(&dev_rect), "RefPanel modal suppresses Dev button hit rect");
+
+        let click = Input { cursor: at, pressed: true, down: true, ..Input::default() };
+        let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &click, &mut rig.st, W, H);
+        assert!(!rig.overlays.draw(&mut ui, &frame_modal));
+        assert!(!rig.panels.is_open(DEV_PANEL));
+
+        rig.open_panel(false);
+        let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, W, H);
+        let frame_open = OverlayFrame { panels: PanelRects::default(), vendor_npc: None, area_id: 1, now: rig.t0, project: &project, reproject_units: false, hovered_unit_id: None, modal_open: false };
+        rig.overlays.draw(&mut ui, &frame_open);
+        assert!(!rig.overlays.hits.contains(&dev_rect), "open ModPanel suppresses Dev button");
+    }
+
+    #[test]
+    fn classic_legacy_hud_draws_unit_bars_and_floating_damage_inside_viewport() {
+        use d2_mod::ui_abi::{FloatAnchor, FloatText, HudUnitSnapshot, UnitBarMode, UnitBarRule};
+
+        let mut rig = Rig::new();
+        let viewport = Rect::new(100., 0., 600., 450.);
+        let mode = d2r_ui::assets::UiMode::classic(viewport, [800., 600.]);
+        rig.hud.publish_unit_snapshot(vec![HudUnitSnapshot {
+            unit_id: 99,
+            unit_type: 1,
+            class_id: 1,
+            rarity: 0,
+            flags: d2_mod::binary::WORLD_UNIT_FLAG_ALIVE,
+            hp: 64,
+            max_hp: 128,
+            world_x: 150,
+            world_y: 90,
+            screen_x: 9999.,
+            screen_y: 9999.,
+            hovered: false,
+            name: "Skeleton".into(),
+        }]);
+        rig.hud.set_layer("enemy-health-bars", "bars", 0, vec![HudCommand::UnitBarRule(UnitBarRule {
+            mode: UnitBarMode::Hovered,
+            rarity_mask: 0x3F,
+            w: 64.,
+            h: 8.,
+            up: 60.,
+            colours: [0xC83232FF; 6],
+        })]).unwrap();
+        rig.hud.spawn_float("floating-damage", FloatText {
+            anchor: FloatAnchor::World { x: 150., y: 90. },
+            text: "42".into(),
+            rgba: 0xFFFF00FF,
+            pt: 24.,
+            ttl_ms: 1400,
+            rise: 80.,
+        });
+
+        let project = |x: f32, y: f32| {
+            let sx = 400. + (x - 150.) * 12.;
+            let sy = 225. + (y - 90.) * 6.;
+            (viewport.x..=viewport.right()).contains(&sx).then_some([sx, sy])
+        };
+        let input = hover([0., 0.]);
+        let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, 800, 450).with_mode(mode);
+        let frame = OverlayFrame {
+            panels: PanelRects::default(),
+            vendor_npc: None,
+            area_id: 2,
+            now: rig.t0,
+            project: &project,
+            reproject_units: true,
+            hovered_unit_id: Some(99),
+            modal_open: false,
+        };
+        rig.overlays.draw_hud_layer(&mut ui, &frame);
+        let (list, _, _) = ui.finish();
+        assert!(!list.quads.is_empty(), "legacy unit bar and floating damage should emit quads");
+        for q in &list.quads {
+            assert!(
+                q.dst[0] >= viewport.x - 1e-2 && q.dst[0] + q.dst[2] <= viewport.right() + 1e-2
+                    && q.dst[1] >= viewport.y - 1e-2 && q.dst[1] + q.dst[3] <= viewport.bottom() + 1e-2,
+                "combat overlay quad {:?} escaped classic viewport {viewport:?}",
+                q.dst
+            );
+        }
     }
 }

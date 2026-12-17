@@ -50,8 +50,8 @@ use d2r_ui::assets::Assets;
 use d2r_ui::draw::Rect;
 use d2r_ui::jsonc;
 use d2r_ui::style::style_of;
-use d2r_ui::text::Style;
-use d2r_ui::ui::Ui;
+use d2r_ui::text::{HAlign, Style, VAlign, em_px};
+use d2r_ui::ui::{LAYOUT_HEIGHT, Ui};
 use serde_json::Value;
 
 /// The installed layout of the title.
@@ -408,10 +408,83 @@ fn installed_terror_entry_uses_its_own_duration_and_clears_on_rotation() {
     assert!(untitled.name.is_none() && untitled.desecrated.is_none());
 }
 
+fn classic_draw(u: &Ui, look: &Look, text: &str) -> (Style, [f32; 2]) {
+    let ratio = u.mode.layout_height() / LAYOUT_HEIGHT;
+    let mut style = look.style;
+    style.size *= ratio;
+    if let Some((c, off)) = style.shadow {
+        style.shadow = Some((c, [off[0] * ratio, off[1] * ratio]));
+    }
+    let offset = [look.offset[0] * ratio, look.offset[1] * ratio];
+    let vp = u.viewport();
+    let max_w = (vp.w - 4.).max(1.).min(vp.w);
+    let max_h = (vp.h - 4.).max(1.).min(vp.h);
+    for _ in 0..4 {
+        let em = em_px(style.size, u.scale);
+        let Some(ink) = u.fonts.ink(style.face, em, style.kerning, text) else { break };
+        let (sx, sy) = style.shadow.map_or((0., 0.), |(_, off)| (off[0] * u.scale, off[1] * u.scale));
+        let ink_w = (ink[2] + sx.max(0.)) - (ink[0] + sx.min(0.)) + 2.;
+        let ink_h = (ink[3] + sy.max(0.)) - (ink[1] + sy.min(0.)) + 2.;
+        if (ink_w <= max_w && ink_h <= max_h) || em <= 1. {
+            break;
+        }
+        let shrink = (max_w / ink_w.max(1.)).min(max_h / ink_h.max(1.)).min(0.95);
+        style.size *= shrink;
+        if let Some((c, off)) = style.shadow {
+            style.shadow = Some((c, [off[0] * shrink, off[1] * shrink]));
+        }
+    }
+    let mut o = u.anchored(look.anchor, offset);
+    let em = em_px(style.size, u.scale);
+    if let Some(ink) = u.fonts.ink(style.face, em, style.kerning, text) {
+        let width = u.fonts.measure(style.face, em, style.kerning, text);
+        let (asc, desc) = u.fonts.metrics(style.face, em);
+        let x = match style.h {
+            HAlign::Left => o[0],
+            HAlign::Center => o[0] - width * 0.5,
+            HAlign::Right => o[0] - width,
+        };
+        let line_h = asc - desc;
+        let top = match style.v {
+            VAlign::Top => o[1],
+            VAlign::Center => o[1] - line_h * 0.5,
+            VAlign::Bottom => o[1] - line_h,
+        };
+        let baseline = top + asc;
+        let (sx, sy) = style.shadow.map_or((0., 0.), |(_, off)| (off[0] * u.scale, off[1] * u.scale));
+        let min_x = (x + ink[0] + sx.min(0.)).floor() - 1.;
+        let max_x = (x + ink[2] + sx.max(0.)).ceil() + 1.;
+        let min_y = (baseline + ink[1] + sy.min(0.)).floor() - 1.;
+        let max_y = (baseline + ink[3] + sy.max(0.)).ceil() + 1.;
+        if min_x < vp.x {
+            o[0] += vp.x - min_x;
+        } else if max_x > vp.right() {
+            o[0] -= max_x - vp.right();
+        }
+        if min_y < vp.y {
+            o[1] += vp.y - min_y;
+        } else if max_y > vp.bottom() {
+            o[1] -= max_y - vp.bottom();
+        }
+    }
+    (style, o)
+}
+
 /// Draws `text` at the title's place.
 pub fn draw(u: &mut Ui, look: &Look, text: &str) {
-    let o = u.anchored(look.anchor, look.offset);
-    u.text(text, &look.style, Rect::new(o[0], o[1], 0., 0.));
+    if !u.mode.is_classic() {
+        let o = u.anchored(look.anchor, look.offset);
+        u.text(text, &look.style, Rect::new(o[0], o[1], 0., 0.));
+        return;
+    }
+    let vp = u.viewport();
+    if vp.w <= 0. || vp.h <= 0. {
+        return;
+    }
+    let (style, o) = classic_draw(u, look, text);
+    u.push_clip(vp);
+    u.text(text, &style, Rect::new(o[0], o[1], 0., 0.));
+    u.pop_clip();
 }
 
 #[cfg(test)]

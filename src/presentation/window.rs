@@ -3483,74 +3483,107 @@ fn death_modal_spec(assets: &d2r_ui::assets::Assets) -> DeathModalSpec {
 fn draw_death_banner(u: &mut Ui<'_>, lines: &[String], show_continue: bool, continue_fallback: &str) -> bool {
     use d2r_ui::draw::Rect;
     use d2r_ui::text::{HAlign, VAlign};
-    use d2r_ui::ui::Frames;
+    use d2r_ui::ui::{id, Frames, Look};
 
     let spec = death_modal_spec(u.assets);
+    let vp = u.viewport();
     if spec.draw_tint {
         let tint = d2r_ui::pause::darken(u);
-        u.fill(u.viewport(), tint);
+        u.fill(vp, tint);
     }
 
-    if let Some(main_line) = lines.first() {
-        let at = u.anchored(spec.anchor, spec.main_pos);
-        let st = spec.main_style.align(HAlign::Center, VAlign::Center);
-        u.text(main_line, &st, Rect::new(at[0] - 2000.0, at[1], 4000.0, 0.0));
-    }
-    if lines.len() > 1 {
-        let sub_text = lines[1..].join("\n");
-        let at = u.anchored(spec.anchor, spec.sub_pos);
-        let st = spec.sub_style.align(HAlign::Center, VAlign::Center);
-        u.text(&sub_text, &st, Rect::new(at[0] - 2000.0, at[1], 4000.0, 0.0));
-    }
-    if !show_continue {
-        return false;
-    }
+    // youdiedmodalhd.json positions, fonts, and button art are authored in 2160p HD layout units.
+    let hd_ratio = u.mode.layout_height() / d2r_ui::ui::LAYOUT_HEIGHT;
+    u.push_clip(vp);
+    let clicked = u.scaled(hd_ratio, |u| {
+        let text_rect = |at: [f32; 2]| {
+            let half_w = (at[0] - vp.x).min(vp.right() - at[0]).max(0.0);
+            Rect::new(at[0] - half_w, at[1], half_w * 2.0, 0.0)
+        };
+        if let Some(main_line) = lines.first() {
+            let at = u.anchored(spec.anchor, spec.main_pos);
+            let st = spec.main_style.align(HAlign::Center, VAlign::Center);
+            u.text(main_line, &st, text_rect(at));
+        }
+        if lines.len() > 1 {
+            let sub_text = lines[1..].join("\n");
+            let at = u.anchored(spec.anchor, spec.sub_pos);
+            let st = spec.sub_style.align(HAlign::Center, VAlign::Center);
+            u.text(&sub_text, &st, text_rect(at));
+        }
+        if !show_continue {
+            return false;
+        }
 
-    let resolved = u.assets.text(&spec.button_text_key);
-    let label = if resolved.is_empty() || resolved == spec.button_text_key {
-        continue_fallback
-    } else {
-        resolved.as_str()
-    };
-    let at = u.anchored(spec.anchor, spec.button_pos);
-    let frames = Frames {
-        hovered: spec.button_hovered_frame,
-        ..Default::default()
-    };
-    if u.sheet(&spec.button_sheet).is_some() {
-        let resp = u.button(
-            "youdied/continue",
-            &spec.button_sheet,
-            frames,
-            at,
-            label,
-            &spec.button_style,
-            true,
-            false,
-            spec.button_sound.as_deref(),
-        );
-        return resp.clicked;
-    }
+        let resolved = u.assets.text(&spec.button_text_key);
+        let label = if resolved.is_empty() || resolved == spec.button_text_key {
+            continue_fallback
+        } else {
+            resolved.as_str()
+        };
+        let at = u.anchored(spec.anchor, spec.button_pos);
+        let frames = Frames {
+            hovered: spec.button_hovered_frame,
+            ..Default::default()
+        };
+        if let Some(sheet) = u.hd_sheet(&spec.button_sheet) {
+            let (fw, fh) = sheet.frame_size(frames.normal);
+            let bw = u.px(fw as f32).min(vp.w);
+            let bh = u.px(fh as f32).min(vp.h);
+            let bx = at[0].clamp(vp.x, (vp.right() - bw).max(vp.x));
+            let by = at[1].clamp(vp.y, (vp.bottom() - bh).max(vp.y));
+            let r = Rect::new(bx, by, bw, bh);
+            let resp = u.interact(id(&["youdied/continue"]), r, true);
+            let look = if resp.held {
+                Look::Pressed
+            } else if resp.hovered {
+                Look::Hovered
+            } else {
+                Look::Normal
+            };
+            u.image_in(&sheet, frames.of(look), r, [1.; 4]);
+            if !label.is_empty() {
+                let st = spec.button_style.align(HAlign::Center, VAlign::Center);
+                u.text(label, &st, r);
+            }
+            if resp.clicked {
+                if let Some(snd) = spec.button_sound.as_deref() {
+                    u.sounds.push(snd.to_string());
+                }
+            }
+            return resp.clicked;
+        }
 
-    // Minimal fallback when running without installed sprite sheets.
-    let btn_w = 658.0 * u.scale;
-    let btn_h = 112.0 * u.scale;
-    let btn_rect = Rect::new(at[0], at[1], btn_w, btn_h);
-    let hovered = btn_rect.contains(u.input.cursor);
-    let bg = if hovered { [0.24, 0.12, 0.10, 0.92] } else { [0.14, 0.08, 0.07, 0.88] };
-    let border = if hovered { [0.85, 0.68, 0.36, 0.98] } else { [0.58, 0.45, 0.24, 0.95] };
-    u.fill(btn_rect, bg);
-    let bw = (2.0 * u.scale).max(1.0);
-    u.fill(Rect::new(btn_rect.x, btn_rect.y, btn_rect.w, bw), border);
-    u.fill(Rect::new(btn_rect.x, btn_rect.y + btn_rect.h - bw, btn_rect.w, bw), border);
-    u.fill(Rect::new(btn_rect.x, btn_rect.y, bw, btn_rect.h), border);
-    u.fill(Rect::new(btn_rect.x + btn_rect.w - bw, btn_rect.y, bw, btn_rect.h), border);
-    let st = spec.button_style.align(HAlign::Center, VAlign::Center);
-    u.text(label, &st, btn_rect);
-    if hovered {
-        u.consumed = true;
-    }
-    hovered && u.input.pressed
+        let btn_w = (658.0 * u.scale).min(vp.w);
+        let btn_h = (112.0 * u.scale).min(vp.h);
+        let bx = at[0].clamp(vp.x, (vp.right() - btn_w).max(vp.x));
+        let by = at[1].clamp(vp.y, (vp.bottom() - btn_h).max(vp.y));
+        let btn_rect = Rect::new(bx, by, btn_w, btn_h);
+        let resp = u.interact(id(&["youdied/continue"]), btn_rect, true);
+        let bg = if resp.held {
+            [0.32, 0.16, 0.12, 0.95]
+        } else if resp.hovered {
+            [0.24, 0.12, 0.10, 0.92]
+        } else {
+            [0.14, 0.08, 0.07, 0.88]
+        };
+        let border = if resp.hovered || resp.held {
+            [0.85, 0.68, 0.36, 0.98]
+        } else {
+            [0.58, 0.45, 0.24, 0.95]
+        };
+        u.fill(btn_rect, bg);
+        let bw = (2.0 * u.scale).max(1.0);
+        u.fill(Rect::new(btn_rect.x, btn_rect.y, btn_rect.w, bw), border);
+        u.fill(Rect::new(btn_rect.x, btn_rect.y + btn_rect.h - bw, btn_rect.w, bw), border);
+        u.fill(Rect::new(btn_rect.x, btn_rect.y, bw, btn_rect.h), border);
+        u.fill(Rect::new(btn_rect.x + btn_rect.w - bw, btn_rect.y, bw, btn_rect.h), border);
+        let st = spec.button_style.align(HAlign::Center, VAlign::Center);
+        u.text(label, &st, btn_rect);
+        resp.clicked
+    });
+    u.pop_clip();
+    clicked
 }
 
 fn frame_visible(window: &Window) -> bool {
@@ -4324,6 +4357,16 @@ impl App {
         let cursor_hits = |pixel| g.external_cursor_hits(pixel, [w, h]);
         #[cfg(not(feature = "world"))]
         let cursor_hits = |_| None;
+        #[cfg(feature = "world")]
+        let legacy_bridge = g.legacy_bridge();
+        #[cfg(feature = "world")]
+        let legacy_active = legacy_bridge.is_some();
+        #[cfg(not(feature = "world"))]
+        let legacy_active = false;
+        #[cfg(feature = "world")]
+        let legacy_world_to_screen = |subtile: [f32; 2]| legacy_bridge.and_then(|b| b.world_to_screen(subtile));
+        #[cfg(not(feature = "world"))]
+        let legacy_world_to_screen = |_: [f32; 2]| None;
         // Play's movement lane draws the server's route on the same plan collision.
         #[cfg(feature = "world")]
         if let Some(link) = &ui.ground_link {
@@ -4350,12 +4393,12 @@ impl App {
         let allow_overlay_redraw = self.last_world_uncovered
             || !pace_loadscreen_on()
             || self.next_frame.is_none_or(|d| Instant::now() >= d);
-        let mut out = Self::draw_overlay(ui, &self.config, actions, [w, h], [s.width, s.height], world_bounds,
+        let mut out = Self::draw_overlay_with_legacy(ui, &self.config, actions, [w, h], [s.width, s.height], world_bounds,
             #[cfg(feature = "world")]
             body_frame,
             #[cfg(feature = "world")]
             |world, source, q| g.read_npc_body(world, source, q),
-            input_ready, normal_input, player_busy, move_focus, walk_at, walk_plane, terrain_at, cursor_hits, click_end, || if allow_overlay_redraw { g.window.request_redraw(); });
+            input_ready, normal_input, player_busy, move_focus, legacy_active, legacy_world_to_screen, walk_at, walk_plane, terrain_at, cursor_hits, click_end, || if allow_overlay_redraw { g.window.request_redraw(); });
         trace::mark(trace::Mark::UiOverlayDone);
 
         // The overlay just evaluated this frame's picks and may have cancelled the route.
@@ -4600,6 +4643,7 @@ impl App {
     }
 
     /// The window's UI frame, independent of how its draw list is rasterized.
+    #[allow(dead_code)]
     fn draw_overlay(
         ui: &mut UiState,
         config: &Config,
@@ -4615,6 +4659,56 @@ impl App {
         window_focused: bool,
         player_busy: bool,
         move_focus: Option<[f32; 2]>,
+        walk_at: impl FnOnce(ground_query::WalkQuery) -> Option<d2_gs::d2gs::Position>,
+        walk_plane: impl Fn([f32; 2], d2_gs::d2gs::Position) -> Option<d2_gs::d2gs::Position>,
+        terrain_at: impl FnOnce([f32; 2]) -> Option<d2_gs::d2gs::Position>,
+        cursor_hits: impl Fn([f32; 2]) -> Option<Vec<crate::monster_view::ActorKey>>,
+        click_end: impl Fn(d2_gs::d2gs::Position, d2_gs::d2gs::Position) -> Option<Option<move_input::GroundEndpoint>>,
+        request_redraw: impl FnMut(),
+    ) -> d2r_ui::overlay::FrameOut {
+        Self::draw_overlay_with_legacy(
+            ui,
+            config,
+            actions,
+            [w, h],
+            window_size,
+            world_bounds,
+            #[cfg(feature = "world")]
+            body_frame,
+            #[cfg(feature = "world")]
+            read_body,
+            input_ready,
+            window_focused,
+            player_busy,
+            move_focus,
+            false,
+            |_| None,
+            walk_at,
+            walk_plane,
+            terrain_at,
+            cursor_hits,
+            click_end,
+            request_redraw,
+        )
+    }
+
+    fn draw_overlay_with_legacy(
+        ui: &mut UiState,
+        config: &Config,
+        actions: &ActionSender,
+        [w, h]: [u32; 2],
+        window_size: [u32; 2],
+        world_bounds: Option<super::world_view::FrameBounds>,
+        #[cfg(feature = "world")] body_frame: Option<diag::CopiedFrame>,
+        #[cfg(feature = "world")] read_body: impl FnOnce(
+            Option<crate::world_feed::WorldIdentity>, &crate::world_pointer::ObjectInput, diag::Query,
+        ) -> Option<(FrameTicket, Readout)>,
+        input_ready: bool,
+        window_focused: bool,
+        player_busy: bool,
+        move_focus: Option<[f32; 2]>,
+        legacy_active: bool,
+        legacy_world_to_screen: impl Fn([f32; 2]) -> Option<[f32; 2]>,
         walk_at: impl FnOnce(ground_query::WalkQuery) -> Option<d2_gs::d2gs::Position>,
         walk_plane: impl Fn([f32; 2], d2_gs::d2gs::Position) -> Option<d2_gs::d2gs::Position>,
         terrain_at: impl FnOnce([f32; 2]) -> Option<d2_gs::d2gs::Position>,
@@ -5783,18 +5877,6 @@ impl App {
                 character: char_layout.filter(|_| char_panel.is_open()).map(|l| CharacterPanel::bounds(u, l)),
                 belt: belt_panel.bounds(u, &belt_state),
             };
-            if let Some(overlays) = mod_overlays.as_mut() {
-                let view = crate::mods::hud_view();
-                let project = |x: f32, y: f32| view.as_ref().and_then(|v| v.project([x, y], 0.));
-                let frame = mod_overlays::OverlayFrame {
-                    panels: overlay_panels,
-                    vendor_npc: vendor_view.as_deref().map(|v| v.npc),
-                    area_id: u32::from(ui.snapshot.world_level.unwrap_or(0)),
-                    now,
-                    project: &project,
-                };
-                overlays.draw_hud_layer(u, &frame);
-            }
             if fps_overlay {
                 d2r_ui::hud::fps_ping_overlay(u, fps_now, ping_ms);
             }
@@ -5974,6 +6056,7 @@ impl App {
                     })
                     .and_then(|key| d2r_render::world_frame::server_key(key.spawn, key.id.0)),
             );
+            let mut hud_hovered_unit: Option<u32> = None;
             if !town_hover && !pet_hover {
                 let (hovered_key, mut hovered) = if object_priority {
                     (None, None)
@@ -5982,15 +6065,25 @@ impl App {
                         pointer, picks.as_deref(), title_cursor, &occlusion.covered, corpse_skill_active,
                     ).unzip()
                 } else {
-                    (None, crate::world_pointer::frame_target_with_corpse(
-                        world_pointer.as_deref(),
-                        picks.as_deref(),
-                        title_cursor,
-                        &occlusion.covered,
-                        published_target,
-                        corpse_skill_active,
-                    ))
+                    (
+                        crate::world_pointer::hovered_unit(
+                            world_pointer.as_deref(),
+                            picks.as_deref(),
+                            title_cursor,
+                            &occlusion.covered,
+                            corpse_skill_active,
+                        ),
+                        crate::world_pointer::frame_target_with_corpse(
+                            world_pointer.as_deref(),
+                            picks.as_deref(),
+                            title_cursor,
+                            &occlusion.covered,
+                            published_target,
+                            corpse_skill_active,
+                        ),
+                    )
                 };
+                hud_hovered_unit = hovered_key.map(|key| key.id.0);
                 #[cfg(feature = "world")]
                 if ui.snapshot.fury_form.is_some() && pointer.is_none() && !skill_pointer_modal
                     && world_bounds.is_some() && hovered.is_some()
@@ -6037,6 +6130,28 @@ impl App {
                         d2r_ui::ground_labels::paint(u, &look, &shown, &placed, None, labels_under);
                     }
                 }
+            }
+            if let Some(overlays) = mod_overlays.as_mut() {
+                let view = (!legacy_active).then(crate::mods::hud_view).flatten();
+                let has_camera = legacy_active || view.is_some();
+                let project = |x: f32, y: f32| {
+                    if legacy_active {
+                        legacy_world_to_screen([x, y])
+                    } else {
+                        view.as_ref().and_then(|v| v.project([x, y], 0.))
+                    }
+                };
+                let frame = mod_overlays::OverlayFrame {
+                    panels: overlay_panels,
+                    vendor_npc: vendor_view.as_deref().map(|v| v.npc),
+                    area_id: u32::from(ui.snapshot.world_level.unwrap_or(0)),
+                    now,
+                    project: &project,
+                    reproject_units: has_camera,
+                    hovered_unit_id: hud_hovered_unit,
+                    modal_open: ref_window.is_some(),
+                };
+                overlays.draw_hud_layer(u, &frame);
             }
             let book_tabs_hover = book_layout.as_ref().is_some_and(|b| b.tab_strip.contains(u.input.cursor));
             with_character_pointer(u, gold_was_open || notice_modal || book_tabs_hover, char_panel, adv, |u, char_panel, adv| {
@@ -6293,6 +6408,9 @@ impl App {
                     area_id: u32::from(ui.snapshot.world_level.unwrap_or(0)),
                     now,
                     project: &project,
+                    reproject_units: false,
+                    hovered_unit_id: None,
+                    modal_open: ref_window.is_some(),
                 };
                 over_panel |= overlays.draw_controls(u, &frame);
             }
@@ -16442,6 +16560,139 @@ mod world_drop_tests {
         assert_eq!(spec.button_hovered_frame, 3);
         assert_eq!(spec.button_style.size, 32.0, "ContinueButton uses $StyleFEButtonText");
         assert_eq!(spec.button_text_key, "@Continue");
+    }
+
+    fn synthetic_test_box_font() -> Vec<u8> {
+        let be16 = |v: &mut Vec<u8>, x: u16| v.extend(x.to_be_bytes());
+        let be32 = |v: &mut Vec<u8>, x: u32| v.extend(x.to_be_bytes());
+        let mut glyf = Vec::new();
+        for x in [1u16, 100, 0, 600, 700, 3, 0] { be16(&mut glyf, x); }
+        glyf.extend([1u8; 4]);
+        for x in [100i16, 0, 500, 0, 0, 700, 0, -700] { be16(&mut glyf, x as u16); }
+        let mut loca = Vec::new();
+        for x in [0u16, 0, (glyf.len() / 2) as u16] { be16(&mut loca, x); }
+        let mut head = Vec::new();
+        for x in [0x0001_0000u32, 0, 0, 0x5F0F_3CF5] { be32(&mut head, x); }
+        for x in [0u16, 1000] { be16(&mut head, x); }
+        head.extend([0u8; 16]);
+        for x in [100i16, 0, 600, 700] { be16(&mut head, x as u16); }
+        for x in [0u16, 8, 2, 0, 0] { be16(&mut head, x); }
+        let mut hhea = Vec::new();
+        be32(&mut hhea, 0x0001_0000);
+        for x in [800i16, -200, 0, 700, 0, 0, 600, 1, 0, 0, 0, 0, 0, 0, 0, 2] { be16(&mut hhea, x as u16); }
+        let mut hmtx = Vec::new();
+        for x in [700u16, 0, 700, 100] { be16(&mut hmtx, x); }
+        let mut maxp = Vec::new();
+        be32(&mut maxp, 0x0001_0000);
+        for x in [2u16, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] { be16(&mut maxp, x); }
+        let mut cmap = Vec::new();
+        for x in [0u16, 1, 3, 1] { be16(&mut cmap, x); }
+        be32(&mut cmap, 12);
+        for x in [4u16, 222, 0, 4, 4, 1, 0, 0x7E, 0xFFFF, 0, 0x20, 0xFFFF, 0, 1, 4, 0] { be16(&mut cmap, x); }
+        for _ in 0x20..=0x7E { be16(&mut cmap, 1); }
+        let tables: [(&[u8; 4], Vec<u8>); 7] =
+            [(b"cmap", cmap), (b"glyf", glyf), (b"head", head), (b"hhea", hhea), (b"hmtx", hmtx), (b"loca", loca), (b"maxp", maxp)];
+        let mut out = Vec::new();
+        be32(&mut out, 0x0001_0000);
+        for x in [7u16, 64, 2, 48] { be16(&mut out, x); }
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend(*tag);
+            be32(&mut out, 0);
+            be32(&mut out, offset as u32);
+            be32(&mut out, data.len() as u32);
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            out.extend(data);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        out
+    }
+
+    #[test]
+    fn classic_death_banner_renders_and_clicks_inside_viewport() {
+        use d2r_ui::assets::{Assets, UiMode};
+        use d2r_ui::draw::Rect;
+        use d2r_ui::text::Fonts;
+        use d2r_ui::ui::{Input, Ui, UiState};
+        use std::collections::HashMap;
+
+        let assets = Assets::synthetic(Default::default(), vec![synthetic_test_box_font()], HashMap::new());
+        let mut fonts = Fonts::new(&assets).expect("synthetic font");
+        let mut st = UiState::default();
+        let lines = vec!["You have died".to_string(), "Press ESC to continue.".to_string()];
+
+        for (out_w, out_h, vp) in [
+            (800u32, 450u32, Rect::new(100.0, 0.0, 600.0, 450.0)),
+            (1920u32, 1080u32, Rect::new(240.0, 0.0, 1440.0, 1080.0)),
+        ] {
+            let mode = UiMode::classic(vp, [800.0, 600.0]);
+            let input = Input::default();
+            let mut u = Ui::new(&assets, &mut fonts, &input, &mut st, out_w, out_h).with_mode(mode);
+            assert!(!draw_death_banner(&mut u, &lines, true, "CONTINUE"));
+            let (list, _, _) = u.finish();
+            assert!(list.quads.len() > 10, "expected tint, death text glyphs, and continue button");
+            for q in &list.quads {
+                assert!(
+                    q.dst[0] >= vp.x - 1e-2 && q.dst[0] + q.dst[2] <= vp.right() + 1e-2
+                        && q.dst[1] >= vp.y - 1e-2 && q.dst[1] + q.dst[3] <= vp.bottom() + 1e-2,
+                    "death banner quad {:?} escaped classic viewport {vp:?}",
+                    q.dst
+                );
+            }
+
+            let hd_scale = vp.h / d2r_ui::ui::LAYOUT_HEIGHT;
+            let btn_center = [vp.x + vp.w * 0.5, vp.y + (1100.0 + 56.0) * hd_scale];
+            let press = Input { cursor: btn_center, down: true, pressed: true, ..Input::default() };
+            let mut u = Ui::new(&assets, &mut fonts, &press, &mut st, out_w, out_h).with_mode(mode);
+            assert!(!draw_death_banner(&mut u, &lines, true, "CONTINUE"));
+            let release = Input { cursor: btn_center, released: true, ..Input::default() };
+            let mut u = Ui::new(&assets, &mut fonts, &release, &mut st, out_w, out_h).with_mode(mode);
+            assert!(draw_death_banner(&mut u, &lines, true, "CONTINUE"), "CONTINUE button clicks inside classic viewport");
+        }
+    }
+
+    #[test]
+    fn classic_monster_target_centers_inside_viewport() {
+        use d2r_ui::assets::{Assets, UiMode};
+        use d2r_ui::draw::Rect;
+        use d2r_ui::monster_target::{HealthTint, MonsterTarget, Rank, TargetLayout, TargetStrings};
+        use d2r_ui::text::Fonts;
+        use d2r_ui::ui::{Input, Ui, UiState};
+        use std::collections::HashMap;
+
+        let assets = Assets::synthetic(Default::default(), vec![synthetic_test_box_font()], HashMap::new());
+        let mut fonts = Fonts::new(&assets).expect("synthetic font");
+        let mut st = UiState::default();
+        let vp = Rect::new(100.0, 0.0, 600.0, 450.0);
+        let mode = UiMode::classic(vp, [800.0, 600.0]);
+        let layout = TargetLayout::load(&assets);
+        let strings = TargetStrings::default();
+        let target = MonsterTarget {
+            name: "Skeleton",
+            life: 0.5,
+            rank: Rank::Normal,
+            corpse: false,
+            terrorized: false,
+            bar_tint: HealthTint::Normal,
+            unique_line: None,
+            additional: None,
+        };
+        let input = Input::default();
+        let mut u = Ui::new(&assets, &mut fonts, &input, &mut st, 800, 450).with_mode(mode);
+        let rect = layout.draw_ui(&mut u, &strings, Some(&target))
+            .expect("classic monster target draws");
+        let (list, _, _) = u.finish();
+        assert!(((rect.x + rect.w * 0.5) - (vp.x + vp.w * 0.5)).abs() < 1e-2, "bar centered in classic viewport: {rect:?}");
+        for q in &list.quads {
+            assert!(
+                q.dst[0] >= vp.x - 1e-2 && q.dst[0] + q.dst[2] <= vp.right() + 1e-2
+                    && q.dst[1] >= vp.y - 1e-2 && q.dst[1] + q.dst[3] <= vp.bottom() + 1e-2,
+                "monster target quad {:?} escaped classic viewport {vp:?}",
+                q.dst
+            );
+        }
     }
 
     #[test]

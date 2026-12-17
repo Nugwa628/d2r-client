@@ -119,36 +119,50 @@ pub(crate) fn tip_rows(lines: &[TipLine], red: bool) -> Vec<TipLine> {
     lines.iter().map(|l| TipLine { tint: if red { Tint::Red } else { l.tint }, ..l.clone() }).collect()
 }
 
-/// Lays out tooltip rows: wraps over-wide rows at spaces, shrinks the font only when one word or the whole box does
-/// not fit the screen, and paints the shared description box centred on `anchor`: above it, or with its top at `top`.
-fn draw_lines(ui: &mut Ui<'_>, anchor: Rect, top: Option<f32>, lines: &[TipLine], red: bool) -> Option<Rect> {
+fn layout_lines(ui: &Ui<'_>, anchor: Rect, top: Option<f32>, lines: &[TipLine], red: bool) -> Option<(Look, Vec<Line<'static>>, Rect)> {
     let lines = &tip_rows(lines, red)[..];
     let mut look = Look::from_assets(ui.assets);
-    let width = ui.w - ui.px(look.padding[0] + look.padding[2]);
-    let height = ui.h - ui.px(look.padding[1] + look.padding[3]);
+    let ratio = ui.mode.layout_height() / d2r_ui::ui::LAYOUT_HEIGHT;
+    let vp = ui.viewport();
+    let pad = look.padding.map(|p| ui.px(p * ratio));
+    let width = vp.w - (pad[0] + pad[2]);
+    let height = vp.h - (pad[1] + pad[3]);
     if width <= 0. || height <= 0. || lines.is_empty() {
         return None;
     }
-    let longest_word = lines.iter().flat_map(|l| l.text.split_whitespace())
-        .map(|w| ui.text_width(w, &look.font)).fold(0f32, f32::max);
+    let mut font = look.font;
+    font.size *= ratio;
+    let longest_word = lines
+        .iter()
+        .flat_map(|l| l.text.split_whitespace())
+        .map(|w| ui.text_width(w, &font))
+        .fold(0f32, f32::max);
     if longest_word > width {
-        look.font.size *= width / longest_word;
+        let shrink = width / longest_word;
+        look.font.size *= shrink;
+        font.size = look.font.size * ratio;
     }
-    let mut rows = fit_rows(ui, &look.font, width, lines);
-    // The box's line pitch (cinema font rule): FreeType's face height at the integer output em.
-    let text_height = ui.line_h(&look.font) * rows.len() as f32;
+    let mut rows = fit_rows(ui, &font, width, lines);
+    let text_height = ui.line_h(&font) * item_tooltip::rows(&rows).len() as f32;
     if text_height > height {
-        look.font.size *= height / text_height;
-        rows = fit_rows(ui, &look.font, width, lines);
+        let shrink = height / text_height;
+        look.font.size *= shrink;
+        font.size = look.font.size * ratio;
+        rows = fit_rows(ui, &font, width, lines);
     }
     let anchor = match top {
-        // `item_tooltip::place` puts the box bottom on the anchor top: an anchor one box height below `top`.
         Some(top) => {
-            let box_h = ui.line_h(&look.font) * rows.len() as f32 + ui.px(look.padding[1]) + ui.px(look.padding[3]);
-            Rect::new(anchor.x, top + box_h, anchor.w, 0.)
+            let box_h = ui.line_h(&font) * item_tooltip::rows(&rows).len() as f32 + pad[1] + pad[3];
+            let clamped_top = top.clamp(vp.y, (vp.bottom() - box_h).max(vp.y));
+            Rect::new(anchor.x, clamped_top + box_h, anchor.w, 0.)
         }
         None => anchor,
     };
+    Some((look, rows, anchor))
+}
+
+fn draw_lines(ui: &mut Ui<'_>, anchor: Rect, top: Option<f32>, lines: &[TipLine], red: bool) -> Option<Rect> {
+    let (look, rows, anchor) = layout_lines(ui, anchor, top, lines, red)?;
     item_tooltip::draw(ui, &look, anchor, &rows)
 }
 
@@ -217,5 +231,187 @@ mod tests {
         assert_eq!(picker_kind(&view, 59, None), TipKind::Bar);
         assert_eq!(picker_kind(&view, 218, None), TipKind::Item { rank: None, quantity: Some(2) });
         assert_eq!(picker_kind(&view, 54, Some(0x44)), TipKind::Item { rank: Some(7), quantity: Some(30) });
+    }
+
+    fn synthetic_box_font() -> Vec<u8> {
+        fn be16(v: &mut Vec<u8>, x: u16) {
+            v.extend(x.to_be_bytes());
+        }
+        fn be32(v: &mut Vec<u8>, x: u32) {
+            v.extend(x.to_be_bytes());
+        }
+        let mut glyf = Vec::new();
+        for x in [1u16, 100, 0, 600, 700, 3, 0] {
+            be16(&mut glyf, x);
+        }
+        glyf.extend([1u8; 4]);
+        for x in [100i16, 0, 500, 0, 0, 700, 0, -700] {
+            be16(&mut glyf, x as u16);
+        }
+        let mut loca = Vec::new();
+        for x in [0u16, 0, (glyf.len() / 2) as u16] {
+            be16(&mut loca, x);
+        }
+        let mut head = Vec::new();
+        for x in [0x0001_0000u32, 0, 0, 0x5F0F_3CF5] {
+            be32(&mut head, x);
+        }
+        for x in [0u16, 1000] {
+            be16(&mut head, x);
+        }
+        head.extend([0u8; 16]);
+        for x in [100i16, 0, 600, 700] {
+            be16(&mut head, x as u16);
+        }
+        for x in [0u16, 8, 2, 0, 0] {
+            be16(&mut head, x);
+        }
+        let mut hhea = Vec::new();
+        be32(&mut hhea, 0x0001_0000);
+        for x in [800i16, -200, 0, 700, 0, 0, 600, 1, 0, 0, 0, 0, 0, 0, 0, 2] {
+            be16(&mut hhea, x as u16);
+        }
+        let mut hmtx = Vec::new();
+        for x in [700u16, 0, 700, 100] {
+            be16(&mut hmtx, x);
+        }
+        let mut maxp = Vec::new();
+        be32(&mut maxp, 0x0001_0000);
+        for x in [2u16, 4, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] {
+            be16(&mut maxp, x);
+        }
+        let mut cmap = Vec::new();
+        for x in [0u16, 1, 3, 1] {
+            be16(&mut cmap, x);
+        }
+        be32(&mut cmap, 12);
+        for x in [4u16, 222, 0, 4, 4, 1, 0, 0x7E, 0xFFFF, 0, 0x20, 0xFFFF, 0, 1, 4, 0] {
+            be16(&mut cmap, x);
+        }
+        for _ in 0x20..=0x7E {
+            be16(&mut cmap, 1);
+        }
+        let tables: [(&[u8; 4], Vec<u8>); 7] =
+            [(b"cmap", cmap), (b"glyf", glyf), (b"head", head), (b"hhea", hhea), (b"hmtx", hmtx), (b"loca", loca), (b"maxp", maxp)];
+        let mut out = Vec::new();
+        be32(&mut out, 0x0001_0000);
+        for x in [7u16, 64, 2, 48] {
+            be16(&mut out, x);
+        }
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend(*tag);
+            be32(&mut out, 0);
+            be32(&mut out, offset as u32);
+            be32(&mut out, data.len() as u32);
+            offset += data.len().next_multiple_of(4);
+        }
+        for (_, data) in &tables {
+            out.extend(data);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        out
+    }
+
+    fn tooltip_assets() -> d2r_ui::assets::Assets {
+        use d2r_ui::assets::Assets;
+        use d2r_ui::jsonc::{Profile, parse};
+        let profile = Profile::from_value(
+            parse(
+                r#"{
+                    "FontColorWhite": { "r": 240, "g": 240, "b": 240, "a": 255 },
+                    "FontColorRed": { "r": 255, "g": 64, "b": 64, "a": 255 },
+                    "TooltipFontSize": 36,
+                    "TooltipStyle": {
+                        "fontStyle": { "fontColor": "$FontColorWhite", "pointSize": "$TooltipFontSize", "alignment": { "h": "center", "v": "center" } },
+                        "padding": [20, 12, 20, 12],
+                        "backgroundColor": [0, 0, 0, 0.75],
+                        "DefaultColor": "$FontColorWhite"
+                    }
+                }"#,
+            )
+            .expect("profile json"),
+        );
+        Assets::synthetic(profile, vec![synthetic_box_font()], HashMap::new())
+    }
+
+    #[test]
+    fn classic_layout_scales_metrics_and_clamps_tree_anchor_inside_viewport() {
+        use d2r_ui::assets::UiMode;
+        use d2r_ui::text::Fonts;
+        use d2r_ui::ui::{Input, UiState};
+
+        let assets = tooltip_assets();
+        let mut fonts = Fonts::new(&assets).expect("synthetic font");
+        let input = Input::default();
+        let mut state = UiState::default();
+        let lines = vec![
+            TipLine { text: "Attack".into(), tint: Tint::Default },
+            TipLine { text: "Normal Attack".into(), tint: Tint::Default },
+            TipLine { text: "Current Skill Level: 1".into(), tint: Tint::Default },
+        ];
+
+        let hd_ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let (hd_look, hd_rows, hd_tree_anchor) =
+            layout_lines(&hd_ui, Rect::new(900., 300., 48., 48.), Some(300.), &lines, false).expect("hd layout");
+
+        let vp = Rect::new(240., 0., 1440., 1080.);
+        let cl_ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080).with_mode(UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE));
+        let (cl_look, cl_rows, cl_tree_anchor) =
+            layout_lines(&cl_ui, Rect::new(900., 300., 48., 48.), Some(300.), &lines, false).expect("classic layout");
+
+        assert_eq!(cl_rows.len(), hd_rows.len(), "classic should not falsely wrap short skill lines");
+        assert!((cl_look.font.size - hd_look.font.size).abs() < 0.01, "classic should not shrink normal skill tooltip font");
+        assert!((cl_tree_anchor.y - hd_tree_anchor.y).abs() <= 1., "classic tree box height should match hd");
+
+        let (_, _, bottom_anchor) =
+            layout_lines(&cl_ui, Rect::new(900., 1040., 48., 48.), Some(1060.), &lines, false).expect("bottom layout");
+        assert!(bottom_anchor.y <= vp.bottom() + 0.01, "tree tooltip bottom stays inside viewport: {bottom_anchor:?}");
+
+        let low_vp = Rect::new(100., 0., 600., 450.);
+        let low_ui = Ui::new(&assets, &mut fonts, &input, &mut state, 800, 450).with_mode(UiMode::classic(low_vp, UiMode::CLASSIC_REF_SIZE));
+        let long_lines = vec![
+            TipLine { text: "Chain Lightning".into(), tint: Tint::Default },
+            TipLine { text: "Creates a bolt of lightning that arcs across multiple nearby enemies in the classic viewport".into(), tint: Tint::Default },
+        ];
+        let (low_look, low_rows, _) =
+            layout_lines(&low_ui, Rect::new(110., 360., 36., 36.), None, &long_lines, false).expect("low layout");
+        let ratio = low_ui.mode.layout_height() / d2r_ui::ui::LAYOUT_HEIGHT;
+        let mut scaled_font = low_look.font;
+        scaled_font.size *= ratio;
+        let pad_x = low_ui.px((low_look.padding[0] + low_look.padding[2]) * ratio);
+        for row in &low_rows {
+            let w = low_ui.text_width(&row.text, &scaled_font);
+            assert!(w + pad_x <= low_vp.w + 1., "wrapped row exceeds classic viewport width: {w} + {pad_x} > {}", low_vp.w);
+        }
+    }
+
+    #[test]
+    fn classic_draw_lines_keeps_tooltip_rect_inside_viewport() {
+        use d2r_ui::assets::UiMode;
+        use d2r_ui::text::Fonts;
+        use d2r_ui::ui::{Input, UiState};
+
+        let assets = tooltip_assets();
+        let mut fonts = Fonts::new(&assets).expect("synthetic font");
+        let input = Input::default();
+        let mut state = UiState::default();
+        let lines = vec![
+            TipLine { text: "Attack".into(), tint: Tint::Default },
+            TipLine { text: "Normal Attack".into(), tint: Tint::Default },
+            TipLine { text: "Current Skill Level: 1".into(), tint: Tint::Default },
+        ];
+
+        let vp = Rect::new(100., 0., 600., 450.);
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 800, 450).with_mode(UiMode::classic(vp, UiMode::CLASSIC_REF_SIZE));
+        for (tag, anchor, top) in [
+            ("left picker tile", Rect::new(108., 360., 36., 36.), None),
+            ("right picker tile", Rect::new(656., 360., 36., 36.), None),
+            ("tree edge node", Rect::new(656., 410., 36., 36.), Some(420.)),
+        ] {
+            let rect = draw_lines(&mut ui, anchor, top, &lines, false).expect(tag);
+            assert!(rect.x >= vp.x - 0.01 && rect.right() <= vp.right() + 0.01, "{tag}: horizontal overflow {rect:?} vs {vp:?}");
+            assert!(rect.y >= vp.y - 0.01 && rect.bottom() <= vp.bottom() + 0.01, "{tag}: vertical overflow {rect:?} vs {vp:?}");
+        }
     }
 }
