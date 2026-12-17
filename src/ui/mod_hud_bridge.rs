@@ -58,7 +58,10 @@ pub fn enter_caller(plugin_id: &str) -> CallerGuard {
 }
 
 fn current_caller() -> String {
-    CALLERS.with(|c| c.borrow().last().cloned()).unwrap_or_else(|| UNATTRIBUTED_PLUGIN_ID.to_owned())
+    CALLERS
+        .with(|c| c.borrow().last().cloned())
+        .or_else(|| d2_mod::hooks::current_dispatch_caller().map(|id| id.as_str().to_owned()))
+        .unwrap_or_else(|| UNATTRIBUTED_PLUGIN_ID.to_owned())
 }
 
 /// Per-frame facts `hud.tick` hands to its callbacks.

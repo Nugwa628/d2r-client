@@ -292,7 +292,9 @@ impl ModPlugin for CombatTelemetryPlugin {
         let handle = self.handle.clone();
         ctx.register_serialized_hook(SERVICE_SUBSCRIBE, Phase::Replace, 0, move |bytes| match decode_client_message(bytes) {
             Some(ClientMessage::Subscribe(streams)) => {
-                handle.set_subscriber(SERVICE_SUBSCRIBER_KEY, streams)?;
+                let caller = d2_mod::hooks::current_dispatch_caller();
+                let key = caller.as_ref().map(|id| id.as_str()).unwrap_or(SERVICE_SUBSCRIBER_KEY);
+                handle.set_subscriber(key, streams)?;
                 Ok(SerializedHookOutcome::Unchanged(HookFlow::Continue))
             }
             _ => Err(format!("malformed {SERVICE_SUBSCRIBE} request {bytes:02X?}")),
