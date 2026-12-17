@@ -13417,6 +13417,32 @@ fn extra_pages_contents<'a>(
     items.as_ref().map(|page| d2r_ui::inventory_tabs::PageContents::new(page.page, panel_items))
 }
 
+fn format_summary_stat_lines(tables: &Tables, lines: &[item_stat_lines::StatLine]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        let raw = match line {
+            item_stat_lines::StatLine::Text { text, .. } => text.clone(),
+            item_stat_lines::StatLine::Unknown { id, param, value, .. } => {
+                if *param == 0
+                    && let Ok(v) = i32::try_from(*value)
+                    && let Some(desc) = tables.stat_descriptions().and_then(|d| d.line(*id, v))
+                {
+                    desc
+                } else {
+                    item_stat_lines::unknown_marker(tables.item_stat_text(), *id, *param, *value)
+                }
+            }
+            item_stat_lines::StatLine::Incomplete => "...".to_owned(),
+            item_stat_lines::StatLine::NotDecoded => "?".to_owned(),
+        };
+        let clean = d2r_ui::stat_book::plain(&raw);
+        if !clean.is_empty() {
+            out.push(clean);
+        }
+    }
+    out
+}
+
 /// Builds the side extra-page panel's top stat summary lines (summed across items or grouped per item).
 fn build_extra_page_summary(
     items: Option<&extra_pages::PageItems>,
@@ -13455,9 +13481,9 @@ fn build_extra_page_summary(
             } else {
                 let source = StatSource::Lists { stats, complete: true };
                 let lines = item_stat_lines::property_lines_with_level(tables.item_stat_text(), tables.item_skill_names(), &source, viewer.level);
-                item_stat_lines::tooltip_lines(tables.item_stat_text(), &lines)
+                format_summary_stat_lines(tables, &lines)
                     .into_iter()
-                    .map(|line| SummaryLine { text: line.text.into_owned(), kind: SummaryLineKind::Stat })
+                    .map(|text| SummaryLine { text, kind: SummaryLineKind::Stat })
                     .collect()
             };
             if unidentified > 0 {
@@ -13479,8 +13505,8 @@ fn build_extra_page_summary(
                     continue;
                 }
                 let raw = hover_property_lines_inner(&item.hover, tables, viewer, true);
-                for line in item_stat_lines::tooltip_lines(tables.item_stat_text(), &raw) {
-                    out.push(SummaryLine { text: format!("  {}", line.text), kind: SummaryLineKind::Stat });
+                for text in format_summary_stat_lines(tables, &raw) {
+                    out.push(SummaryLine { text: format!("  {text}"), kind: SummaryLineKind::Stat });
                 }
             }
             out
@@ -13554,23 +13580,7 @@ mod info_panels {
         }
 
         fn stat_text(&self, stat: u16, value: i32) -> Option<String> {
-            if let Some(line) = self.tables.stat_descriptions().and_then(|d| d.line(stat, value)) {
-                return Some(line);
-            }
-            let source = super::StatSource::Lists {
-                stats: vec![super::StatValue { id: stat, param: 0, value: i64::from(value) }],
-                complete: true,
-            };
-            let lines = super::item_stat_lines::property_lines_with_level(
-                self.tables.item_stat_text(),
-                self.tables.item_skill_names(),
-                &source,
-                None,
-            );
-            super::item_stat_lines::tooltip_lines(self.tables.item_stat_text(), &lines)
-                .into_iter()
-                .map(|line| line.text.into_owned())
-                .find(|text| !text.is_empty() && !text.starts_with('?'))
+            self.tables.stat_descriptions().and_then(|d| d.line(stat, value))
         }
 
         fn text(&self, key: &str, english: &str) -> String {
@@ -13965,6 +13975,33 @@ mod info_panels {
             assert_eq!(stats.text("k", "English"), "Localized");
             assert_eq!(stats.text("missing", "English"), "English");
             assert_eq!(stats.stat_text(17, 40), None, "no installed wording: no line");
+        }
+
+        #[test]
+        fn hero_stat_text_does_not_shadow_book_rows_with_raw_names() {
+            let isc = "Stat\t*ID\tValShift\tSave Param Bits\top\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpval\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\n\
+                poisonresist\t45\t\t\t\t34\t4\t2\tPoisKey\tPoisKey\t\t\t\t\t\t\t\n\
+                item_addexperience\t85\t\t\t\t11\t4\t1\tExpKey\tExpKey\t\t\t\t\t\t\t\n\
+                item_lightradius\t89\t\t\t\t6\t1\t1\tLightKey\tLightKey\t\t\t\t\t\t\t\n";
+            let mut tables = Tables::default();
+            tables.load_stat_text_for_test(isc, std::collections::HashMap::new());
+            let mut snapshot = live_snapshot();
+            snapshot.stat_totals = vec![(45, 50), (85, 5), (89, 2)];
+            let strings = std::collections::HashMap::new();
+            let values = HeroStats { snapshot: &snapshot, tables: &tables, strings: &strings };
+            assert_eq!(values.stat_text(45, 50), None);
+            assert_eq!(values.stat_text(85, 5), None);
+            assert_eq!(values.stat_text(89, 2), None);
+            let mut book = StatBookState::plain();
+            book.open();
+            let layout = book_layout(&book, Rect::new(100., 300., 800., 700.), 1080., None);
+            book.select_tab(book.tabs().all_stats());
+            let BodySnapshot::AllStats(all) = book.snapshot(&layout, &values).body else { panic!("All Stats") };
+            let texts: Vec<&str> = all.rows.iter().filter(|r| !r.heading).map(|r| r.text.as_str()).collect();
+            assert!(texts.iter().any(|t| t.contains("Poison Resistance") && t.contains("+50%")), "{texts:?}");
+            assert!(texts.iter().any(|t| t.contains("Experience Gained") && t.contains("+5%")), "{texts:?}");
+            assert!(texts.iter().any(|t| t.contains("Light Radius") && t.contains("+2")), "{texts:?}");
+            assert!(texts.iter().all(|t| !t.contains("poisonresist") && !t.contains("item_addexperience") && !t.contains("item_lightradius")), "{texts:?}");
         }
 
         #[test]
@@ -17658,6 +17695,65 @@ mod extra_page_summary_tests {
         assert!(by_item_id.iter().any(|l| l.kind == SummaryLineKind::Header && l.text == "Charm B"));
         assert!(by_item_id.iter().any(|l| l.kind == SummaryLineKind::Header && l.text == "Charm C"));
         assert!(by_item_id.iter().any(|l| l.kind == SummaryLineKind::Stat));
+    }
+
+    #[test]
+    fn summary_uses_localized_item_stat_and_stat_description_wording() {
+        struct FakeModFiles;
+        impl d2r_ui::assets::Files for FakeModFiles {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                match rel {
+                    d2r_ui::advanced_stats_panel::ITEM_MODIFIERS => {
+                        Ok(br#"[{"Key":"ModStr1a","enUS":"%+d to Strength"}]"#.to_vec())
+                    }
+                    "data/local/lng/strings/sample_mod/extra.json" => Ok(
+                        br#"[{"Key":"ModLight","enUS":"to Light Radius"},{"Key":"ModCraft","enUS":"Crafting Points"}]"#
+                            .to_vec(),
+                    ),
+                    d2r_ui::advanced_stats_panel::ITEMSTATCOST => Ok(
+                        b"Stat\t*ID\tValShift\tSave Param Bits\top\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpval\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\n\
+                          strength\t0\t\t\t\t67\t19\t\tModStr1a\tModStr1a\t\t\t\t\t\t\t\n\
+                          item_lightradius\t89\t\t\t\t6\t1\t1\tsample_mod:ModLight\tsample_mod:ModLight\t\t\t\t\t\t\t\n\
+                          game_craftpoints\t368\t\t\t\t175\t1\t1\tsample_mod:ModCraft\tsample_mod:ModCraft\t\t\t\t\t\t\t\n"
+                            .to_vec(),
+                    ),
+                    _ => Err(format!("missing {rel}")),
+                }
+            }
+            fn namespaced_strings(&self) -> Vec<String> {
+                vec!["data/local/lng/strings/sample_mod/extra.json".into()]
+            }
+        }
+
+        let tables = Tables::load(&FakeModFiles);
+        let page = extra_pages::PageItems {
+            page: 6,
+            items: vec![
+                charm(10, "Charm Alpha", true, vec![HoverStat { id: 368, param: 0, value: 200 }, HoverStat { id: 89, param: 0, value: 2 }]),
+                charm(11, "Charm Beta", true, vec![HoverStat { id: 89, param: 0, value: 3 }]),
+            ],
+        };
+        let all = build_extra_page_summary(Some(&page), SummaryMode::All, &tables, Some(60));
+        let all_texts: Vec<&str> = all.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(all_texts, ["+200 Crafting Points", "+5 to Light Radius"]);
+
+        let by_item = build_extra_page_summary(Some(&page), SummaryMode::ByItem, &tables, Some(60));
+        let by_item_texts: Vec<&str> = by_item.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(
+            by_item_texts,
+            ["Charm Alpha", "  +200 Crafting Points", "  +2 to Light Radius", "Charm Beta", "  +3 to Light Radius"]
+        );
+
+        let fallback_tables = super::super::tables::sample();
+        let sample_page = extra_pages::PageItems {
+            page: 6,
+            items: vec![charm(12, "Charm Gamma", true, vec![HoverStat { id: 0, param: 0, value: 15 }, HoverStat { id: 105, param: 0, value: 20 }])],
+        };
+        let fallback_texts: Vec<String> = build_extra_page_summary(Some(&sample_page), SummaryMode::All, &fallback_tables, Some(60))
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(fallback_texts, ["+15 to Strength", "+20% Faster Cast Rate"]);
     }
 }
 

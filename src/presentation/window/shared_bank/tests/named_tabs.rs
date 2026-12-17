@@ -278,8 +278,8 @@ fn send_to_stash_uses_the_chosen_named_tab() {
     assert!(panel.tabs.select_named(1));
     let port = FakeSend::new(true);
     let request = SendToStash { item: 3, tab: 0 };
-    assert_eq!(send_to_stash(&snapshot, &panel.tabs, request, None, &port), Ok((3, 4)));
-    assert_eq!(*port.sent.borrow(), [(3, 4)], "the chosen tab wins over the request's index");
+    assert_eq!(send_to_stash(&snapshot, &panel.tabs, request, None, &port), Ok((3, 12)));
+    assert_eq!(*port.sent.borrow(), [(3, 12)], "the chosen tab wins over the request's index and sends its backing page");
 }
 
 #[test]
@@ -287,18 +287,20 @@ fn send_to_stash_without_a_chosen_tab_resolves_the_requests_strip_index() {
     let (snapshot, panel) = named_fixture();
     let port = FakeSend::new(true);
     let charms = SendToStash { item: 3, tab: strip_index_of(&panel.tabs, 1) };
-    assert_eq!(send_to_stash(&snapshot, &panel.tabs, charms, None, &port), Ok((3, 4)));
+    assert_eq!(send_to_stash(&snapshot, &panel.tabs, charms, None, &port), Ok((3, 12)));
     for stock in [PERSONAL, SHARED] {
         let request = SendToStash { item: 3, tab: stock };
         assert_eq!(send_to_stash(&snapshot, &panel.tabs, request, None, &port), Err(SendRefusal::NoNamedTab));
     }
     let past_the_strip = SendToStash { item: 3, tab: 99 };
     assert_eq!(send_to_stash(&snapshot, &panel.tabs, past_the_strip, None, &port), Err(SendRefusal::NoNamedTab));
-    assert_eq!(*port.sent.borrow(), [(3, 4)], "refusals send nothing");
+    assert_eq!(*port.sent.borrow(), [(3, 12)], "refusals send nothing");
 }
 
 #[test]
 fn send_to_stash_needs_the_package_the_item_and_a_passing_filter() {
+    use crate::mods::stash_send::TAB_MATERIALS;
+
     let (snapshot, mut panel) = named_fixture();
     assert!(panel.tabs.select_named(0));
     let request = SendToStash { item: 3, tab: 0 };
@@ -311,12 +313,19 @@ fn send_to_stash_needs_the_package_the_item_and_a_passing_filter() {
     let gone = SendToStash { item: 42, tab: 0 };
     assert_eq!(send_to_stash(&snapshot, &panel.tabs, gone, None, &port), Err(SendRefusal::ItemNotInBag));
     assert_eq!(send_to_stash(&snapshot, &panel.tabs, request, Some(&["weap"]), &port), Err(SendRefusal::Filtered));
-    assert_eq!(send_to_stash(&snapshot, &panel.tabs, request, Some(&["gem"]), &port), Ok((3, 3)));
+    assert_eq!(send_to_stash(&snapshot, &panel.tabs, request, Some(&["gem"]), &port), Ok((3, 11)));
     let mut wide = lists();
-    wide[0].tab = 256;
+    wide[0].page = 256;
     panel.tabs.set_named_tabs(wide);
     assert_eq!(send_to_stash(&snapshot, &panel.tabs, request, None, &port), Err(SendRefusal::TabOutOfRange(256)));
-    assert_eq!(*port.sent.borrow(), [(3, 3)]);
+    let mut sentinel = lists();
+    sentinel[0].page = u16::from(TAB_MATERIALS);
+    panel.tabs.set_named_tabs(sentinel);
+    assert_eq!(
+        send_to_stash(&snapshot, &panel.tabs, request, None, &port),
+        Err(SendRefusal::TabOutOfRange(u16::from(TAB_MATERIALS)))
+    );
+    assert_eq!(*port.sent.borrow(), [(3, 11)]);
 }
 
 #[test]
@@ -344,7 +353,10 @@ fn send_all_to_stash_routes_eligible_bag_items_by_code_and_tab_filter() {
     assert!(!panel.is_open(), "bulk send works while stash is closed");
     assert!(sync_named_tabs(
         &mut panel.tabs,
-        vec![named(3, "Supplies", &["thng", "poti"], &[]), named(4, "Orbs", &["orbt"], &[])],
+        vec![
+            NamedTab { tab: 0, page: 3, ..named(0, "Supplies", &["thng", "poti"], &[]) },
+            NamedTab { tab: 1, page: 4, ..named(1, "Orbs", &["orbt"], &[]) },
+        ],
     ));
     let mut bag_rune = item(9, 0, 0);
     bag_rune.hover.base_code = Some("r01".into());
@@ -378,4 +390,35 @@ fn send_all_to_stash_routes_eligible_bag_items_by_code_and_tab_filter() {
 
     let empty = send_all_to_stash(&snapshot, &panel.tabs, types_of, is_material, |_| true, &port).unwrap();
     assert_eq!(empty.summary(), "No storable items to send.");
+}
+
+#[test]
+fn named_tab_sends_route_to_backing_shared_page_not_named_tab_index() {
+    let (snapshot, mut panel) = fixture();
+    let tabs = vec![
+        NamedTab { tab: 0, page: 3, ..named(0, "Supplies", &["poti"], &[]) },
+        NamedTab { tab: 1, page: 4, ..named(1, "Orbs", &["orbt"], &[]) },
+    ];
+    assert!(sync_named_tabs(&mut panel.tabs, tabs));
+    let port = FakeSend { pages: vec![3, 4], ..FakeSend::new(true) };
+
+    assert_eq!(
+        send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 3, tab: 0 }, Some(&["poti"]), &port),
+        Ok((3, 3))
+    );
+    assert_eq!(
+        send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 3, tab: 0 }, Some(&["orbt"]), &port),
+        Ok((3, 4))
+    );
+    assert!(panel.tabs.select_named(0));
+    assert_eq!(
+        send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 3, tab: 0 }, Some(&["poti"]), &port),
+        Ok((3, 3))
+    );
+    assert!(panel.tabs.select_named(1));
+    assert_eq!(
+        send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 3, tab: 0 }, Some(&["orbt"]), &port),
+        Ok((3, 4))
+    );
+    assert_eq!(*port.sent.borrow(), [(3, 3), (3, 4), (3, 3), (3, 4)]);
 }

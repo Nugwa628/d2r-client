@@ -555,14 +555,15 @@ fn stash_send_routes_the_server_status_to_the_message_log_and_rate_limits() {
     let frame = rig.received_for(stash_send::MOD_ID).remove(0);
     assert_eq!(send_wire::parse_request(&frame), Some(send_wire::Request { guid: 1, tab: 0 }));
 
-    // Five requests used up so far; three more fit the burst and the next is refused locally.
-    for _ in 0..3 {
+    // Five requests used up so far; the rest of the burst fits and the next is refused locally.
+    let remaining = stash_send::BURST as usize - 5;
+    for _ in 0..remaining {
         send.send_at(1, 0, t0).unwrap();
     }
     assert_eq!(send.send_at(1, 0, t0), Err(SendError::RateLimited));
     let sent_before = rig.received.len();
-    assert_eq!(rig.pump(), 3, "the refused request never reaches the wire");
-    assert_eq!(rig.received.len(), sent_before + 3);
+    assert_eq!(rig.pump(), remaining, "the refused request never reaches the wire");
+    assert_eq!(rig.received.len(), sent_before + remaining);
     send.take_messages();
     let later = t0 + stash_send::REFILL * 2;
     send.send_at(1, 0, later).unwrap();

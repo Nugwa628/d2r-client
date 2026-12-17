@@ -89,6 +89,13 @@ fn wire_tab(tab: &NamedTab) -> Result<u8, NamedError> {
     u8::try_from(tab.tab).map_err(|_| NamedError::TabOutOfRange(tab.tab))
 }
 
+fn wire_send_page(tab: &NamedTab) -> Result<u8, SendRefusal> {
+    u8::try_from(tab.page)
+        .ok()
+        .filter(|&page| page != TAB_MATERIALS)
+        .ok_or(SendRefusal::TabOutOfRange(tab.page))
+}
+
 /// Publishes the server's named tabs on the panel's strip (after the stock tabs); true when the list changed.
 /// A chosen named tab follows its server tab number and falls back to Personal when the server dropped it.
 pub(in crate::presentation::window) fn sync_named_tabs(tabs: &mut StashTabs, list: Vec<NamedTab>) -> bool {
@@ -275,7 +282,7 @@ fn route_named_tab<'a>(
 ) -> Option<&'a NamedTab> {
     let matches_page = |named: &NamedTab| {
         stackable_pages.is_empty()
-            || u8::try_from(named.tab).is_ok_and(|t| stackable_pages.contains(&t))
+            || wire_send_page(named).is_ok_and(|page| stackable_pages.contains(&page))
     };
     if let Some(types) = item_types {
         if let Some(named) = tabs.named_tabs().iter().find(|n| matches_page(n) && tab_permits(n, types)) {
@@ -325,7 +332,7 @@ pub(in crate::presentation::window) fn send_to_stash(
     } else {
         send_tab(tabs, request).ok_or(SendRefusal::NoNamedTab)?
     };
-    let wire = u8::try_from(tab.tab).map_err(|_| SendRefusal::TabOutOfRange(tab.tab))?;
+    let wire = wire_send_page(tab)?;
     let in_bag = snapshot.inventory.as_deref().is_some_and(|inv| {
         inv.items.iter().any(|item| item.id == request.item && matches!(item.location, Location::Bag { .. }))
     });
@@ -376,7 +383,7 @@ pub(in crate::presentation::window) fn send_all_to_stash<'a>(
             if types_slice.is_some_and(|types| !tab_permits(target, types)) {
                 continue;
             }
-            let Ok(wire) = u8::try_from(target.tab) else {
+            let Ok(wire) = wire_send_page(target) else {
                 continue;
             };
             wire

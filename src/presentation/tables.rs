@@ -254,10 +254,30 @@ impl Tables {
             }
             Err(e) => t.missing.push(format!("{SKILL_STRINGS}: {e}")),
         }
-        match text(ITEM_MODIFIERS).and_then(|s| strings_en(&s)) {
-            Ok(strings) => t.item_modifiers = strings,
-            Err(e) => t.missing.push(format!("{ITEM_MODIFIERS}: {e}")),
+        let mut mods = match text(ITEM_MODIFIERS).and_then(|s| strings_en(&s)) {
+            Ok(strings) => strings,
+            Err(e) => {
+                t.missing.push(format!("{ITEM_MODIFIERS}: {e}"));
+                HashMap::new()
+            }
+        };
+        for rel in files.namespaced_strings().iter().rev() {
+            if let Ok(raw) = text(rel)
+                && let Ok(extra) = strings_en(&raw)
+            {
+                let ns = rel
+                    .strip_prefix("data/local/lng/strings/")
+                    .and_then(|rest| rest.split_once('/'))
+                    .and_then(|(ns, file)| (!ns.is_empty() && !file.contains('/')).then_some(ns));
+                for (k, v) in extra {
+                    if let Some(ns) = ns {
+                        mods.entry(format!("{ns}:{k}")).or_insert_with(|| v.clone());
+                    }
+                    mods.entry(k).or_insert(v);
+                }
+            }
         }
+        t.item_modifiers = mods;
         if !t.item_modifiers.is_empty() {
             t.load_stat_text(TableView::current(), || files.read(ITEMSTATCOST));
         }
@@ -360,6 +380,12 @@ impl Tables {
     /// HYPOTHESIS); None: an empty cell or no skilldesc row.
     pub fn hireling_icon(&self, id: u16) -> Option<u32> {
         self.hireling_icons.get(&id).copied()
+    }
+
+    #[doc(hidden)]
+    pub fn load_stat_text_for_test(&mut self, isc: &str, strings: HashMap<String, String>) {
+        self.item_modifiers = strings;
+        self.load_stat_text(TableView::Classic, || Ok(isc.as_bytes().to_vec()));
     }
 
     /// Replace the class names by their installed UI strings (`Assets::strings`, `Key` -> `enUS`).
