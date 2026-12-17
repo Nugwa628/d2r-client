@@ -338,37 +338,44 @@ fn send_errors_reach_the_caller_and_the_real_handle_is_unavailable_until_enabled
 
 #[test]
 fn send_all_to_stash_routes_eligible_bag_items_by_code_and_tab_filter() {
+    use crate::mods::stash_send::TAB_MATERIALS;
+
     let mut panel = StashPanel::default();
+    assert!(!panel.is_open(), "bulk send works while stash is closed");
     assert!(sync_named_tabs(
         &mut panel.tabs,
         vec![named(3, "Supplies", &["thng", "poti"], &[]), named(4, "Orbs", &["orbt"], &[])],
     ));
-    let mut bag_elixir = item(10, 0, 0);
+    let mut bag_rune = item(9, 0, 0);
+    bag_rune.hover.base_code = Some("r01".into());
+    let mut bag_elixir = item(10, 1, 0);
     bag_elixir.hover.base_code = Some("el1".into());
-    let mut bag_orb = item(11, 1, 0);
+    let mut bag_orb = item(11, 2, 0);
     bag_orb.hover.base_code = Some("ob1".into());
-    let mut bag_sword = item(12, 2, 0);
+    let mut bag_sword = item(12, 3, 0);
     bag_sword.hover.base_code = Some("swd".into());
     let snapshot = Snapshot {
-        inventory: Some(Arc::new(InventoryView { size: [10, 4], items: vec![bag_elixir, bag_orb, bag_sword] })),
+        inventory: Some(Arc::new(InventoryView { size: [10, 4], items: vec![bag_rune, bag_elixir, bag_orb, bag_sword] })),
         ..Snapshot::default()
     };
     let port = FakeSend {
         pages: vec![3, 4],
-        codes: vec!["el1".into(), "ob1".into()],
+        codes: vec!["r01".into(), "el1".into(), "ob1".into()],
         ..FakeSend::new(true)
     };
     let types_of = |code: &str| match code {
+        "r01" => Some(vec!["rune"]),
         "el1" => Some(vec!["poti"]),
         "ob1" => Some(vec!["orbt"]),
         "swd" => Some(vec!["weap"]),
         _ => None,
     };
-    let outcome = send_all_to_stash(&snapshot, &panel.tabs, types_of, |_| false, &port).unwrap();
-    assert_eq!(outcome, BulkSendOutcome { sent: 2, rate_limited: false });
-    assert_eq!(outcome.summary(), "Sent 2 item(s) to stash.");
-    assert_eq!(*port.sent.borrow(), [(10, 3), (11, 4)]);
+    let is_material = |code: &str| code == "r01";
+    let outcome = send_all_to_stash(&snapshot, &panel.tabs, types_of, is_material, |_| false, &port).unwrap();
+    assert_eq!(outcome, BulkSendOutcome { sent: 3, rate_limited: false });
+    assert_eq!(outcome.summary(), "Sent 3 item(s) to stash.");
+    assert_eq!(*port.sent.borrow(), [(9, TAB_MATERIALS), (10, 3), (11, 4)]);
 
-    let empty = send_all_to_stash(&snapshot, &panel.tabs, types_of, |_| true, &port).unwrap();
+    let empty = send_all_to_stash(&snapshot, &panel.tabs, types_of, is_material, |_| true, &port).unwrap();
     assert_eq!(empty.summary(), "No storable items to send.");
 }

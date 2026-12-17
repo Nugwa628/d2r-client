@@ -1269,11 +1269,12 @@ impl UiState {
         self.poll_mod_pad(dt);
         let mut lines = handles.player_pages.take_messages();
         lines.extend(handles.stash_tabs.take_messages());
-        lines.extend(handles.stash_send.take_messages());
+        lines.extend(handles.stash_send.take_messages().into_iter().filter(|line| line != "Sent."));
         lines.extend(handles.belt_refill.iter().flat_map(|belt| belt.take_messages()));
         lines.extend(handles.vendor_refresh.iter().flat_map(|vendor| vendor.take_messages()));
         for line in lines {
-            self.message_log.push_local(line, 4);
+            self.message_log.push_local(&line, 4);
+            self.chat_window.push_local(line, [0.95, 0.85, 0.45, 1.0]);
         }
     }
 
@@ -4877,7 +4878,7 @@ impl App {
                 |bank| super::panels::bank_caps(bank, &ui.overlay.assets),
             ));
         }
-        if stash_was && (crate::mods::has_active_mods() || !ui.stash.tabs.named_tabs().is_empty()) {
+        if crate::mods::has_active_mods() || !ui.stash.tabs.named_tabs().is_empty() {
             let tabs = crate::mods::stash_tabs_handle();
             tabs.sync();
             shared_bank::named::sync_named_tabs(&mut ui.stash.tabs, tabs.tabs());
@@ -7122,7 +7123,9 @@ impl App {
         if let Some(event) = named_nav
             && let Some(Err(error)) = shared_bank::named::switch_named(&ui.stash.tabs, event, &crate::mods::stash_tabs_handle())
         {
-            ui.message_log.push_local(error.to_string(), 1);
+            let text = error.to_string();
+            ui.message_log.push_local(&text, 1);
+            ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
         }
         if let Some(request) = ui.panel.take_send_to_stash() {
             let item_types: Option<Vec<&str>> = ui
@@ -7140,13 +7143,51 @@ impl App {
                 item_types.as_deref(),
                 &crate::mods::stash_send_handle(),
             );
-            if let Err(refusal) = outcome {
-                ui.message_log.push_local(refusal.to_string(), 1);
+            match outcome {
+                Ok(_) => {
+                    ui.message_log.push_local("Sent 1 item(s) to stash.", 4);
+                    ui.chat_window.push_local("Sent 1 item(s) to stash.", [0.95, 0.85, 0.45, 1.0]);
+                }
+                Err(refusal) => {
+                    let text = refusal.to_string();
+                    ui.message_log.push_local(&text, 1);
+                    ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
+                }
             }
         }
         if ui.panel.take_send_all_to_stash() {
-            let mut deposited_materials = 0usize;
-            if extended && ui.stash.is_open()
+            if ui.snapshot.shared_negotiated {
+                ui.stash.ensure_expansion_tabs_loaded(&ui.overlay.assets);
+            }
+            let send_port = crate::mods::stash_send_handle();
+            if send_port.available() {
+                let shared_ok = ui.snapshot.shared_negotiated;
+                let tabs_ref = &ui.stash.tabs;
+                let types_of = |code: &str| {
+                    ui.tables.item_types(code).map(|chain| chain.iter().map(String::as_str).collect())
+                };
+                let is_material = |code: &str| shared_ok && tabs_ref.layout_has_material_slot(code);
+                match shared_bank::named::send_all_to_stash(
+                    &ui.snapshot,
+                    tabs_ref,
+                    types_of,
+                    is_material,
+                    |_| false,
+                    &send_port,
+                ) {
+                    Ok(outcome) => {
+                        let summary = outcome.summary();
+                        ui.message_log.push_local(&summary, 4);
+                        ui.chat_window.push_local(summary, [0.95, 0.85, 0.45, 1.0]);
+                    }
+                    Err(refusal) => {
+                        let text = refusal.to_string();
+                        ui.message_log.push_local(&text, 1);
+                        ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
+                    }
+                }
+            } else if extended
+                && ui.stash.is_open()
                 && let Some(t) = target
                 && let Some(inv) = ui.snapshot.inventory.as_deref()
             {
@@ -7158,35 +7199,20 @@ impl App {
                             && item.hover.base_code.as_deref().is_some_and(|code| ui.stash.tabs.has_material_slot(code))
                     })
                     .count();
-                if count > 0 && let Some(action) = t.deposit_all(&ui.snapshot) {
+                let summary = if count > 0
+                    && let Some(action) = t.deposit_all(&ui.snapshot)
+                {
                     bank_action = Some(action);
-                    deposited_materials = count;
-                }
-            }
-            let skip_materials = |item: &super::ItemView| {
-                deposited_materials > 0
-                    && item.hover.base_code.as_deref().is_some_and(|code| ui.stash.tabs.has_material_slot(code))
-            };
-            let types_of = |code: &str| {
-                ui.tables.item_types(code).map(|chain| chain.iter().map(String::as_str).collect())
-            };
-            match shared_bank::named::send_all_to_stash(
-                &ui.snapshot,
-                &ui.stash.tabs,
-                types_of,
-                skip_materials,
-                &crate::mods::stash_send_handle(),
-            ) {
-                Ok(mut outcome) => {
-                    outcome.sent += deposited_materials;
-                    ui.message_log.push_local(outcome.summary(), 1);
-                }
-                Err(_) if deposited_materials > 0 => {
-                    ui.message_log.push_local(format!("Sent {deposited_materials} item(s) to stash."), 1);
-                }
-                Err(refusal) => {
-                    ui.message_log.push_local(refusal.to_string(), 1);
-                }
+                    format!("Sent {count} item(s) to stash.")
+                } else {
+                    "No storable items to send.".to_owned()
+                };
+                ui.message_log.push_local(&summary, 4);
+                ui.chat_window.push_local(summary, [0.95, 0.85, 0.45, 1.0]);
+            } else {
+                let text = "Send to stash is not available right now.";
+                ui.message_log.push_local(text, 1);
+                ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
             }
         }
         // Ctrl + left click on a backpack item while the side extra-page panel is open auto-fits it into that page.
@@ -7208,7 +7234,11 @@ impl App {
             && let Some(items) = extra_items.as_ref()
         {
             match extra_pages::ctrl_click_fit(&pages_handle, &ui.inv_tabs, items, item.id, item.size) {
-                extra_pages::Outcome::Failed(error) => ui.message_log.push_local(error.to_string(), 1),
+                extra_pages::Outcome::Failed(error) => {
+                    let text = error.to_string();
+                    ui.message_log.push_local(&text, 1);
+                    ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
+                }
                 extra_pages::Outcome::Sent(_) | extra_pages::Outcome::Idle(_) => {}
             }
             ui.panel.forget_press();
@@ -7261,7 +7291,9 @@ impl App {
                         ui.panel.forget_press();
                     }
                     if let extra_pages::Outcome::Failed(error) = outcome {
-                        ui.message_log.push_local(error.to_string(), 1);
+                        let text = error.to_string();
+                        ui.message_log.push_local(&text, 1);
+                        ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
                     }
                 }
             }
@@ -7278,10 +7310,16 @@ impl App {
             match named.plan_move(&ui.snapshot, request, None) {
                 Ok(planned) => {
                     if let Err(error) = planned.send(&crate::mods::stash_tabs_handle()) {
-                        ui.message_log.push_local(error.to_string(), 1);
+                        let text = error.to_string();
+                        ui.message_log.push_local(&text, 1);
+                        ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
                     }
                 }
-                Err(refusal) => ui.message_log.push_local(named_move_refusal(refusal), 1),
+                Err(refusal) => {
+                    let text = named_move_refusal(refusal);
+                    ui.message_log.push_local(text, 1);
+                    ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
+                }
             }
         }
         match (stash_event, stash_opened) {
@@ -13395,8 +13433,10 @@ fn build_extra_page_summary(
     match mode {
         SummaryMode::All => {
             let mut totals: std::collections::BTreeMap<(u16, u32), i64> = std::collections::BTreeMap::new();
+            let mut unidentified = 0usize;
             for item in &page.items {
                 if item.hover.identified == Some(false) {
+                    unidentified += 1;
                     continue;
                 }
                 if let super::HoverField::Value(lists) = &item.hover.stats {
@@ -13405,20 +13445,30 @@ fn build_extra_page_summary(
                     }
                 }
             }
-            if totals.is_empty() {
-                return Vec::new();
-            }
             let stats: Vec<StatValue> = totals
                 .into_iter()
                 .filter(|&(_, v)| v != 0)
                 .map(|((id, param), value)| StatValue { id, param, value })
                 .collect();
-            let source = StatSource::Lists { stats, complete: true };
-            let lines = item_stat_lines::property_lines_with_level(tables.item_stat_text(), tables.item_skill_names(), &source, viewer.level);
-            item_stat_lines::tooltip_lines(tables.item_stat_text(), &lines)
-                .into_iter()
-                .map(|line| SummaryLine { text: line.text.into_owned(), kind: SummaryLineKind::Stat })
-                .collect()
+            let mut out: Vec<SummaryLine> = if stats.is_empty() {
+                Vec::new()
+            } else {
+                let source = StatSource::Lists { stats, complete: true };
+                let lines = item_stat_lines::property_lines_with_level(tables.item_stat_text(), tables.item_skill_names(), &source, viewer.level);
+                item_stat_lines::tooltip_lines(tables.item_stat_text(), &lines)
+                    .into_iter()
+                    .map(|line| SummaryLine { text: line.text.into_owned(), kind: SummaryLineKind::Stat })
+                    .collect()
+            };
+            if unidentified > 0 {
+                let text = if unidentified == 1 {
+                    "1 unidentified item".to_owned()
+                } else {
+                    format!("{unidentified} unidentified items")
+                };
+                out.push(SummaryLine { text, kind: SummaryLineKind::Muted });
+            }
+            out
         }
         SummaryMode::ByItem => {
             let mut out = Vec::new();
@@ -13504,7 +13554,23 @@ mod info_panels {
         }
 
         fn stat_text(&self, stat: u16, value: i32) -> Option<String> {
-            self.tables.stat_descriptions()?.line(stat, value)
+            if let Some(line) = self.tables.stat_descriptions().and_then(|d| d.line(stat, value)) {
+                return Some(line);
+            }
+            let source = super::StatSource::Lists {
+                stats: vec![super::StatValue { id: stat, param: 0, value: i64::from(value) }],
+                complete: true,
+            };
+            let lines = super::item_stat_lines::property_lines_with_level(
+                self.tables.item_stat_text(),
+                self.tables.item_skill_names(),
+                &source,
+                None,
+            );
+            super::item_stat_lines::tooltip_lines(self.tables.item_stat_text(), &lines)
+                .into_iter()
+                .map(|line| line.text.into_owned())
+                .find(|text| !text.is_empty() && !text.starts_with('?'))
         }
 
         fn text(&self, key: &str, english: &str) -> String {
@@ -17534,6 +17600,64 @@ mod hand_picker_tests {
             clear_closed_picker_hover(&mut release);
             assert_eq!(release, PickResult { selected, closed, took_click: true, ..Default::default() });
         }
+    }
+}
+
+#[cfg(test)]
+mod extra_page_summary_tests {
+    use super::*;
+    use crate::presentation::{HoverField, HoverStat, HoverStatLists, ItemHover, ItemView};
+    use d2r_ui::inventory::Location;
+    use d2r_ui::inventory_tabs::{SummaryLineKind, SummaryMode};
+
+    fn charm(id: u32, label: &str, identified: bool, stats: Vec<HoverStat>) -> ItemView {
+        ItemView {
+            id,
+            label: label.to_owned(),
+            size: [1, 1],
+            location: Location::Bag { column: 0, row: 0 },
+            art: None,
+            usable: true,
+            hover: ItemHover {
+                identified: Some(identified),
+                stats: if identified {
+                    HoverField::Value(HoverStatLists { base: stats, complete: true, ..Default::default() })
+                } else {
+                    HoverField::Absent
+                },
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn summary_reports_unidentified_items_and_renders_identified_stats_in_both_modes() {
+        let tables = Tables::default();
+        let unid = extra_pages::PageItems { page: 6, items: vec![charm(1, "Charm A", false, vec![])] };
+        let all_unid = build_extra_page_summary(Some(&unid), SummaryMode::All, &tables, Some(1));
+        assert_eq!(all_unid.len(), 1);
+        assert_eq!(all_unid[0].kind, SummaryLineKind::Muted);
+        assert_eq!(all_unid[0].text, "1 unidentified item");
+
+        let by_item_unid = build_extra_page_summary(Some(&unid), SummaryMode::ByItem, &tables, Some(1));
+        assert_eq!(by_item_unid.len(), 2);
+        assert_eq!((by_item_unid[0].kind, by_item_unid[0].text.as_str()), (SummaryLineKind::Header, "Charm A"));
+        assert_eq!((by_item_unid[1].kind, by_item_unid[1].text.as_str()), (SummaryLineKind::Muted, "  Unidentified"));
+
+        let identified = extra_pages::PageItems {
+            page: 6,
+            items: vec![
+                charm(2, "Charm B", true, vec![HoverStat { id: 89, param: 0, value: 2 }]),
+                charm(3, "Charm C", true, vec![HoverStat { id: 89, param: 0, value: 3 }]),
+            ],
+        };
+        let all_id = build_extra_page_summary(Some(&identified), SummaryMode::All, &tables, Some(60));
+        assert!(!all_id.is_empty(), "identified charms emit summed stat lines");
+        assert!(all_id.iter().all(|l| l.kind == SummaryLineKind::Stat));
+        let by_item_id = build_extra_page_summary(Some(&identified), SummaryMode::ByItem, &tables, Some(60));
+        assert!(by_item_id.iter().any(|l| l.kind == SummaryLineKind::Header && l.text == "Charm B"));
+        assert!(by_item_id.iter().any(|l| l.kind == SummaryLineKind::Header && l.text == "Charm C"));
+        assert!(by_item_id.iter().any(|l| l.kind == SummaryLineKind::Stat));
     }
 }
 

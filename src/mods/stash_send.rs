@@ -15,9 +15,11 @@ use super::package::PackageId;
 
 /// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "stash-send";
+/// Sentinel tab id routing a backpack item into the stackable materials pool.
+pub const TAB_MATERIALS: u8 = u8::MAX;
 
 /// Requests that may be sent back to back; mirrors the server burst.
-pub const BURST: u32 = 8;
+pub const BURST: u32 = 40;
 /// Time to earn back one request; mirrors the server refill.
 pub const REFILL: Duration = Duration::from_millis(100);
 /// Oldest queued message dropped once this many wait for the UI.
@@ -432,24 +434,24 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_allows_a_burst_of_eight_then_one_per_hundred_ms() {
+    fn rate_limit_allows_a_burst_then_one_per_hundred_ms() {
         let sender = Recorder::new(CHANNEL);
         let mut rig = rig(Some(Arc::clone(&sender)));
         rig.enable();
         let t0 = Instant::now();
-        for guid in 0..8 {
+        for guid in 0..BURST {
             rig.handle.send_at(guid, 0, t0).unwrap();
         }
-        assert_eq!(rig.handle.send_at(8, 0, t0), Err(SendError::RateLimited));
-        assert_eq!(sender.frames().len(), 8, "a limited request never reaches the wire");
+        assert_eq!(rig.handle.send_at(BURST, 0, t0), Err(SendError::RateLimited));
+        assert_eq!(sender.frames().len(), BURST as usize, "a limited request never reaches the wire");
 
-        assert_eq!(rig.handle.send_at(8, 0, t0 + Duration::from_millis(99)), Err(SendError::RateLimited));
-        rig.handle.send_at(8, 0, t0 + Duration::from_millis(100)).unwrap();
-        assert_eq!(sender.frames().len(), 9);
-        assert_eq!(rig.handle.send_at(9, 0, t0 + Duration::from_millis(100)), Err(SendError::RateLimited));
-        assert_eq!(rig.handle.send_at(9, 0, t0 + Duration::from_millis(199)), Err(SendError::RateLimited));
-        rig.handle.send_at(9, 0, t0 + Duration::from_millis(200)).unwrap();
-        assert_eq!(sender.frames().len(), 10);
+        assert_eq!(rig.handle.send_at(BURST, 0, t0 + Duration::from_millis(99)), Err(SendError::RateLimited));
+        rig.handle.send_at(BURST, 0, t0 + Duration::from_millis(100)).unwrap();
+        assert_eq!(sender.frames().len(), BURST as usize + 1);
+        assert_eq!(rig.handle.send_at(BURST + 1, 0, t0 + Duration::from_millis(100)), Err(SendError::RateLimited));
+        assert_eq!(rig.handle.send_at(BURST + 1, 0, t0 + Duration::from_millis(199)), Err(SendError::RateLimited));
+        rig.handle.send_at(BURST + 1, 0, t0 + Duration::from_millis(200)).unwrap();
+        assert_eq!(sender.frames().len(), BURST as usize + 2);
     }
 
     #[test]
@@ -458,18 +460,18 @@ mod tests {
         let mut rig = rig(Some(Arc::clone(&sender)));
         rig.enable();
         let t0 = Instant::now();
-        for _ in 0..8 {
+        for _ in 0..BURST {
             rig.handle.send_at(1, 0, t0).unwrap();
         }
         let later = t0 + Duration::from_secs(60);
-        for _ in 0..8 {
+        for _ in 0..BURST {
             rig.handle.send_at(1, 0, later).unwrap();
         }
         assert_eq!(rig.handle.send_at(1, 0, later), Err(SendError::RateLimited), "a long pause earns at most the burst");
 
         rig.leave_world();
         rig.enter_world();
-        for _ in 0..8 {
+        for _ in 0..BURST {
             rig.handle.send_at(1, 0, later).unwrap();
         }
         assert_eq!(rig.handle.send_at(1, 0, later), Err(SendError::RateLimited));

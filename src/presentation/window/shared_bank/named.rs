@@ -1,5 +1,5 @@
 use super::{Snapshot, Target};
-use crate::mods::stash_send::{SendError, StashSend};
+use crate::mods::stash_send::{SendError, StashSend, TAB_MATERIALS};
 use crate::mods::stash_tabs::{RequestError, StashTabsHandle, tab_permits};
 use crate::presentation::{ItemView, Location};
 use d2r_ui::inventory::SendToStash;
@@ -339,11 +339,12 @@ pub(in crate::presentation::window) fn send_to_stash(
     Ok((request.item, wire))
 }
 
-/// Bulk-sends all eligible bag items to their configured named stash tabs via `stash-send` (up to burst/rate limit).
+/// Bulk-sends all eligible bag items to their primary stackable materials slot or matching named stash tab.
 pub(in crate::presentation::window) fn send_all_to_stash<'a>(
     snapshot: &Snapshot,
     tabs: &StashTabs,
     mut item_types_of: impl FnMut(&str) -> Option<Vec<&'a str>>,
+    mut is_material_slot: impl FnMut(&str) -> bool,
     mut skip_item: impl FnMut(&ItemView) -> bool,
     port: &impl SendPort,
 ) -> Result<BulkSendOutcome, SendRefusal> {
@@ -361,19 +362,24 @@ pub(in crate::presentation::window) fn send_all_to_stash<'a>(
             continue;
         }
         let code = item.hover.base_code.as_deref();
-        if check_codes && !code.is_some_and(|c| port.is_stackable_code(c)) {
-            continue;
-        }
-        let owned_types = code.and_then(&mut item_types_of);
-        let types_slice = owned_types.as_deref();
-        let Some(target) = route_named_tab(tabs, types_slice, &stackable_pages) else {
-            continue;
-        };
-        if types_slice.is_some_and(|types| !tab_permits(target, types)) {
-            continue;
-        }
-        let Ok(wire) = u8::try_from(target.tab) else {
-            continue;
+        let wire = if code.is_some_and(&mut is_material_slot) {
+            TAB_MATERIALS
+        } else {
+            if check_codes && !code.is_some_and(|c| port.is_stackable_code(c)) {
+                continue;
+            }
+            let owned_types = code.and_then(&mut item_types_of);
+            let types_slice = owned_types.as_deref();
+            let Some(target) = route_named_tab(tabs, types_slice, &stackable_pages) else {
+                continue;
+            };
+            if types_slice.is_some_and(|types| !tab_permits(target, types)) {
+                continue;
+            }
+            let Ok(wire) = u8::try_from(target.tab) else {
+                continue;
+            };
+            wire
         };
         match port.send(item.id, wire) {
             Ok(()) => out.sent += 1,
