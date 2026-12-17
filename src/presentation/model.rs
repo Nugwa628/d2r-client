@@ -521,6 +521,7 @@ pub fn character_sheet<'a>(snapshot: &'a Snapshot, tables: &'a Tables, skills: &
             && snapshot.movement.is_some_and(|m| m.running && m.moving),
         resistances: tables.resistance_rules().map_or([None; 4], |r| r.sheet(snapshot.difficulty, snapshot.expansion, snapshot.resistance_totals)),
         resistance_caps: tables.resistance_rules().map_or([None; 4], |r| r.caps(snapshot.resistance_totals)),
+        damage_resists: damage_resists(&snapshot.stat_totals),
         // The complete attack ratings and damage ranges (`Snapshot::attack_ratings` / `attack_damages`, one value: no
         // dual wield); a blank value otherwise.
         // The row gates: ui `SkillStats::gated` with the skill's skilldesc.txt `descdam` / `descatt` (a spell
@@ -530,6 +531,11 @@ pub fn character_sheet<'a>(snapshot: &'a Snapshot, tables: &'a Tables, skills: &
         right: SkillStats { skill: skills.1.as_deref(), damage: damage(snapshot.attack_damages[1]), rating: rating(snapshot.attack_ratings[1]), ..Default::default() }
             .gated(hud.right_skill.and_then(|id| tables.attack(id))),
     }
+}
+
+/// Totals of stats 36, 37 and 38; an empty `stat_totals` means unknown, a stat missing from a non-empty list is zero.
+fn damage_resists(stat_totals: &[(u16, i32)]) -> [Option<i32>; 3] {
+    [36u16, 37, 38].map(|id| (!stat_totals.is_empty()).then(|| stat_totals.binary_search_by_key(&id, |&(stat, _)| stat).map_or(0, |at| stat_totals[at].1)))
 }
 
 /// Layout sprite name of an item picture: an installed storage path (`data/hd/global/ui/items/x/y.sprite`) or an
@@ -1226,6 +1232,20 @@ mod tests {
         assert_eq!(character_sheet(&s, &t, &skills).resistances, [None; 4]);
         s.expansion = Some(true);
         assert_eq!(character_sheet(&s, &Tables::default(), &skills).resistances, [None; 4]);
+    }
+
+    #[test]
+    fn character_sheet_physical_and_magic_resistance_need_complete_stat_totals() {
+        let (mut s, t) = (sorceress(), sample());
+        let skills = skill_labels(&s, &t);
+        assert_eq!(character_sheet(&s, &t, &skills).damage_resists, [None; 3], "no totals yet: the rows stay blank");
+        // stat 36 / 37 / 38; a complete list leaves a missing stat at zero
+        s.stat_totals = vec![(0, 30), (36, 20), (37, 60)];
+        assert_eq!(character_sheet(&s, &t, &skills).damage_resists, [Some(20), Some(60), Some(0)]);
+        s.stat_totals = vec![(0, 30), (38, 10)];
+        assert_eq!(character_sheet(&s, &t, &skills).damage_resists, [Some(0), Some(0), Some(10)]);
+        s.stat_totals.clear();
+        assert_eq!(character_sheet(&s, &t, &skills).damage_resists, [None; 3], "an emptied list is unknown again");
     }
 
     #[test]

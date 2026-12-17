@@ -8,7 +8,7 @@
 #![allow(dead_code)] // called by the window wiring lane
 
 use d2r_ui::inventory::{Item, Location};
-use d2r_ui::inventory_tabs::{ExtraPageLayout, InventoryTabs, PageClick, Tab};
+use d2r_ui::inventory_tabs::{CellRect, ExtraPageLayout, InventoryTabs, PageClick, Tab};
 
 use crate::mods::player_pages::{MoveError, PlayerPagesHandle};
 use crate::presentation::{model, ItemView};
@@ -28,15 +28,11 @@ impl PageItems {
 
     /// The page's items from the game state owner's resolved views (local player, `Place::Extra` of `page` only).
     /// Empty before the session is accepted or for a page the server did not announce; views that are not at a bag
-    /// cell or whose footprint leaves the page grid are dropped, as the panel would not draw them.
+    /// cell or whose footprint leaves the page's visible lease are dropped, as the panel would not draw them.
     pub fn from_views(handle: &PlayerPagesHandle, page: u8, views: impl IntoIterator<Item = ItemView>) -> Self {
         let Some(layout) = visible_pages(handle).into_iter().find(|p| p.page == page) else { return Self::empty(page) };
-        let items = views
-            .into_iter()
-            .filter(|view| {
-                footprint(view).is_some_and(|f| u16::from(f.x) + u16::from(f.w) <= u16::from(layout.cols) && u16::from(f.y) + u16::from(f.h) <= u16::from(layout.rows))
-            })
-            .collect();
+        let lease = layout.visible();
+        let items = views.into_iter().filter(|view| footprint(view).is_some_and(|f| f.inside(lease))).collect();
         Self { page, items }
     }
 
@@ -113,6 +109,14 @@ impl Footprint {
     fn contains(&self, x: u8, y: u8) -> bool {
         (self.x..self.x.saturating_add(self.w)).contains(&x) && (self.y..self.y.saturating_add(self.h)).contains(&y)
     }
+
+    /// Whether every cell of the footprint lies inside `lease`.
+    fn inside(&self, lease: CellRect) -> bool {
+        self.x >= lease.col
+            && self.y >= lease.row
+            && u16::from(self.x) + u16::from(self.w) <= u16::from(lease.col) + u16::from(lease.cols)
+            && u16::from(self.y) + u16::from(self.h) <= u16::from(lease.row) + u16::from(lease.rows)
+    }
 }
 
 fn footprint(item: &ItemView) -> Option<Footprint> {
@@ -146,7 +150,7 @@ pub(super) fn left_click(handle: &PlayerPagesHandle, contents: &PageItems, curso
     if contents.page != click.page {
         return Outcome::Idle(Idle::UnknownPage);
     }
-    if click.x >= layout.cols || click.y >= layout.rows {
+    if !layout.visible().contains(click.x, click.y) {
         return Outcome::Idle(Idle::OutsideGrid);
     }
     match cursor_guid {
@@ -176,17 +180,21 @@ pub(super) fn ctrl_click_fit(handle: &PlayerPagesHandle, tabs: &InventoryTabs, c
     }
 }
 
-/// The first cell, scanning rows top to bottom and columns left to right, where a `size` item fits the page grid.
+/// The first cell (rows top to bottom, columns left to right) where a `size` item fits the page's lease, in storage coordinates.
 pub(super) fn first_free(layout: &ExtraPageLayout, contents: &PageItems, size: [u8; 2]) -> Option<(u8, u8)> {
-    let (cols, rows) = (usize::from(layout.cols), usize::from(layout.rows));
+    let lease = layout.visible();
+    let (cols, rows) = (usize::from(lease.cols), usize::from(lease.rows));
     let (w, h) = (usize::from(size[0].max(1)), usize::from(size[1].max(1)));
     if w > cols || h > rows {
         return None;
     }
+    let (left, top) = (usize::from(lease.col), usize::from(lease.row));
     let mut taken = vec![false; cols * rows];
     for at in contents.items.iter().filter_map(footprint) {
-        for y in usize::from(at.y)..(usize::from(at.y) + usize::from(at.h)).min(rows) {
-            for x in usize::from(at.x)..(usize::from(at.x) + usize::from(at.w)).min(cols) {
+        let (x0, y0) = (usize::from(at.x).saturating_sub(left), usize::from(at.y).saturating_sub(top));
+        let (x1, y1) = ((usize::from(at.x) + usize::from(at.w)).saturating_sub(left).min(cols), (usize::from(at.y) + usize::from(at.h)).saturating_sub(top).min(rows));
+        for y in y0..y1 {
+            for x in x0..x1 {
                 taken[y * cols + x] = true;
             }
         }
@@ -194,7 +202,7 @@ pub(super) fn first_free(layout: &ExtraPageLayout, contents: &PageItems, size: [
     (0..=rows - h)
         .flat_map(|y| (0..=cols - w).map(move |x| (x, y)))
         .find(|&(x, y)| (y..y + h).all(|cy| (x..x + w).all(|cx| !taken[cy * cols + cx])))
-        .map(|(x, y)| (x as u8, y as u8))
+        .map(|(x, y)| ((x + left) as u8, (y + top) as u8))
 }
 
 fn send(handle: &PlayerPagesHandle, guid: u32, page: u8, x: u8, y: u8, kind: SendKind) -> Outcome {
@@ -437,6 +445,39 @@ mod tests {
         assert_eq!(ctrl_click_fit(&rig.handle, &tabs, &contents(Vec::new()), 61, [11, 1]), Outcome::Idle(Idle::NoFit));
         assert_eq!(ctrl_click_fit(&rig.handle, &tabs, &contents(Vec::new()), 62, [1, 5]), Outcome::Idle(Idle::NoFit));
         assert!(rig.moves().is_empty());
+    }
+
+    impl Rig {
+        /// One 16 x 16 backing page whose charm lease is the 10 x 6 rect at (2, 1).
+        fn accept_lease(&mut self) {
+            let entry = PageEntry { id: PAGE, cols: 16, rows: 16, name: "Charms".to_owned(), rects: vec![[2, 1, 10, 6]] };
+            let frames = pages::layout_frames(&[pages::encode_page(&entry)]);
+            self.recv(&pages::encode_welcome(Verdict::Accepted, frames.len() as u8, "1.0.0"));
+            for frame in &frames {
+                self.recv(frame);
+            }
+        }
+    }
+
+    #[test]
+    fn a_leased_page_accepts_clicks_items_and_auto_fit_only_inside_its_lease() {
+        let mut rig = Rig::new();
+        rig.accept_lease();
+        let tabs = active_tabs(&rig);
+        let layout = tabs.page(PAGE).unwrap();
+        assert_eq!(layout.visible(), CellRect::new(2, 1, 10, 6));
+        let views = vec![view(1, 2, 1, [1, 1]), view(2, 0, 0, [1, 1]), view(3, 11, 1, [2, 1]), view(4, 11, 6, [1, 1]), view(5, 14, 14, [1, 1])];
+        let items = PageItems::from_views(&rig.handle, PAGE, views);
+        assert_eq!(items.items.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 4], "storage outside the lease or straddling its edge is not projected");
+        assert_eq!(left_click(&rig.handle, &items, Some(9), click(1, 1)), Outcome::Idle(Idle::OutsideGrid));
+        assert_eq!(left_click(&rig.handle, &items, Some(9), click(12, 1)), Outcome::Idle(Idle::OutsideGrid));
+        assert_eq!(left_click(&rig.handle, &items, Some(9), click(2, 7)), Outcome::Idle(Idle::OutsideGrid));
+        let put = sent(&left_click(&rig.handle, &items, Some(9), click(11, 6)));
+        assert_eq!((put.x, put.y, put.kind), (11, 6, SendKind::Put));
+        assert_eq!(first_free(layout, &items, [1, 1]), Some((3, 1)), "the scan starts at the lease origin and skips its first item");
+        assert_eq!(first_free(layout, &items, [10, 6]), None);
+        assert_eq!(first_free(layout, &contents(Vec::new()), [10, 6]), Some((2, 1)));
+        assert_eq!(first_free(layout, &contents(Vec::new()), [11, 1]), None, "wider than the lease");
     }
 
     #[test]

@@ -302,7 +302,7 @@ fn parse_d2r_save_tables(files: &impl CatalogFiles) -> Result<TxtSaveTables, Str
         read_catalog_table(files, ARMOR)?,
         read_catalog_table(files, MISC)?,
     ];
-    TxtSaveTables::from_d2r(&isc, &types, bases.each_ref())
+    TxtSaveTables::from_d2r_with_profile(&isc, &types, bases.each_ref(), crate::native_profile::data_profile())
 }
 
 fn parse_classic_save_tables(

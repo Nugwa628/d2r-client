@@ -49,7 +49,7 @@ impl ClassicTables {
         let isc = fitted(names[0])?;
         let types = fitted(names[1])?;
         let bases = [fitted(names[2])?, fitted(names[3])?, fitted(names[4])?];
-        let mut columns = TxtSaveTables::from_d2r(&isc, &types, bases.each_ref()).ok()?;
+        let mut columns = TxtSaveTables::from_d2r_with_profile(&isc, &types, bases.each_ref(), crate::native_profile::data_profile()).ok()?;
         let rules = &LATER_BUILD.stats;
         if isc.records().len() != rules.count {
             return None;

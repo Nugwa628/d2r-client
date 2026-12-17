@@ -5696,9 +5696,6 @@ impl App {
             let themed = book_layout.as_ref().is_some_and(|b| b.themed);
             char_panel.set_book_chrome(themed.then(|| stat_book.chrome()));
             let sheet_view = book_layout.is_none() || stat_book.view() == d2r_ui::stat_book::BookView::Sheet;
-            if !fast_frame && (sheet_view || themed) && let Some(l) = char_layout {
-                char_event = char_panel.draw(u, l, &sheet);
-            }
             let pick_cursor = occlusion::title_cursor(cursor, ground_target.is_some());
             if u.input.pressed {
                 ordinary_pick = picks.as_deref().and_then(|picks| {
@@ -5890,7 +5887,8 @@ impl App {
             }
             let book_tabs_hover = book_layout.as_ref().is_some_and(|b| b.tab_strip.contains(u.input.cursor));
             with_character_pointer(u, gold_was_open || notice_modal || book_tabs_hover, char_panel, adv, |u, char_panel, adv| {
-                if !sheet_view {
+                // One pass for every view: a themed book keeps the panel chrome under each tab, sheet controls only on the sheet.
+                if !sheet_view && !themed {
                     char_panel.cancel_pointer();
                 } else if let Some(l) = char_layout {
                     let press_frame = u.input.pressed;
@@ -5923,7 +5921,7 @@ impl App {
             if let Some(layout) = &book_layout {
                 let hero = info_panels::HeroStats { snapshot: &ui.snapshot, tables: &ui.tables, strings: &u.assets.strings };
                 let frame = stat_book.snapshot(layout, &hero);
-                info_panels::paint_book(u, layout, &frame);
+                info_panels::paint_book(u, layout, &frame, char_layout);
             }
             // The character panel's place (module note). No dialogue, fixed icon frames; confirmed progress only.
             if let (Some(l), Some(names)) = (quest_layout, quest_names) {
@@ -13190,10 +13188,11 @@ mod info_panels {
     /// The stat book's panel: the folder tabs sit above the character panel when there is room, else over its top edge.
     pub(super) fn book_layout(book: &StatBookState, character: Rect, screen_h: f32, art: Option<BookArt>) -> StatBookLayout {
         let line_h = (screen_h * LINE_HEIGHT).round().max(1.);
-        if let Some(art) = art
-            && let Some(themed) = book.layout_themed(character, art.tabs, art.body, line_h)
-        {
-            return themed;
+        if let Some(BookArt { tabs, body, slots }) = art {
+            let authored = slots.and_then(|slots| book.layout_authored(character, tabs.clone(), body, line_h, slots));
+            if let Some(themed) = authored.or_else(|| book.layout_themed(character, tabs, body, line_h)) {
+                return themed;
+            }
         }
         let tab_h = (screen_h * TAB_HEIGHT).round().max(1.);
         let panel = if character.y >= tab_h { Rect::new(character.x, character.y - tab_h, character.w, character.h + tab_h) } else { character };
@@ -13346,7 +13345,11 @@ mod info_panels {
     }
 
     /// Draws the folder tabs and, for a themed page or All Stats, the book's body over the character panel's place.
-    pub(super) fn paint_book(u: &mut Ui<'_>, layout: &StatBookLayout, snapshot: &StatBookSnapshot) {
+    pub(super) fn paint_book(u: &mut Ui<'_>, layout: &StatBookLayout, snapshot: &StatBookSnapshot, panel: Option<&d2r_ui::character_panel::CharacterPanelLayout>) {
+        // A themed panel with authored slots draws its page lines and All Stats rows from the installed layout.
+        if layout.themed && let Some(panel) = panel && d2r_ui::character_panel::book::paint(u, panel, layout, snapshot) {
+            return;
+        }
         let theme = PanelTheme::default();
         let size = layout.line_h * 0.62 / u.scale.max(f32::EPSILON);
         let base = Style::new(theme.face, size, theme.text);
@@ -13654,12 +13657,50 @@ mod info_panels {
             let count = book.tabs().count() as usize;
             let panel = Rect::new(100., 300., 800., 700.);
             let tabs = |n: usize| (0..n).map(|i| Rect::new(120. + 90. * i as f32, 340., 80., 50.)).collect::<Vec<_>>();
-            let art = |n| BookArt { tabs: tabs(n), body: Rect::new(110., 420., 780., 560.) };
+            let art = |n| BookArt { tabs: tabs(n), body: Rect::new(110., 420., 780., 560.), slots: None };
             let themed = book_layout(&book, panel, 1080., Some(art(count)));
             assert!(themed.themed && themed.tabs == tabs(count), "the book's tabs are the art's tabs");
             assert!(themed.body.x > 110. && themed.body.bottom() < 980., "the rows sit inside the stone");
             let fallback = book_layout(&book, panel, 1080., Some(art(count - 1)));
             assert!(!fallback.themed && fallback.tabs.len() == count, "eight art tabs cannot carry a nine tab book");
+        }
+
+        #[test]
+        fn authored_slots_make_the_book_layout_use_the_panels_own_rows() {
+            use d2r_ui::character_panel::book::{BookAll, BookAllRow, BookCell, BookLine, BookSlots};
+            let book = StatBookState::plain();
+            let count = book.tabs().count() as usize;
+            let panel = Rect::new(100., 300., 800., 700.);
+            let tabs = (0..count).map(|i| Rect::new(120. + 90. * i as f32, 340., 80., 50.)).collect::<Vec<_>>();
+            let cell = |x: f32, y: f32| BookCell { art: None, label: Rect::new(x, y, 300., 20.), value: Rect::new(x + 320., y, 100., 20.) };
+            let line = |y: f32| BookLine {
+                rect: Rect::new(130., y, 700., 20.),
+                rule: None,
+                heading: Rect::new(130., y, 700., 20.),
+                full: cell(130., y),
+                left: cell(130., y),
+                right: cell(500., y),
+            };
+            let row = |y: f32| BookAllRow { rule: None, heading: Rect::new(130., y, 600., 18.), art: None, text: Rect::new(140., y, 580., 18.), go: None };
+            let slots = BookSlots {
+                scale: 0.5,
+                lines: vec![line(450.), line(480.), line(510.)],
+                all: Some(BookAll {
+                    label: None,
+                    slot: None,
+                    input: Rect::new(0., 0., 0., 0.),
+                    count: Rect::new(0., 0., 0., 0.),
+                    rows: vec![row(600.), row(620.), row(640.), row(660.)],
+                    track: None,
+                    thumb: None,
+                }),
+            };
+            let art = BookArt { tabs: tabs.clone(), body: Rect::new(110., 420., 780., 560.), slots: Some(slots) };
+            let layout = book_layout(&book, panel, 1080., Some(art));
+            assert!(layout.themed && layout.slots.is_some() && layout.tabs == tabs);
+            assert_eq!(layout.line_capacity(), 3, "one page line per authored line slot, not per generated row");
+            assert_eq!(layout.line_rect(1), Rect::new(130., 480., 700., 20.));
+            assert_eq!((layout.list.row_h, layout.list.page_rows()), (20., 4), "the All Stats rows follow the authored pitch");
         }
 
         #[test]

@@ -41,6 +41,8 @@ const BUTTON_W: f32 = 190.;
 const BUTTON_H: f32 = 52.;
 const DEV_BUTTON_W: f32 = 110.;
 const GAP: f32 = 12.;
+/// The vendor grid's left edge (91 layout units) as a share of the panel's width (1162 units).
+const VENDOR_GRID_LEFT: f32 = 91. / 1162.;
 const SCREEN_MARGIN: f32 = 24.;
 const INDICATOR_W: f32 = 240.;
 const INDICATOR_H: f32 = 36.;
@@ -362,9 +364,10 @@ fn clamp_into(rect: Rect, screen: Rect) -> Rect {
     Rect::new(x, y, rect.w, rect.h)
 }
 
-/// The vendor reroll button: under the vendor panel's left edge, pulled up inside the screen when the panel is low.
+/// The vendor reroll button: in the frame's footer, flush above its bottom edge and aligned with the grid's left edge.
 pub(super) fn vendor_button_rect(vendor: Rect, screen: Rect, k: f32) -> Rect {
-    clamp_into(Rect::new(vendor.x, vendor.bottom() + GAP * k, BUTTON_W * k, BUTTON_H * k), screen)
+    let x = vendor.x + vendor.w * VENDOR_GRID_LEFT;
+    clamp_into(Rect::new(x, vendor.bottom() - (BUTTON_H + GAP) * k, BUTTON_W * k, BUTTON_H * k), screen)
 }
 
 /// The belt refill indicator: a text line right above the belt's left edge.
@@ -829,6 +832,19 @@ mod tests {
     }
 
     #[test]
+    fn the_vendor_reroll_button_sits_inside_the_frame_footer_aligned_with_the_grid() {
+        let screen = Rect::new(0., 0., 960., 1080.);
+        let vendor = Rect::new(98., 100., 484., 628.);
+        let button = vendor_button_rect(vendor, screen, K);
+        assert!(vendor.contains([button.x, button.y]) && button.right() <= vendor.right() && button.bottom() <= vendor.bottom(), "{button:?} inside {vendor:?}");
+        assert_eq!((button.w, button.h), (BUTTON_W * K, BUTTON_H * K));
+        assert!((button.x - (vendor.x + 91. / 1162. * vendor.w)).abs() < 0.01, "left edge on the grid's left edge");
+        assert!((vendor.bottom() - button.bottom() - GAP * K).abs() < 0.01, "flush above the bottom edge");
+        let low = vendor_button_rect(Rect::new(98., 700., 484., 628.), screen, K);
+        assert_eq!(low.bottom(), screen.bottom(), "a low panel pulls it up into the screen");
+    }
+
+    #[test]
     fn vendor_reroll_button_needs_an_open_store() {
         let mut rig = Rig::new();
         let (_, recorder) = attached_vendor(&mut rig);
@@ -940,10 +956,11 @@ mod tests {
         rig.idle();
         let window = rig.layout().window;
         let target = [window.x + 8., window.y + 8.];
-        let bottom = target[1] - GAP * K - 10.;
-        let vendor = Rect::new(target[0] - 10., bottom - 50., 100., 50.);
+        let screen = Rect::new(0., 0., 960., 1080.);
+        let at = vendor_button_rect(Rect::new(0., 0., 100., 50.), screen, K).center();
+        let vendor = Rect::new(target[0] - at[0], target[1] - at[1], 100., 50.);
         let rects = PanelRects { vendor: Some(vendor), ..PanelRects::default() };
-        let button = vendor_button_rect(vendor, Rect::new(0., 0., 960., 1080.), K);
+        let button = vendor_button_rect(vendor, screen, K);
         assert!(button.contains(target) && window.contains(target));
         assert!(rig.click_at(target, rects, Some(NPC), Duration::ZERO));
         assert_eq!(sent(&recorder), 0, "the window is on top, the button below it stays blocked");

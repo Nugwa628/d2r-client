@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use crate::live_items::{LiveItems, Place};
 use crate::presentation::{SharedBank, StashView};
 use d2_save::stash::Stash;
-use d2_tables::{TxtSaveTables, table::Table};
+use d2_tables::{DataProfile, TxtSaveTables, table::Table};
 use d2r_assets::item_catalog::{ARMOR, ITEMSTATCOST, ITEMTYPES, ItemCode, MISC, WEAPONS};
 
 const SIDE: u8 = 10;
@@ -44,14 +44,22 @@ fn installed() -> io::Result<&'static Tables> {
         return Ok(tables);
     }
     let files = d2r_assets::gamefiles::active().ok_or_else(|| io::Error::other("no active D2R game files"))?;
-    let read = |path: &str| {
-        let bytes = files.read(path).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
-        Ok::<_, io::Error>(Table::parse(path, bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)))
-    };
+    let tables = build(
+        |path: &str| {
+            let bytes = files.read(path).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
+            Ok(Table::parse(path, bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)))
+        },
+        crate::native_profile::data_profile(),
+    )?;
+    Ok(TABLES.get_or_init(|| tables))
+}
+
+/// The save tables and item class ids from the item tables `read` returns, decoded at `profile`'s stat id width.
+fn build(read: impl Fn(&str) -> io::Result<Table>, profile: DataProfile) -> io::Result<Tables> {
     let bases = [read(WEAPONS)?, read(ARMOR)?, read(MISC)?];
-    let save = TxtSaveTables::from_d2r(&read(ITEMSTATCOST)?, &read(ITEMTYPES)?, bases.each_ref()).map_err(invalid)?;
+    let save = TxtSaveTables::from_d2r_with_profile(&read(ITEMSTATCOST)?, &read(ITEMTYPES)?, bases.each_ref(), profile).map_err(invalid)?;
     let classes = classes(bases.each_ref())?;
-    Ok(TABLES.get_or_init(|| Tables { save, classes }))
+    Ok(Tables { save, classes })
 }
 
 fn page(limits: &StashView, gold: u32, withdraw_only: bool) -> StashView {
@@ -157,6 +165,7 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/play/share
 #[cfg(test)]
 mod tests {
     use super::*;
+    use d2_tables::SaveTables as _;
 
     #[test]
     fn native_empty_bank_preserves_session_and_independent_balances() {
@@ -185,6 +194,39 @@ mod tests {
             (4, 2, Some(123), Some(123))
         );
         assert!(project_with(&tables, 31, &[], false, &limits, &items).is_err());
+    }
+
+    /// The installed item tables with `itemstatcost` widened past the vanilla stat list (extra rows cloned from the last one).
+    fn extended_tables(rows: usize) -> impl Fn(&str) -> io::Result<Table> {
+        d2r_assets::gamefiles::require();
+        move |path: &str| {
+            let files = d2r_assets::gamefiles::active().ok_or_else(|| io::Error::other("no active D2R game files"))?;
+            let bytes = files.read(path).map_err(|e| io::Error::other(format!("{path}: {e}")))?;
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes).to_vec();
+            if path != ITEMSTATCOST {
+                return Ok(Table::parse(path, &bytes));
+            }
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let mut lines: Vec<String> = text.lines().filter(|l| !l.trim().is_empty()).map(str::to_owned).collect();
+            let name = lines[0].split('\t').position(|c| c.trim() == "Stat").unwrap();
+            let template: Vec<String> = lines.last().unwrap().split('\t').map(str::to_owned).collect();
+            while lines.len() - 1 < rows {
+                let mut row = template.clone();
+                row[name] = format!("extended_stat_{}", lines.len());
+                lines.push(row.join("\t"));
+            }
+            Ok(Table::parse(path, lines.join("\r\n").as_bytes()))
+        }
+    }
+
+    #[test]
+    fn an_extended_itemstatcost_decodes_only_under_the_extended_profile() {
+        let read = extended_tables(538);
+        let tables = build(&read, DataProfile::D2r34Extended).expect("538 stat rows decode under the extended profile");
+        assert_eq!(tables.save.data_profile(), DataProfile::D2r34Extended);
+        assert_eq!((tables.save.stat_id_bits(), tables.save.stat_id_terminator()), (10, 0x3FF));
+        let err = build(&read, DataProfile::D2r34Vanilla).err().expect("the vanilla profile refuses them");
+        assert!(err.to_string().contains("is the end of a stat list"), "{err}");
     }
 
     #[test]

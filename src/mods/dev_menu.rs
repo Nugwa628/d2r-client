@@ -46,9 +46,9 @@ const SPAWN_KIND_ITEM: u8 = 0;
 /// `OP_SPAWN` kind byte of a runeword kit.
 const SPAWN_KIND_KIT: u8 = 1;
 
-const WINDOW_W: f32 = 560.0;
-const WINDOW_H: f32 = 440.0;
-const ROW_HEIGHT: f32 = 18.0;
+const WINDOW_W: f32 = 1200.0;
+const WINDOW_H: f32 = 1100.0;
+const ROW_HEIGHT: f32 = 44.0;
 
 const COLOR_TEXT: u32 = 0xE6E6E6FF;
 const COLOR_OK: u32 = 0x7FD97FFF;
