@@ -5,6 +5,16 @@
 ![Status](https://img.shields.io/badge/status-work%20in%20progress-yellow)
 ![Development](https://img.shields.io/badge/development-alpha-orange)
 
+## Game installation and ownership check
+
+`d2r-client` ships no game data and requires an installed copy of **Diablo II: Resurrected**.
+At normal startup the client checks the signature in Blizzard's `cookie.bin` locally.
+Windows finds the file automatically. Linux and macOS require `--cookie-path PATH`.
+
+The optional realm proof requires a compatible server and an explicitly configured TLS trust
+anchor. It sends a session-bound proof instead of the cookie or its signature. Standard
+connections use the local startup check without this exchange.
+
 ## Windows x64 package
 
 Use a local Diablo II: Resurrected installation and DirectX 12. For a **published ZIP**,

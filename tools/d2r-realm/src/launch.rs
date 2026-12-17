@@ -31,8 +31,16 @@ use crate::runlog::RunLog;
 use crate::{env_value, random_letters, session_error, sha256, text, without_launcher_env, Args, CLASSES, DEFAULT_SERVER, GAME_PASSWORD_ENV, LIST_CAPACITY, PASSWORD_ENV};
 
 pub const MANIFEST: &str = "d2r-realm.manifest";
-/// The packaged game server, next to d2r-client.exe (where the client's TCP/IP game looks for it).
-pub const SERVER_EXE: &str = "d2-server.exe";
+/// The packaged game server, next to d2r-client.exe (where the client's TCP/IP game looks for it): `d2-server.exe`
+/// on Windows, `d2-server` elsewhere.
+pub fn server_exe() -> String {
+    format!("d2-server{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The client next to this launcher: `d2r-client.exe` on Windows, `d2r-client` elsewhere.
+pub fn client_exe() -> String {
+    format!("d2r-client{}", std::env::consts::EXE_SUFFIX)
+}
 /// The tree this launcher was built from, when the build sets it.
 const LAUNCHER_REVISION: Option<&str> = option_env!("D2R_REALM_REVISION");
 
@@ -467,14 +475,15 @@ impl Tracer {
 }
 
 fn verify_client(client: &Path, required: bool) -> Result<Option<Manifest>, String> {
+    let client_exe = client_exe();
     let manifest = client.with_file_name(MANIFEST);
     if !manifest.is_file() {
-        return if required { Err(format!("Extract the full ZIP. {MANIFEST} must be next to d2r-client.exe.")) } else { Ok(None) };
+        return if required { Err(format!("Extract the full ZIP. {MANIFEST} must be next to {client_exe}.")) } else { Ok(None) };
     }
     let manifest = parse_manifest(&std::fs::read_to_string(&manifest).map_err(|e| format!("{MANIFEST}: {e}"))?)?;
-    let digest = sha256::file(client).map_err(|e| format!("Cannot hash d2r-client.exe: {e}"))?;
+    let digest = sha256::file(client).map_err(|e| format!("Cannot hash {client_exe}: {e}"))?;
     if digest != manifest.client_sha256 {
-        return Err(format!("d2r-client.exe differs from the {} client in this ZIP.", manifest.revision));
+        return Err(format!("{client_exe} differs from the {} client in this ZIP.", manifest.revision));
     }
     Ok(Some(manifest))
 }
@@ -484,13 +493,14 @@ fn verify_client(client: &Path, required: bool) -> Result<Option<Manifest>, Stri
 fn verify_server(client: &Path, manifest: &Manifest) -> Result<Option<PathBuf>, String> {
     let Some(want) = &manifest.server_sha256 else { return Ok(None) };
     // The client runs in its own directory, even when --client specified a relative path.
-    let server = std::path::absolute(client.with_file_name(SERVER_EXE)).map_err(|e| format!("{SERVER_EXE}: {e}"))?;
+    let (server_exe, client_exe) = (server_exe(), client_exe());
+    let server = std::path::absolute(client.with_file_name(&server_exe)).map_err(|e| format!("{server_exe}: {e}"))?;
     if !server.is_file() {
-        return Err(format!("Extract the full ZIP. {SERVER_EXE} must be next to d2r-client.exe."));
+        return Err(format!("Extract the full ZIP. {server_exe} must be next to {client_exe}."));
     }
-    let digest = sha256::file(&server).map_err(|e| format!("Cannot hash {SERVER_EXE}: {e}"))?;
+    let digest = sha256::file(&server).map_err(|e| format!("Cannot hash {server_exe}: {e}"))?;
     if &digest != want {
-        return Err(format!("{SERVER_EXE} differs from the game server in the {} ZIP.", manifest.revision));
+        return Err(format!("{server_exe} differs from the game server in the {} ZIP.", manifest.revision));
     }
     Ok(Some(server))
 }
@@ -550,7 +560,7 @@ fn launch(args: &[String], log: &Arc<RunLog>, stage: &mut &'static str) -> Resul
     let packaged = o.client.is_none();
     let client = match &o.client {
         Some(path) => path.clone(),
-        None => std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("d2r-client.exe"),
+        None => std::env::current_exe().map_err(|e| e.to_string())?.with_file_name(client_exe()),
     };
     let manifest = if client.is_file() {
         verify_client(&client, packaged || o.check || native_gateway)?
@@ -559,7 +569,7 @@ fn launch(args: &[String], log: &Arc<RunLog>, stage: &mut &'static str) -> Resul
         None
     } else {
         return Err(if packaged {
-            "Extract the full ZIP. d2r-client.exe must be next to d2r-realm.exe.".into()
+            format!("Extract the full ZIP. {} must be next to d2r-realm{}.", client_exe(), std::env::consts::EXE_SUFFIX)
         } else {
             "The file specified by --client was not found.".into()
         });
@@ -590,11 +600,11 @@ fn launch(args: &[String], log: &Arc<RunLog>, stage: &mut &'static str) -> Resul
         }
         let verified = verify_server(&client, m)?;
         if verified.is_some() {
-            let line = format!("Server {SERVER_EXE} SHA-256 verified.");
+            let line = format!("Server {} SHA-256 verified.", server_exe());
             log.note(&line);
             println!("{line}");
         } else if o.tcpip {
-            log.note(&format!("This package names no {SERVER_EXE}; the client looks for one next to it"));
+            log.note(&format!("This package names no {}; the client looks for one next to it", server_exe()));
         }
         verified
     } else {
@@ -1369,8 +1379,8 @@ mod tests {
         let preset = include_str!("../../package/Play-TCPIP.cmd");
         fs::write(package.join("Play-TCPIP.cmd"), preset.replace("\r\n", "\n").replace('\n', "\r\n")).unwrap();
         for (dir, rev) in [(&caller, "aaaaaaaa"), (&package, "bbbbbbbb")] {
-            let client = dir.join("d2r-client.exe");
-            let server = dir.join(SERVER_EXE);
+            let client = dir.join(client_exe());
+            let server = dir.join(server_exe());
             fs::write(&client, format!("client {rev}")).unwrap();
             fs::write(&server, format!("server {rev}")).unwrap();
             let manifest = format!(
@@ -1430,13 +1440,13 @@ mod tests {
         check("Play.cmd", &format!("--check {native_gateway}"), verified);
         check("Play.cmd", &format!("--check {native_gateway} --realm-terror-zones"), verified);
         check("Play.cmd", &format!("--check {native_gateway} --realm-terror-zones --shared-stash"), verified);
-        fs::remove_file(package.join(SERVER_EXE)).unwrap();
-        let missing = "Extract the full ZIP. d2-server.exe must be next to d2r-client.exe.";
-        check("Play.cmd", gateway, missing);
-        check("Play.cmd", native_gateway, missing);
-        check("Play.cmd", &format!("--check {native_gateway}"), missing);
-        check("Play.cmd", "--d2r", missing);
-        fs::remove_file(package.join("d2r-client.exe")).unwrap();
+        fs::remove_file(package.join(server_exe())).unwrap();
+        let missing = format!("Extract the full ZIP. {} must be next to {}.", server_exe(), client_exe());
+        check("Play.cmd", gateway, &missing);
+        check("Play.cmd", native_gateway, &missing);
+        check("Play.cmd", &format!("--check {native_gateway}"), &missing);
+        check("Play.cmd", "--d2r", &missing);
+        fs::remove_file(package.join(client_exe())).unwrap();
         for flag in ["--check", "--d2r"] {
             check("Play.cmd", flag, "Extract the full ZIP. d2r-client.exe must be next to d2r-realm.exe.");
         }
@@ -1464,7 +1474,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("d2r-realm-verify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let client = dir.join("d2r-client.exe");
+        let client = dir.join(client_exe());
         std::fs::write(&client, b"abc").unwrap();
         let check = args(&["--check", "--dry-run", "--client", client.to_str().unwrap()]);
         let mut stage = "";
@@ -1483,26 +1493,26 @@ mod tests {
         std::fs::write(dir.join(MANIFEST), format!("revision 1234abcd\nclient-sha256 {good}\nserver-sha256 {good}\n")).unwrap();
         let launch_args = args(&["--tcpip", "--dry-run", "--client", client.to_str().unwrap()]);
         for words in [&launch_args, &native, &check] {
-            assert_eq!(launch(words, &RunLog::disabled(), &mut stage).unwrap_err(), "Extract the full ZIP. d2-server.exe must be next to d2r-client.exe.");
+            assert_eq!(launch(words, &RunLog::disabled(), &mut stage).unwrap_err(), format!("Extract the full ZIP. {} must be next to {}.", server_exe(), client_exe()));
             assert_eq!(stage, "Client preflight");
         }
         std::fs::write(&client, b"abd").unwrap();
-        assert_eq!(verify_client(&client, true).unwrap_err(), "d2r-client.exe differs from the 1234abcd client in this ZIP.");
+        assert_eq!(verify_client(&client, true).unwrap_err(), format!("{} differs from the 1234abcd client in this ZIP.", client_exe()));
         for words in [&native, &check] {
-            assert_eq!(launch(words, &RunLog::disabled(), &mut stage).unwrap_err(), "d2r-client.exe differs from the 1234abcd client in this ZIP.");
+            assert_eq!(launch(words, &RunLog::disabled(), &mut stage).unwrap_err(), format!("{} differs from the 1234abcd client in this ZIP.", client_exe()));
         }
         std::fs::write(&client, b"abc").unwrap();
         // The packaged d2-server.exe
         let manifest = |server: Option<&str>| Manifest { revision: "1234abcd".into(), client_sha256: good.into(), sources: vec![], server_sha256: server.map(String::from) };
         assert_eq!(verify_server(&client, &manifest(None)).unwrap(), None, "an older package names no server");
-        assert_eq!(verify_server(&client, &manifest(Some(good))).unwrap_err(), "Extract the full ZIP. d2-server.exe must be next to d2r-client.exe.");
-        std::fs::write(dir.join(SERVER_EXE), b"abc").unwrap();
-        assert_eq!(verify_server(&client, &manifest(Some(good))).unwrap(), Some(dir.join(SERVER_EXE)));
+        assert_eq!(verify_server(&client, &manifest(Some(good))).unwrap_err(), format!("Extract the full ZIP. {} must be next to {}.", server_exe(), client_exe()));
+        std::fs::write(dir.join(server_exe()), b"abc").unwrap();
+        assert_eq!(verify_server(&client, &manifest(Some(good))).unwrap(), Some(dir.join(server_exe())));
         assert_eq!(launch(&native, &RunLog::disabled(), &mut stage), Ok(0));
-        std::fs::write(dir.join(SERVER_EXE), b"abd").unwrap();
-        assert_eq!(verify_server(&client, &manifest(Some(good))).unwrap_err(), "d2-server.exe differs from the game server in the 1234abcd ZIP.");
+        std::fs::write(dir.join(server_exe()), b"abd").unwrap();
+        assert_eq!(verify_server(&client, &manifest(Some(good))).unwrap_err(), format!("{} differs from the game server in the 1234abcd ZIP.", server_exe()));
         for words in [&native, &check] {
-            assert_eq!(launch(words, &RunLog::disabled(), &mut stage).unwrap_err(), "d2-server.exe differs from the game server in the 1234abcd ZIP.");
+            assert_eq!(launch(words, &RunLog::disabled(), &mut stage).unwrap_err(), format!("{} differs from the game server in the 1234abcd ZIP.", server_exe()));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

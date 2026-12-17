@@ -36,7 +36,7 @@ fn run() -> Result<(), String> {
     let options = WorldOpenOptions {
         root: PathBuf::from(std::env::var_os("D2R_CLIENT_WORLD_ROOT").expect("installed root")),
         extent: [1920, 1080],
-        backend: "dx12".into(),
+        backend: crate::presentation::WORLD_BACKEND.into(),
         seed: 1_014_991_838,
         level: "3".into(),
         difficulty: "0".into(),

@@ -8,10 +8,13 @@ use d2r_audio::mix::{Clip, FileDecoder, Shared, Source, VoiceSpec};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read};
+#[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
+#[cfg(unix)]
+use crate::unix_fs_compat::{MetadataExt, OpenOptionsExt};
 
 pub(crate) use crate::ui_sounds::{
     LootSoundSpec, is_custom_loot_sound, validate_loot_sound_spec as validate_spec,
@@ -418,16 +421,20 @@ mod tests {
         assert_eq!(mixer.lock().unwrap().active(), 1);
         let pcm = mixer.lock().unwrap().pull(256).unwrap();
         assert!(pcm.iter().any(|x| x.abs() > 1e-3));
+        // The hit under another case needs a case-insensitive filesystem (Windows).
+        #[cfg(windows)]
         assert!(player.play_in(&dir.0, &mixer, "DING.WAV"));
-        assert_eq!(mixer.lock().unwrap().active(), 2);
+        let voices = if cfg!(windows) { 2 } else { 1 };
+        assert_eq!(mixer.lock().unwrap().active(), voices);
         assert_eq!(player.entries.len(), 2); // corrupt.wav + ding.wav
 
         // Fixing corrupt.wav on disk updates the stamp and plays immediately.
         fs::write(dir.0.join("corrupt.wav"), pcm_wav(1024, 8_000)).unwrap();
         assert!(player.play_in(&dir.0, &mixer, "corrupt.wav"));
-        assert_eq!(mixer.lock().unwrap().active(), 3);
+        assert_eq!(mixer.lock().unwrap().active(), voices + 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn rejects_symlinked_or_junctioned_loot_sound_and_directory() {
         use std::os::windows::fs::symlink_file;

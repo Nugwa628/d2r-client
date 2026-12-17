@@ -630,21 +630,21 @@ mod tests {
         installed_starter(95032);
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     #[ignore = "dedicated native 93847 process, D2R_GAME_FILES and synthetic TEMP"]
     fn installed_93847_serialized_creation_and_refresh() {
         serialized_creation_and_refresh(93847, 95032);
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     #[ignore = "dedicated native 95032 process, D2R_GAME_FILES and synthetic TEMP"]
     fn installed_95032_serialized_creation_and_refresh() {
         serialized_creation_and_refresh(95032, 93847);
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn serialized_creation_and_refresh(build: u32, other_build: u32) {
         use std::fs;
         // The ruleset is process-wide. Refuse a mixed or unscoped test sweep.

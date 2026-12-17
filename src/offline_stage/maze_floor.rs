@@ -122,7 +122,7 @@ impl Floor {
     }
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn load(root: &std::path::Path, g: &mut d2r_map::generation::seed_world::SeedGenerator, s: &scene::Scene)
     -> Result<Floor, Box<dyn std::error::Error>>
 {
@@ -184,7 +184,7 @@ fn load(root: &std::path::Path, g: &mut d2r_map::generation::seed_world::SeedGen
     Ok(Floor { grid, origin: p.origin_tiles.map(|v| v * 5), rooms, preferred, offsets })
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(super) fn place(root: &std::path::Path, g: &mut d2r_map::generation::seed_world::SeedGenerator, s: &scene::Scene)
     -> Result<[i32; 2], Box<dyn std::error::Error>>
 {
@@ -276,7 +276,7 @@ mod tests {
         assert_eq!(f.choose(), None);
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     fn maze_static_bytes_keep_dt1_orientation_and_wide_obstacles() {
         use d2r_map::generation::collision::{PieceGate, parse_dt1_collision};
@@ -303,7 +303,7 @@ mod tests {
         assert!(grid.cell_open(1, 3));
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     fn installed_den_groups_have_known_floor_at_server_offsets() {
         use d2r_map::generation::seed_world::SeedGenerator;

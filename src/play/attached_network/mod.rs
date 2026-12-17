@@ -1,11 +1,11 @@
 //! D2GS entry for the realm window's attached gameplay path.
 
 mod job;
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod admission_tests;
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/play/attached_network/_hook_attached_network.rs"));
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod refusal_tests;
 #[cfg(test)]
 mod realm_tests;
@@ -414,9 +414,25 @@ fn connect_profile(
     shared: StashRoute<'_>,
 ) -> io::Result<Session> {
     let timeout = Duration::from_secs(10);
+    let proof_cfg = crate::realm_proof::active_config();
     let save = match route {
-        LogonRoute::Realm => return Session::connect(address, logon, Duration::from_secs(5)),
-        LogonRoute::ClassicOpen(save) => return Session::connect_open(address, logon, save, timeout),
+        LogonRoute::Realm => {
+            return crate::realm_proof::connect_realm_classic(
+                address,
+                logon,
+                Duration::from_secs(5),
+                proof_cfg.as_deref(),
+            );
+        }
+        LogonRoute::ClassicOpen(save) => {
+            return crate::realm_proof::connect_open_classic(
+                address,
+                logon,
+                save,
+                timeout,
+                proof_cfg.as_deref(),
+            );
+        }
         LogonRoute::NativeRealm => None,
         LogonRoute::NativeOpen(save) => Some(*save),
     };
@@ -424,24 +440,56 @@ fn connect_profile(
     let installed_mods = crate::mods::installed_mod_entries();
     let session = match (save, shared) {
         (None, StashRoute::Realm) => {
-            Session::connect_realm_stash_d2r_with_mods(address, logon, timeout, expected, &installed_mods)
-                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
+            crate::realm_proof::connect_realm_stash_d2r_with_mods(
+                address,
+                logon,
+                timeout,
+                expected,
+                &installed_mods,
+                proof_cfg.as_deref(),
+            )
+            .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
         }
         (Some(bytes), StashRoute::Upload(stash)) => {
-            Session::connect_open_stash_d2r_with_mods(address, logon, bytes, stash, 0u64, timeout, expected, &installed_mods)
-                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
+            crate::realm_proof::connect_open_stash_d2r_with_mods(
+                address,
+                logon,
+                bytes,
+                stash,
+                0u64,
+                timeout,
+                expected,
+                &installed_mods,
+                proof_cfg.as_deref(),
+            )
+            .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
         }
         (_, StashRoute::Realm | StashRoute::Upload(_)) => {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "shared stash ownership mismatch"));
         }
         // MCP supplies the hash and token unchanged. D2RX precedes the greeting on this same socket.
         (None, StashRoute::Disabled) => {
-            Session::connect_realm_d2r_with_mods(address, logon, timeout, expected, &installed_mods)
-                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
+            crate::realm_proof::connect_realm_d2r_with_mods(
+                address,
+                logon,
+                timeout,
+                expected,
+                &installed_mods,
+                proof_cfg.as_deref(),
+            )
+            .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
         }
         (Some(bytes), StashRoute::Disabled) => {
-            Session::connect_open_d2r_with_mods(address, logon, bytes, timeout, expected, &installed_mods)
-                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
+            crate::realm_proof::connect_open_d2r_with_mods(
+                address,
+                logon,
+                bytes,
+                timeout,
+                expected,
+                &installed_mods,
+                proof_cfg.as_deref(),
+            )
+            .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
         }
     };
     caps.publish(negotiated_caps(expected, session.d2r_profile())?);

@@ -160,7 +160,7 @@ pub fn system_error(code: u32, expansion: bool, detail: &str) -> String {
 }
 
 /// Resolves one encoded notice in the installed text; other text is unchanged.
-#[cfg_attr(not(all(windows, feature = "world")), allow(dead_code))]
+#[cfg_attr(not(d2r_world_host), allow(dead_code))]
 pub fn localize_text(assets: &d2r_ui::assets::Assets, text: &str) -> String {
     resolve(text, |k| installed(assets, k))
 }

@@ -182,8 +182,12 @@ sub-opcodes over its dynamic `0xEC` channel:
 | Sub-Opcode | Constant | Direction | Size | Wire Layout |
 | --- | --- | --- | --- | --- |
 | `0x01` | `SUBOP_CORPSE_AIRBORNE` | S2C | 8 bytes | `[0x01][unit_id: u32 LE][impulse_kind: u8][flight_ticks: u16 LE]` |
+| `0x01` | `SUBOP_CORPSE_GRAB` | - | - | - |
 | `0x02` | `SUBOP_CORPSE_LANDED` | S2C | 13 bytes | `[0x02][unit_id: u32 LE][x: i32 LE][y: i32 LE]` |
+| `0x02` | `SUBOP_CORPSE_LAUNCH` | - | - | - |
 | `0x03` | `SUBOP_REQUEST_CORPSE_TRANSPORT` | C2S | 15 bytes | `[0x03][unit_id: u32 LE][target_x: i32 LE][target_y: i32 LE][flight_ticks: u16 LE]` |
+| `0x03` | `SUBOP_CORPSE_LAND` | - | - | - |
+| `0x04` | `SUBOP_REQUEST_CORPSE_TRANSPORT_F32` | - | - | - |
 
 ### `CorpseImpulseKind` Values (`0x01` Byte 5)
 

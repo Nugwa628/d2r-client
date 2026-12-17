@@ -203,9 +203,9 @@ use super::npc_menu::NpcMenuPresenter;
 mod initial_placement;
 mod occlusion;
 mod chronicle;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod loot_filter;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod loot_keys;
 #[cfg(all(test, windows, feature = "world"))]
 mod level_draw;
@@ -227,10 +227,11 @@ use d2r_client_core::presentation::window::window_core::{new_ui_instance, open_u
 pub(crate) mod hand; // The unattended mouse hand of the connected movement test (`hand` note)
 pub(crate) use move_input::{GroundLeg, GroundRouteOffer, GroundWriteResult};
 mod trace; // Redraw split for the present trace, measurement exit (timing only)
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(super) mod attached;
 #[cfg(feature = "world")]
 mod world_host;
+mod legacy;
 #[cfg(feature = "world")]
 use super::npc_body_frame as diag;
 #[cfg(feature = "world")]
@@ -962,7 +963,7 @@ struct MousePress {
 }
 
 impl MousePress {
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn reveal_for_frame(queue: &std::collections::VecDeque<Self>, held: bool) -> bool {
         queue.front().map_or(held, |press| press.loot_unfiltered)
     }
@@ -992,9 +993,9 @@ struct GroundSample {
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     loot: crate::loot::Runtime,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     loot_reveal: loot_keys::Reveal,
     tables: Tables,
     /// None: the installed layout could not be read (logged); the panel stays closed.
@@ -1199,6 +1200,8 @@ struct UiState {
     globe_values_pinned: bool,
     /// `/fps` and `/framerate` top-left corner `FPS: <N>` / `Ping: <N>` overlay toggle.
     fps_overlay: bool,
+    /// Optional timestamped live `G` toggle schedule (`D2R_LEGACY_TOGGLE_AT`).
+    legacy_schedule: legacy::LegacyToggleSchedule,
     /// Edge-trigger guard so `wire.session_end` disconnect cleanup runs once per disconnect.
     disconnect_cleaned: bool,
     /// Records the `ground_down_edge` of a `Shift+LMB` Stand-Still press so releasing `Shift`
@@ -1570,12 +1573,12 @@ impl UiState {
                 behind_edge: self.mouse_presses.len() > 1, down_at: Instant::now(),
                 modal: self.waypoint_modal() || self.waypoint.is_open(), stale: false,
             });
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             let reveal = self.reveal_at_press();
             if let Some(press) = self.mouse_presses.back_mut() {
                 let run = self.moves.press_runs(&self.keys, self.ctrl, self.shift, self.snapshot.hud.stamina == Some(0));
                 press.bank_ctrl = self.ctrl;
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 { press.loot_unfiltered = reveal; }
                 press.player = self.presented_players.press(press.cursor, run);
                 press.waypoint_witness = witness;
@@ -2442,7 +2445,7 @@ impl UiState {
     /// Full local UI / input / zoom reset on server disconnect (`wire.session_end`) or
     /// Save & Exit so the player returns cleanly to Character Select and can rejoin immediately with zero stale state.
     fn reset_for_disconnect(&mut self) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         {
             self.loot.reset();
             self.loot_reveal = Default::default();
@@ -2639,7 +2642,7 @@ impl UiState {
         self.quick.accept_snapshot(&self.snapshot, &snapshot, change);
         match change {
             PanelContextChange::Character => {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 {
                     self.loot.reset();
                     self.loot_reveal = Default::default();
@@ -2816,13 +2819,13 @@ struct App {
     /// Whether the last drawn frame showed the uncovered world (`world_drawn && !_covered`),
     /// so loading screens pace at `frame_period` (60 Hz) instead of spinning at 650-1000 FPS with VSync off.
     last_world_uncovered: bool,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     entry_timing: Option<(WindowId, crate::realm_ui::entry_timing::Attached)>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     natural_entry_release: Option<fn(u64) -> bool>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     game_lease: Option<crate::realm_ui::game_lease::GameLease>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     surface_replacements: Vec<crate::realm_ui::game_lease::SurfaceReplacement>,
     stop_intent: Option<WindowStop>,
     /// The last window size seen while a world was open, and when; a stable size whose
@@ -3434,13 +3437,13 @@ impl App {
             extent_resize: None,
             #[cfg(feature = "world")]
             extent_reopen: None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             entry_timing: None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             natural_entry_release: None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             game_lease: None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             surface_replacements: Vec::new(),
             mod_lifecycle: crate::mods::WorldLifecycleTracker::new(),
         }
@@ -3599,9 +3602,9 @@ impl App {
         let skill_keys = model::skill_key_labels(&keys, &|k| overlay.assets.strings.get(k).cloned());
         Ok(UiState {
             chronicle: Default::default(),
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             loot: Default::default(),
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             loot_reveal: Default::default(),
             bestiary_pointer: Default::default(),
             level_up: Default::default(),
@@ -3732,6 +3735,7 @@ impl App {
             auto_gold_epoch: Instant::now(),
             globe_values_pinned: false,
             fps_overlay: false,
+            legacy_schedule: legacy::LegacyToggleSchedule::from_env(),
             disconnect_cleaned: false,
             shift_stand_left_edge: None,
             last_over_panel: false,
@@ -4063,7 +4067,7 @@ impl App {
             crate::wire::unit_overlay_visual::aura_turn::feed(
                 ui.snapshot.wire.as_ref().map_or(&[][..], |w| w.unit_states.as_slice()),
             );
-            #[cfg(windows)]
+            #[cfg(d2r_world_host)]
             let (pillars, glow_arrivals) = {
                 ui.loot.update(
                     ui.snapshot.ground_items.as_deref().map_or(&[], Vec::as_slice),
@@ -4084,6 +4088,14 @@ impl App {
                 ui.snapshot.hero_level,
                 crate::server_caps::terror_game().as_deref(),
             );
+            if ui.legacy_schedule.poll(g.attached_world_ready(), Instant::now()) {
+                legacy::toggle_legacy_mode_live(&ui.overlay.options.store, true);
+            }
+            let legacy_opts = legacy::read_legacy_options(&ui.overlay.options.store);
+            let win_sz = g.window.inner_size();
+            let frame_cursor_px = (ui.cursor[0] >= 0.0 && ui.cursor[1] >= 0.0).then(|| {
+                super::world_view::frame_cursor(ui.cursor, [win_sz.width, win_sz.height], [w, h])
+            });
             let world = g.world_frame(
                 ui.snapshot.world_identity,
                 &ui.snapshot.object_input,
@@ -4099,20 +4111,23 @@ impl App {
                 &frame.texture,
                 self.config.world_units.as_ref(),
                 ui.snapshot.ground_items.as_deref().map(Vec::as_slice),
-                #[cfg(windows)]
+                #[cfg(d2r_world_host)]
                 &pillars,
-                #[cfg(windows)]
+                #[cfg(d2r_world_host)]
                 &glow_arrivals,
                 terrorized,
-                #[cfg(windows)]
+                #[cfg(d2r_world_host)]
                 self.entry_timing.as_ref().is_some_and(|(_, timing)| timing.observing_world()),
+                &legacy_opts,
+                ui.snapshot.world_level,
+                frame_cursor_px,
             );
             if let Some(feed) = &self.config.world_casts {
                 feed.publish_fitted(world.as_ref().and_then(|_| g.fitted_whirlwind()));
             }
             (world, motion_sample)
         };
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let entry_world = world.as_ref().and_then(|frame| {
             let (_, timing) = self.entry_timing.as_ref()?;
             let (era, ready) = frame.entry_ready?;
@@ -4135,7 +4150,7 @@ impl App {
         let (world_drawn, world_bounds) = (false, None::<super::world_view::FrameBounds>);
         #[cfg(feature = "world")]
         let first_world = !input_ready && world_bounds.is_some() && g.attached_world_ready();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let direct_world = self.loading_actions.is_none() && !self.direct_exit.presented
             && world_bounds.is_some() && world_revealed && g.attached_world_ready()
             && ui.snapshot.world_identity.is_some();
@@ -4267,7 +4282,7 @@ impl App {
             && crate::loadscreen::cover(&mut ui.overlay, &g.renderer, &mut out.list, [w, h], world_drawn && world_revealed, &g.device, g.device_epoch); // The loading panel over the UI list
         #[cfg(not(feature = "world"))]
         let _covered = false;
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let entry_frame = match (self.entry_timing.as_ref(), entry_world) {
             (Some((window, _)), Some(world)) if !self.shared.ended() && self.stop_intent.is_none() => {
                 Some(crate::realm_ui::entry_timing::PresentedFrame {
@@ -4305,7 +4320,7 @@ impl App {
         g.window.pre_present_notify();
         g.queue.present(frame);
         let t_present = ui_frame_trace_now();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if direct_world && _surface_current && peer_extent_matches && world_drawn
             && !_covered && !self.occluded && self.stop_intent.is_none()
             && !self.shared.ended() && frame_visible(&g.window)
@@ -4414,7 +4429,7 @@ impl App {
         {
             feed.push_war_cry_travel(cue);
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(mut frame) = entry_frame && let Some((_, timing)) = self.entry_timing.as_mut() {
             let presented_at = Instant::now();
             if !self.shared.ended() {
@@ -4535,14 +4550,14 @@ impl App {
         let show_now = Instant::now();
         let show_dt = ui.show_items_clock.replace(show_now)
             .map_or(0., |t| show_now.saturating_duration_since(t).as_secs_f32().min(1.0));
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let live_reveal = ui.loot_reveal.frame(
             d2r_ui::ground_labels::unfiltered_mode_from(&ui.overlay.options.store),
             show_dt, d2r_ui::ground_labels::timed_secs(),
         );
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let reveal_loot = MousePress::reveal_for_frame(&ui.mouse_presses, live_reveal);
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let (ground, ground_labels, loot_alerts) = {
             let (mut picks, mut labels) = (ground, ground_labels);
             if !reveal_loot {
@@ -4565,7 +4580,7 @@ impl App {
         // Timed keeps a press's labels for the Timed duration (`ground_labels` module rules).
         let show_all = ui.show_items.update_timed(show_held, show_pressed, show_dt,
             d2r_ui::ground_labels::timed_secs());
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let show_all = show_all || reveal_loot;
         let mut ground_target = None;
         let mut ordinary_pick = None;
@@ -5567,7 +5582,7 @@ impl App {
             let cursor = window_focused.then(|| occlusion.world_cursor(u.input.cursor, [u.w, u.h])).flatten();
             // automap: the ground item labels and the ground press target of this frame (`ground_pick::ground_frame`),
             // only from the boxes the renderer drew; painted under the HUD and the panels.
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             if !loot_alerts.is_empty() {
                 draw_loot_alerts(u, &loot_alerts);
             }
@@ -8156,7 +8171,7 @@ impl App {
                 let view = chronicle::available(config.mode, ui.overlay.screen, &ui.snapshot);
                 let (menu, reward) = ui.chronicle.frame(
                     &mut ui.overlay, &input, [w, h], view,
-                    #[cfg(all(windows, feature = "world"))]
+                    #[cfg(d2r_world_host)]
                     &mut ui.loot,
                 );
                 if let Some(action) = reward {
@@ -8262,9 +8277,9 @@ impl App {
                 modal_open,
                 gold_full,
             };
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             let visible = |key| ui.loot_reveal.auto_gold(live_reveal) || ui.loot.visible(key);
-            #[cfg(not(all(windows, feature = "world")))]
+            #[cfg(not(d2r_world_host))]
             let visible = |_| true;
             if let Some(action) = ui.auto_gold.poll_visible(now_ms, gate, player_pos, items, visible) {
                 // Overlapping walk-over pickups take their own lane in Play.
@@ -8535,7 +8550,7 @@ impl Gfx {
         Self::with_ui_surface(window, surface, &adapter, device, queue, t0)
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn new_leased(window: Arc<Window>, lease: &crate::realm_ui::game_lease::GameLease) -> Result<Self, PresentationError> {
         let t0 = Instant::now();
         let gpu = lease.gpu();
@@ -11449,7 +11464,7 @@ impl App {
             }
             ui.ui.cursor.observe(&event, Instant::now()); // The HD hand cursor
             // A release may arrive after opening a modal or changing bindings. Retire by physical source.
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             if let Some(source) = loot_keys::released(&event)
                 && ui.loot_reveal.release(source)
             {
@@ -11469,18 +11484,18 @@ impl App {
                 return;
             }
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let loot_ready = matches!(&event, WindowEvent::KeyboardInput { event: key, .. }
                 if key.state == ElementState::Pressed)
             || matches!(&event, WindowEvent::MouseWheel { .. } | WindowEvent::MouseInput {
                 state: ElementState::Pressed, button: MouseButton::Middle | MouseButton::Back | MouseButton::Forward, ..
             });
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let loot_ready = loot_ready && self.input_ready() && !self.occluded && !self.surface_occluded
             && self.stop_intent.is_none() && !self.shared.ended()
             && self.gfx.as_ref().is_some_and(|g| focus::window_focused(&g.window));
         // Reserve matching presses before movement/quick-cast. Only dispatch after modal and recorder handling.
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let mut loot_key = None;
         // automap: every key event (press, repeat, release) feeds the Show Items key state before the arms below,
         // which see presses only (`d2r_ui::ground_labels`).
@@ -11496,18 +11511,18 @@ impl App {
                 } else {
                     ui.mod_key_event(vk, false)
                 };
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 if pressed && ui.loot_reveal.owns(loot_keys::Source::Keyboard(key.physical_key)) {
                     // Modifier changes and remaps during a hold must not reroute its repeats.
                     return;
                 }
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 if pressed && ui.overlay.screen == Screen::Closed {
                     loot_key = loot_keys::keyboard(&ui.keys, ui.overlay.options.bindings(), vk, ui.shift, ui.ctrl || ui.alt);
                 }
                 let text_focused = chat_key_repeat_on() && pressed && text_input_owns_keys(ui);
                 let blocked = ui.gameplay_key_blocked(pressed, text_focused);
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 let blocked = blocked || loot_key.is_some();
                 if !blocked {
                     ui.show_items_keys.key(vk, pressed);
@@ -11567,7 +11582,7 @@ impl App {
                         ui.trace_input("window-occlusion", format_args!("occluded={occluded}"));
                     }
                     if occluded {
-                        #[cfg(all(windows, feature = "world"))]
+                        #[cfg(d2r_world_host)]
                         { ui.loot_reveal = Default::default(); }
                         ui.presented_players = PresentedPlayers::default();
                         ui.invalidate_ground_button("window-occlusion");
@@ -11714,7 +11729,7 @@ impl App {
                                 || ui.vendor.notice_modal(ui.snapshot.vendor.as_deref())
                                 || ui.chat_window.wants_keys()));
                     if notches != 0 && ui.overlay.screen == Screen::Closed && !ui.chat_box.is_open() && !wheel_blocked {
-                        #[cfg(all(windows, feature = "world"))]
+                        #[cfg(d2r_world_host)]
                         if loot_ready && let Some(input) = loot_keys::wheel(notches)
                             && ui.loot_pointer(input, loot_keys::Source::Wheel)
                         {
@@ -11788,7 +11803,7 @@ impl App {
                     ui.show_items_keys.clear();
                     ui.bestiary_pointer.clear_keys();
                     ui.overlay.options.cancel_capture();
-                    #[cfg(all(windows, feature = "world"))]
+                    #[cfg(d2r_world_host)]
                     loot_keys::focus_lost(&mut ui.loot_reveal, &mut ui.overlay.options);
                     ui.moves.clear();
                     ui.sorc.right_down = false;
@@ -11829,10 +11844,10 @@ impl App {
                         if let Some(display) = ui.fury_display.take() {
                             display.press(false, ui.sorc.right_edge, ui.cursor);
                         }
-                        #[cfg(all(windows, feature = "world"))]
+                        #[cfg(d2r_world_host)]
                         let reveal = ui.reveal_at_press();
                         if let Some(press) = ui.mouse_presses.back_mut() {
-                            #[cfg(all(windows, feature = "world"))]
+                            #[cfg(d2r_world_host)]
                             { press.loot_unfiltered = reveal; }
                             press.trace = press_trace::Edge::down(ui.trace_presses, press.button, ui.sorc.right_edge, press.cursor);
                             press.edge = Some(ui.sorc.right_edge);
@@ -11878,7 +11893,7 @@ impl App {
                     self.redraw();
                     return;
                 }
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 if loot_ready
                     && ui.loot_pointer(KeyInput::Mouse(code), loot_keys::Source::Mouse(code))
                 {
@@ -12031,7 +12046,7 @@ impl App {
                 let record_blocked = ui.chat_box.is_open() || ui.overlay.options.capturing() || bestiary_search
                     || (chat_key_repeat_on() && text_input_owns_keys(ui));
                 // Record sees only a plain VK. An exact Controls chord takes priority.
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 let record_blocked = record_blocked || loot_key.is_some();
                 if !event.repeat
                     && key_vk(&event).is_some_and(|vk| ui.ui.rec.key(
@@ -12324,7 +12339,28 @@ impl App {
                 }
                 // Unified layout-aware VK resolution (logical -> unmodified -> physical W3C code).
                 let Some(vk) = key_vk(&event) else { return };
-                #[cfg(all(windows, feature = "world"))]
+                // Classic `G` key instant 3D HD <-> Legacy 2D graphics toggle (guarded by focus/chat/modal checks).
+                if !event.repeat && !ui.shift && !ui.ctrl && !ui.alt && vk == u16::from(b'G') {
+                    let text_focused = (chat_key_repeat_on() && text_input_owns_keys(ui))
+                        || ui.chat_box.is_open()
+                        || ui.chat_window.wants_keys();
+                    let modal_open = ui.gold.is_open()
+                        || ui.trade.gold_open()
+                        || ui.assign_all.is_open()
+                        || ui.vendor.notice_modal(ui.snapshot.vendor.as_deref())
+                        || ui.npc_menu.is_open();
+                    let allowed = crate::display::legacy_toggle_allowed(
+                        ui.overlay.screen != Screen::Closed,
+                        text_focused,
+                        ui.overlay.options.capturing(),
+                        modal_open,
+                    );
+                    if legacy::toggle_legacy_mode_live(&ui.overlay.options.store, allowed).is_some() {
+                        self.redraw();
+                        return;
+                    }
+                }
+                #[cfg(d2r_world_host)]
                 if let Some(action) = loot_key {
                     if loot_ready && !_synthetic_key && !event.repeat
                         && ui.dispatch_loot(action, loot_keys::Source::Keyboard(event.physical_key))
@@ -12709,7 +12745,7 @@ fn ground_label_polish_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_GROUND_LABEL_POLISH").map_or(true, |v| v.trim() != "0"))
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn style_ground_loot<'a>(
     loot: &crate::loot::Runtime,
     key: crate::ground_pick::GroundKey,
@@ -14960,7 +14996,7 @@ mod world_drop_tests {
         assert!(MousePress::record(&mut presses, MouseButton::Right, false, true, ground, false));
         assert!(!MousePress::record(&mut presses, MouseButton::Right, true, false, monster, false));
 
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         {
             presses[0].loot_unfiltered = true;
             assert!(MousePress::reveal_for_frame(&presses, false));
@@ -16584,7 +16620,7 @@ mod run_bridge_tests {
     }
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn draw_loot_alerts(u: &mut Ui<'_>, alerts: &[String]) {
     use d2r_ui::{draw::Rect, text::{HAlign, VAlign}};
     let look = d2r_ui::ground_labels::LabelLook::from_assets(u.assets);

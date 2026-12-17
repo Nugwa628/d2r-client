@@ -2,7 +2,7 @@
 // (src/core_lib.rs); the glob keeps their crate:: paths. play, presentation::window, realm_ui, the gate drivers and
 // the join bench compile here.
 use d2r_client_core::*;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod chronicle;
 mod play;
 /// crates/client-split: the library's presentation with the window (and its entry points) on top.
@@ -55,7 +55,8 @@ mod gate_approach; // stall: the release gate approach progress and reachable ta
 mod gate_block; // gate-roof 1210: the release gate's approach against a blocking monster pack (test driver)
 mod gate_edge; // Release gate runs near the A* search boundary.
 mod item_parity; // the `Item` steps of the gate route driver (item, stash, Cube, belt and rejoin cases)
-mod ownership_check; // the local Battle.net licence signal of the player entries (Windows)
+mod ownership_check; // legacy ACCOUNT_TS / Steam licence signal (test profile only; see cookie_check)
+mod cookie_check; // default player-entry gate: verify the Blizzard-signed D2R ClientSdk cookie signature
 mod offline_stage; // The offline effect stage (`d2r-client stage SCENE.json --out DIR`), no login, no server
 mod move_script; // Unattended run-key run for the C2S capture (D2R_CLIENT_MOVE_SCRIPT)
 mod travel; // travel: the connected travel run's case checks (`scripts/travel_run.py`)
@@ -65,7 +66,7 @@ use std::io::{self, BufRead};
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use d2_gs::d2gs::{Command, GameLogon, Position, Session, SkillHand, WorldEvent};
+use d2_gs::d2gs::{Command, GameLogon, Position, SkillHand, WorldEvent};
 
 mod switch_env;
 
@@ -137,7 +138,16 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     hang_report::install_from_env();
     let mut args: Vec<_> = env::args().skip(1).collect();
     let mods_config = mods::take_startup_flags(&mut args)?;
+    let ownership_config = ownership_check::take_startup_flags(&mut args)?;
+    let realm_proof_cli = realm_proof::take_startup_flags(&mut args)?;
     ruleset::apply_startup_args(&mut args)?;
+    if args.first().map(String::as_str) == Some("realm-proof-demo") {
+        if !realm_proof_cli.is_empty() {
+            return Err("realm-proof-demo generates an ephemeral test fixture and takes no --realm-proof-* flags".into());
+        }
+        return realm_proof::run_demo().map(|()| false);
+    }
+    realm_proof::initialize(&realm_proof_cli)?;
     let test_drivers = args.first().is_some_and(|arg| arg == "play" || arg == "realm")
         && args.last().is_some_and(|arg| arg == "--test-drivers");
     if test_drivers {
@@ -161,7 +171,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     stablepath::enter();
     ui::boot::settings_folder(); // ~/.d2r-client, older folders copied once
     // The DXIL and particle pair caches, set before any thread exists.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     // SAFETY: no other thread exists yet.
     unsafe {
         d2r_render::world_host::client::WorldScene::process_caches()
@@ -178,7 +188,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(feature = "world")]
     d2r_bestiary_view::audio::host(None);
     ui::boot::early_exports(); // The stored Video options for the world host, before any thread
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     stop::watch(); // Only with D2R_STOP_FILE set (capped runners)
     #[cfg(all(windows, feature = "world"))]
     {
@@ -211,6 +221,16 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("       d2r-client bestiary3d --check DIR [--monsters ID,ID,...] [--stage-only] (feature world)");
         println!("       d2r-client stage SCENE.json --out DIR [--hud] (feature world: offline effect stage, tools/stage)");
         println!("       d2r-client prepare-casts (feature world: converts this package's skill effects, no window)");
+        println!("       d2r-client realm-proof-demo (pure-Rust bnet-crypt-vm + TLS 1.3 self-test; zero game files or credentials)");
+        println!("       Optional: --realm-proof-ca PATH");
+        println!("                 [--realm-proof-server-name HOST] [--realm-proof-profile extended-114d|d2r]");
+        println!("                 (explicit opt-in TLS 1.3 + session-bound realm eligibility proof on D2GS game joins)");
+        println!("       Player entries verify the Blizzard-signed Diablo II: Resurrected ClientSdk cookie (ownership).");
+        println!("                 Windows: %LOCALAPPDATA%\\Blizzard Entertainment\\ClientSdk\\cookie.bin by default.");
+        println!("                 Linux/macOS: pass --cookie-path PATH to your cookie.bin.");
+        println!("       Optional: --cookie-path PATH (override the cookie location on any platform)");
+        println!("       Legacy (metadata only, not the gate): --realm-proof-test-profile, --ownership-path PATH");
+        println!("                 (ACCOUNT_TS / Wine user.reg / Steam appmanifest_2536520.acf; superseded by the cookie signature check)");
         println!("Enter the decimal game ticket returned by MCP_JOINGAME.");
         println!("Commands: walk X Y, run X Y, skill ID, cast X Y, cast-on TYPE ID, read, hud, items, monsters, quit.");
         return Ok(false);
@@ -230,7 +250,14 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let checked_run = test_drivers || args.iter().any(|arg| arg == "--check");
     let player_entry = matches!(args.first().map(String::as_str), Some("realm" | "cinema" | "--ui-preview"));
     if player_entry && !checked_run {
-        ownership_check::require()?;
+        // Default: verify the Blizzard-signed Diablo II: Resurrected ClientSdk cookie signature
+        // (fail-closed, does not start without a valid cookie). The legacy ACCOUNT_TS / Steam
+        // metadata check runs only when the isolated opt-in test profile is explicitly selected.
+        if ownership_config.is_test_profile() {
+            ownership_check::require_with_config(&ownership_config)?;
+        } else {
+            cookie_check::require(ownership_config.cookie_path.as_deref())?;
+        }
     }
     if args.first().map(String::as_str) == Some("cinema") {
         return cinema::run(&args[1..]).map(|()| false); // cinema
@@ -239,7 +266,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("join-bench") {
         return joinbench::run(&args[1..]).map(|()| false); // Headless join timing
     }
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     if args.first().map(String::as_str) == Some(offline_stage::VERB) {
         return offline_stage::run(&args[1..]).map(|()| false); // The offline effect stage
     }
@@ -297,20 +324,23 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // overlaps the ~185 ms TCP+logon handshake instead of blocking `[main]` on `actinfo.txt`
     // (`D2R_CONNECT_OVERLAP=0`: legacy serial order).
     let connect_overlap = std::env::var("D2R_CONNECT_OVERLAP").map_or(true, |v| v.trim() != "0");
+    let proof_cfg = realm_proof::active_config();
     let (mut world, mut session) = if connect_overlap {
-        let session = Session::connect(
+        let session = realm_proof::connect_realm_classic(
             address.parse::<SocketAddr>()?,
             &logon,
             Duration::from_secs(5),
+            proof_cfg.as_deref(),
         )?;
         let world = world::ClientWorld::new(character);
         (world, session)
     } else {
         let world = world::ClientWorld::new(character);
-        let session = Session::connect(
+        let session = realm_proof::connect_realm_classic(
             address.parse::<SocketAddr>()?,
             &logon,
             Duration::from_secs(5),
+            proof_cfg.as_deref(),
         )?;
         (world, session)
     };

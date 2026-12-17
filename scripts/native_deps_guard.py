@@ -145,7 +145,8 @@ def check(root: Path) -> list[dict]:
                 if doc is None:
                     v("lock-crate", r, f"unreadable lockfile: {err}")
                     continue
-                for pkg in doc.get("package", []):
+                pkgs = doc.get("package", [])
+                for pkg in pkgs:
                     n, src = pkg.get("name", ""), pkg.get("source", "")
                     if n in deny:
                         v("lock-crate", r, f"{n} {pkg.get('version', '')} ({src or 'path'})")

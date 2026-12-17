@@ -71,10 +71,27 @@ impl Flags {
         let data_dir = self.data_dir.clone()
             .or_else(|| env("D2R_TCPIP_SERVER_DATA_DIR").map(PathBuf::from))
             .or_else(|| env("D2R_GAME").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Diablo II Resurrected"));
+            .unwrap_or_else(installed_game);
         ServerConfig { exe, data, data_dir, ready_timeout: READY_TIMEOUT }
     }
 }
+
+/// The default install folder of the game's data (`--server-data-dir`, `D2R_TCPIP_SERVER_DATA_DIR` and `D2R_GAME`
+/// all take precedence). Only Windows has one; elsewhere the path is empty and [`NO_DATA_DIR`] is the error.
+#[cfg(windows)]
+fn installed_game() -> PathBuf {
+    PathBuf::from(r"C:\Program Files (x86)\Diablo II Resurrected")
+}
+
+#[cfg(not(windows))]
+fn installed_game() -> PathBuf {
+    PathBuf::new()
+}
+
+/// Why a server without a game data folder cannot start (not Windows: no default install folder to fall back on).
+#[cfg(not(windows))]
+pub(super) const NO_DATA_DIR: &str =
+    "No game data folder. Set D2R_GAME to the installed Diablo II Resurrected folder, or pass --server-data-dir DIR";
 
 /// The host's choices from the settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -4,5 +4,5 @@
 # engine_rev: the d2r-engine revision the public commit was exported from (tools/translator_source.py check).
 [translator]
 repository = "https://github.com/5andr0/dxbc-shader-translator"
-rev = "41f289c38ca8ac2275162a2e083e78d44629dab0"
-engine_rev = "3e3c45b063eb14cebb83b2033d0c44d5189bd92c"
+rev = "0c8ffd5d1e5c2420f36023d4e804d65d97c6f210"
+engine_rev = "e30c4745b032cc169cc86d319557ccc80f9fb880"

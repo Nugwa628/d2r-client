@@ -115,6 +115,7 @@ Extracted from `d2-proto/crates/d2-gs/src/d2r.rs`:
 | `CAP_HIRELING_SPEEDS` | `1 << 7` | `0x0080` | `7` |
 | `CAP_DIFFICULTY_SCALING` | `1 << 8` | `0x0100` | `8` |
 | `CAP_MOD_PROTOCOL` | `1 << 9` | `0x0200` | `9` |
+| `CAP_REALM_PROOF` | `1 << 10` | `0x0400` | `10` |
 | `CAP_SHARED_STASH` | `1 << 6` | `0x0040` | `6` |
 
 ### Session Profile Constants

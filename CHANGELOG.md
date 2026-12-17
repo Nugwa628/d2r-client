@@ -5,6 +5,7 @@
 - The client CLI reports its workspace version with `--version` before starting the UI or connecting to a server.
 - The client inherits its workspace version. [Cargo.toml](Cargo.toml) pins the protocol crates to a d2-proto revision.
 - The Cargo feature for the live scene renderer is now `world`.
+- The connected render host (`world`) builds and links on Linux (Vulkan) as well as Windows (DX12): `build.rs` sets `cfg(d2r_world_host)` for both. The Windows-only allocator, diagnostics and window placement stay Windows-only. On Unix the loot, Chronicle and open-game stores use advisory file locks and no-follow opens (`unix_fs_compat`) in place of Windows share modes and mutexes, and without `D2R_GAME` or `--server-data-dir` the local TCP/IP server names the missing game folder instead of assuming the Windows install path.
 
 ## 0.1.0 baseline
 

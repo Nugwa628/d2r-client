@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct GameGeneration(u64);
 
 impl GameGeneration {
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     pub(crate) fn witness_value(self) -> u64 {
         self.0
     }

@@ -97,6 +97,7 @@ impl Server {
     pub fn spawn(s: &Spawn) -> Result<Self, String> {
         let mut cmd = Command::new(&s.exe);
         cmd.args(s.args()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+        #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;

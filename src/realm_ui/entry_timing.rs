@@ -29,11 +29,11 @@ pub(super) struct Accepted(Stamp);
 enum Boundary {
     Commit,
     McpAccepted,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     Attached { worker: u64, session: u64 },
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     Frame { worker: u64, session: u64, world: u64, event: FrameEvent },
-    #[cfg(not(all(windows, feature = "world")))]
+    #[cfg(not(d2r_world_host))]
     SplitSpawned,
 }
 
@@ -51,24 +51,24 @@ impl std::fmt::Display for Record {
         let event = match self.boundary {
             Boundary::Commit => "commit",
             Boundary::McpAccepted => "mcp_accepted",
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             Boundary::Attached { .. } => "presenter_attached",
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             Boundary::Frame { event, .. } => match event {
                 FrameEvent::Bound => "world_bound",
                 FrameEvent::Present => "first_world_present",
                 FrameEvent::Playable => "first_playable",
             },
-            #[cfg(not(all(windows, feature = "world")))]
+            #[cfg(not(d2r_world_host))]
             Boundary::SplitSpawned => "split_spawned",
         };
         write!(out, "ENTRYTIMING v=1 pid={} entry={} route={} event={} elapsed_us={}",
             std::process::id(), self.entry, route, event, self.elapsed_us)?;
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Boundary::Attached { worker, session } = self.boundary {
             write!(out, " worker_generation={worker} session={session}")?;
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Boundary::Frame { worker, session, world, .. } = self.boundary {
             write!(out, " worker_generation={worker} session={session} cast_world={world}")?;
         }
@@ -112,19 +112,19 @@ impl Commit {
 }
 
 impl Accepted {
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     pub(super) fn attached(self, worker: u64, session: u64) -> Attached {
         self.0.emit(Boundary::Attached { worker, session }, Instant::now());
         Attached { stamp: self.0, worker, session, milestones: Milestones::default(), opening: None, world: None }
     }
 
-    #[cfg(not(all(windows, feature = "world")))]
+    #[cfg(not(d2r_world_host))]
     pub(super) fn split_spawned(self) {
         self.0.emit(Boundary::SplitSpawned, Instant::now());
     }
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 #[derive(Clone, Copy)]
 pub(crate) struct WorldFrame {
     pub world_id: u64,
@@ -133,7 +133,7 @@ pub(crate) struct WorldFrame {
     pub resident_avatar: bool,
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) struct PresentedFrame {
     pub world: WorldFrame,
     pub current_surface: bool,
@@ -142,11 +142,11 @@ pub(crate) struct PresentedFrame {
     pub normal_input: bool,
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FrameEvent { Bound, Present, Playable }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 #[derive(Default)]
 struct Milestones {
     world: Option<u64>,
@@ -154,7 +154,7 @@ struct Milestones {
     bypassed: bool,
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 impl Milestones {
     fn presented(&mut self, frame: PresentedFrame, mut emit: impl FnMut(FrameEvent)) {
         if !frame.current_surface || frame.world.world_id == 0 || self.playable {
@@ -181,7 +181,7 @@ impl Milestones {
     }
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) struct Attached {
     stamp: Stamp,
     worker: u64,
@@ -191,7 +191,7 @@ pub(crate) struct Attached {
     world: Option<WorldTrace>,
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 impl Attached {
     pub(crate) fn world_started(&mut self) -> Option<WorldTrace> {
         if self.milestones.world.is_some() {
@@ -230,17 +230,17 @@ impl Attached {
 }
 
 // Scene evidence for the entry trace. These are the reserved scene-level CASTPHASE rows.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 static WORLD_CLOCK: OnceLock<Instant> = OnceLock::new();
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 #[derive(Clone)]
 pub(crate) struct WorldTrace {
     id: u64,
     opened_after_era: std::sync::Arc<OnceLock<u64>>,
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 impl WorldTrace {
     fn begin() -> Option<Self> {
         static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -268,7 +268,7 @@ impl WorldTrace {
     }
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn world_mark(id: u64, event: &'static str, detail: &'static str, at: Instant) {
     if let Some(elapsed) = WORLD_CLOCK.get().and_then(|zero| at.checked_duration_since(*zero)) {
         let _ = writeln!(std::io::stderr().lock(),

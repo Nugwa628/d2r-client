@@ -113,7 +113,14 @@ struct Player {
 impl Player {
     fn join(address: SocketAddrV4, name: &str, class: u8, save: &[u8]) -> io::Result<Self> {
         let logon = GameLogon { game_hash: 0, game_token: OPEN_GAME_ID, character_class: class, locale: 0, character_name: name };
-        let session = Session::connect_open(SocketAddr::V4(address), &logon, save, LOAD)?;
+        let proof_cfg = crate::realm_proof::active_config();
+        let session = crate::realm_proof::connect_open_classic(
+            SocketAddr::V4(address),
+            &logon,
+            save,
+            LOAD,
+            proof_cfg.as_deref(),
+        )?;
         session.set_read_timeout(Duration::from_millis(100))?;
         let now = Instant::now();
         Ok(Self { name: name.into(), session, raw: Vec::new(), start: now, pinged: now - PING_EVERY, closed: false })

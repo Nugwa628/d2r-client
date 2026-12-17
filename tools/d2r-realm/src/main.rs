@@ -736,7 +736,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("realm34-preflight-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let client = dir.join("client fixture");
-        let server = dir.join(launch::SERVER_EXE);
+        let server = dir.join(launch::server_exe());
         let manifest = dir.join(launch::MANIFEST);
         fs::write(&client, b"synthetic client").unwrap();
         fs::write(&server, b"synthetic server").unwrap();

@@ -138,7 +138,7 @@ pub(super) fn confirm(
 
 /// Fresh offline character select only. This never obtains a sink, creates a
 /// receipt or asserts that a game ended. Check the image before loading tables.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) fn snapshot_worn(bytes: &[u8]) -> Option<Vec<(String, String)>> {
     if crate::ruleset::d2r() {
         return None;

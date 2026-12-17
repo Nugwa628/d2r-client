@@ -7,6 +7,6 @@ publish = false
 description = "Realm client driver and package launcher of d2r-client"
 
 [dependencies]
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c", default-features = false, features = ["client"] }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c", default-features = false, features = ["client"] }
-d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c" }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14", default-features = false, features = ["client"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14", default-features = false, features = ["client"] }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14" }

@@ -491,7 +491,7 @@ impl StageState {
                     })?;
                     (scene, Some(reserved))
                 }
-                None => (FrontendScene::open(root, "dx12", extent, &specs).map_err(OpenFailure::Unverified)?, None),
+                None => (FrontendScene::open(root, crate::presentation::WORLD_BACKEND, extent, &specs).map_err(OpenFailure::Unverified)?, None),
             };
             Ok(Opened { scene, shots, acts, presented_roster_act: None, create, reserved, fault: None, content_fault: None, select_hero: None, opened_roster: roster.clone(), roster, fit: Default::default(), classes, preloaded: None })
         });
@@ -932,6 +932,7 @@ impl StageState {
 /// The realm window's stage of `looks` on the shared app device,
 /// opened, drawn and closed on the calling thread. No window and no realm session; the specs, the ticket role and
 /// the checked close are the window's.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
 pub(crate) struct BenchStage {
     scene: FrontendScene,
     serial: u64,
@@ -943,6 +944,7 @@ pub(crate) struct BenchStage {
     preloaded: bool,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
 impl BenchStage {
     pub(crate) fn open(looks: &[Look], extent: [u32; 2], gpu: &Arc<AppGpu>, retained: &Arc<ImmutableRetention>) -> Result<Self, String> {
         use d2r_render::world_host::app_device::Host;
@@ -953,7 +955,7 @@ impl BenchStage {
         let acts = specs.iter().map(|spec| spec.act).collect();
         let ticket = gpu.reserve(retained, Host::Stage)?;
         let serial = ticket.cancellation().scene_serial();
-        let scene = FrontendScene::open_leased(root, "dx12", extent, &specs, ticket)?;
+        let scene = FrontendScene::open_leased(root, crate::presentation::WORLD_BACKEND, extent, &specs, ticket)?;
         Ok(Self { scene, serial, shots, acts, present: FramePresenter::default(), class: looks.first().map(|l| l.class), preloaded: false })
     }
 
@@ -1095,6 +1097,6 @@ mod retire_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[path = "tests/preview_entry.rs"]
 mod preview_entry;

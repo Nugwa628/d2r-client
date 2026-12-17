@@ -17,7 +17,7 @@
 //! The five-second Join refresh, window title and size, and reuse of the confirmation modal for
 //! connection messages are client choices. Retail parity is unverified.
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod stage;
 #[cfg(test)]
 pub(crate) mod offline_roster;
@@ -38,20 +38,20 @@ pub(crate) mod worker;
 #[cfg(not(test))]
 mod worker;
 mod return_fence;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod embedded;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod native_lifecycle;
 pub(crate) mod entry_timing;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) mod window_session;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) mod checked_handoff;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod device_lease;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) mod game_lease;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod leased_open;
 pub(crate) mod refusals; // Realm refusals in the installed game text (play: 0xB4 ends)
 mod tcpip; // The TCP/IP game (no --server): local characters, a hosted or joined open game
@@ -62,9 +62,9 @@ mod login; // The Battle.net sign-in screen (no --credentials-stdin)
 mod lobby_check; // The live check's lobby steps
 mod lobby_state; // Lobby members, right click
 pub mod lobby_shots; // `d2r-client lobby-shots DIR`
-#[cfg(any(test, all(windows, feature = "world")))]
+#[cfg(any(test, d2r_world_host))]
 mod lobby_capture; // Map lobby scenes to their capture views.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod realm_loop; // Unattended full session-loop audit
 mod tcpip_auto; // tcpip-mp 1212 (--test-drivers only): the unattended TCP/IP host / join of a two-client run
 
@@ -172,7 +172,7 @@ pub struct Frontend {
     terror_zones: bool,
     realm_zones: realm_zones::State,
     pub joined: Option<JoinedGame>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     witness_roster: Option<GameGeneration>,
     return_fence: ReturnFence,
     stage_entry_blocked: bool,
@@ -241,7 +241,7 @@ impl Default for Frontend {
             terror_zones: true,
             realm_zones: realm_zones::State::new(crate::ruleset::realm_terror_zones()),
             joined: None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             witness_roster: None,
             return_fence: ReturnFence::default(),
             stage_entry_blocked: false,
@@ -357,7 +357,7 @@ impl Frontend {
         self.rows.get(i).map(|(r, _)| r.name.clone())
     }
 
-    #[cfg(any(test, all(windows, feature = "world")))]
+    #[cfg(any(test, d2r_world_host))]
     fn stage_looks(&self) -> &[worker::Look] {
         if self.screen == Screen::Select && self.select.roster() == RosterTab::Offline && self.select.tcpip.is_none() {
             &self.nearby_looks
@@ -366,7 +366,7 @@ impl Frontend {
         }
     }
 
-    #[cfg(any(test, all(windows, feature = "world")))]
+    #[cfg(any(test, d2r_world_host))]
     fn select_stage_input(&self) -> Option<(&str, Option<ConfirmedAct>)> {
         if self.select.roster() == RosterTab::Offline {
             // Use the row drawn by CharacterSelect. A missing or delayed local look must
@@ -592,7 +592,7 @@ impl Frontend {
             ReturnTo::Lobby => self.outbox.push(Cmd::ListGames),
             ReturnTo::CharacterSelect => {
                 self.private_play = None;
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 { self.witness_roster = Some(committed.key().0); }
             }
         }
@@ -1036,9 +1036,9 @@ fn options(args: &[String]) -> Result<Options, String> {
     }
     // The window signs in on its own screen; the pipe is for --check only
     // (or --test-drivers automated D2R_REALM_LOOP runs).
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     let allow_loop_stdin = realm_loop::enabled();
-    #[cfg(not(all(windows, feature = "world")))]
+    #[cfg(not(d2r_world_host))]
     let allow_loop_stdin = false;
     let piped = o.check.is_some() == o.credentials_stdin || (allow_loop_stdin && o.credentials_stdin);
     if !piped || (o.create_account && (o.check.is_none() || o.login_screen)) || (o.login_screen && o.check.is_none()) || (o.refusals.is_some() && o.check.is_none()) {
@@ -1067,7 +1067,7 @@ pub(super) fn native_realm_options(args: &[String]) -> Result<Options, String> {
     if o.check.is_some() || o.credentials_stdin {
         return Err("The 3.4 private realm requires interactive sign-in without --check or --credentials-stdin".into());
     }
-    if !cfg!(all(windows, feature = "world")) {
+    if !cfg!(d2r_world_host) {
         return Err("The 3.4 private realm requires the Windows world client".into());
     }
     Ok(o)
@@ -1082,9 +1082,14 @@ pub(super) fn d2r_options(args: &[String]) -> Result<Options, String> {
     if o.tcpip.config().data != "d2r" || args.windows(2).any(|w| w[0] == "--server-data" && w[1] == "legacy") {
         return Err("--d2r requires --server-data d2r (check D2R_TCPIP_SERVER_DATA)".into());
     }
+    // Off Windows there is no installed-game folder to default to: fail before any setup, not at the first spawn.
+    #[cfg(not(windows))]
+    if o.tcpip.config().data_dir.as_os_str().is_empty() {
+        return Err(tcpip::NO_DATA_DIR.into());
+    }
     // Keep the validated source even if the environment changes during setup.
     o.tcpip.data = Some("d2r".into());
-    if !cfg!(all(windows, feature = "world")) {
+    if !cfg!(d2r_world_host) {
         return Err("--d2r requires the Windows world client for offline TCP/IP".into());
     }
     Ok(o)
@@ -1147,7 +1152,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     } else {
         prepare_classic_itemstatcost();
     }
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     let witness = if o.check.is_none() { native_lifecycle::Trace::open()? } else { None };
     crate::play::open_assets()?;
     crate::ruleset::bind_installed_profile()?;
@@ -1196,44 +1201,44 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, login_policy, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         stage: stage::StageState::new(),
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         render_lease: None,
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         gateway_stage_window: None,
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         stage_lease_started: false,
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         embedded: None,
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         witness,
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         proxy: event_loop.create_proxy(),
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         realm_loop: if crate::ruleset::d2r() { None } else { realm_loop::RealmLoop::from_env() },
         // tcpip-mp 1212: only for a `--test-drivers` launch of the TCP/IP game
         tcpip_auto: (tcpip_game && crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed))
             .then(tcpip_auto::TcpipAuto::from_env).flatten(),
         star_prompt: crate::star_prompt::ClientExitPrompt::default(),
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         child: None,
     };
     let event_result = event_loop.run_app(&mut app);
     app.cinema.leave_roster();
     app.retire_character_audio();
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     let embedded_fatal = app.embedded.as_ref().is_some_and(embedded::Embedded::has_fatal);
-    #[cfg(not(all(windows, feature = "world")))]
+    #[cfg(not(d2r_world_host))]
     let embedded_fatal = false;
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     drop(app.embedded.take());
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     app.drop_surface_for_exit();
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     app.stage.close();
     event_result?;
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     if let Some(trace) = app.witness.as_mut()
         && app.error.is_none()
         && matches!(trace.closing, Some(native_lifecycle::Closing::Complete))
@@ -1241,7 +1246,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     {
         trace.app_exit();
     }
-    #[cfg(not(all(windows, feature = "world")))]
+    #[cfg(not(d2r_world_host))]
     if let Some(mut c) = app.child.take() {
         let status = c.child.wait();
         c.join_reader();
@@ -1258,7 +1263,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
 }
 
 /// The line `d2r-client play` prints once the D2GS logon succeeded (`main.rs`, after `Session::connect`).
-#[cfg(not(all(windows, feature = "world")))]
+#[cfg(not(d2r_world_host))]
 const GAME_CONNECTED: &str = "D2GS LoadSuccess";
 
 /// Control line printed by a realm-launched `d2r-client play` child when a presented game ends cleanly.
@@ -1266,7 +1271,7 @@ pub(crate) const GAME_COMPLETED: &str = "D2R_PLAY_COMPLETED";
 
 /// A joined game's process: the C# launcher's command line, without the launcher's secrets. Its stdout is forwarded
 /// line by line; the D2GS logon line marks the game as connected.
-#[cfg(not(all(windows, feature = "world")))]
+#[cfg(not(d2r_world_host))]
 struct GameProcess {
     generation: GameGeneration,
     child: Child,
@@ -1278,15 +1283,17 @@ struct GameProcess {
     link: crate::realm_link::RealmLink, // In-game chat and friends
 }
 
-#[cfg(not(all(windows, feature = "world")))]
+#[cfg(not(d2r_world_host))]
 impl GameProcess {
     fn spawn(game: JoinedGame) -> Result<Self, String> {
         if crate::ruleset::d2r() {
             return Err("--d2r cannot launch a separate realm ticket client".into());
         }
         let args = game.ticket.client_args(false).ok_or("no character chosen")?;
+        let proof_args = crate::realm_proof::child_process_args();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = without_launcher_env(&mut Command::new(exe))
+            .args(&proof_args)
             .args(&args)
             .stdout(Stdio::piped())
             .stdin(Stdio::piped()) // The game link (`crate::realm_link`)
@@ -1406,7 +1413,7 @@ fn surface_ready_for(v: Option<&str>) -> bool {
 /// The shipped `Play.cmd` sets the variable to 1, but `d2r-realm.exe` started directly did not, and that window
 /// had no app lease: entering a game failed with `Unverified("retired Stage had no app lease")`.
 /// `D2R_CLIENT_CHECKED_WINDOW=0`: the plain window, as an unset variable gave before.
-#[cfg_attr(not(all(windows, feature = "world")), allow(dead_code))]
+#[cfg_attr(not(d2r_world_host), allow(dead_code))]
 fn checked_window_for(v: Option<&str>) -> bool {
     v.map(str::trim) != Some("0")
 }
@@ -1414,7 +1421,7 @@ fn checked_window_for(v: Option<&str>) -> bool {
 /// pfcrash test driver only (`D2R_REALM_LOOP` runs): `D2R_SURFACE_FAULT=<n>` leaves the first `n` new
 /// stage surfaces (`Gfx::with_stage`, the crash site) unconfigured, as the lost submit race did, so the unconfigured
 /// path is exercised on demand.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn surface_fault() -> bool {
     use std::sync::atomic::{AtomicU32, Ordering};
     static LEFT: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();
@@ -1424,7 +1431,7 @@ fn surface_fault() -> bool {
     });
     left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
 }
-#[cfg(not(all(windows, feature = "world")))]
+#[cfg(not(d2r_world_host))]
 fn surface_fault() -> bool {
     false
 }
@@ -1487,7 +1494,7 @@ impl Gfx {
         if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| formats.contains(f)) {
             config.format = f;
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if realm_loop::enabled() && surface.get_capabilities(adapter).usages.contains(wgpu::TextureUsages::COPY_SRC) {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
@@ -1500,7 +1507,7 @@ impl Gfx {
     /// The window on the 3D stage's device (`stage`; the game window's `Gfx::with_world` rule): the
     /// surface adapter must be the stage device's, the swap chain takes the display route's format at the stage's
     /// extent, with COPY_DST for the copy route.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn with_stage(window: Arc<Window>, stage: &stage::StageState, extent: [u32; 2],
         lease: Option<&leased_open::Borrow>,
     ) -> Result<Self, String> {
@@ -1560,13 +1567,13 @@ struct App {
     keys: Vec<TextKey>,
     shift: bool,
     last: Instant,
-    #[cfg(not(all(windows, feature = "world")))]
+    #[cfg(not(d2r_world_host))]
     child: Option<GameProcess>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     embedded: Option<embedded::Embedded>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     witness: Option<native_lifecycle::Trace>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     proxy: winit::event_loop::EventLoopProxy<Wake>,
     error: Option<String>,
     /// the installed layout sounds of each frame (`crate::ui_sounds`, off with `D2R_CLIENT_UI_SOUNDS=0`) played
@@ -1580,15 +1587,15 @@ struct App {
     /// The start-up logo movie (`viewer.intro_video`, `ui::intro`)
     intro: crate::ui::intro::Movie,
     /// the 3D stage under character select and create (world builds)
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     stage: stage::StageState,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     render_lease: Option<std::rc::Rc<std::cell::RefCell<leased_open::Lease>>>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     gateway_stage_window: Option<Arc<Window>>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     stage_lease_started: bool,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     realm_loop: Option<realm_loop::RealmLoop>,
     /// tcpip-mp 1212: the unattended TCP/IP host / join (`D2R_TCPIP_AUTO`, test drivers only).
     tcpip_auto: Option<tcpip_auto::TcpipAuto>,
@@ -1601,11 +1608,11 @@ impl App {
     }
 
     fn star_prompt_allowed(&self) -> bool {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let platform_ok = self.witness.is_none()
             && self.realm_loop.is_none()
             && !realm_loop::enabled();
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         let platform_ok = true;
 
         !cfg!(test)
@@ -1617,7 +1624,7 @@ impl App {
                 |name| std::env::var_os(name).is_some(),
             )
     }
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn initial_surface(&mut self, window: Arc<Window>, checked_window: bool) -> Result<Gfx, String> {
         if !checked_window {
             return Gfx::new(window);
@@ -1630,7 +1637,7 @@ impl App {
         Ok(gfx)
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn drop_surface_for_exit(&mut self) {
         self.cinema.leave_roster();
         if let Some(gfx) = self.gfx.take() {
@@ -1638,7 +1645,7 @@ impl App {
         }
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn restore_checked_surface(&self, window: Arc<Window>) -> Result<Gfx, String> {
         let lease = self.render_lease.as_ref().ok_or("missing realm app device")?;
         let realm = lease.borrow().realm().map_err(str::to_string)?;
@@ -1648,7 +1655,7 @@ impl App {
         Gfx::with_ui_surface(window, surface, gpu.adapter(), gpu.device().clone(), gpu.queue().clone())
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn poll_witness_close(&mut self, event_loop: &ActiveEventLoop) -> bool {
         use native_lifecycle::Closing;
         let Some(closing) = self.witness.as_ref().and_then(|trace| trace.closing) else { return false };
@@ -1692,7 +1699,7 @@ impl App {
 
     /// The installed stage list is fixed at open. During a gateway roster change, release
     /// the surface before draining the old scene. Keep this window and realm generation.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn refresh_gateway_stage(&mut self) -> bool {
         if self.error.is_some() || !self.stage.gateway_update_needed(&self.front, crate::ruleset::rust_gateway()) {
             return false;
@@ -1712,7 +1719,7 @@ impl App {
 
     /// Keep processing window close events while the renderer drains. The next ordinary
     /// stage_tick opens from the latest complete roster and prioritizes the selected act.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn poll_gateway_stage(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if self.gateway_stage_window.is_none() { return false; }
         if self.error.is_some() {
@@ -1753,7 +1760,7 @@ impl App {
 
     /// Opens the 3D stage once the roster is known (character select shown) and moves the window onto
     /// its device when it is ready; a refused adoption keeps the window's own device.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn stage_tick(&mut self) {
         let Some(g) = self.gfx.as_ref() else { return };
         let realm = match self.render_lease.as_ref().map(|lease| lease.borrow().realm()).transpose() {
@@ -1858,9 +1865,9 @@ impl App {
         }
         while let Some(r) = self.front.next_worker_reply(&self.worker) {
             let r = refusals::localize(&self.overlay.assets, r);
-            #[cfg(not(all(windows, feature = "world")))]
+            #[cfg(not(d2r_world_host))]
             if let Some(c) = self.child.as_mut() { lobby_state::to_game(&mut c.link, &r); }
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             if let Some(link) = self.embedded.as_mut().and_then(embedded::Embedded::relay) {
                 lobby_state::to_game(link, &r);
             }
@@ -1872,14 +1879,14 @@ impl App {
                 self.input.cut_cinema_gesture();
             }
             if was_create && self.front.screen != Screen::Create {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 self.stage.leave_class_menu();
                 if let Some(sounds) = &mut self.sounds { self.class_select_audio.retire(sounds); }
             }
         }
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         self.front.finish_worker_batch();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let ready = self.front.finish_worker_batch();
         // A realm reply can take the screen or open a higher-priority notice between redraws.
         if self.cinema.screen.is_some() && !cinema::available(&self.front) {
@@ -1890,9 +1897,9 @@ impl App {
         if self.front.screen != Screen::Select || self.front.exit {
             self.cinema.leave_roster();
         }
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         self.pump_child();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(mut host) = self.embedded.take() {
             if let Some(ready) = ready { host.ready(self, ready); }
             if self.front.screen == Screen::Closed {
@@ -1910,9 +1917,9 @@ impl App {
             }
             self.embedded = Some(host);
         }
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         let no_game = self.child.is_none();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let no_game = self.embedded.as_ref().is_some_and(embedded::Embedded::realm_visible);
         if self.front.screen == Screen::Closed && no_game && !self.front.exit {
             if crate::ruleset::d2r() && !crate::ruleset::native_realm() {
@@ -1939,7 +1946,7 @@ impl App {
                 offline_lost |= self.worker.commands.send(cmd).is_err();
                 continue;
             }
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             if let Some(trace) = self.witness.as_mut()
                 && let Some(host) = self.embedded.as_ref()
             {
@@ -1963,7 +1970,7 @@ impl App {
         }
     }
 
-    #[cfg(not(all(windows, feature = "world")))]
+    #[cfg(not(d2r_world_host))]
     fn pump_child(&mut self) {
         if self.front.screen != Screen::Closed
             && let Some(c) = self.child.as_mut()
@@ -2013,7 +2020,7 @@ impl App {
         }
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn clear_handoff_input(&mut self) {
         self.cinema.focus_lost();
         self.input = Pointer { cursor: [-1., -1.], ..Pointer::default() };
@@ -2029,13 +2036,13 @@ impl App {
             self.host_event(e);
         }
         self.front.sync_tcpip(&self.overlay.options.store);
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         {
             self.stage_tick();
             if self.refresh_gateway_stage() { return; }
             self.front.stage_entry_blocked = self.render_lease.is_some() && self.stage.gpu().is_none();
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(driver) = self.realm_loop.as_mut() {
             let stage_open = self.stage.is_open();
             let returning = self.front.return_fence.returning();
@@ -2043,9 +2050,9 @@ impl App {
         }
         if let Some(driver) = self.tcpip_auto.as_mut() {
             // tcpip-mp 1212: as the Play / Host button, no entry while the select's 3D stage is not open and ready
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             let stage_ready = self.stage.is_open() && !self.front.stage_entry_blocked;
-            #[cfg(not(all(windows, feature = "world")))]
+            #[cfg(not(d2r_world_host))]
             let stage_ready = !self.front.stage_entry_blocked;
             driver.tick(&mut self.front, Instant::now(), stage_ready);
         }
@@ -2096,13 +2103,13 @@ impl App {
         if self.intro.active() {
             let skip = std::mem::take(&mut self.input.pressed) | !std::mem::take(&mut self.keys).is_empty();
             if crate::ui::intro::realm_frame(&mut self.intro, &g.device, &g.queue, &frame.texture, g.config.format, g.renderer.device_epoch(), skip) {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
         if let Some(path) = self.realm_loop.as_mut().and_then(realm_loop::RealmLoop::take_dump) {
             realm_loop::dump_swapchain_png(&g.device, &g.queue, &frame.texture, &path);
         }
         g.window.pre_present_notify();
                 g.queue.present(frame);
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 note_presented();
                 g.window.request_redraw();
                 self.last = Instant::now();
@@ -2125,7 +2132,7 @@ impl App {
         let options_open = self.overlay.screen != OverlayScreen::Closed;
         let screen_input = if options_open { Input { cursor: [-1., -1.], down: false, pressed: false, released: false, wheel: 0, dt: input.dt } } else { input.clone() };
         let screen_keys = if options_open { Vec::new() } else { keys };
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let was_create = self.front.screen == Screen::Create;
         let (front, layouts) = (&mut self.front, &self.layouts);
         let drawn_tab = front.select.roster();
@@ -2143,7 +2150,7 @@ impl App {
                 front.draw(ui, layouts, &screen_keys);
             }
         });
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if was_create && self.front.screen != Screen::Create {
             self.stage.leave_class_menu();
         }
@@ -2179,7 +2186,7 @@ impl App {
             sounds.tick();
         }
         // The 3D stage of the shown screen into the swap image first; the UI loads over it
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let (staged, select_act) = {
             // Sync the displayed roster after input, including the first frame
             // after adoption and any roster refresh on game return.
@@ -2199,7 +2206,7 @@ impl App {
             let select_act = if staged { self.stage.presented_roster_act() } else { None };
             (staged, select_act)
         };
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         let staged = false;
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("d2r-client realm") });
@@ -2222,7 +2229,7 @@ impl App {
                 multiview_mask: None,
             }));
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let lobby = if self.stage.is_open() && !fullscreen {
             lobby_capture::views(&self.front).map(|(split, views)| {
                 (lobby_capture::stage_views(views), lobby_capture::split_list(&mut out.list, split))
@@ -2230,11 +2237,11 @@ impl App {
         } else { None };
         g.renderer.encode(&g.device, &g.queue, &mut encoder, &view, &out.list, self.overlay.glyphs(), w, h);
         g.queue.submit([encoder.finish()]);
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let mut scene_submitted = staged;
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let lobby_views = lobby.as_ref().map(|(views, _)| views.len());
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some((views, foreground)) = lobby {
             let mut over = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("d2r-client realm lobby foreground") });
             g.renderer.encode(&g.device, &g.queue, &mut over, &view, &foreground, self.overlay.glyphs(), w, h);
@@ -2243,23 +2250,23 @@ impl App {
                 Err(error) => { self.error = Some(error); return; }
             }
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(driver) = self.realm_loop.as_mut() {
             driver.note_draw(self.front.screen, lobby_views, self.stage.take_lobby_note());
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(path) = self.realm_loop.as_mut().and_then(realm_loop::RealmLoop::take_dump) {
             realm_loop::dump_swapchain_png(&g.device, &g.queue, &frame.texture, &path);
         }
         g.window.pre_present_notify();
         g.queue.present(frame);
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         note_presented();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(sounds) = &mut self.sounds {
             self.character_scene_audio.update(select_act, f64::from(input.dt), sounds);
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if scene_submitted && let Some(trace) = self.witness.as_mut() {
             trace.scene(&g.window, self.front.screen);
         }
@@ -2297,7 +2304,7 @@ impl App {
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if self.embedded.is_some() { return; }
         if self.gfx.is_some() {
             return;
@@ -2308,9 +2315,9 @@ impl ApplicationHandler<Wake> for App {
             format!("Diablo II - {}", self.server)
         };
         let attributes = Window::default_attributes().with_title(title).with_inner_size(LogicalSize::new(1600., 900.));
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let checked_window = checked_window_for(std::env::var("D2R_CLIENT_CHECKED_WINDOW").ok().as_deref());
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let attributes = attributes.with_visible(!checked_window);
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),
@@ -2320,9 +2327,10 @@ impl ApplicationHandler<Wake> for App {
                 return;
             }
         };
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         {
             if checked_window {
+                #[cfg(windows)]
                 crate::presentation::fit_initial_window(&window);
                 window.set_visible(true);
             }
@@ -2331,9 +2339,9 @@ impl ApplicationHandler<Wake> for App {
             }
             self.embedded.insert(embedded::Embedded::new(window.clone(), self.proxy.clone()));
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let surface = self.initial_surface(window, checked_window);
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         let surface = Gfx::new(window);
         match surface {
             Ok(g) => self.gfx = Some(g),
@@ -2345,7 +2353,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(mut host) = self.embedded.take() {
             host.wake(self);
             self.embedded = Some(host);
@@ -2353,10 +2361,10 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if self.poll_witness_close(event_loop) || self.poll_gateway_stage(event_loop) { return; }
         self.pump();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(mut host) = self.embedded.take() {
             let deadline = host.poll(self, event_loop);
             let quit = host.quit_ready();
@@ -2379,7 +2387,7 @@ impl ApplicationHandler<Wake> for App {
         let minimized = self.gfx.as_ref().is_some_and(|g| g.window.is_minimized().unwrap_or(false));
         // While the game child runs, the realm skips its 3D stage even if restored.
         // The realm event loop still polls the child and can feed its own watchdog.
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if minimized || self.front.screen == Screen::InGame {
             d2r_render::world_limits::heartbeat_waiting();
         }
@@ -2393,7 +2401,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(mut host) = self.embedded.take() {
             if !host.owns(id) {
                 self.embedded = Some(host);
@@ -2406,13 +2414,13 @@ impl ApplicationHandler<Wake> for App {
             }
             self.embedded = Some(host);
         }
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         let _ = id;
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if self.witness.as_ref().is_some_and(|trace| trace.closing.is_some()) {
             return;
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(window) = &self.gateway_stage_window {
             if matches!(event, WindowEvent::CloseRequested)
                 && !self.witness.as_mut().is_some_and(|trace| trace.close_requested(window))
@@ -2423,7 +2431,7 @@ impl ApplicationHandler<Wake> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 if let (Some(trace), Some(gfx)) = (self.witness.as_mut(), self.gfx.as_ref()) {
                     if trace.close_requested(&gfx.window) { return; }
                 }
@@ -2904,8 +2912,10 @@ impl GameClient {
             return Err("--d2r cannot launch a realm check client".into());
         }
         let args = ticket.client_args(true).ok_or("no character chosen")?;
+        let proof_args = crate::realm_proof::child_process_args();
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = without_launcher_env(&mut Command::new(exe))
+            .args(&proof_args)
             .args(&args)
             .env("D2R_WIRE_CONSOLE", "1") // The wire console (`say` sends 0x15, `W log` shows 0x26)
             .stdin(Stdio::piped())
@@ -3031,7 +3041,7 @@ pub(crate) use tests::picker_return::picker_lobby_visits;
 /// A presented realm frame shows that the window thread runs, so it refreshes an armed frame watchdog. Realm screens
 /// without a 3D frame (a closed session, the Lobby between two captures) otherwise let the heartbeat age until the
 /// watchdog ends a running window. A hang inside the stage or a capture never reaches the present and is still caught.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn note_presented() {
     d2r_render::world_limits::heartbeat_waiting();
 }
@@ -3040,10 +3050,10 @@ fn note_presented() {
 mod tests {
     use super::*;
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     mod realm_watchdog;
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     pub(super) mod picker_return;
 
     #[cfg(d2r_private_overlay)]
@@ -3109,7 +3119,7 @@ mod tests {
 
     fn joined_fixture(ticket: GameTicket) -> Reply {
         Reply::Joined(JoinedGame { ticket, generation: GameGeneration::fixture(1), destination: ReturnTo::Lobby, timing: None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             direct_named_join: false,
         })
     }
@@ -3793,7 +3803,7 @@ mod tests {
             assert!(check(words).is_err(), "{words:?}");
         }
         let login = check(&["--server", "127.0.0.1"]);
-        assert_eq!(login.is_ok(), cfg!(all(windows, feature = "world")));
+        assert_eq!(login.is_ok(), cfg!(d2r_world_host));
         if let Ok(o) = login {
             assert_eq!(o.server, "127.0.0.1");
             assert!(!o.tcpip_game());
@@ -3817,7 +3827,7 @@ mod tests {
             assert!(check(words).is_err(), "{words:?}");
         }
         let offline = check(&["--server-data", "d2r", "--server-exe", "a server.exe", "--server-data-dir", "game data"]);
-        assert_eq!(offline.is_ok(), cfg!(all(windows, feature = "world")));
+        assert_eq!(offline.is_ok(), cfg!(d2r_world_host));
         if let Ok(o) = offline {
             assert!(o.tcpip_game());
             assert_eq!(o.tcpip.config().data_dir, PathBuf::from("game data"));

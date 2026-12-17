@@ -3,14 +3,13 @@
 use super::stash_slot::StashSlot;
 use super::*;
 use d2_gs::stash::Snapshot;
-use std::os::windows::io::OwnedHandle;
 use std::sync::Weak;
 
 const MAX_IMAGE: usize = 1_048_575;
 
 pub(crate) struct Writeback {
     _directories: Vec<std::fs::File>,
-    _character: OwnedHandle,
+    _character: Reservation,
     stash: Option<Mutex<StashSlot>>,
 }
 
@@ -18,7 +17,7 @@ impl Writeback {
     pub(super) fn reserve(
         game: &OpenGame,
         directories: Vec<std::fs::File>,
-        character: OwnedHandle,
+        character: Reservation,
         shared: bool,
     ) -> io::Result<Arc<Self>> {
         let stash = if shared {
@@ -37,7 +36,10 @@ impl Writeback {
             stash_pair::recover(path, slot.path(), tables)?;
             if recovering {
                 use std::io::Read;
+                #[cfg(windows)]
                 use std::os::windows::fs::OpenOptionsExt;
+                #[cfg(unix)]
+                use crate::unix_fs_compat::OpenOptionsExt;
                 let file = std::fs::OpenOptions::new()
                     .read(true)
                     .share_mode(1)
@@ -275,5 +277,5 @@ impl SaveSink {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests;

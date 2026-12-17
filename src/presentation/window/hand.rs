@@ -108,7 +108,7 @@ pub fn arm() {
 }
 
 /// Reset the unattended hand for a fresh embedded game session (`realm_ui::realm_loop`).
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub fn reset_script(script: &str, prefix: &str) {
     if !ARMED.load(Ordering::Relaxed) {
         return;

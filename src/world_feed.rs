@@ -149,7 +149,7 @@ impl MissileView {
             // the tier, even when the owner is off screen. A cast cannot place it.
             686..=688 | 699..=704 if first == [0, 0] && warlock_capable(caps) => None,
             705 if first == [0, 0] && warlock_capable(caps) => None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             id if d2r_render::map_particles::castapi::warlock_fire::stationary_reveal(
                 warlock_capable(caps), id, first, m.current_frame,
             ) => None,
@@ -1409,7 +1409,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     fn native_warlock_flight_only_stationary_fire_reveals_reach_the_host() {
         use d2_gs::d2gs_messages::{ServerMessage, s2c::Missile};

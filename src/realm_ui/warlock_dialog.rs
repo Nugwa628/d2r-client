@@ -913,7 +913,7 @@ mod tests {
                 game_name: String::new(),
                 character: Some(("Amber".into(), 1)),
             },
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             direct_named_join: false,
         }));
         assert_eq!(f.warlock.token, None);

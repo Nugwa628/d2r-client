@@ -73,6 +73,8 @@ fn manual_change_after_staging_never_publishes_a_mixed_pair() {
     }
 }
 
+// Holds a file with a Windows share mode, which has no Unix counterpart.
+#[cfg(windows)]
 #[test]
 fn flags_only_stale_edit_and_retry_preserve_manual_bytes_and_both_switches() {
     let root = Scratch::new();
@@ -143,7 +145,7 @@ fn stop(dir: &Path, s: &Settings, cut: Cut) {
         handle::discard(&file).unwrap();
     }
     if cut == PriorDiscarded { return; }
-    finish_first_save(Some(marker)).unwrap();
+    finish_first_save(dir, Some(marker)).unwrap();
 }
 
 #[test]

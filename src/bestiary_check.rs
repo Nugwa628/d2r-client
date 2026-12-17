@@ -609,7 +609,7 @@ fn check(dir: &Path, mut overlay: Overlay, monsters: &[String], stages: &[usize]
     // The page loads its catalogue off the frame thread from its first frame; start it before the long world open.
     overlay.open(Screen::Bestiary);
     let _ = overlay.frame(&Input { cursor: [-1., -1.], dt: 1. / 60., ..Default::default() }, W, H);
-    let open = WorldOpenOptions { root: root.clone(), extent: [W, H], backend: if cfg!(windows) { "dx12" } else { "vulkan" }.into(), seed: SEED, level: LEVEL.into(), difficulty: "0".into() };
+    let open = WorldOpenOptions { root: root.clone(), extent: [W, H], backend: crate::presentation::WORLD_BACKEND.into(), seed: SEED, level: LEVEL.into(), difficulty: "0".into() };
     let host = WorldScene::open(open)?;
     let (device, queue) = {
         let (_, d, q) = WorldFrameHost::device(&host);

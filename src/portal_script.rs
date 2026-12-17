@@ -676,7 +676,7 @@ impl PortalScript {
 pub use crate::portal_pick::level_at as level_at;
 
 /// The Blood Moor warp cell toward the Den of Evil (subtiles) from the installed generator for the act seed.
-#[cfg(all(feature = "world", windows))]
+#[cfg(d2r_world_host)]
 pub fn den_target(seed: u32, difficulty: usize) -> Result<Option<(u16, u16)>, String> {
     use d2r_map::generation::seed_pairing::UserSeed;
     use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator};

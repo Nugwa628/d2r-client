@@ -1411,6 +1411,11 @@ impl ItemSounds {
         self.resolved.push(sound.to_owned());
         let Some(p) = &mut self.player else { return };
         let played = p.play(sound, d2r_audio::items::CueAt::Ui);
+        if let Played::Started { member, path, .. } = &played
+            && let Some(row) = p.bank.row_named(member)
+        {
+            crate::play::taunt_chat::note_started(&row.channel, path); // Boss-dialog subtitle
+        }
         self.report(vec![played]);
     }
 
@@ -1569,7 +1574,7 @@ impl ItemSounds {
     }
 
     /// Rebind the UI settings and hosted audio mixer to this existing output after a checked realm return.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     pub fn restore_ui_mixer(&self) {
         if let Some(mixer) = self.mixer.as_ref() {
             crate::ui::audio::adopt_mixer(mixer);
@@ -4611,7 +4616,10 @@ mod tests {
             ("andariel", true, None, Some("monster_andariel_taunt_1"), Some("andariel_death")),
             ("duriel", true, None, Some("monster_duriel_taunt_1"), Some("duriel_death")),
             ("mephisto", true, None, Some("monster_mephisto_taunt_1"), Some("mephisto_death")),
-            ("diablo", true, None, Some("monster_diablo_taunt_1"), Some("diablo_death")),
+            // Standard Act IV `diablo` intentionally leaves `monsounds.txt` `Taunt` blank; its
+            // `"Not even death can save you from me!"` cue (`monster_diablo_taunt_1`) fires before
+            // spawn from `S2C 0x89` `QuestEvent::DiabloSpawn` rather than on `0x2C` taunt.
+            ("diablo", true, None, None, Some("diablo_death")),
             ("baalcrab", true, None, Some("monster_baal_taunt_3"), Some("baal_death")),
             ("baalcrabstairs", true, None, Some("monster_baal_taunt_1"), Some("baal_death")),
             ("ancientbarb1", true, Some("Ancient Barbarian 1"), None, Some("barbarian_death_1")),

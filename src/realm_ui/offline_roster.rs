@@ -3,7 +3,7 @@
 pub(super) mod create_scan;
 
 use std::collections::BTreeMap;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 use std::fs::File;
 use std::fs::read_dir;
 use std::io::Read;
@@ -349,12 +349,12 @@ impl Roster {
 // The ordinary scan determines membership and the first winner. The title
 // listing and clean return retain exact headers only until previewing.
 // A second eligible file under a folded name invalidates the evidence.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(super) fn classic_entry(dirs: Option<&[PathBuf]>) -> Vec<(LocalCharacter, Option<Vec<u8>>)> {
     classic_entry_from(dirs, nearby_roots)
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn classic_entry_from<I: IntoIterator<Item = PathBuf>>(
     dirs: Option<&[PathBuf]>,
     roots: impl FnOnce() -> I,
@@ -386,16 +386,10 @@ fn classic_entry_from<I: IntoIterator<Item = PathBuf>>(
         .collect()
 }
 
-// Pin every parent through the read. No new inventory reads through links,
-// alternate streams, a device path, or a changing file. The ordinary listing
-// and the server's admission checks remain independent of this refinement.
-#[cfg(all(windows, feature = "world"))]
-pub(super) fn snapshot_file(path: &Path) -> Option<(File, Vec<File>)> {
-    use std::fs::OpenOptions;
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const NO_FOLLOW: u32 = 0x0020_0000;
-    const DIRECTORY: u32 = 0x0200_0000;
+// The shape of a path the pinned read accepts. Windows: a drive letter, then names that are neither reserved device
+// names nor carry `:`, control characters or a trailing dot or space. Unix: an absolute path of plain names.
+#[cfg(all(windows, d2r_world_host))]
+fn save_path_shape(path: &Path) -> Option<()> {
     let text = path.to_str()?;
     let b = text.as_bytes();
     let unsafe_part = |s: &str| {
@@ -422,6 +416,28 @@ pub(super) fn snapshot_file(path: &Path) -> Option<(File, Vec<File>)> {
     {
         return None;
     }
+    Some(())
+}
+
+#[cfg(all(unix, d2r_world_host))]
+fn save_path_shape(path: &Path) -> Option<()> {
+    (path.extension()?.eq_ignore_ascii_case("d2s") && crate::unix_fs_compat::is_plain_absolute(path)).then_some(())
+}
+
+// Pin every parent through the read. No new inventory reads through links,
+// alternate streams, a device path, or a changing file. The ordinary listing
+// and the server's admission checks remain independent of this refinement.
+#[cfg(d2r_world_host)]
+pub(super) fn snapshot_file(path: &Path) -> Option<(File, Vec<File>)> {
+    use std::fs::OpenOptions;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+    #[cfg(unix)]
+    use crate::unix_fs_compat::OpenOptionsExt;
+
+    const NO_FOLLOW: u32 = 0x0020_0000;
+    const DIRECTORY: u32 = 0x0200_0000;
+    save_path_shape(path)?;
     let mut pins = Vec::new();
     for dir in path.parent()?.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let handle = OpenOptions::new()
@@ -729,7 +745,7 @@ mod tests {
         assert_eq!(legacy[0].path, first);
         assert_eq!(modern[0].path, other);
         assert_eq!(modern[0].native_birth, Some(0));
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         {
             let entry = classic_entry_from(None, || roots.clone());
             assert_eq!(entry[0].0, legacy[0]);
@@ -738,7 +754,7 @@ mod tests {
 
         fs::remove_file(first).unwrap();
         assert_eq!(classic_rows()[0].path, peer);
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         {
             let refreshed = classic_entry_from(None, || roots.clone());
             assert_eq!(refreshed[0].0.path, peer);

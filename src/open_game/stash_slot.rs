@@ -1,13 +1,19 @@
 //! One local modern stash per physical save directory and death mode.
 //! Only the paired transaction may replace the snapshot during a session.
-use super::{Identity, guard_save_path, invalid, linked};
-use std::ffi::c_void;
+use super::{Identity, Reservation, guard_save_path, invalid, linked};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError};
+#[cfg(unix)]
+use crate::unix_fs_compat::{MetadataExt, OpenOptionsExt};
 
 const CLASSIC_SOFT: &str = "ClassicSharedStashSoftCoreV2.d2i";
 const CLASSIC_HARD: &str = "ClassicSharedStashHardCoreV2.d2i";
@@ -46,6 +52,7 @@ struct FileId {
     index: [u8; 16],
 }
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct StandardInfo {
@@ -56,12 +63,24 @@ struct StandardInfo {
     directory: u8,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetFileInformationByHandleEx(handle: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
     fn CreateMutexW(attributes: *const c_void, owner: i32, name: *const u16) -> *mut c_void;
 }
 
+// Unix: (device, inode) is the physical identity; the 128-bit index carries the inode.
+#[cfg(unix)]
+fn file_id(file: &File) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    let mut index = [0u8; 16];
+    index[..8].copy_from_slice(&meta.ino().to_le_bytes());
+    Ok(FileId { volume: meta.dev(), index })
+}
+
+#[cfg(windows)]
 fn file_id(file: &File) -> io::Result<FileId> {
     let mut id = FileId::default();
     // SAFETY: FileIdInfo (18) writes FILE_ID_INFO to this sized, aligned buffer.
@@ -79,6 +98,18 @@ fn file_id(file: &File) -> io::Result<FileId> {
     Ok(id)
 }
 
+// Unix: a regular file with one name (a second hard link is an alias of the stash).
+#[cfg(unix)]
+fn single_file(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    if meta.is_dir() || meta.nlink() != 1 {
+        return Err(invalid("The shared stash must be one unaliased file."));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn single_file(file: &File) -> io::Result<()> {
     let mut info = StandardInfo::default();
     // SAFETY: FileStandardInfo (1) writes FILE_STANDARD_INFO for the live handle.
@@ -100,7 +131,24 @@ fn single_file(file: &File) -> io::Result<()> {
 // key also covers drive aliases, short names and non-ASCII case variants.
 // The primary file ID cannot be the key: first use and atomic replacement
 // must stay covered by the same reservation.
-fn reserve(dir: &FileId, edition: u8, hardcore: bool) -> io::Result<OwnedHandle> {
+//
+// Unix: an advisory exclusive lock on a lock file keyed by the same physical directory, held for the life of the
+// reservation (the kernel drops it with the process). The lock file stays; only its lock means "in use".
+#[cfg(unix)]
+fn lock_path(dir: &FileId, edition: u8, hardcore: bool) -> io::Result<PathBuf> {
+    let key = u128::from_le_bytes(dir.index);
+    Ok(crate::unix_fs_compat::lock_dir()?.join(format!("D2R-OpenStash-{:016x}-{key:032x}-e{edition}-{hardcore}.lock", dir.volume)))
+}
+
+#[cfg(unix)]
+fn reserve(dir: &FileId, edition: u8, hardcore: bool) -> io::Result<Reservation> {
+    crate::unix_fs_compat::lock_file_exclusive(&lock_path(dir, edition, hardcore)?)?
+        .ok_or_else(|| invalid("This shared stash is already in use. Close the other game and retry."))
+}
+
+#[cfg(windows)]
+fn reserve(dir: &FileId, edition: u8, hardcore: bool) -> io::Result<Reservation> {
+    use std::os::windows::io::OwnedHandle;
     let key = u128::from_le_bytes(dir.index);
     let name: Vec<u16> = format!("Global\\D2R-OpenStash-{:016x}-{key:032x}-e{edition}-{hardcore}\0", dir.volume)
         .encode_utf16()
@@ -172,7 +220,7 @@ pub(super) struct StashSlot {
     path: PathBuf,
     max: usize,
     snapshot: Option<Snapshot>,
-    _reservation: OwnedHandle,
+    _reservation: Reservation,
     directories: Vec<File>,
 }
 
@@ -258,6 +306,15 @@ mod tests {
 
     impl Drop for Scratch {
         fn drop(&mut self) {
+            // The Unix reservations leave their lock files (named by this directory's identity) behind.
+            #[cfg(unix)]
+            if let Some(id) = File::open(&self.0).ok().and_then(|dir| file_id(&dir).ok()) {
+                for (edition, hardcore) in (0..=4).flat_map(|edition| [(edition, false), (edition, true)]) {
+                    if let Ok(path) = lock_path(&id, edition, hardcore) {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
@@ -319,6 +376,40 @@ mod tests {
         StashSlot::acquire(&alias, &identity(0), 4).unwrap();
     }
 
+    // Unix: the reservation is an advisory lock on a per-directory lock file.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_acquire_is_refused_while_the_first_lives_and_the_drop_releases_it() {
+        let d = Scratch::new();
+        let first = d.acquire(0).unwrap();
+        let refused = d.acquire(0).err().expect("a second softcore hero took the held stash");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("shared stash is already in use"), "{refused}");
+        // The other death mode of the same folder is a separate reservation.
+        let hard = d.acquire(4).unwrap();
+        assert_eq!(hard.path(), d.0.join(HARD));
+        drop(first);
+        d.acquire(0).unwrap();
+        drop(hard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_identity_is_device_and_inode_and_a_hard_linked_stash_is_refused() {
+        let d = Scratch::new();
+        let stash = d.0.join(SOFT);
+        fs::write(&stash, b"s").unwrap();
+        let (a, b) = (File::open(&stash).unwrap(), File::open(&stash).unwrap());
+        assert!(file_id(&a).unwrap() == file_id(&b).unwrap());
+        assert!(file_id(&a).unwrap() != file_id(&File::open(&d.0).unwrap()).unwrap());
+        single_file(&a).unwrap();
+        assert!(single_file(&File::open(&d.0).unwrap()).is_err(), "a directory is not a stash file");
+        fs::hard_link(&stash, d.0.join("alias.d2i")).unwrap();
+        let err = single_file(&a).unwrap_err();
+        assert!(err.to_string().contains("one unaliased file"), "{err}");
+        assert!(d.acquire(0).is_err(), "acquire reads the stash and refuses the alias");
+    }
+
     use std::time::{Duration, Instant};
 
     const CHILD_DIR: &str = "D2R_STASH_SLOT_TEST_CHILD";
@@ -361,20 +452,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "spawns a second Windows test process"]
+    #[ignore = "spawns a second test process"]
     fn shared_stash_across_processes() {
-        use std::os::windows::process::CommandExt;
         use std::process::Command;
 
         let d = Scratch::new();
-        let mut child = Holder(
-            Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", "open_game::stash_slot::tests::hold_softcore_until_exit", "--test-threads=1"])
-                .env(CHILD_DIR, d.0.file_name().unwrap())
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--ignored", "--exact", "open_game::stash_slot::tests::hold_softcore_until_exit", "--test-threads=1"])
+            .env(CHILD_DIR, d.0.file_name().unwrap());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        let mut child = Holder(command.spawn().unwrap());
         let deadline = Instant::now() + Duration::from_secs(30);
         while !d.0.join("ready").is_dir() {
             if let Some(status) = child.0.try_wait().unwrap() {
@@ -456,6 +548,7 @@ mod tests {
         assert!(d.acquire(0).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn reject_junction_at_parent_or_leaf() {
         let d = Scratch::new();

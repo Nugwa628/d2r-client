@@ -7,6 +7,7 @@
 //! window.rs re-export them under their old paths.
 
 pub mod ruleset;
+pub mod realm_proof;
 pub mod mods;
 pub mod mods_ui;
 pub mod worker_stack;
@@ -54,7 +55,7 @@ pub mod door_state; // doors' client mode, collision, label and sounds
 pub mod portal_script; // The unattended live portal run (test driver, off unless set)
 pub mod duo_script; // party-trade: the two-client party, chat and player trade run (test driver, off unless set)
 pub mod world_pointer; // Hover and left click on drawn server NPCs and the stash (world pointer path)
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub mod loot;
 pub mod ground_pick; // automap: drawn ground items in the world pick, pick-up through the inventory path
 pub mod merchant_view;
@@ -106,8 +107,10 @@ pub mod exit; // Timed exit stages
 pub mod loadscreen; // The game's HD loading panel while the play window loads
 #[cfg(feature = "world")]
 pub mod prepare; // `d2r-client prepare-casts`, the skill effect entry converted headless on the CPU
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub mod stop; // D2R_STOP_FILE (gpu_run --stop-env) closes the windows; unset = nothing
+#[cfg(unix)]
+pub mod unix_fs_compat; // the Windows file-safety vocabulary (access / share / reparse flags) of the loot, chronicle and open-game stores on Unix
 pub mod ui; // The text HUD, the Esc pause menu, every viewer option, the Bestiary module
 pub mod skill_ui_feed; // The confirmed skill tooltip inputs for the presentation snapshot
 pub mod skill_ui_live; // Skill point and weapon swap verbs of the headless live console

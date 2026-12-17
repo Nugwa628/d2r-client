@@ -18,7 +18,7 @@ pub(super) fn available(mode: GameMode, screen: Screen, snapshot: &Snapshot) -> 
 #[derive(Default)]
 pub(super) struct Window {
     panel: ChroniclePanel,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     filter: super::loot_filter::Panel,
     mods: crate::mods_ui::ModsWindowController,
     widgets: UiState,
@@ -27,7 +27,7 @@ pub(super) struct Window {
 
 impl Window {
     fn is_open(&self) -> bool {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if self.filter.is_open() { return true; }
         self.panel.is_open() || self.mods.is_open()
     }
@@ -37,7 +37,7 @@ impl Window {
         match action {
             GardenAction::Chronicle => self.panel.open(),
             GardenAction::LootFilter => {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 self.filter.open();
             }
             GardenAction::Mods => self.mods.open(),
@@ -49,7 +49,7 @@ impl Window {
         if modified || repeat || self.is_open() { return false; }
         match vk {
             Some(key) if chronicle && key == u16::from(b'C') => self.open(GardenAction::Chronicle),
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             Some(key) if key == u16::from(b'L') => self.open(GardenAction::LootFilter),
             Some(key) if key == u16::from(b'M') => self.open(GardenAction::Mods),
             _ => return false,
@@ -66,7 +66,7 @@ impl Window {
 
     pub(super) fn close(&mut self) {
         self.close_chronicle();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if self.filter.is_open() {
             self.filter.close();
             self.reset_pointer();
@@ -81,7 +81,7 @@ impl Window {
     /// dialog at a time, close the filter outright so the next event reaches play.
     pub(super) fn force_close(&mut self) {
         self.close_chronicle();
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if self.filter.is_open() {
             self.filter.dismiss();
             self.reset_pointer();
@@ -93,7 +93,7 @@ impl Window {
     }
 
     fn text(&mut self, text: &str) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if self.filter.is_open() {
             self.filter.text(text);
             return;
@@ -181,11 +181,11 @@ impl Window {
 
     pub(super) fn frame(
         &mut self, overlay: &mut Overlay, input: &Input, [w, h]: [u32; 2], view: Option<(&ChronicleView, u8)>,
-        #[cfg(all(windows, feature = "world"))] loot: &mut crate::loot::Runtime,
+        #[cfg(d2r_world_host)] loot: &mut crate::loot::Runtime,
     ) -> (FrameOut, Option<Action>) {
         if !self.is_open() {
             let (menu, selected) = garden_frame_with_mods(
-                cfg!(all(windows, feature = "world")),
+                cfg!(d2r_world_host),
                 view.is_some(),
                 true,
                 || overlay.frame(input, w, h),
@@ -209,7 +209,7 @@ impl Window {
             self.mods.draw(&mut ui);
             None
         } else {
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             if self.filter.draw(&mut ui, &mut loot.settings) {
                 loot.changed();
             }
@@ -256,7 +256,7 @@ mod tests {
         assert!(window.panel.is_open());
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     fn loot_filter_shortcuts_do_not_require_chronicle_or_override_bindings() {
         let mut window = Window::default();
@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(loot_action(&Default::default(), &bindings, key), None);
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     fn unfiltered_reaches_fallback_after_client_skill_dispatch() {
         use super::super::{game_keys, KeyInput, KEY_COMMANDS};

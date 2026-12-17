@@ -30,9 +30,9 @@
 //! commands (a hero walk is drawn by the movement prediction only); what the client presents for a server message is
 //! exactly what it presents in a game, which is the point.
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod link;
-#[cfg(any(test, all(windows, feature = "world")))]
+#[cfg(any(test, d2r_world_host))]
 mod maze_floor;
 
 use std::collections::VecDeque;
@@ -200,19 +200,19 @@ pub fn installed_tables() -> Tables {
     Tables::parse(&read(TABLE_FILES[0]), &read(TABLE_FILES[1]), &read(TABLE_FILES[2]), &read(TABLE_FILES[3]))
 }
 
-#[cfg(any(test, all(windows, feature = "world")))]
+#[cfg(any(test, d2r_world_host))]
 fn scene_matches(announced: &(u32, u32, bool, String), fps: u32, frames: u32, ui: bool, name: &str) -> bool {
     (announced.0, announced.1, announced.2, announced.3.as_str()) == (fps, frames, ui, name)
 }
 
-#[cfg(any(test, all(windows, feature = "world")))]
+#[cfg(any(test, d2r_world_host))]
 fn stage_center([x, y, w, h]: [i32; 4]) -> [i32; 2] {
     [(x * 2 + w) * 5 / 2, (y * 2 + h) * 5 / 2]
 }
 
 // Bounds and placed instances are absolute act tiles. The server adds the hero's
 // subtile offset to the anchor. Preserve an existing placement inside the maze.
-#[cfg(any(test, all(windows, feature = "world")))]
+#[cfg(any(test, d2r_world_host))]
 fn maze_anchor(bounds: [i32; 4], rooms: &[[i32; 4]], hero: [i32; 2]) -> Option<[i32; 2]> {
     let covered = |[x, y]: [i32; 2]| rooms.iter().any(|&[left, top, w, h]| {
         (left * 5..(left + w) * 5).contains(&x) && (top * 5..(top + h) * 5).contains(&y)
@@ -231,7 +231,7 @@ fn maze_anchor(bounds: [i32; 4], rooms: &[[i32; 4]], hero: [i32; 2]) -> Option<[
     })
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn stage_anchor(scene: &scene::Scene) -> Result<[i32; 2], String> {
     use d2r_map::generation::{seed_pairing::UserSeed, seed_world::SeedGenerator};
 
@@ -257,7 +257,7 @@ fn stage_anchor(scene: &scene::Scene) -> Result<[i32; 2], String> {
 
 /// `d2r-client stage SCENE.json --out DIR [--hud] [--seed N] [--port N] [--stage-server EXE]`, or with
 /// `--server GAME --control CONTROL` against a `d2r-stage-server` that already listens (the arguments after the verb).
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut scene_path = None;
     let mut out = None;
@@ -377,7 +377,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The stage clock of a running stage verb.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn clock() -> &'static Clock {
     CLOCK.get().expect("the stage clock is set before the server starts")
 }
@@ -411,7 +411,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     fn installed_stage_anchors_follow_generated_rooms_and_scene_difficulty() {
         use d2r_map::generation::{maze::generate_maze_level, seed_pairing::UserSeed, seed_world::{ACT1_MAZE, SeedGenerator}};

@@ -32,13 +32,13 @@ pub(crate) mod create_new;
 mod confirmed_gear;
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/open_game/_hook_open_game.rs"));
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) use confirmed_gear::snapshot_worn;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod stash_slot;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod stash_pair;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod shared_save;
 mod worn_receipt;
 use worn_receipt::WornReceipt;
@@ -296,9 +296,9 @@ fn save_parents(path: &Path) -> io::Result<Vec<&Path>> {
 /// Check from the root down before creating any file. On Windows, hold
 /// each directory against replacement through both renames and any rollback.
 fn guard_save_path(path: &Path) -> io::Result<Vec<std::fs::File>> {
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     let mut guards = Vec::new();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     let guards = Vec::new();
     for dir in save_parents(path)?.into_iter().rev() {
         #[cfg(windows)]
@@ -315,7 +315,28 @@ fn guard_save_path(path: &Path) -> io::Result<Vec<std::fs::File>> {
             guards.push(file);
             meta
         };
-        #[cfg(not(windows))]
+        // Unix: an open directory handle (no symlink followed, read-only) gives the parents a stable identity
+        // for the reservation keys; it cannot deny replacement the way a Windows share mode does.
+        #[cfg(unix)]
+        let meta = {
+            use crate::unix_fs_compat::OpenOptionsExt as _;
+            let plain = || invalid("the save directory is no longer a plain directory");
+            if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && !linked(&meta)) {
+                return Err(plain());
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                .open(dir)
+                .map_err(|e| match e.raw_os_error() {
+                    Some(libc::ELOOP | libc::ENOTDIR) => plain(),
+                    _ => e,
+                })?;
+            let meta = file.metadata()?;
+            guards.push(file);
+            meta
+        };
+        #[cfg(not(any(windows, unix)))]
         let meta = std::fs::symlink_metadata(dir)?;
         if !meta.is_dir() || linked(&meta) {
             return Err(invalid("the save directory is no longer a plain directory"));
@@ -712,7 +733,7 @@ enum NativeStart {
 #[derive(Debug, Default)]
 struct SinkState {
     target: Target,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     shared: Option<shared_save::SharedState>,
     assembler: ReturnAssembler,
     native_start: NativeStart,
@@ -960,7 +981,7 @@ impl SaveSink {
             s.delivered_drops = current;
             s.dropped_since_save |= current != prior_drops;
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if s.shared.is_some() {
             if s.dropped_since_save {
                 s.fail_shared("a dropped network block interrupted the shared save");
@@ -1059,7 +1080,7 @@ impl SaveSink {
         if s.ended {
             return;
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if s.shared.is_some() {
             s.finish_shared(exit);
         }
@@ -1156,8 +1177,37 @@ impl OpenGame {
 // Reserve the directory entry before opening the primary, through the drain.
 // File IDs and contents change at each checkpoint. The pinned parent and
 // roster filename stay the same, including when a new image is published.
-#[cfg(all(windows, feature = "world"))]
-fn reserve_native_slot(path: &Path) -> io::Result<std::os::windows::io::OwnedHandle> {
+//
+// What a reservation holds: Windows, the handle of a named mutex; Unix, the lock file whose advisory exclusive
+// lock is the reservation (it drops with the file, and with the process however it ends).
+#[cfg(all(windows, d2r_world_host))]
+pub(crate) type Reservation = std::os::windows::io::OwnedHandle;
+#[cfg(all(unix, d2r_world_host))]
+pub(crate) type Reservation = crate::unix_fs_compat::Reservation;
+
+// Unix: the lock file's name is the same opaque key of the canonical slot path (case-sensitive here), in the user's
+// runtime directory (`$XDG_RUNTIME_DIR`, else the temp dir). Existence of a holder, not of the file, is "in use".
+#[cfg(all(unix, d2r_world_host))]
+fn native_slot_lock(path: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(invalid("Invalid local 3.4 save path."));
+    };
+    let slot = std::fs::canonicalize(parent)?.join(leaf);
+    let key = d2r_assets::pool::hex(&d2r_assets::pool::md5(slot.as_os_str().as_bytes()));
+    Ok(crate::unix_fs_compat::lock_dir()?.join(format!("D2R-OpenSave-{key}.lock")))
+}
+
+#[cfg(all(unix, d2r_world_host))]
+fn reserve_native_slot(path: &Path) -> io::Result<Reservation> {
+    crate::unix_fs_compat::lock_file_exclusive(&native_slot_lock(path)?)
+        .map_err(|why| invalid(format!("Cannot reserve the selected 3.4 save: {why}")))?
+        .ok_or_else(|| invalid("This 3.4 save is already in use. Close the other game and retry."))
+}
+
+#[cfg(all(windows, d2r_world_host))]
+fn reserve_native_slot(path: &Path) -> io::Result<Reservation> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -1208,13 +1258,13 @@ fn reserve_native_slot(path: &Path) -> io::Result<std::os::windows::io::OwnedHan
 
 // Only the embedded Windows client takes an open ticket. Hold the selected
 // image through logon, then keep the slot and directory handles through the leave drain.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) struct NativeAdmission {
     upload: std::fs::File,
     guards: Arc<shared_save::Writeback>,
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 impl NativeAdmission {
     pub(crate) fn acquire(game: &OpenGame) -> io::Result<Self> {
         Self::acquire_mode(game, crate::ruleset::shared_stash())
@@ -1223,6 +1273,9 @@ impl NativeAdmission {
     fn acquire_mode(game: &OpenGame, shared: bool) -> io::Result<Self> {
         use std::fs::OpenOptions;
         use std::io::Read as _;
+        #[cfg(unix)]
+        use crate::unix_fs_compat::OpenOptionsExt;
+        #[cfg(windows)]
         use std::os::windows::fs::OpenOptionsExt;
 
         const SHARE_READ: u32 = 1;
@@ -1340,7 +1393,7 @@ pub fn retire(sink: &Arc<SaveSink>) {
     let mut s = sink.lock();
     if !s.ended {
         // Retirement after a timeout cannot authorize a late write.
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if s.shared.is_some() {
             s.fail_shared("the shared save was retired before exit");
         }
@@ -1438,7 +1491,7 @@ fn drain_to_sink(session: &mut impl LeaveSession, raw: &mut Vec<u8>, sink: &Save
         match session.read_return(raw, nonblocking) {
             Ok(true) => {
                 let drops = session.dropped_frames();
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 if sink.is_shared() {
                     // receive may call back into shared_snapshot. Hold no sink lock here.
                     if let Err(error) = crate::play::shared_session::receive(raw, drops) {
@@ -1453,7 +1506,7 @@ fn drain_to_sink(session: &mut impl LeaveSession, raw: &mut Vec<u8>, sink: &Save
             Ok(false) => break,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 if sink.is_shared()
                     && let Err(error) = crate::play::shared_session::check_timeout()
                 {
@@ -1473,7 +1526,7 @@ fn drain_to_sink(session: &mut impl LeaveSession, raw: &mut Vec<u8>, sink: &Save
     let r = sink.report();
     eprintln!("tcpip-ui: leave drain done: {} save(s) after the leave, {} in all", r.after_leave, r.written);
     sink.end();
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     if sink.is_shared() {
         let final_report = sink.report();
         if let Some(first) = final_report.errors.first() {
@@ -1501,12 +1554,38 @@ mod tests {
     mod confirmed_worn;
     mod loopback;
     mod native;
+
     #[cfg(all(windows, feature = "world"))]
     mod same_slot;
     #[cfg(all(windows, feature = "world"))]
     mod supersede;
     #[cfg(all(windows, feature = "world"))]
     mod power_loss;
+
+    #[cfg(all(unix, d2r_world_host))]
+    #[test]
+    fn native_slot_reservation_is_exclusive_per_slot_and_released_on_drop() {
+        let d = dir("native-slot");
+        let hero = d.join("Hero.d2s");
+        let locks = [native_slot_lock(&hero).unwrap(), native_slot_lock(&d.join("Other.d2s")).unwrap()];
+        let first = reserve_native_slot(&hero).unwrap();
+        for same in [hero.clone(), d.join(".").join("Hero.d2s")] {
+            let err = reserve_native_slot(&same).err().expect("the held slot was reserved twice");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("already in use"), "{err}");
+        }
+        // Another character slot is independent, and the lock is gone with its owner.
+        let other = reserve_native_slot(&d.join("Other.d2s")).unwrap();
+        drop(first);
+        let again = reserve_native_slot(&hero).unwrap();
+        assert!(reserve_native_slot(&hero).is_err());
+        assert!(reserve_native_slot(Path::new("/")).is_err(), "a path without a leaf is invalid");
+        drop((again, other));
+        for lock in locks {
+            let _ = std::fs::remove_file(lock);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("tcpip-{name}-{}", std::process::id()));

@@ -72,10 +72,10 @@ READER = "casc-reader-rs"
 # or registry texts. When dependencies change, review each program's rows
 # against its lock and the combined licence blocks against their union.
 CLIENT_DEPENDENCIES = {
-    "crates/d2r-client.exe.txt": "95b5aa5ef6b7280678cd816f17a54312f08817547a71f17b12705da1463a4cf8",
+    "crates/d2r-client.exe.txt": "5551556215b644781f576409126acea1c13ff854e237a97a9b9b476fad608f41",
     "crates/d2r-realm.exe.txt": "fa918b2783e98feb2b1f5436ac58f79997a36fe6643cc1bc62bce3677c57746d",
-    "crates/dxbc-shader-translator.exe.txt": "c5d3082bae467f22c9c74f70f5e9bd00545980a11c251c947f5711414541044e",
-    "crate-licences.txt": "025d72322f9175cd611a7536c5e8259eda191a8511ab229f4c41ee7d6bb5bc64",
+    "crates/dxbc-shader-translator.exe.txt": "c067402d84cb7fc9d24baf455324e90f433c50fedb8c0ac65ee130adcf9b3894",
+    "crate-licences.txt": "a3644fe6e1bad26e5ea8b2a4410aeedb72385ae58e2d0db4090eaf0aff12ceff",
 }
 # The fixed first paragraph identifies d2r-client.exe as the sole MPL user.
 MPL_PREAMBLE_SHA256 = "8585828681d6a8bffd3bef22899c5083ab6c036d362203ae7de82b24c490304a"
@@ -89,7 +89,7 @@ FORK_SOURCES = {
         "e0613ac73996ecf93c1b692fd738990ec1cdb3a6be6542c357407bde12a27fca",
     ("primase-naga", "daf648d48c185bffee2b619637166009022630a2"):
         "0fef75c25095eb5d27bba2ae64e0f473fbb0755398b4ae415c6231626cc4ac08",
-    ("wgpu", "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6"):
+    ("wgpu", "3860a3c309e1bf0d5e2750df2e00018d006470e8"):
         "b3382f99853050b0712d338534038adee04c315a2ccdcaea25d611a14efb559b",
 }
 # Reviewed d2-server Windows notices. Revisions and build information

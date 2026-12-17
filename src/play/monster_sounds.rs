@@ -119,11 +119,13 @@ pub(crate) fn boss_death_followup_for(monstats_id: &str, superunique_key: Option
     }
 }
 
-/// Act Boss spawn/engagement taunt fallback for bosses whose `monsounds.txt` `Taunt` cell is blank even though
-/// their dedicated boss-dialog taunt row exists in `sounds.txt` (`diablo` / `uberdiablo` -> `monster_diablo_taunt_1`).
+/// Act Boss spawn/engagement taunt fallback for Uber bosses whose `monsounds.txt` `Taunt` cell is blank
+/// and that do not have a dedicated `0x89` pre-spawn event (`uberdiablo` -> `monster_diablo_taunt_1`).
+/// Standard Act IV `diablo` intentionally leaves `monsounds.txt` `Taunt` blank because `monster_diablo_taunt_1`
+/// is owned by `S2C 0x89` event `0x0C` (`QuestEvent::DiabloSpawn`) before Diablo materializes.
 pub(crate) fn boss_taunt_fallback(monstats_id: &str) -> Option<&'static str> {
     match monstats_id.trim().to_ascii_lowercase().as_str() {
-        "diablo" | "uberdiablo" => Some("monster_diablo_taunt_1"),
+        "uberdiablo" => Some("monster_diablo_taunt_1"),
         _ => None,
     }
 }
@@ -631,7 +633,7 @@ impl MonsterSoundTables {
         self.monsounds.get(key)
     }
 
-    /// Resolved `monsounds.txt` `Taunt` cue (with `boss_taunt_fallback` for Diablo/UberDiablo).
+    /// Resolved `monsounds.txt` `Taunt` cue (with `boss_taunt_fallback` for UberDiablo).
     pub fn taunt_sound<'a>(
         &'a self,
         monstats_id: &str,

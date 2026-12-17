@@ -145,7 +145,7 @@ impl<D,R,G> AppDevice<D,R,G> {
 impl<D,R,G> Drop for AppDevice<D,R,G> {
     fn drop(&mut self) { self.revoke_unclaimed_renderer(); }
 }
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 impl<G: Copy + Ord>
     AppDevice<
         d2r_render::world_host::app_device::AppGpu,

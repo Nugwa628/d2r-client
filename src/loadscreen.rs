@@ -74,7 +74,7 @@ thread_local! {
 }
 
 /// Attached sessions share an event-loop thread but own separate UI assets.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub fn reset_attachment() {
     STATE.with_borrow_mut(|state| *state = State::default());
 }

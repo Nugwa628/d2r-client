@@ -48,7 +48,7 @@ impl Saves {
     // The initial classic listing and unchanged peers on a clean return can
     // use verified snapshots. The selected hero still requires a Leave receipt.
     pub(in crate::realm_ui) fn entry(&self) -> (Vec<LocalCharacter>, Vec<super::Look>) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if !crate::ruleset::d2r() {
             let dirs = match self {
                 Self::Nearby => None,
@@ -392,7 +392,7 @@ impl<L: server::Launch> Tcpip<L> {
             character: Some((name, c.row.class)),
         };
         Reply::Joined(JoinedGame { generation, destination: ReturnTo::CharacterSelect, ticket, timing: None,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             direct_named_join: false,
         })
     }
@@ -445,14 +445,16 @@ impl<L: server::Launch> Tcpip<L> {
         };
         let address = std::net::SocketAddr::V4(resolved);
         let d2r = crate::ruleset::d2r();
+        let proof_cfg = crate::realm_proof::active_config();
         // This is a separate socket. Only the subsequent game logon can publish capabilities.
         if d2r {
             let installed_mods = crate::mods::installed_mod_entries();
-            match crate::wire::mod_protocol::probe_open_d2r_with_mods(
+            match crate::realm_proof::probe_open_d2r_with_mods(
                 address,
                 PROBE_TIMEOUT,
                 crate::ruleset::game_profile(),
                 &installed_mods,
+                proof_cfg.as_deref(),
             ) {
                 Ok(_) => {}
                 Err(d2_gs::d2r::ModNegotiationError::Rejected(reject)) => {
@@ -465,7 +467,9 @@ impl<L: server::Launch> Tcpip<L> {
                     return failure(connection_notice(true, &e.to_string()));
                 }
             }
-        } else if let Err(e) = d2_gs::d2gs::probe_open(address, PROBE_TIMEOUT) {
+        } else if let Err(e) =
+            crate::realm_proof::probe_open_classic(address, PROBE_TIMEOUT, proof_cfg.as_deref())
+        {
             eprintln!("tcpip-ui: probe of {resolved} failed: {e}");
             let detail = format!("No game server answered at {resolved}: {e}");
             return failure(connection_notice(false, &detail));
@@ -855,15 +859,18 @@ fn build_classic_starter(new_char: &d2r_ui::frontend::character_create::NewChara
                     let q = if spawn > 0 { spawn } else if min_s > 0 { min_s } else { max_s.max(1) };
                     q.clamp(1, i64::from(u32::MAX)) as u32
                 });
-                let lists = if idx == 1 && start_skill != 0 {
-                    vec![vec![Stat {
+                // A complete item always carries its base stat list; 1.14d writes it even when empty (only the 0x1FF
+                // terminator). D2R's weapons.txt leaves compactsave blank on the starter weapons, so they are complete
+                // items for every class, and only the first item of a class with a StartSkill has a stat in it.
+                let mut base = Vec::new();
+                if idx == 1 && start_skill != 0 {
+                    base.push(Stat {
                         id: SINGLE_SKILL,
                         param: u32::from(start_skill),
                         value: 1,
-                    }]]
-                } else {
-                    Vec::new()
-                };
+                    });
+                }
+                let lists = vec![base];
                 Some(Extended {
                     n_socketed: 0,
                     seed,
@@ -1002,7 +1009,7 @@ fn build_classic_starter(new_char: &d2r_ui::frontend::character_create::NewChara
 
 /// The game process of a build without the embedded game (`d2r-client play`) cannot upload the save: only the
 /// embedded game plays an open game.
-const EMBEDDED: bool = cfg!(all(windows, feature = "world"));
+const EMBEDDED: bool = cfg!(d2r_world_host);
 
 fn run(mut t: Tcpip, rx: Receiver<Cmd>, tx: Sender<Reply>) {
     if matches!(&t.saves, Saves::Nearby) {
@@ -1110,6 +1117,57 @@ mod tests {
 
     fn character(name: &str, path: PathBuf, progression: u8) -> LocalCharacter {
         LocalCharacter { row: CharacterRow { name: name.into(), expansion: true, level: 10, ..Default::default() }, path, progression, native_edition: None, native_birth: None, baal: [false; 3] }
+    }
+
+    /// Every class's 1.14d starter encodes and decodes back on the installed tables: the starter weapons are complete
+    /// items (D2R's weapons.txt leaves compactsave blank) and each carries exactly one base stat list, empty unless
+    /// it is the first item of a class with a StartSkill (Sorceress, Necromancer).
+    #[test]
+    #[ignore = "reads the installed charstats.txt and item tables (D2R_GAME_FILES)"]
+    fn classic_starters_of_every_class_encode_and_decode() {
+        use d2_tables::{TxtSaveTables, table::Table};
+        let files = d2r_assets::gamefiles::require();
+        let read = |path: &str| {
+            let raw = files.read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            Table::parse(path, raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
+        };
+        let isc = match d2_tables::classic114::prepare() {
+            d2_tables::classic114::Outcome::Set { path, .. } => {
+                let raw = std::fs::read(&path).unwrap();
+                Table::parse("itemstatcost", raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))
+            }
+            _ => read("data/global/excel/itemstatcost.txt"),
+        };
+        let (types, weapons, armor, misc) = (
+            read("data/global/excel/itemtypes.txt"),
+            read("data/global/excel/weapons.txt"),
+            read("data/global/excel/armor.txt"),
+            read("data/global/excel/misc.txt"),
+        );
+        let tables = TxtSaveTables::from_tables(&isc, &types, [&weapons, &armor, &misc]);
+        let mut built = 0;
+        for class in 0..=6u8 {
+            for expansion in [false, true] {
+                if matches!(class, 5 | 6) && !expansion {
+                    continue;
+                }
+                let name = format!("Starter{}{}", ["Ama", "Sor", "Nec", "Pal", "Bar", "Dru", "Asn"][usize::from(class)], if expansion { "X" } else { "C" });
+                let new_char = d2r_ui::frontend::character_create::NewCharacter { name: name.clone(), class, hardcore: false, ladder: false, expansion };
+                let bytes = build_classic_starter(&new_char).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let save = d2_save::character::read(&bytes, &tables).unwrap_or_else(|e| panic!("{name}: decode: {e}"));
+                assert_eq!((save.name(), save.header.class, save.header.expansion), (name.clone(), class, expansion));
+                assert!(!save.items.player.is_empty(), "{name}: no starter items");
+                let complete: Vec<_> = save.items.player.iter().filter_map(|s| s.item.ext.as_ref().map(|e| (s.item.code_str(), e))).collect();
+                assert!(!complete.is_empty(), "{name}: no complete starter item");
+                for (code, ext) in &complete {
+                    assert_eq!(ext.lists.len(), 1, "{name} {code}: stat lists {:?}", ext.lists);
+                }
+                let skill_stats = complete.iter().flat_map(|(_, e)| &e.lists[0]).filter(|s| s.id == 107).count();
+                assert_eq!(skill_stats, usize::from(matches!(class, 1 | 2)), "{name}: StartSkill stats");
+                built += 1;
+            }
+        }
+        assert_eq!(built, 12);
     }
 
     #[test]

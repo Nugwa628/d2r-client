@@ -257,6 +257,18 @@ fn the_command_line_and_the_game_name() {
     assert_eq!(game_name(""), "TCPIP");
 }
 
+// Off Windows there is no installed-game folder to default to: the server refuses to start without one.
+#[cfg(not(windows))]
+#[test]
+fn a_missing_game_data_folder_asks_for_d2r_game_or_the_flag() {
+    use crate::mods::ServerModArgs;
+    let config = ServerConfig { exe: "d2-server".into(), data: "d2r".into(), data_dir: PathBuf::new(), ready_timeout: Duration::from_secs(1) };
+    let err = server_args(&config, crate::ruleset::d2r(), false, &ServerModArgs::None).unwrap_err();
+    assert!(err.contains("D2R_GAME") && err.contains("--server-data-dir"), "{err}");
+    let named = ServerConfig { data_dir: "/games/d2r".into(), ..config };
+    assert!(server_args(&named, crate::ruleset::d2r(), false, &ServerModArgs::None).is_ok());
+}
+
 #[test]
 fn d2r_host_switch_is_explicit_and_independent_of_the_data_source() {
     use crate::mods::ServerModArgs;

@@ -1904,7 +1904,7 @@ number = 4
         assert_eq!(strings.resolve_key_with(&hooks, "sysmsg3").as_deref(), Some("%s joined"));
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     fn loot_evaluate_rust_and_wasm_compose_with_existing_filter_and_teardown() {
         use std::collections::{BTreeMap, BTreeSet};

@@ -42,6 +42,7 @@ d2-compat = { path = "../d2-proto/crates/d2-compat" }
 d2-gs = { path = "../d2-proto/crates/d2-gs" }
 d2-items = { path = "../d2-proto/crates/d2-items" }
 d2-mod = { path = "../d2-proto/crates/d2-mod" }
+d2-realm-tls = { path = "../d2-proto/crates/d2-realm-tls" }
 d2-save = { path = "../d2-proto/crates/d2-save" }
 d2-tables = { path = "../d2-proto/crates/d2-tables" }
 

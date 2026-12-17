@@ -75,6 +75,12 @@ const HORADRIC_STAFF_SPIN_DURATION_MS: u64 = 15_200;
 /// Cairn Stones lightning storm opening delay (`missiles.txt` 288 `Param1`/`CltParam1` = 40 frames at 25 Hz = 1600 ms):
 /// `cairn_success` rings over the glowing stones first; at 1600 ms the lightning storm begins and stone loops fade out.
 const CAIRN_STORM_OPEN_DELAY_MS: u64 = 40 * 40;
+/// Diablo spawn taunt delay: `missiles.txt` 372 `diablo appears` (`Range = 300` at 25 Hz) plays
+/// `monster_diablo_taunt_1` non-positionally at client frame 50 remaining (`(300 - 50) * 40 ms = 10000 ms`),
+/// after the 5th-seal earthquake while Diablo has not yet materialized at the Chaos Sanctuary star (~16 s).
+pub const DIABLO_APPEARS_TAUNT_DELAY_MS: u64 = (300 - 50) * 40;
+/// Installed `monsters.json` speaker key for Diablo's pre-spawn taunt subtitle.
+const DIABLO_SPEAKER_KEY: &str = "Diablo";
 
 struct ScheduledCue {
     at_ms: u64,
@@ -310,7 +316,11 @@ impl QuestSetpieces {
             }
             QuestEvent::DiabloSpawn => {
                 self.set_diablo_appeared_vis(true);
-                sounds.play_resolved("monster_diablo_taunt_1");
+                self.cues.push(ScheduledCue {
+                    at_ms: now_ms + DIABLO_APPEARS_TAUNT_DELAY_MS,
+                    sound: "monster_diablo_taunt_1",
+                    pos: None,
+                });
                 #[cfg(feature = "world")]
                 {
                     d2r_render::camera::shake::viewer::world_shown();
@@ -630,6 +640,14 @@ fn cain_gibbet_line(
     crate::hero_speech::subtitle_line(hooks, format, speaker, Some(vo_key), vo_text)
 }
 
+/// Format Diablo's localized pre-spawn taunt subtitle ("Diablo says: Not even death can save you from me…")
+/// from installed `ui.json`, `monsters.json`, and `vo.json` tables.
+pub fn diablo_taunt_subtitle(vo_key: &str) -> Option<String> {
+    let strings = crate::wire::strings::ClassicStrings::installed();
+    let speaker = strings.key(DIABLO_SPEAKER_KEY).unwrap_or(DIABLO_SPEAKER_KEY);
+    crate::play::taunt_chat::line(speaker, vo_key)
+}
+
 /// Whether the Den of Evil (quest index 1) is still uncleared in this game.
 pub fn den_quest_uncleared(
     picks: Option<&[u8]>,
@@ -880,5 +898,36 @@ mod tests {
             vo.key(CAIN_GIBBET_CRY_VO_KEY),
         );
         assert_eq!(line.as_deref(), Some("Deckard Cain says: Help!"));
+    }
+
+    #[test]
+    fn diablo_spawn_schedules_taunt_before_spawn_without_double_play() {
+        let mut qs = QuestSetpieces::default();
+        let mut sounds = crate::item_sounds::ItemSounds::silent("test");
+
+        qs.on_quest_event(Some((1, QuestEvent::DiabloSpawn)), &mut sounds, 5000);
+        assert!(qs.diablo_appeared_vis);
+        assert!(
+            sounds.resolved_sounds().is_empty(),
+            "monster_diablo_taunt_1 must wait for the diablo-appears countdown, not fire at seal click"
+        );
+        assert_eq!(qs.cues.len(), 1);
+        assert_eq!(qs.cues[0].sound, "monster_diablo_taunt_1");
+        assert_eq!(qs.cues[0].at_ms, 5000 + DIABLO_APPEARS_TAUNT_DELAY_MS);
+        assert_eq!(qs.cues[0].pos, None, "Diablo pre-spawn taunt is non-positional");
+
+        qs.tick(&mut sounds, Some(Position { x: 7780, y: 5280 }), 5000 + DIABLO_APPEARS_TAUNT_DELAY_MS - 1);
+        assert!(sounds.resolved_sounds().is_empty());
+
+        qs.tick(&mut sounds, Some(Position { x: 7780, y: 5280 }), 5000 + DIABLO_APPEARS_TAUNT_DELAY_MS);
+        assert_eq!(sounds.resolved_sounds(), &["monster_diablo_taunt_1"]);
+        assert!(qs.cues.is_empty());
+
+        // Standard Act IV Diablo must not double-play on 0xAC / 0x2C taunt.
+        assert_eq!(crate::play::monster_sounds::boss_taunt_fallback("diablo"), None);
+        assert_eq!(
+            crate::play::monster_sounds::boss_taunt_fallback("uberdiablo"),
+            Some("monster_diablo_taunt_1")
+        );
     }
 }

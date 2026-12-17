@@ -130,16 +130,16 @@ mod bash_approach;
 mod area_voice;
 mod melee_approach; // A melee skill at a monster out of reach walks to it first
 mod remote_move_targets;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod attached_network;
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/_hook_play.rs"));
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) mod shared_session;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 mod shared_projection;
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn shared_enabled(profile: Option<d2_gs::d2r::Profile>) -> bool {
     profile.is_some_and(d2_gs::d2r::Profile::shared_stash)
 }
@@ -181,7 +181,7 @@ mod stash_open_hold_tests {
     }
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn competes_with_shared(action: Action) -> bool {
     use crate::wire::commands::WireCommand as Wire;
     matches!(action,
@@ -203,7 +203,7 @@ fn competes_with_shared(action: Action) -> bool {
     )
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn shared_matches(
     opened: u32, generation: u64, current_open: Option<u32>, town: Option<bool>,
     current: Option<(u64, bool)>, busy: bool,
@@ -372,7 +372,7 @@ mod shared_bank_tests {
 mod friendly_aim;
 mod warlock_guidance;
 mod grim_ward_spot; // Grim Ward totem point (D2R_GRIM_WARD_SPOT=0 off)
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) use attached_network::{
     CheckedNetworkEvent, CheckedNetworkStartError, NetworkReceipt,
     AttachedNetwork, AttachedNetworkEvent, AttachedNetworkOutcome, AttachedNetworkPhase,
@@ -559,7 +559,7 @@ pub use d2r_client_core::play::open_assets; // crates/client-split: library side
 
 /// The installed item rules for the belt guard and the equip gate; None without game files (both stay local).
 /// The installed generator's Act I Camp/Moor rooms for an act seed (the walk-out plan of the cast and move scripts).
-#[cfg(all(feature = "world", windows))]
+#[cfg(d2r_world_host)]
 /// stall (release gate `Roof` step): the approach tolerance of a roof box centre, and the reach a box's centre
 /// must have on the client's route to be chosen (`crate::gate_approach::reachable_spot`).
 const ROOF_TOL: u32 = 3;
@@ -918,7 +918,7 @@ fn skills_view_for(
     })
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn connected_loot_facts(
     world: &ClientWorld,
     ground_items: &[crate::ground_pick::GroundItemView],
@@ -2711,7 +2711,7 @@ impl Network {
         {
             return Ok(true);
         }
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if !action.matches_bank_mode(shared_enabled(self.session.d2r_profile()))
             || (competes_with_shared(action) && shared_session::current().is_some_and(|(_, _, pending)| pending))
             || shared_session::blocks_drop(action, self.world.player_id, &self.world.items)
@@ -3672,13 +3672,13 @@ impl Network {
             }
             Action::ChronicleReward { generation, kind, enabled } => {
                 // matches_bank_mode above has checked the exact negotiated profile.
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 crate::chronicle::toggle(&mut self.session, generation, kind, enabled)?;
-                #[cfg(not(all(windows, feature = "world")))]
+                #[cfg(not(d2r_world_host))]
                 let _ = (generation, kind, enabled);
             }
             Action::SharedBank { opened, generation, action } => {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 {
                     let current = shared_session::current().map(|(id, _, pending)| (id, pending));
                     let busy = self.inventory.busy() || self.belt.busy() || self.wire.item_use.waiting(now)
@@ -3696,7 +3696,7 @@ impl Network {
                             |request| self.session.send_shared_stash(request))?;
                     }
                 }
-                #[cfg(not(all(windows, feature = "world")))]
+                #[cfg(not(d2r_world_host))]
                 let _ = (opened, generation, action);
             }
             Action::CloseStash { opened } => {
@@ -5318,7 +5318,7 @@ impl Network {
         }
         let Some(feed) = self.cast_feed.clone() else { return Ok(true) };
         let now = self.now_ms();
-        #[cfg(all(feature = "world", windows))]
+        #[cfg(d2r_world_host)]
         if let Some(id) = self.pointer.identity().filter(|id| id.act == 0) {
             if self.portal_den.map(|(seed, _)| seed) != Some(id.seed) {
                 let target = crate::portal_script::den_target(id.seed, usize::from(self.session.flags.difficulty)).unwrap_or_else(|e| {
@@ -5566,7 +5566,7 @@ impl Network {
         let solo = self.world.party.others() == 0;
         let world_ready = crate::presentation::world_audio_ready();
         self.pointer.portals_mut().set_solo(solo); // Solo portal label
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if shared_enabled(self.session.d2r_profile()) {
             crate::chronicle::set_local_player(self.world.player_id);
             self.pointer.portals_mut().sync_chronicle_portals_by_owner(crate::chronicle::mask);
@@ -6267,7 +6267,7 @@ impl Network {
                 #[cfg(not(feature = "world"))]
                 let rooms: Vec<(u8, u16, u16)> = Vec::new();
                 // Prefer the generated plan when available. Revealed rooms may not yet include the Moor.
-                #[cfg(all(feature = "world", windows))]
+                #[cfg(d2r_world_host)]
                 let plan = match (position, self.pointer.identity()) {
                     (Some(here), Some(id)) if id.act == 0 => {
                         let difficulty = usize::from(self.session.flags.difficulty);
@@ -6275,7 +6275,7 @@ impl Network {
                     }
                     _ => None,
                 };
-                #[cfg(not(all(feature = "world", windows)))]
+                #[cfg(not(d2r_world_host))]
                 let plan: Option<(Option<(u16, u16)>, bool)> = None;
                 let facts = |here| plan.unwrap_or_else(|| crate::cast_script::walk_facts(&rooms, here, WALKOUT_LEVEL)).0;
                 match position.and_then(|here| facts(here).map(|e| (here, e))) {
@@ -7864,7 +7864,7 @@ impl Network {
             Move::TownPortal => self.town_portal(position),
             Move::BuyFill { code } => self.buy_fill(code),
             Move::ChronicleReward { kind, enabled } => {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 {
                     use d2r_ui::chronicle::model::Kind;
                     let now = self.now_ms();
@@ -7892,14 +7892,14 @@ impl Network {
                         (format!("chronicle reward skipped (no Chronicle view) kind={reward:?} enabled={enabled} t_ms={now}"), Ok(true))
                     }
                 }
-                #[cfg(not(all(windows, feature = "world")))]
+                #[cfg(not(d2r_world_host))]
                 {
                     let _ = (kind, enabled);
                     ("chronicle reward unavailable in non-world build".into(), Ok(true))
                 }
             }
             Move::Hand { script } => {
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 crate::presentation::arm_realm_hand(script, "travel-");
                 (format!("hand script armed: {script}"), Ok(true))
             }
@@ -8063,7 +8063,7 @@ impl Network {
         let rooms: Vec<(u8, u16, u16)> = Vec::new();
         // The installed generator's Camp/Moor plan for the act seed (as the world host resolves mixed reveals); the
         // revealed rooms only until it is resolved.
-        #[cfg(all(feature = "world", windows))]
+        #[cfg(d2r_world_host)]
         let plan_facts = match (walkout, position, self.pointer.identity()) {
             (Some(level), Some(here), Some(id)) if id.act == 0 => {
                 let difficulty = usize::from(self.session.flags.difficulty);
@@ -8071,7 +8071,7 @@ impl Network {
             }
             _ => None,
         };
-        #[cfg(not(all(feature = "world", windows)))]
+        #[cfg(not(d2r_world_host))]
         let plan_facts = None;
         let (exit, out) = match (walkout, position) {
             (Some(level), Some(here)) => plan_facts.unwrap_or_else(|| crate::cast_script::walk_facts(&rooms, here, level)),
@@ -9419,7 +9419,23 @@ impl Network {
         self.monster_sounds.tick(&mut self.sounds, self.world.position, now);
         self.andariel_death.tick(&mut self.sounds, self.world.position, now); // Andariel death control sounds
         self.boss_deaths.tick(&mut self.sounds, self.world.position, now); // Boss death control sounds
+        let setpiece_taunt_chat = taunt_chat::on();
+        if setpiece_taunt_chat {
+            let _ = taunt_chat::take_started();
+        }
         self.quest_setpieces.tick(&mut self.sounds, self.world.position, now); // Quest setpiece cues & bounded loops
+        if setpiece_taunt_chat
+            && let Some(key) = taunt_chat::take_started()
+        {
+            match quest_setpieces::diablo_taunt_subtitle(&key) {
+                Some(line) => {
+                    eprintln!("diablo spawn taunt chat: {line} ({key}) at {now} ms");
+                    self.wire.log.push_local_speech(line, crate::hero_speech::SPEECH_COLOR, now);
+                    self.wire.bump_for_notice();
+                }
+                None => eprintln!("diablo spawn taunt chat: no line for {key}"),
+            }
+        }
         if let Some(vo_key) = self.quest_setpieces.tick_cain_gibbet_cry(
             crate::casts::hero_level(&self.world),
             self.world.position,
@@ -9527,7 +9543,7 @@ impl PlayNetwork {
         let preloaded = (!prep_off_main).then(|| (load_item_rules(), load_skill_requirements(), load_waypoint_levels()));
         let stash_variant = presentation::GameMode::of_character(session.flags.expansion).inventory_variant();
         let stash_grid = d2r_ui::stash_panel::server_grid(stash_variant);
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         let stash_grid = if shared_enabled(session.d2r_profile()) { [10, 10] } else { stash_grid };
         let mut ui = UiCommandGuard::new();
         ui.set_expansion(session.flags.expansion);
@@ -9676,7 +9692,7 @@ impl PlayNetwork {
             let _end_first = publisher.end_first();
             let mut warlock_starts = crate::cast_sounds::WarlockStartSounds::default();
             let mut remote_wards = crate::cast_sounds::RemoteWardSounds::default();
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             let mut custom_loot_sounds = crate::loot::sounds::CustomSoundPlayer::new();
             let mut published = None;
             #[cfg(feature = "world")]
@@ -9687,7 +9703,7 @@ impl PlayNetwork {
             let mut overhead_dirty = false;
             let base_read_ms = if crate::inventory_actions::fast_stash_drop_on() { 10 } else { WORLD_READ_MS };
             let mut read_ms = WORLD_READ_MS;
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             let mut retirement_timeout = false;
             let mut delivered_drops = 0;
             while !stopped_ref.load(Ordering::Acquire) && !publisher.is_closed() {
@@ -9701,7 +9717,7 @@ impl PlayNetwork {
                 for name in ui_sound_rx.drain() {
                     net.sounds.play_resolved(&name);
                 }
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 for filename in ui_sound_rx.take_custom_loot() {
                     if net.sounds.audible() {
                         custom_loot_sounds.play(&filename);
@@ -9758,7 +9774,7 @@ impl PlayNetwork {
                                 }
                             }
                             let event = crate::world::narrow_attribute(event);
-                            #[cfg(all(windows, feature = "world"))]
+                            #[cfg(d2r_world_host)]
                             shared_session::receive(&net.wire_frame, net.session.dropped_frames())?;
                             if !native_realm && net.session.dropped_frames() != delivered_drops {
                                 delivered_drops = net.session.dropped_frames();
@@ -9914,7 +9930,7 @@ impl PlayNetwork {
                             // item 8: the state overlay cues of this frame; the shrine states hold
                             // their overlay on the unit until the state ends (`unit_overlay_visual::state_commands`).
                             // Draining also bounds the cue queue, which nothing else reads in the window client.
-                            #[cfg(all(feature = "world", windows))]
+                            #[cfg(d2r_world_host)]
                             let overlay_cues = net.wire.take_state_overlays_with_chronicle(
                                 &net.world,
                                 net.movement.players.units.iter().filter(|(_, p)| p.corpse_of.is_none())
@@ -9995,9 +10011,9 @@ impl PlayNetwork {
                     }
                 }
                 // A quiet socket still has to expire an unanswered shared request.
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 shared_session::check_timeout()?;
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 if shared_session::retirement_expired(net.world.player_id, &net.world.items, Instant::now()) {
                     retirement_timeout = true;
                     break;
@@ -10152,11 +10168,11 @@ impl PlayNetwork {
                     net.stash_grid,
                     stash_gold_pending,
                 );
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 let shared_negotiated = shared_enabled(net.session.d2r_profile());
-                #[cfg(not(all(windows, feature = "world")))]
+                #[cfg(not(d2r_world_host))]
                 let shared_negotiated = false;
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 let chronicle = if shared_negotiated {
                     if !net.session.world_event_buffered()
                         && shared_session::current().is_some_and(|(_, _, pending)| !pending)
@@ -10167,15 +10183,15 @@ impl PlayNetwork {
                 } else {
                     None
                 };
-                #[cfg(not(all(windows, feature = "world")))]
+                #[cfg(not(d2r_world_host))]
                 let chronicle = None;
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 let shared_bank = if stash.is_some() && shared_negotiated {
                     net.stash_views.publish_shared(shared_session::current(), &mut net.world.items, shared_projection::project)
                 } else {
                     None
                 };
-                #[cfg(not(all(windows, feature = "world")))]
+                #[cfg(not(d2r_world_host))]
                 let shared_bank = None;
                 // Keep the server menu identity while refreshing its current level from confirmed rooms.
                 let waypoint = net.waypoint_views.publish(&net.world.waypoints, crate::casts::waypoint_level(&net.world));
@@ -10387,7 +10403,7 @@ impl PlayNetwork {
                         &|l| net.price_wire.header(l),
                     );
                     let ground_items = crate::ground_pick::ground_items(&world.items);
-                    #[cfg(all(windows, feature = "world"))]
+                    #[cfg(d2r_world_host)]
                     let loot_facts = connected_loot_facts(world, &ground_items, difficulty);
                     publisher.publish(Snapshot {
                         fury_form,
@@ -10463,7 +10479,7 @@ impl PlayNetwork {
                         // automap: the ground items of the same item state (the item revision in the change key
                         // covers them); pickable only with a frame's drawn boxes (`crate::ground_pick`).
                         ground_items: Some(Arc::new(ground_items)),
-                        #[cfg(all(windows, feature = "world"))]
+                        #[cfg(d2r_world_host)]
                         loot_facts: Some(Arc::new(loot_facts)),
                         world_identity,
                         #[cfg(feature = "world")]
@@ -10541,7 +10557,7 @@ impl PlayNetwork {
             }
             net.session.send(Command::Leave)?;
             sent_leave = true;
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             if retirement_timeout {
                 return Err(io::Error::new(io::ErrorKind::TimedOut,
                     "Shared stash deposit confirmed but the backpack item did not retire. Rejoin to refresh inventory."));

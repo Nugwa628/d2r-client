@@ -86,6 +86,8 @@ struct Run {
 pub struct BossDeaths {
     armed: HashSet<(ServerUnitId, u32)>,
     runs: Vec<Run>,
+    baal_died: bool,
+    pending_tyrael_wings: Option<[f32; 2]>,
 }
 
 impl BossDeaths {
@@ -99,10 +101,13 @@ impl BossDeaths {
             }
         }
         self.runs.clear();
+        self.baal_died = false;
+        self.pending_tyrael_wings = None;
     }
 
     /// Returns `(unit, spawn, kind)` on the first confirmed DEATH transition of a matching boss spawn.
     /// Already-dead corpses sent via `Assign` never trigger.
+    /// Also arms Tyrael's wing descent sound cue when `tyrael3` (class 521) spawns after a live Baal death.
     pub fn died(
         &mut self,
         monsters: &MonsterRegistry,
@@ -110,10 +115,26 @@ impl BossDeaths {
     ) -> Option<(ServerUnitId, u32, BossEventKind)> {
         if let WorldEvent::ActLoaded { .. } = event {
             self.armed.clear();
+            self.baal_died = false;
+            self.pending_tyrael_wings = None;
             return None;
         }
         let WorldEvent::Monster(packet) = event else { return None };
-        if matches!(packet, MonsterPacket::Assign(_) | MonsterPacket::Removed { .. }) {
+        if let MonsterPacket::Assign(assign) = packet {
+            if self.baal_died {
+                let is_tyrael3 = assign.class.0 == 521
+                    || monsters
+                        .get(assign.id)
+                        .and_then(|u| u.class.id.as_deref())
+                        .is_some_and(|id| id.eq_ignore_ascii_case("tyrael3"));
+                if is_tyrael3 {
+                    self.baal_died = false;
+                    self.pending_tyrael_wings = Some([f32::from(assign.position.x), f32::from(assign.position.y)]);
+                }
+            }
+            return None;
+        }
+        if matches!(packet, MonsterPacket::Removed { .. }) {
             return None;
         }
         if packet.modes().first() != Some(&mode::DEATH) {
@@ -127,7 +148,14 @@ impl BossDeaths {
             _ => None,
         };
         let kind = classify_boss(mid, superunique_key)?;
-        self.armed.insert((id, unit.spawn)).then_some((id, unit.spawn, kind))
+        if self.armed.insert((id, unit.spawn)) {
+            if kind == BossEventKind::Baal {
+                self.baal_died = true;
+            }
+            Some((id, unit.spawn, kind))
+        } else {
+            None
+        }
     }
 
     /// Starts the boss death VFX control (under `world` feature), camera shake, and scheduled audio cues.
@@ -213,6 +241,17 @@ impl BossDeaths {
         listener: Option<Position>,
         now_ms: u64,
     ) {
+        if let Some(pos) = self.pending_tyrael_wings.take() {
+            self.runs.push(Run {
+                pos,
+                cues: vec![
+                    (now_ms, "npc_tyrael_wings_hd2", [0.0; 2]),
+                    (now_ms + 2_800, "npc_tyrael_wings_hd2", [0.0; 2]),
+                ],
+                next: 0,
+                loop_state: None,
+            });
+        }
         if self.runs.is_empty() {
             return;
         }
@@ -289,5 +328,34 @@ mod tests {
         bd.start(&reg, id, BossEventKind::Shenk, 1000);
         let stingers: Vec<&str> = d2r_audio::music::take_stinger_requests().into_iter().map(|s| s.event).collect();
         assert_eq!(stingers, vec!["shenk"]);
+    }
+
+    #[test]
+    fn tyrael3_arrival_after_baal_death_arms_wing_sound_once() {
+        use d2_gs::monsters::{Life128, MonsterAssign, MonsterClassId, MonsterPacket};
+        let reg = MonsterRegistry::new(None);
+        let tyrael_id = ServerUnitId(5210);
+        let mut bd = BossDeaths::default();
+        let tyrael_assign = WorldEvent::Monster(MonsterPacket::Assign(MonsterAssign {
+            id: tyrael_id,
+            class: MonsterClassId(521),
+            position: Position { x: 195, y: 195 },
+            life: Life128(128),
+            bits: Vec::new(),
+        }));
+        // Spawning tyrael3 before Baal dies must not arm arrival wing sound.
+        assert_eq!(bd.died(&reg, &tyrael_assign), None);
+        assert!(bd.pending_tyrael_wings.is_none());
+
+        // After a confirmed live Baal death, tyrael3 Assign arms the wing descent cue once.
+        bd.baal_died = true;
+        assert_eq!(bd.died(&reg, &tyrael_assign), None);
+        assert_eq!(bd.pending_tyrael_wings, Some([195.0, 195.0]));
+        assert!(!bd.baal_died);
+
+        // A second Assign does not re-arm the arrival cue.
+        bd.pending_tyrael_wings = None;
+        assert_eq!(bd.died(&reg, &tyrael_assign), None);
+        assert!(bd.pending_tyrael_wings.is_none());
     }
 }

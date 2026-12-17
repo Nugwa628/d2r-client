@@ -204,7 +204,7 @@ def stage(root: Path, env: dict):
     hashes = component_hashes(base, downloaded=False)
     src = layout.sources(root=root)
     sources = layout.flat(src)
-    require(not src["problems"] and src["repos"].keys() == REPOS and src["forks"].keys() <= set(layout.FORKS)
+    require(not src["problems"] and src["repos"].keys() == REPOS and src["forks"].keys() <= set(layout.FORKS) | {"bnet-crypt-vm"}
             and all(re.fullmatch("[0-9a-f]{40}", value) for value in sources.values())
             and sources["d2r-client"] == env["GITHUB_SHA"], "Wrong source revisions")
     require(re.fullmatch("[0-9]+", env["GITHUB_RUN_ID"]), "Invalid build inputs")

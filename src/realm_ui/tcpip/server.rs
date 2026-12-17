@@ -57,6 +57,10 @@ fn server_args(
     if d2r && config.data != "d2r" {
         return Err("--d2r requires --server-data d2r".into());
     }
+    #[cfg(not(windows))]
+    if config.data_dir.as_os_str().is_empty() {
+        return Err(super::NO_DATA_DIR.into());
+    }
     let dir = config.data_dir.display().to_string();
     let reserved = ["--d2r", "--shared-stash", "--mods-dir", "--no-mods"];
     if reserved.iter().any(|&flag| dir == flag || config.data == flag) {

@@ -36,7 +36,7 @@ pub fn open_assets() -> Result<(), Box<dyn std::error::Error>> {
                 });
         }
     }
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     d2r_render::prepared::packaging::direct::DirectSession::prewarm_shared();
     crate::presentation::prewarm_ui_instance();
     Ok(())

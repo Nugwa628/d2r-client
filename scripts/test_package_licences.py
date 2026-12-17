@@ -204,6 +204,15 @@ with tempfile.TemporaryDirectory() as d:
     for exe in ("d2r-client.exe", "d2r-realm.exe", "dxbc-shader-translator.exe"):
         write(exes / exe, exe.encode())
     tree = PL.Tree(root)
+    vm_repo = PL.OWNER + "bnet-crypt-vm"
+    pin = "a" * 40
+    vm = dict(name="bnet-crypt-vm", repository=vm_repo, source=f"git+{vm_repo}?rev={pin}#{pin}")
+    check("first-party VM", tree.kind(vm), "own")
+    check("VM source retains pin", tree.source_label(vm), f"git {vm_repo} {pin}")
+    check("unrelated package", tree.kind(dict(vm, name="another-crate")), "third-party")
+    check("foreign VM", tree.kind(dict(vm, source=vm["source"].replace(PL.OWNER, "https://example.org/"))),
+          "third-party")
+    check("VM revision mismatch", tree.kind(dict(vm, source=vm["source"][:-1] + "b")), "third-party")
     manifest, files = PL.generate(tree, metas, exes)
     names = sorted(files)
     check("stage file list", names, sorted([

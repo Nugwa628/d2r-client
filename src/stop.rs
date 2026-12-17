@@ -28,8 +28,15 @@ pub fn watch() {
     });
 }
 
+/// Without Win32 windows to enumerate (not Windows) nothing is posted: 0. The window's own close path ends the process.
+#[cfg(not(windows))]
+pub fn close_own_windows() -> usize {
+    0
+}
+
 /// Posts WM_CLOSE to every visible top-level window of this process; the count. Also the end of a stage recording
 /// (fx-stage HOOK, `offline_stage`).
+#[cfg(windows)]
 pub fn close_own_windows() -> usize {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE};

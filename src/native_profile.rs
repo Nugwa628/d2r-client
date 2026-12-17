@@ -498,7 +498,7 @@ value = "1"
         check_session(Some(vanilla), DataProfile::D2r34Vanilla).unwrap();
         check_session(Some(extended), DataProfile::D2r34Extended).unwrap();
         let missing = check_session(Some(vanilla), DataProfile::D2r34Extended).unwrap_err();
-        assert!(missing.contains("needs the D2RX wide-stat capability") && missing.contains("0x400"), "{missing}");
+        assert!(missing.contains("needs the D2RX wide-stat capability") && missing.contains("0x800"), "{missing}");
         let unexpected = check_session(Some(extended), DataProfile::D2r34Vanilla).unwrap_err();
         assert!(unexpected.contains("9-bit") && unexpected.contains("d2r34-vanilla"), "{unexpected}");
         assert!(check_session(None, DataProfile::D2r34Extended).unwrap_err().contains("No negotiated"));

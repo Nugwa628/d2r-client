@@ -64,6 +64,9 @@ pub mod window {
     pub use move_input::{GroundLeg, GroundPress, GroundRouteOffer, GroundWriteResult, world_audio_ready};
 }
 
+/// The wgpu backend the world host opens its device on: DX12 on Windows, Vulkan elsewhere (Linux).
+pub const WORLD_BACKEND: &str = if cfg!(windows) { "dx12" } else { "vulkan" };
+
 /// Standalone UI windows and headless captures use only DX12 on Windows. Set the mask
 /// before instance creation so wgpu never initializes another backend for these paths.
 pub fn ui_instance_descriptor() -> wgpu::InstanceDescriptor {
@@ -246,7 +249,7 @@ pub struct Snapshot {
     /// spawn, server subtile, original name and picture). The window makes them pickable only with the boxes the world
     /// renderer drew this frame (`world_view::FrameBounds::items`). None without a server.
     pub ground_items: Option<Arc<Vec<crate::ground_pick::GroundItemView>>>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     pub loot_facts: Option<Arc<std::collections::BTreeMap<crate::ground_pick::GroundKey, crate::loot::Facts>>>,
     /// The server's act, town and seed from `0x03` (`world_feed::WorldIdentity`).
     pub world_identity: Option<crate::world_feed::WorldIdentity>,
@@ -2120,7 +2123,7 @@ pub fn offline_snapshot() -> Snapshot {
         // No server: no pointer state and no world, so `--ui-preview` opens no world host.
         world_pointer: None,
         ground_items: None,
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         loot_facts: None,
         world_identity: None,
         #[cfg(feature = "world")]

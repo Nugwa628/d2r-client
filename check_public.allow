@@ -1,0 +1,4 @@
+# Generic-check false positives in upstream test fixtures (see tools/check_public.py).
+scripts/test_package_licences.py :: d2r-client@0\.1\.0
+scripts/test_windows_pins.py :: ssh://git@github\.com/5andr0/
+src/cookie_check.rs :: let base = PathBuf::from\(.C:.*AppData.*Local.\);

@@ -324,6 +324,13 @@ class Tree:
             return "own" if hit and not (rel and rel[0] in (".native-deps", ".patched")) else "third-party"
         if src.startswith("git+") and any(git_repo_url(src) == OWNER + r for r in OWN_REPOS):
             return "own"
+        # The project's standalone VM is fetched by Cargo. Keep the exact source
+        # and its declared licence status in the inventory, even without a sibling checkout.
+        vm = OWNER + "bnet-crypt-vm"
+        rev = git_rev(src)
+        if (pkg["name"] == "bnet-crypt-vm" and pkg.get("repository") == vm and rev
+                and src == f"git+{vm}?rev={rev}#{rev}"):
+            return "own"
         return "third-party"
 
     def source_label(self, pkg: dict) -> str:

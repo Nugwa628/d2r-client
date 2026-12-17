@@ -228,7 +228,7 @@ pub struct JoinedGame {
     pub destination: ReturnTo,
     pub ticket: GameTicket,
     pub(super) timing: Option<Accepted>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     pub(super) direct_named_join: bool,
 }
 
@@ -423,7 +423,7 @@ impl Worker {
         let _ = self.commands.send(cmd);
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     pub(super) fn join_for_witness(&mut self) -> bool {
         let _ = self.commands.send(Cmd::Quit);
         self.thread.take().is_some_and(|thread| thread.join().is_ok())
@@ -1185,7 +1185,7 @@ impl Realm {
         ticket.character = Some((character, class));
         let generation = self.game_returns.handoff(game);
         Ok(Reply::Joined(JoinedGame { generation, destination, ticket, timing,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             direct_named_join: false,
         }))
     }
@@ -1508,7 +1508,7 @@ impl Realm {
             Cmd::CancelCreate => return Ok(None),
             Cmd::JoinGame { name, password, timing } => {
                 let reply = self.join_game(&name, &password, ReturnTo::Lobby, timing)?;
-                #[cfg(all(windows, feature = "world"))]
+                #[cfg(d2r_world_host)]
                 let reply = match reply {
                     Reply::Joined(game) => Reply::Joined(JoinedGame { direct_named_join: true, ..game }),
                     other => other,

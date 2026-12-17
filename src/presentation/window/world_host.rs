@@ -128,7 +128,7 @@ use crate::world_feed::{CommandInbox, UnitCommand, WorldIdentity};
 /// `PRIME_LIMIT`). The pipelines and windows the first frames create are then made on this thread, not in
 /// window-thread frames (a first start of a new build on a PC: 6-7 s single frames on the window thread).
 /// `D2R_CLIENT_PRIME_ON_OPEN=0`: no priming here, the window's frames prime as before.
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 fn open_host(open: WorldOpenOptions, prime: Option<Prime>, inputs: crate::world_pointer::ObjectInput,
     ticket: Option<crate::realm_ui::game_lease::WorldTicket>,
 ) -> Result<Box<dyn GroundWorldHost + Send>, String> {
@@ -228,7 +228,7 @@ fn prime_on_open() -> bool {
 }
 
 /// `WorldScene` exists only on Windows (`cfg(all(windows, feature = "map-viewer"))`).
-#[cfg(not(windows))]
+#[cfg(not(d2r_world_host))]
 fn open_host(open: WorldOpenOptions, _: Option<Prime>, _: crate::world_pointer::ObjectInput) -> Result<Box<dyn GroundWorldHost + Send>, String> {
     Err(format!("no engine world host on this platform (level {} seed {:#x})", open.level, open.seed))
 }
@@ -248,12 +248,12 @@ fn world_extent() -> Option<[u32; 2]> {
     (e[0] > 0 && e[1] > 0).then_some(e)
 }
 
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 fn process_extent() -> Option<[u32; 2]> {
     d2r_render::world_host::client::WorldScene::process_extent()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(d2r_world_host))]
 fn process_extent() -> Option<[u32; 2]> {
     None
 }
@@ -456,20 +456,20 @@ fn revealed_act1_level(player: Position, revealed: &[RoomMessage], rooms: &[Room
     others.all(|l| l == level).then_some(level)
 }
 
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 struct RoomCache {
     root: PathBuf,
     seed: u32,
     difficulty: usize,
     rooms: Vec<RoomRect>,
 }
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 static ACT1_ROOMS: std::sync::Mutex<Option<RoomCache>> = std::sync::Mutex::new(None);
 
 /// The walk-out target of `level` from the Act I plan rooms and whether
 /// the player stands in one of its rooms (`cast_script::plan_walk_facts`). Resolves the rooms on this thread
 /// when the window has not asked for them yet.
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 pub(super) fn hand_level_target(snapshot: &crate::presentation::Snapshot, level: u16, player: [u16; 2]) -> Option<([u16; 2], bool)> {
     let identity = snapshot.world_identity.filter(|i| i.act == 0)?;
     let difficulty = snapshot.difficulty?;
@@ -483,12 +483,12 @@ pub(super) fn hand_level_target(snapshot: &crate::presentation::Snapshot, level:
     target.map(|(x, y)| ([x, y], inside))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(d2r_world_host))]
 pub(super) fn hand_level_target(_: &crate::presentation::Snapshot, _: u16, _: [u16; 2]) -> Option<([u16; 2], bool)> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 pub(super) fn cached_ground_room(snapshot: &crate::presentation::Snapshot, player: Position) -> Option<(u8, [u16; 2])> {
     let identity = snapshot.world_identity?;
     let difficulty = snapshot.difficulty?;
@@ -502,12 +502,12 @@ pub(super) fn cached_ground_room(snapshot: &crate::presentation::Snapshot, playe
     Some((level.try_into().ok()?, [x.try_into().ok()?, y.try_into().ok()?]))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(d2r_world_host))]
 pub(super) fn cached_ground_room(_: &crate::presentation::Snapshot, _: Position) -> Option<(u8, [u16; 2])> {
     None
 }
 
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 fn act1_revealed_level(identity: WorldIdentity, difficulty: usize, player: Position, revealed: &[RoomMessage]) -> Option<u16> {
     type RoomJob = (PathBuf, u32, usize, std::thread::JoinHandle<Vec<RoomRect>>);
     // The room rectangles (the installed generator's two level plans, 2-4 s) are resolved on their own
@@ -554,7 +554,7 @@ fn act1_revealed_level(identity: WorldIdentity, difficulty: usize, player: Posit
     revealed_act1_level(player, revealed, &cache.as_ref()?.rooms)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(d2r_world_host))]
 fn act1_revealed_level(_: WorldIdentity, _: usize, _: Position, _: &[RoomMessage]) -> Option<u16> {
     None
 }
@@ -591,7 +591,7 @@ fn room_levels(revealed: &[RoomMessage]) -> Vec<u16> {
 /// opened. The player's level is then the level whose rectangle of the installed generator holds the player's
 /// tile ([`level_of_tile`]; act creation and the link builder, some tens of ms once per room level set).
 /// `D2R_CLIENT_MIXED_LEVEL=0`: no level, as before.
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 fn mixed_level(identity: WorldIdentity, difficulty: usize, player: Position, revealed: &[RoomMessage]) -> Option<u16> {
     type Rects = (PathBuf, u32, usize, Vec<u16>, Vec<RoomRect>);
     static RECTS: std::sync::Mutex<Option<Rects>> = std::sync::Mutex::new(None);
@@ -621,7 +621,7 @@ fn mixed_level(identity: WorldIdentity, difficulty: usize, player: Position, rev
     level_of_tile(player, revealed, &cache.as_ref()?.4)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(d2r_world_host))]
 fn mixed_level(_: WorldIdentity, _: usize, _: Position, _: &[RoomMessage]) -> Option<u16> {
     None
 }
@@ -690,7 +690,7 @@ pub(super) fn open_request(identity: &WorldIdentity, level: u16, difficulty: usi
     WorldOpenOptions {
         root: world_root(),
         extent,
-        backend: if cfg!(windows) { "dx12" } else { "vulkan" }.into(),
+        backend: crate::presentation::WORLD_BACKEND.into(),
         seed: identity.seed,
         level: level.to_string(),
         difficulty: difficulty.to_string(),
@@ -743,6 +743,13 @@ pub(super) struct WorldView {
     /// Operating/Opened within 2 s, and the fresh-drop verdict per ground key (arrival, first seen, fresh).
     fresh_sources: Vec<([f32; 2], std::time::Instant)>,
     server_drops: std::collections::HashMap<u64, (u64, std::time::Instant, bool)>,
+    /// Live classic Diablo II 2D renderer bridge (kept beside the warm 3D `host` for 1-frame `G` switching).
+    legacy: super::legacy::LegacyClientBridge,
+    /// True while the last presented frame used classic 2D Legacy mode (routes 2D cursor picking).
+    legacy_active: bool,
+    last_hero_motion: Option<d2r_render::locomotion::HeroMotion>,
+    last_hero_life: Option<crate::play::movement::LifeState>,
+    last_other_players: Vec<d2r_render::world_frame::OtherPlayer>,
 }
 
 /// How long after an item first appears a trailing drop source can still make it
@@ -1155,7 +1162,7 @@ impl App {
             return Ok(false);
         };
         let open = open_request(&identity, level, difficulty, extent);
-        #[cfg(windows)]
+        #[cfg(d2r_world_host)]
         let ticket = if let Some(lease) = self.game_lease.as_ref() {
             let ready = CLOSING.lock().unwrap_or_else(|p| p.into_inner())
                 .as_ref().is_none_or(WorldClose::is_finished);
@@ -1170,7 +1177,7 @@ impl App {
         } else {
             None
         };
-        #[cfg(windows)]
+        #[cfg(d2r_world_host)]
         let phase = self.entry_timing.as_mut().and_then(|(_, timing)| timing.world_started());
         // The world's renderers must not take the window device's UI cache.
         if crate::ui::device_on() {
@@ -1191,8 +1198,8 @@ impl App {
             let job = crate::worker_stack::builder("world open")
                 .spawn(move || {
                     join_close_for_open()?; // the closed world's device and process plan go first
-                    let open = || request.check().and_then(|()| open_host(request, prime, thread_input, #[cfg(windows)] ticket));
-                    #[cfg(windows)]
+                    let open = || request.check().and_then(|()| open_host(request, prime, thread_input, #[cfg(d2r_world_host)] ticket));
+                    #[cfg(d2r_world_host)]
                     if let Some(phase) = phase.as_ref() {
                         return phase.around_open(d2r_render::map_particles::castspawn::gate_generation(), open);
                     }
@@ -1206,8 +1213,8 @@ impl App {
         }
         let started = std::time::Instant::now();
         let host = join_close_for_open().and_then(|()| {
-            let open = || open.check().and_then(|()| open_host(open.clone(), None, object_input.clone(), #[cfg(windows)] ticket));
-            #[cfg(windows)]
+            let open = || open.check().and_then(|()| open_host(open.clone(), None, object_input.clone(), #[cfg(d2r_world_host)] ticket));
+            #[cfg(d2r_world_host)]
             if let Some(phase) = phase.as_ref() {
                 return phase.around_open(d2r_render::map_particles::castspawn::gate_generation(), open);
             }
@@ -1240,7 +1247,7 @@ impl App {
             ui.ui.hud.release_device_pass(); // The HUD pass goes with the window's device
             ui.ui.release_gpu(); // clientload HOOK (device) + clientui HOOK (the loading movie's pass)
         }
-        #[cfg(windows)]
+        #[cfg(d2r_world_host)]
         let retired = if let Some(lease) = self.game_lease.as_ref() {
             let g = self.gfx.take().expect("world adoption owns its loading surface");
             let key = lease.surface_key(g.window.id(), g.device_epoch).map_err(PresentationError)?;
@@ -1252,11 +1259,11 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, unshowable: false, frame_presentation: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default() };
-        match Gfx::with_world(window, world, #[cfg(windows)] self.game_lease.as_ref()) {
+        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, unshowable: false, frame_presentation: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_active: false, last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
+        match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(gfx) => {
                 let unshowable = matches!(&gfx.world, WorldSlot::Open(view) if view.unshowable);
-                #[cfg(windows)]
+                #[cfg(d2r_world_host)]
                 if let (Some(lease), Some(retired)) = (self.game_lease.as_ref(), retired) {
                     let fresh = lease.surface_key(gfx.window.id(), gfx.device_epoch).map_err(PresentationError)?;
                     self.surface_replacements.push((retired, fresh));
@@ -1265,7 +1272,7 @@ impl App {
                 if self.loading_actions.is_some() && unshowable {
                     return Err(PresentationError("the attached world cannot present to the realm window".into()));
                 }
-                #[cfg(windows)]
+                #[cfg(d2r_world_host)]
                 if let Some((_, timing)) = self.entry_timing.as_mut() {
                     timing.world_adopted();
                 }
@@ -1297,7 +1304,7 @@ impl App {
             let n = d2r_ui::gpu::retire_device(&device);
             eprintln!("d2r-client world: {n} UI texture cache(s) of the closed world device retired (device)");
         }
-        #[cfg(windows)]
+        #[cfg(d2r_world_host)]
         let retired = if let Some(lease) = self.game_lease.as_ref() {
             let key = lease.surface_key(window.id(), _surface_epoch).map_err(PresentationError)?;
             Some(crate::realm_ui::checked_handoff::SurfaceOwner::new((renderer, surface, queue, device), key).release())
@@ -1305,7 +1312,7 @@ impl App {
             drop((renderer, surface, queue, device));
             None
         };
-        #[cfg(not(windows))]
+        #[cfg(not(d2r_world_host))]
         drop((renderer, surface, queue, device));
         if let WorldSlot::Open(WorldView { host, frame_presentation, identity: closed, .. }) = world {
             drop(frame_presentation);
@@ -1316,15 +1323,15 @@ impl App {
         if let Some(feed) = self.config.world_casts.as_ref() {
             feed.set_ready(false);
         }
-        #[cfg(windows)]
+        #[cfg(d2r_world_host)]
         let mut g = if let Some(lease) = self.game_lease.as_ref() {
             Gfx::new_leased(window, lease)?
         } else {
             Gfx::new(window)?
         };
-        #[cfg(not(windows))]
+        #[cfg(not(d2r_world_host))]
         let mut g = Gfx::new(window)?;
-        #[cfg(windows)]
+        #[cfg(d2r_world_host)]
         if let (Some(lease), Some(retired)) = (self.game_lease.as_ref(), retired) {
             let fresh = lease.surface_key(g.window.id(), g.device_epoch).map_err(PresentationError)?;
             self.surface_replacements.push((retired, fresh));
@@ -1365,7 +1372,7 @@ impl WorldClose {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(d2r_world_host)]
     pub(super) fn is_finished(&self) -> bool {
         match self {
             Self::Running(job) => job.is_finished(),
@@ -1476,14 +1483,14 @@ fn reap_opener<T>(
     }
 }
 
-#[cfg(windows)]
+#[cfg(d2r_world_host)]
 pub(super) fn attached_scene_idle() -> bool {
     CLOSING.lock().unwrap_or_else(|p| p.into_inner()).is_none()
         && !d2r_render::world_host::generated::plan_open()
 }
 
 impl WorldSlot {
-    #[cfg(windows)]
+    #[cfg(d2r_world_host)]
     pub(super) fn closing_scope(&self) -> Option<crate::realm_ui::game_lease::WorldScope> {
         use crate::realm_ui::game_lease::WorldScope;
         match self {
@@ -1494,7 +1501,7 @@ impl WorldSlot {
     }
 
     /// Only the thread-safe host or the owned opener crosses onto the drain worker.
-    #[cfg(windows)]
+    #[cfg(d2r_world_host)]
     pub(super) fn drain_attachment(self) -> WorldClose {
         let (host, opener) = match self {
             Self::Open(WorldView { host, frame_presentation, .. }) => {
@@ -1566,7 +1573,7 @@ pub(super) struct WorldDraw {
     pub bounds: Option<FrameBounds>,
     pub body_frame: Option<diag::CopiedFrame>,
     pub war_cry_travel: Option<crate::casts::WarCryTravel>,
-    #[cfg(windows)]
+    #[cfg(d2r_world_host)]
     pub entry_ready: Option<(u64, bool)>,
     /// The loading screen may end on this frame (`reveal`): the world was revealed on a complete frame.
     pub revealed: bool,
@@ -1578,18 +1585,31 @@ impl Gfx {
     }
 
     pub(super) fn attached_world_ready(&self) -> bool {
-        matches!(&self.world, WorldSlot::Open(view) if view.host.player_ready())
+        matches!(&self.world, WorldSlot::Open(view) if view.host.player_ready() || (view.legacy_active && view.ready))
             && !crate::ui::spawn_waiting()
     }
 
     pub(super) fn ground_cast_target(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Position> {
         let WorldSlot::Open(world) = &self.world else { return None };
+        if world.legacy_active {
+            return world.legacy.screen_to_world_pos(pixel, extent);
+        }
         let [x, y] = world.host.ground_target(pixel, extent)?;
         Some(Position { x, y })
     }
 
     pub(super) fn external_cursor_hits(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Vec<crate::monster_view::ActorKey>> {
         let WorldSlot::Open(world) = &self.world else { return None };
+        if world.legacy_active {
+            return Some(
+                world
+                    .legacy
+                    .cursor_hits_units(pixel)
+                    .into_iter()
+                    .filter_map(super::super::world_view::actor_of_supplier)
+                    .collect(),
+            );
+        }
         Some(world.host.external_cursor_hits(pixel, extent)?
             .into_iter().filter_map(super::super::world_view::actor_of_supplier).collect())
     }
@@ -1612,6 +1632,12 @@ impl Gfx {
             if let Some(p) = press { p.skipped("world-slot-not-open"); }
             return None;
         };
+        if world.legacy_active {
+            let [x, y] = super::ground_query::query(press, || {
+                world.legacy.screen_to_world_pos(pixel, extent).map(|p| [p.x, p.y])
+            })?;
+            return Some(Position { x, y });
+        }
         let [x, y] = super::ground_query::query(press, || world.host.walk_target(pixel, extent))?;
         Some(Position { x, y })
     }
@@ -1642,6 +1668,9 @@ impl Gfx {
     /// (`WorldFrameHost::walk_plane_target`), for a held walk without frame bounds or off the terrain.
     pub(super) fn walk_plane_target(&self, pixel: [f32; 2], extent: [u32; 2], hero: Position) -> Option<Position> {
         let WorldSlot::Open(world) = &self.world else { return None };
+        if world.legacy_active {
+            return world.legacy.screen_to_world_pos(pixel, extent);
+        }
         let [x, y] = world.host.walk_plane_target(pixel, extent, [hero.x, hero.y])?;
         Some(Position { x, y })
     }
@@ -1664,7 +1693,7 @@ impl Gfx {
 
     /// The window on the world host's device (module note, step 2).
     fn with_world(window: Arc<Window>, mut world: WorldView,
-        #[cfg(windows)] lease: Option<&crate::realm_ui::game_lease::GameLease>,
+        #[cfg(d2r_world_host)] lease: Option<&crate::realm_ui::game_lease::GameLease>,
     ) -> Result<Self, (PresentationError, WorldView)> {
         let surface_parts = (|| -> Result<_, PresentationError> {
             let (instance, device, queue) = world.host.device();
@@ -1677,7 +1706,7 @@ impl Gfx {
                 apply_limit_buckets: false,
             }))
             .map_err(err("world surface adapter"));
-            #[cfg(windows)]
+            #[cfg(d2r_world_host)]
             let adapter = if let Some(lease) = lease {
                 let gpu = lease.gpu();
                 gpu.check_health().map_err(PresentationError)?;
@@ -1688,7 +1717,7 @@ impl Gfx {
             } else {
                 standalone_adapter()?
             };
-            #[cfg(not(windows))]
+            #[cfg(not(d2r_world_host))]
             let adapter = standalone_adapter()?;
             let (shown, drawn) = (adapter.get_info(), device.adapter_info());
             if shown.name != drawn.name || shown.backend != drawn.backend {
@@ -1744,6 +1773,7 @@ impl Gfx {
     /// (`play::movement::MovementView::locomotion_at`); drawing only, the server owns the position.
     pub(super) fn set_motion(&mut self, motion: Option<d2r_render::locomotion::HeroMotion>) {
         if let WorldSlot::Open(world) = &mut self.world {
+            world.last_hero_motion = motion;
             world.host.set_local_motion(motion);
         }
     }
@@ -1780,12 +1810,14 @@ impl Gfx {
             Some(LifeState::Alive) | None => None,
         };
         if let WorldSlot::Open(world) = &mut self.world {
+            world.last_hero_life = life;
             world.host.set_local_down(down);
         }
     }
     /// Every other player unit of this frame (`play::movement::others`; drawing only).
     pub(super) fn set_others(&mut self, players: Vec<d2r_render::world_frame::OtherPlayer>) {
         if let WorldSlot::Open(world) = &mut self.world {
+            world.last_other_players = players.clone();
             world.host.set_other_players(players);
         }
     }
@@ -1863,6 +1895,15 @@ impl Gfx {
                 }
             };
             let cast = d2r_render::world_frame::PlayerCast { skill: c.skill, target_xz: crate::world_feed::ground_hd(c.target_subtile) };
+            if let Some(h) = hero {
+                if let Ok(skill_id) = u16::try_from(c.skill) {
+                    world.legacy.record_player_cast(
+                        skill_id,
+                        [f32::from(h.position.x), f32::from(h.position.y)],
+                        c.target_subtile,
+                    );
+                }
+            }
             let war_cry = c.local_war_cry
                 .filter(|cast| cast.world == world.identity && Some(cast.owner) == owner)
                 .and(local_war_cry_owner);
@@ -1983,12 +2024,16 @@ impl Gfx {
         swap: &wgpu::Texture,
         units: Option<&CommandInbox>,
         ground: Option<&[crate::ground_pick::GroundItemView]>,
-        #[cfg(windows)] pillars: &[u64],
-        #[cfg(windows)] glow_arrivals: &[u64],
+        #[cfg(d2r_world_host)] pillars: &[u64],
+        #[cfg(d2r_world_host)] glow_arrivals: &[u64],
         terrorized: bool,
-        #[cfg(windows)] entry_observing: bool,
+        #[cfg(d2r_world_host)] entry_observing: bool,
+        legacy_opts: &d2r_ui::options::store::display::LegacyVideoOptions,
+        current_level: Option<u16>,
+        cursor_px: Option<[f32; 2]>,
     ) -> Option<WorldDraw> {
-        let WorldSlot::Open(world) = &mut self.world else {
+        let Self { device, queue, world, .. } = self;
+        let WorldSlot::Open(world) = world else {
             return None;
         };
         if snapshot_world != Some(world.identity) || !source.live() || source != &world.object_input {
@@ -2006,6 +2051,8 @@ impl Gfx {
                 return None;
             };
             let (units, objects) = world.objects.split(commands);
+            world.legacy.sync_unit_commands(&units);
+            world.legacy.sync_objects(&objects);
             motion = feed_units(world, units, redraw.as_ref());
             feed_objects(world, objects);
             overlays
@@ -2014,7 +2061,8 @@ impl Gfx {
             Vec::new()
         };
         record_opened_objects(world, source);
-        #[cfg(windows)]
+        world.legacy.sync_object_modes(source);
+        #[cfg(d2r_world_host)]
         {
             world.host.loot_pillars(pillars);
             world.host.loot_arrivals(if focus.is_some() && !world.unshowable { glow_arrivals } else { &[] });
@@ -2027,6 +2075,41 @@ impl Gfx {
             world.hide_frame_inputs();
             return None;
         };
+        world.legacy_active = legacy_opts.active;
+        if legacy_opts.active {
+            // Keep the 3D `WorldScene` warm in memory and present the classic 2D software frame directly.
+            let camera_subtile = [focus[0] * 0.5, focus[1] * 0.5];
+            let level_id = current_level.or_else(|| world.open.level.parse::<u16>().ok());
+            if let Some(bounds) = world.legacy.render_frame(
+                device,
+                queue,
+                swap,
+                legacy_opts,
+                world.identity,
+                level_id,
+                camera_subtile,
+                hero,
+                predicted_hero,
+                world.last_hero_motion,
+                world.last_hero_life,
+                ground,
+                &world.last_other_players,
+                cursor_px,
+            ) {
+                world.ready |= !crate::ui::spawn_waiting();
+                return Some(WorldDraw {
+                    copied_scene: None,
+                    settlement_sample: None,
+                    bounds: Some(bounds),
+                    body_frame: None,
+                    war_cry_travel: None,
+                    #[cfg(d2r_world_host)]
+                    entry_ready: None,
+                    revealed: true,
+                });
+            }
+            world.legacy_active = false;
+        }
         world.host.set_focus(focus);
         // Drawn at the movement lane's predicted subtile (the camera's focus), else the confirmed
         // server position; presentation only, the server owns the position.
@@ -2182,7 +2265,7 @@ impl Gfx {
                 players, // The other player pick
             }
         });
-        #[cfg(windows)]
+        #[cfg(d2r_world_host)]
         let entry_ready = entry_observing.then(|| {
             let confirmed = hero.filter(|hero| hero.world == world.identity).map(local_hero);
             world.host.entry_frame(frame.frame, confirmed)
@@ -2213,7 +2296,7 @@ impl Gfx {
             Some(CopiedScene { frame: frame.frame, sample, body_owner, npc_ticket_and_source,
                 world: world.identity, confirmed_hero, surface_image, source: source.clone() })
         });
-        Some(WorldDraw { copied_scene, settlement_sample, bounds, body_frame, war_cry_travel, #[cfg(windows)] entry_ready, revealed })
+        Some(WorldDraw { copied_scene, settlement_sample, bounds, body_frame, war_cry_travel, #[cfg(d2r_world_host)] entry_ready, revealed })
     }
 }
 

@@ -19,13 +19,13 @@ pub(super) fn look(save: &LocalCharacter) -> Look {
 pub(super) struct ReturnScan<'a> {
     saves: Vec<LocalCharacter>,
     finished: Option<&'a super::OpenRun>,
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     headers: Vec<Option<Vec<u8>>>,
 }
 
 impl<'a> ReturnScan<'a> {
     pub(super) fn new(source: &super::Saves, finished: Option<&'a super::OpenRun>) -> Self {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if !crate::ruleset::d2r() && finished.is_some_and(|run| run.selected.native_edition.is_none()) {
             let dirs = match source {
                 super::Saves::Nearby => None,
@@ -41,7 +41,7 @@ impl<'a> ReturnScan<'a> {
         Self {
             saves: source.read(),
             finished,
-            #[cfg(all(windows, feature = "world"))]
+            #[cfg(d2r_world_host)]
             headers: Vec::new(),
         }
     }
@@ -51,7 +51,7 @@ impl<'a> ReturnScan<'a> {
     }
 
     pub(super) fn resolve(self, previous: &[LocalCharacter]) -> (Vec<LocalCharacter>, Vec<Look>) {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         if let Some(run) = self.finished
             && !self.headers.is_empty()
         {
@@ -92,14 +92,14 @@ impl<'a> ReturnScan<'a> {
             return (self.saves, looks);
         }
 
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         let _ = previous;
         let looks = super::returned_looks(&self.saves, self.finished);
         (self.saves, looks)
     }
 }
 
-#[cfg(any(test, all(windows, feature = "world")))]
+#[cfg(any(test, d2r_world_host))]
 fn unchanged_peer(previous: Option<&LocalCharacter>, selected: &LocalCharacter, save: &LocalCharacter) -> bool {
     save.native_edition.is_none()
         && !save.path.as_os_str().is_empty()
@@ -110,7 +110,7 @@ fn unchanged_peer(previous: Option<&LocalCharacter>, selected: &LocalCharacter, 
 
 // Compare the entire listed header, including the checksum. Continue on
 // that same handle for the body. Never use this for a failed Leave.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(super) fn entry_look(save: &LocalCharacter, listed: &[u8]) -> Look {
     let Some((mut file, _pins)) = super::offline_roster::snapshot_file(&save.path) else {
         return listed_look(save, None);
@@ -121,7 +121,7 @@ pub(super) fn entry_look(save: &LocalCharacter, listed: &[u8]) -> Look {
     entry_from_reader(save, &mut file, meta.len(), listed, crate::open_game::snapshot_worn)
 }
 
-#[cfg(any(test, all(windows, feature = "world")))]
+#[cfg(any(test, d2r_world_host))]
 fn entry_from_reader(
     save: &LocalCharacter,
     mut file: impl Read,
@@ -136,7 +136,7 @@ fn entry_from_reader(
     entry_image(save, file, size, &head, decode)
 }
 
-#[cfg(any(test, all(windows, feature = "world")))]
+#[cfg(any(test, d2r_world_host))]
 fn entry_image(
     save: &LocalCharacter,
     tail: impl Read,
@@ -642,7 +642,7 @@ mod tests {
     use super::super::*;
     use std::fs;
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     impl Saves {
         // Exercise the real game-ended dispatch with the installed test's
         // synthetic sink. No server, worker thread, or global offer is needed.
@@ -1158,7 +1158,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     #[ignore = "requires installed item tables and character-select models (D2R_GAME_FILES)"]
     fn installed_native_wrong_slot_only_clears_the_affected_warlock() {
@@ -1185,7 +1185,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     #[ignore = "requires installed item tables and character-select models (D2R_GAME_FILES)"]
     fn installed_bad_local_items_leave_the_other_hero_dressed_and_the_stage_openable() {
@@ -1364,7 +1364,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     #[ignore = "requires installed item tables and character-select models (D2R_GAME_FILES)"]
     fn installed_native_warlock_extracts_equipped_weapon_and_unarmed_state_from_items() {

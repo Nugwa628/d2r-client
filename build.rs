@@ -4,11 +4,24 @@ fn main() {
     // configuration Cargo passes in its environment, which reruns it on change anyway.
     println!("cargo:rerun-if-changed=build.rs");
     private_overlay();
+    world_host();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // The connected render host initializes on the event-loop (main) thread. Reserve 64 MB of address space
         // for its startup path and keep the initial committed stack at one page. The linker sets it, so the exe the
         // build writes is the one the gate stages and the package ships (no editbin step after the build).
         println!("cargo:rustc-link-arg-bin=d2r-client=/STACK:67108864,4096");
+    }
+}
+
+/// `d2r_world_host`: the connected render host (feature `world`) runs on the platforms the engine's world host
+/// supports, Windows (DX12) and Linux (Vulkan). Source gates name this cfg instead of `all(windows, feature = "world")`.
+/// The Windows-only parts (the allocator, diagnostics, Win32 window placement) keep `windows` in their own gates.
+fn world_host() {
+    println!("cargo:rustc-check-cfg=cfg(d2r_world_host)");
+    let world = std::env::var_os("CARGO_FEATURE_WORLD").is_some();
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if world && (os == "windows" || os == "linux") {
+        println!("cargo:rustc-cfg=d2r_world_host");
     }
 }
 

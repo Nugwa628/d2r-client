@@ -48,7 +48,7 @@ impl StageOpen {
     pub(super) fn cancellation(&self) -> CancelScene { self.0.cancellation() }
 
     pub(super) fn open(self, root: PathBuf, extent: [u32; 2], specs: &[StageSpec]) -> Result<FrontendScene, String> {
-        FrontendScene::open_leased(root, "dx12", extent, specs, self.0)
+        FrontendScene::open_leased(root, crate::presentation::WORLD_BACKEND, extent, specs, self.0)
     }
 }
 

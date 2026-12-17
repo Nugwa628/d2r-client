@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::window;
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 use super::Wake;
 use super::{channel, err, offline_snapshot, Config, PresentationError, Presenter};
 
@@ -14,7 +14,7 @@ pub fn arm_hand() {
     window::hand::arm();
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) fn arm_realm_hand(script: &str, prefix: &str) {
     window::hand::reset_script(script, prefix);
 }
@@ -22,12 +22,12 @@ pub(crate) fn arm_realm_hand(script: &str, prefix: &str) {
 #[cfg(all(windows, feature = "world"))]
 pub(crate) use super::window::fit_initial_window;
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub(crate) use super::window::attached::{AttachedGame, RenderEvent, RenderNotice, RenderStop, native_close_ends_process};
 
 /// The window side of [`Presenter`]: open the window, run it on its own thread or attach it to the realm's.
 pub(crate) trait PresenterWindow {
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn attach<G: Copy + Eq>(
         self,
         config: Config,
@@ -43,7 +43,7 @@ pub(crate) trait PresenterWindow {
 
 impl PresenterWindow for Presenter {
     /// Attach after the realm released its surface and stage, using its event loop and window.
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     fn attach<G: Copy + Eq>(
         self,
         config: Config,

@@ -12,7 +12,7 @@ impl ConfirmedAct {
 }
 
 /// Index for the existing stage builder. Act I is the visual default for unknown acts.
-#[cfg(any(all(windows, feature = "world"), test))]
+#[cfg(any(d2r_world_host, test))]
 pub(super) fn stage_index(confirmed: Option<ConfirmedAct>) -> u8 {
     confirmed.map_or(0, |act| act.0)
 }

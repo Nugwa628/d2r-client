@@ -460,7 +460,7 @@ fn click(at: [f32; 2]) -> [Input; 2] {
 }
 
 /// lane lobby: `--prepare-stage` (module note): the stage open's CPU half for the fixture character.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn prepare_stage(appearance: [u8; 11]) -> Result<(), String> {
     use d2r_render::world_host::frontend::specs::stage_specs_lobby;
     use d2r_render::world_host::frontend::FrontendScene;
@@ -479,7 +479,7 @@ fn prepare_stage(appearance: [u8; 11]) -> Result<(), String> {
 }
 
 /// lane lobby: `08-stage` (module note): the window's lobby frame with the main portrait, headless.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 fn stage_state(s: &mut Shots, appearance: [u8; 11]) -> Result<(), String> {
     use super::lobby_capture::{split_list, stage_views, views};
     use super::stage::{Shown, StageState};
@@ -572,9 +572,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if prepare_only {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         return prepare_stage(stage.unwrap_or([0xFF; 11])).map_err(Into::into);
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         return Err("--prepare-stage needs the feature world".into());
     }
     crate::play::open_assets()?;
@@ -659,9 +659,9 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     login_states(&mut s)?; // lane lobby: the sign-in screen and character select after it
     tcpip_states(&mut s)?; // tcpip-ui: the TCP/IP character select and join panel
     match stage {
-        #[cfg(all(windows, feature = "world"))]
+        #[cfg(d2r_world_host)]
         Some(look) => stage_state(&mut s, look)?,
-        #[cfg(not(all(windows, feature = "world")))]
+        #[cfg(not(d2r_world_host))]
         Some(_) => return Err("--stage needs the feature world".into()),
         None => {}
     }
@@ -674,7 +674,8 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The 1920x1080 swap texture of the join-bench stage runs.
-#[cfg(all(windows, feature = "world"))]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
+#[cfg(d2r_world_host)]
 fn bench_swap(device: &wgpu::Device) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("join-bench stage swap"),
@@ -689,7 +690,8 @@ fn bench_swap(device: &wgpu::Device) -> wgpu::Texture {
 }
 
 /// `swap` (from [`bench_swap`]) as an RGB PNG at `path`.
-#[cfg(all(windows, feature = "world"))]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
+#[cfg(d2r_world_host)]
 fn bench_dump(device: &wgpu::Device, queue: &wgpu::Queue, swap: &wgpu::Texture, path: &std::path::Path) -> Result<(), String> {
     use std::time::{Duration, Instant};
     let row = (W * 4).div_ceil(256) * 256;
@@ -736,7 +738,8 @@ fn bench_dump(device: &wgpu::Device, queue: &wgpu::Queue, swap: &wgpu::Texture, 
 
 /// An open stage must still drain after a failed step. Keep the step context and any
 /// frame, scene or plan errors together in the benchmark result.
-#[cfg(all(windows, feature = "world"))]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
+#[cfg(d2r_world_host)]
 fn failed_step(stage: super::stage::StageState, why: String) -> String {
     match stage.close_headless() {
         Ok(()) => why,
@@ -748,7 +751,8 @@ fn failed_step(stage: super::stage::StageState, why: String) -> String {
 /// one clock: the open, the first presented frame of the first character's act, the frames after it, then a visit of
 /// every other character, the create screen and a second visit of the first two. Per step: milliseconds to the first
 /// presented frame, the slowest of the frames after it, and with `out` a PNG of the last frame.
-#[cfg(all(windows, feature = "world"))]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
+#[cfg(d2r_world_host)]
 pub fn stage_roster_bench(appearance: [u8; 11], roster: &[(u8, Option<u8>)], limit: std::time::Duration, out: Option<&std::path::Path>) -> Result<serde_json::Value, String> {
     use super::preview_act::ConfirmedAct;
     use super::stage::{Shown, StageState};
@@ -862,7 +866,8 @@ pub fn stage_roster_bench(appearance: [u8; 11], roster: &[(u8, Option<u8>)], lim
 /// (class 1, flags 0x61 and 0xFF in all 11 appearance and colour slots). Wait for the hero to draw
 /// at character select before the lobby captures it. All stages must present without faults. Save PNGs
 /// `late-<n>-<step>.png` at 1920x1080 in `out`.
-#[cfg(all(windows, feature = "world"))]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
+#[cfg(d2r_world_host)]
 pub fn stage_late_bench(limit: std::time::Duration, out: &std::path::Path) -> Result<serde_json::Value, String> {
     use super::stage::{LobbyView, LobbyWho, Shown, StageState};
     use std::time::{Duration, Instant};
@@ -934,7 +939,8 @@ pub fn stage_late_bench(limit: std::time::Duration, out: &std::path::Path) -> Re
 
 /// Character select of the fixture Sorceress on the shared app
 /// device, as the realm window holds it when the player clicks Play.
-#[cfg(all(windows, feature = "world"))]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
+#[cfg(d2r_world_host)]
 pub struct WarmStage {
     stage: super::stage::BenchStage,
     swap: wgpu::Texture,
@@ -943,7 +949,8 @@ pub struct WarmStage {
     pub class: u8,
 }
 
-#[cfg(all(windows, feature = "world"))]
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
+#[cfg(d2r_world_host)]
 impl WarmStage {
     pub fn open(
         appearance: [u8; 11],
@@ -982,6 +989,7 @@ impl WarmStage {
     }
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThread() -> isize;
@@ -992,7 +1000,17 @@ unsafe extern "system" {
 }
 
 /// CPU time so far in ms: this thread, this process, the host's idle time and the host's
+/// total (all CPUs, idle included). Without the Win32 clocks (not Windows) every mark is zero, so the bench
+/// reports no CPU share.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows join bench calls it
+#[cfg(not(windows))]
+fn cpu_marks() -> [f64; 4] {
+    [0.0; 4]
+}
+
+/// CPU time so far in ms: this thread, this process, the host's idle time and the host's
 /// total (all CPUs, idle included).
+#[cfg(windows)]
 fn cpu_marks() -> [f64; 4] {
     let (mut c, mut e, mut tk, mut tu, mut pk, mut pu, mut idle, mut sk, mut su) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     // SAFETY: documented kernel32 calls on the current thread and process; a FILETIME is two little-endian u32 (one

@@ -16,7 +16,7 @@
 use d2r_ui::draw::DrawList;
 
 use super::{Frontend, Screen};
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 use super::stage::{LobbyView, LobbyWho};
 
 /// Who a capture view shows.
@@ -65,7 +65,7 @@ pub fn views(front: &Frontend) -> Option<(usize, Vec<View<'_>>)> {
 }
 
 /// Hand the layout's views to the stage without copying member names or statstrings.
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 pub fn stage_views(views: Vec<View<'_>>) -> Vec<LobbyView<'_>> {
     views
         .into_iter()
@@ -125,7 +125,7 @@ mod tests {
         assert!(views(&f).is_none());
     }
 
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     #[test]
     fn nine_views_keep_the_selected_row_member_bytes_and_physical_rects() {
         let mut f = Frontend::default();

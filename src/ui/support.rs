@@ -136,7 +136,7 @@ pub fn option(id: &str) -> Support {
         | "display.legacy_blended_shadows"
         | "display.legacy_lighting_quality"
         | "display.legacy_gamma"
-        | "display.legacy_contrast" => NotYet("the client hosts no legacy 2D renderer yet; stored values are preserved"),
+        | "display.legacy_contrast" => live_row(true),
         "video.graphics_preset" => Applies,
         id if START_EXPORTS.contains(&id) => {
             if super::switch_on(super::EXPORTS_ENV) {

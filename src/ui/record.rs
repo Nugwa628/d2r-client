@@ -522,9 +522,16 @@ mod imp {
     }
 
     /// ffmpeg never opens a console window of its own (CREATE_NO_WINDOW).
+    #[cfg(windows)]
     fn no_window(c: &mut std::process::Command) -> &mut std::process::Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000)
+    }
+
+    /// Other platforms have no console window to suppress: the command is returned as it is.
+    #[cfg(not(windows))]
+    fn no_window(c: &mut std::process::Command) -> &mut std::process::Command {
+        c
     }
 
     /// Does this ffmpeg have a working `encoder`? Encodes two tiny frames (run once, on a thread).

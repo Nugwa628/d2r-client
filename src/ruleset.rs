@@ -94,9 +94,12 @@ fn first_command(args: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "--no-mods" || arg.starts_with("--mods-dir=") {
+        if arg == "--no-mods"
+            || arg.starts_with("--mods-dir=")
+            || arg.starts_with("--ownership-path=")
+        {
             i += 1;
-        } else if arg == "--mods-dir" {
+        } else if arg == "--mods-dir" || arg == "--ownership-path" {
             i += 2;
         } else {
             return Some(arg);
@@ -636,6 +639,32 @@ mod tests {
             &["--d2r", "--mods-dir", "foo", "play"][..],
             &["--d2r", "--no-mods", "play"][..],
             &["--d2r", "--mods-dir", "realm"][..],
+        ] {
+            assert!(select(&mut args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ownership_path_works_before_or_after_realm_and_rejects_non_realm() {
+        for words in [
+            &["--d2r", "--ownership-path", "/path/to/user.reg", "realm"][..],
+            &["--ownership-path", "/path/to/user.reg", "--d2r", "realm"][..],
+            &["--d2r", "--ownership-path=/path/to/appmanifest_2536520.acf", "realm"][..],
+            &["--ownership-path=/path/to/appmanifest_2536520.acf", "--d2r", "realm"][..],
+            &["realm", "--d2r", "--ownership-path", "/path/to/user.reg"][..],
+            &["realm", "--d2r", "--ownership-path=/path/to/appmanifest_2536520.acf"][..],
+            &["--rust-gateway", "--d2r", "--ownership-path", "foo", "realm"][..],
+        ] {
+            let mut argv = args(words);
+            let rules = select(&mut argv).unwrap();
+            assert!(matches!(rules, Ruleset::D2r { .. }), "{words:?}");
+        }
+        for bad in [
+            &["--d2r", "--ownership-path", "foo", "play"][..],
+            &["--ownership-path", "foo", "--d2r", "play"][..],
+            &["--d2r", "--ownership-path=foo", "play"][..],
+            &["--rust-gateway", "--ownership-path", "foo", "play"][..],
+            &["--d2r", "--ownership-path", "realm"][..],
         ] {
             assert!(select(&mut args(bad)).is_err(), "{bad:?}");
         }

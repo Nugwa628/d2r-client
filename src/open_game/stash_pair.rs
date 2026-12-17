@@ -406,7 +406,7 @@ pub(super) fn encode_journal(
     Ok(intent.encode(&paths))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
