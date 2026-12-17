@@ -481,3 +481,51 @@ fn installed_test_saves_roster_roundtrips_with_game_tables() {
         eprintln!("wrote {} test saves under {}", all.len(), out.display());
     }
 }
+
+#[test]
+fn extended_profile_saves_validate_only_under_extended_tables() {
+    use d2_save::d2r::EXTENDED_VERSION;
+    use d2_tables::DataProfile;
+
+    let vanilla = TxtSaveTables::default();
+    let extended = TxtSaveTables::default().with_profile(DataProfile::D2r34Extended);
+    let build = |version: u32, terminator: u16, tables: &TxtSaveTables| {
+        let mut save = base_save("ExtHero", 7, 1, 1, [0; 4]);
+        save.head.header.version = version;
+        save.stats.stats = vec![CharStat { id: terminator, ..Default::default() }];
+        save.skills.ranks = vec![0; 30];
+        save.encode_native(tables).unwrap()
+    };
+    let wide = build(EXTENDED_VERSION, DataProfile::D2r34Extended.stat_id_terminator(), &extended);
+    let retail = build(d2r::SAVE_VERSION, DataProfile::D2r34Vanilla.stat_id_terminator(), &vanilla);
+    let check = |bytes: &[u8], tables| super::validate_with_tables(bytes, "ExtHero", 7, game_version::WARLOCK, tables);
+    check(&wide, &extended).unwrap();
+    check(&retail, &vanilla).unwrap();
+    assert!(check(&wide, &vanilla).is_err(), "an extended save never joins under vanilla tables");
+    assert!(check(&retail, &extended).is_err(), "a retail save never joins under extended tables");
+    assert_eq!(crate::ruleset::save_version_for(DataProfile::D2r34Vanilla), d2r::SAVE_VERSION);
+    assert_eq!(crate::ruleset::save_version_for(DataProfile::D2r34Extended), EXTENDED_VERSION);
+}
+
+/// Needs `D2R_GAME`, `D2R_GAME_FILES`, `D2R_EXT_MOD_DIR`, a served save `D2R_EXT_SAVE` (name `D2R_EXT_NAME`) and `D2R_VANILLA_SAVE`.
+#[test]
+#[ignore = "requires the installed game, an extended mod package and saves from the server"]
+fn installed_extended_mod_tables_list_a_served_save_and_hide_a_retail_one() {
+    use d2_tables::DataProfile;
+
+    let package = PathBuf::from(std::env::var_os("D2R_EXT_MOD_DIR").expect("D2R_EXT_MOD_DIR"));
+    let manifest = d2_mod::ModManifest::load_from_file(&package.join("mod.toml")).unwrap();
+    let roots = d2_mod::resolve_asset_overlays([(package.as_path(), &manifest)]).unwrap();
+    let files = d2r_assets::gamefiles::init_from_env().unwrap().expect("D2R_GAME_FILES");
+    files.mount_overlays(&roots).unwrap();
+    crate::native_profile::set_data_profile(DataProfile::D2r34Extended).unwrap();
+    let served = fs::read(std::env::var_os("D2R_EXT_SAVE").expect("D2R_EXT_SAVE")).unwrap();
+    let retail = fs::read(std::env::var_os("D2R_VANILLA_SAVE").expect("D2R_VANILLA_SAVE")).unwrap();
+    let tables = super::native_tables().expect("the extended tables of the mod");
+    assert_eq!(tables.profile(), DataProfile::D2r34Extended);
+    let name = std::env::var("D2R_EXT_NAME").expect("D2R_EXT_NAME");
+    super::validate_with_tables(&served, &name, 7, game_version::WARLOCK, tables).expect("the served save lists");
+    assert_eq!(super::peek_native_edition(&served), Ok(game_version::WARLOCK));
+    assert!(super::validate_with_tables(&retail, "TestWarlock", 7, game_version::WARLOCK, tables).is_err());
+    assert!(super::peek_native_edition(&retail).is_err());
+}

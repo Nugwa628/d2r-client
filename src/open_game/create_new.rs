@@ -56,6 +56,37 @@ pub(crate) fn native_character(
     )
 }
 
+/// Publishes a starter the warm server built from the mod tables (edition three only) after the usual native checks.
+pub(crate) fn served_character(
+    directory: &Path,
+    class: u8,
+    edition: u8,
+    request: Request<'_>,
+    refresh: impl FnMut() -> Result<Rows>,
+    serve: impl FnOnce(&str) -> Result<Vec<u8>>,
+) -> Result<PathBuf> {
+    if !crate::ruleset::d2r() || d2r_assets::gamefiles::active().is_none() {
+        return Err("Character creation requires offline TCP/IP with 3.4 rules and installed game data.".into());
+    }
+    crate::warlock_writer::check_edition_class(edition, class)?;
+    if edition != game_version::WARLOCK {
+        return Err("Modded characters are created for Reign of the Warlock only.".into());
+    }
+    crate::ruleset::bind_installed_profile()?;
+    let profile = crate::ruleset::d2r_profile();
+    if !profile.data_profile().is_extended() {
+        return Err("Starter data does not match the installed profile.".into());
+    }
+    create(
+        directory,
+        profile,
+        request,
+        refresh,
+        |_| serve(check_new_name(request.name, &[])?),
+        |bytes, name| super::validate_upload(bytes, name, class, Some(edition)),
+    )
+}
+
 fn io_error(e: io::Error) -> String {
     e.to_string()
 }

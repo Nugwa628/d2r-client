@@ -13,7 +13,9 @@
 //! every client got its last messages and the address is free; the process stays warm), `error {id, code, message}`,
 //! `status {id, state, addr, players}`, `bye` (the last line before exit 0).
 //!
-//! Commands: `host {id, listen, seats, game_seed, game}`, `stop-host {id}`, `status {id}`, `shutdown`.
+//! Commands: `host {id, listen, seats, game_seed, game}`, `stop-host {id}`, `status {id}`, `create-character {id,
+//! name, class, hardcore, ladder}` (native data; answered by `created {id, name, class, bytes, save}`, the save as
+//! lower-case hex, or by an `error` with the code `create`), `shutdown`.
 //!
 //! The draft protocol for test debug commands uses the same stdin when `serve-control --debug-commands` is enabled.
 //! The server would answer `{"cmd":"debug","id":..,"op":..}` with
@@ -52,6 +54,8 @@ pub(in crate::realm_ui) enum Event {
     /// `code`: busy, idle, bind, bad-command, data or internal
     Error { id: Option<String>, code: String, message: String },
     Status { id: Option<String>, state: String, addr: Option<String>, players: Vec<Seat> },
+    /// A starter save from `create-character`, built from the server's loaded (mod) tables.
+    Created { id: Option<String>, name: String, class: u8, save: Vec<u8> },
     Bye,
     /// An event this client does not know (a later addition within protocol 1): ignored by the state machine, kept
     /// whole (`fields`, the full object) for the command that caused it (`id`: a string id, else None).
@@ -64,7 +68,7 @@ impl Event {
         match self {
             Self::Listening { id, .. } | Self::Game { id, .. } | Self::Joined { id, .. } | Self::Left { id, .. }
             | Self::Save { id, .. } | Self::HostEnded { id, .. } | Self::Error { id, .. } | Self::Status { id, .. }
-            | Self::Other { id, .. } => id.as_deref(),
+            | Self::Created { id, .. } | Self::Other { id, .. } => id.as_deref(),
             Self::Ready { .. } | Self::Prepared { .. } | Self::Bye => None,
         }
     }
@@ -105,6 +109,19 @@ fn optional_edition(v: &Value, event: &'static str) -> Result<Option<u8>, ParseE
             .map(Some)
             .ok_or(ParseError::Field { event, field: "edition" }),
     }
+}
+
+fn hex_bytes(v: &Value, event: &'static str, field: &'static str) -> Result<Vec<u8>, ParseError> {
+    let text = v.get(field).and_then(Value::as_str).ok_or(ParseError::Field { event, field })?;
+    let digit = |b: u8| char::from(b).to_digit(16).and_then(|d| u8::try_from(d).ok());
+    if text.len() % 2 != 0 {
+        return Err(ParseError::Field { event, field });
+    }
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect::<Option<_>>()
+        .ok_or(ParseError::Field { event, field })
 }
 
 /// The optional `id`: absent or null is None; another type is a field error.
@@ -163,6 +180,12 @@ pub(in crate::realm_ui) fn parse(line: &str) -> Result<Event, ParseError> {
             players: v.get("players").and_then(Value::as_array).map(|a| {
                 a.iter().filter_map(|p| Some(Seat { seat: u8::try_from(p.get("seat")?.as_u64()?).ok()?, name: p.get("name")?.as_str()?.to_string() })).collect()
             }).unwrap_or_default(),
+        },
+        "created" => Event::Created {
+            id: id(&v, "created")?,
+            name: text(&v, "created", "name")?,
+            class: u8::try_from(number(&v, "created", "class")?).map_err(|_| ParseError::Field { event: "created", field: "class" })?,
+            save: hex_bytes(&v, "created", "save")?,
         },
         "bye" => Event::Bye,
         kind => other(kind.to_string(), &v),
@@ -283,6 +306,8 @@ mod tests {
                 Event::Status { id: id("s"), state: "hosting".into(), addr: Some("127.0.0.1:50123".into()), players: vec![Seat { seat: 0, name: "Hero".into() }] }),
             (r#"{"event":"status","id":null,"state":"idle","addr":null,"players":[]}"#,
                 Event::Status { id: None, state: "idle".into(), addr: None, players: vec![] }),
+            (r#"{"event":"created","id":"c1","name":"Hero","class":7,"bytes":3,"save":"009fFF"}"#,
+                Event::Created { id: id("c1"), name: "Hero".into(), class: 7, save: vec![0x00, 0x9f, 0xff] }),
             (r#"{"event":"bye"}"#, Event::Bye),
         ];
         for (line, want) in cases {
@@ -316,6 +341,11 @@ mod tests {
         assert_eq!(parse(r#"{"event":"game","id":"g1","name":"Hero","difficulty":"normal","hardcore":false,"classic":false,"edition":"bad"}"#), Err(ParseError::Field { event: "game", field: "edition" }));
         assert_eq!(parse(r#"{"event":"prepared","difficulty":"normal","classic":false,"edition":300,"ms":5}"#), Err(ParseError::Field { event: "prepared", field: "edition" }));
         assert_eq!(parse(r#"{"event":"bye"}"#).unwrap().id(), None);
+        for save in [r#""abc""#, r#""zz""#, "7", "null"] {
+            let line = format!(r#"{{"event":"created","id":"c","name":"Hero","class":7,"save":{save}}}"#);
+            assert_eq!(parse(&line), Err(ParseError::Field { event: "created", field: "save" }), "{line}");
+        }
+        assert_eq!(parse(r#"{"event":"created","id":"c","name":"Hero","class":300,"save":"00"}"#), Err(ParseError::Field { event: "created", field: "class" }));
     }
 
     #[test]

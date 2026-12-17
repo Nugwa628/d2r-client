@@ -187,7 +187,9 @@ pub(crate) fn check_edition_class(edition: u8, class: u8) -> Result<()> {
 /// Keep this allowlist independent of future protocol additions. A valid
 /// session subset alone cannot authorize an offline starter.
 pub(crate) fn supports_profile(profile: Profile) -> bool {
-    matches!(profile.build, 93847 | 95032) && profile == Profile::new(profile.build, d2r::ALL_CAPABILITIES)
+    // The wide-stat bit follows the active data profile; no other capability may differ.
+    matches!(profile.build, 93847 | 95032)
+        && profile == Profile::new(profile.build, d2r::ALL_CAPABILITIES).with_data_profile(profile.data_profile())
 }
 
 #[derive(Clone, Debug)]
@@ -382,6 +384,7 @@ impl Writer {
     pub fn from_installed(profile: Profile, files: &[Input<'_>]) -> Result<Self> {
         profile.validate().map_err(|e| e.to_string())?;
         require(supports_profile(profile), "unsupported Warlock starter profile")?;
+        require(!profile.data_profile().is_extended(), "unsupported Warlock starter profile")?;
         require(files.len() == INPUTS.len(), "incomplete native table set")?;
         require(
             input(files, INPUTS[0])?.trim_ascii() == profile.build.to_string().as_bytes(),
@@ -1153,6 +1156,11 @@ mod tests {
                 assert!(!supports_profile(bad));
                 assert_eq!(failure(bad), bad.validate().unwrap_err().to_string());
             }
+            // The wide-stat bit is the extended data profile: supported as an offer, never written by this writer.
+            let wide = current.with_data_profile(d2_tables::DataProfile::D2r34Extended);
+            assert!(supports_profile(wide));
+            assert_eq!(failure(wide), "unsupported Warlock starter profile");
+            assert!(!supports_profile(Profile::new(build, d2r::ALL_CAPABILITIES & !d2r::CAP_WARLOCK | d2r::CAP_WIDE_STATS)));
             for bit in [d2r::CAP_WARLOCK, d2r::CAP_TERROR_ZONES, d2r::CAP_MONSTER_STATUS] {
                 let subset = Profile::new(build, current.capabilities & !bit);
                 subset.validate().unwrap();

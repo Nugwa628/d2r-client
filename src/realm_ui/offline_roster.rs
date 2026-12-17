@@ -489,7 +489,7 @@ fn native_row(bytes: &[u8]) -> Option<(CharacterRow, u8, u8, u32, [bool; 3])> {
     // Read the fixed head only. The upload validator checks the complete image.
     let head = D2rHead::read(&mut Reader::new(bytes), &Params::default()).ok()?;
     let h = head.header;
-    if h.version != crate::ruleset::D2R_SAVE_VERSION || h.size as usize != bytes.len() {
+    if h.version != crate::ruleset::native_save_version() || h.size as usize != bytes.len() {
         return None;
     }
     let HeaderLadder::LadderV104(ladder) = h.ladder else { return None };

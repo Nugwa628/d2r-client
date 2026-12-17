@@ -391,7 +391,7 @@ fn read_preview(
             _ => return None,
         };
         let hardcore = h.status & 0x04 != 0;
-        if h.version != crate::ruleset::D2R_SAVE_VERSION
+        if h.version != crate::ruleset::native_save_version()
             || u64::from(h.size) != size
             || h.class != row.class
             || h.level != row.level

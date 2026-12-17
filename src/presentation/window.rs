@@ -8651,6 +8651,7 @@ impl Gfx {
         let t0 = Instant::now();
         let gpu = lease.gpu();
         gpu.check_health().map_err(PresentationError)?;
+        #[cfg(windows)]
         if gpu.adapter().get_info().backend != wgpu::Backend::Dx12 {
             return Err(PresentationError("The Windows UI requires a DX12 gameplay device".into()));
         }

@@ -79,6 +79,12 @@ impl Fake {
             },
             "status" => emit(sim, serde_json::json!({"event":"status","id":id,"state":if sim.hosting.is_some() {"hosting"} else {"idle"},"addr":null,"players":[]})),
             "shutdown" => self.end(sim),
+            "create-character" if v["name"] == "Bad" => emit(sim, serde_json::json!({"event":"error","id":id,"code":"create","message":"invalid new character name or class"})),
+            "create-character" => {
+                let save = [&[0xd2, v["class"].as_u64().unwrap() as u8][..], v["name"].as_str().unwrap().as_bytes()].concat();
+                let hex: String = save.iter().map(|b| format!("{b:02x}")).collect();
+                emit(sim, serde_json::json!({"event":"created","id":id,"name":v["name"],"class":v["class"],"bytes":save.len(),"save":hex}));
+            }
             "debug" => emit(sim, serde_json::json!({"event":"debug","id":id,"ok":true,"op":v["op"],"unit":{"id":5}})),
             _ => emit(sim, serde_json::json!({"event":"error","id":id,"code":"bad-command","message":"unknown"})),
         }
@@ -581,4 +587,45 @@ fn other_commands_go_out_as_they_are_and_their_events_are_kept() {
     assert_eq!(w.phase(), &Phase::Idle, "the state machine is untouched");
     let game = w.host(&spec("Hero", 1), &mut quiet).expect("hosts after other commands");
     assert_eq!(game.id, "g2", "one id counter for both kinds");
+}
+
+#[test]
+fn a_character_is_created_by_the_warm_server_once_it_is_ready() {
+    // The command waits for `ready` on the server, and the answer is the starter save.
+    let launcher = Launcher::new(vec![Script { ready_after: Duration::from_millis(30), ..Default::default() }]);
+    let mut w = warm(&launcher);
+    w.start();
+    assert_eq!(w.create_character("Hero", 7, Duration::from_secs(2)), Ok(vec![0xd2, 7, b'H', b'e', b'r', b'o']));
+    let sent = launcher.fake(0).cmds();
+    assert_eq!(sent, ["create-character"]);
+    let line = launcher.fake(0).log().remove(0);
+    let v: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!((&v["name"], &v["class"], &v["hardcore"], &v["ladder"]), (&"Hero".into(), &7.into(), &false.into(), &false.into()));
+    assert_eq!(w.phase(), &Phase::Idle, "creating needs no game");
+}
+
+#[test]
+fn a_refused_creation_reports_the_servers_message_and_a_down_server_is_started_again() {
+    let launcher = Launcher::new(vec![Script::default()]);
+    let mut w = warm(&launcher);
+    assert!(matches!(w.phase(), Phase::Down(Down::NotStarted)));
+    assert_eq!(w.create_character("Bad", 1, Duration::from_secs(2)), Err("invalid new character name or class".into()));
+    assert_eq!(launcher.count(), 1, "started by the request");
+    launcher.fake(0).crash();
+    w.tick();
+    let again = w.create_character("Hero", 0, Duration::from_secs(2)).unwrap();
+    assert_eq!(again[..2], [0xd2, 0]);
+    assert_eq!(launcher.count(), 2);
+}
+
+#[test]
+fn a_creation_that_gets_no_answer_times_out_and_a_failed_start_is_reported() {
+    let launcher = Launcher::new(vec![Script { ready_after: Duration::from_secs(30), ..Default::default() }]);
+    let mut w = warm(&launcher);
+    w.start();
+    let error = w.create_character("Hero", 7, Duration::from_millis(60)).unwrap_err();
+    assert_eq!(error, "The game server did not answer in time.");
+    let refused = Launcher { refuse: true, ..Launcher::default() };
+    let error = warm(&refused).create_character("Hero", 7, Duration::from_millis(60)).unwrap_err();
+    assert!(error.starts_with("The game server is not running (Spawn("), "{error}");
 }

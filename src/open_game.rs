@@ -97,7 +97,8 @@ fn native_tables() -> Result<&'static TxtSaveTables, String> {
         Ok::<_, String>(Table::parse(path, bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)))
     };
     let bases = [read(WEAPONS)?, read(ARMOR)?, read(MISC)?];
-    let tables = TxtSaveTables::from_d2r(&read(ITEMSTATCOST)?, &read(ITEMTYPES)?, bases.each_ref())?;
+    let data = crate::native_profile::data_profile();
+    let tables = TxtSaveTables::from_d2r_with_profile(&read(ITEMSTATCOST)?, &read(ITEMTYPES)?, bases.each_ref(), data)?;
     Ok(TABLES.get_or_init(|| tables))
 }
 
@@ -126,7 +127,8 @@ fn native_base_tables() -> Result<&'static TxtSaveTables, String> {
         Ok::<_, String>(Table::parse(&path, bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)))
     };
     let bases = [read("weapons")?, read("armor")?, read("misc")?];
-    let tables = TxtSaveTables::from_d2r_base(&read("itemstatcost")?, &read("itemtypes")?, bases.each_ref())?;
+    let data = crate::native_profile::data_profile();
+    let tables = TxtSaveTables::from_d2r_base_with_profile(&read("itemstatcost")?, &read("itemtypes")?, bases.each_ref(), data)?;
     Ok(BASE_TABLES.get_or_init(|| tables))
 }
 
@@ -145,11 +147,9 @@ fn peek_native_edition(bytes: &[u8]) -> Result<u8, String> {
     use d2_save::layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader};
     let head = D2rHead::read(&mut Reader::new(bytes), &Params::default())
         .map_err(|e| format!("Invalid 3.4 save header: {e}"))?;
-    if head.header.version != D2R_SAVE_VERSION {
-        return Err(format!(
-            "3.4 requires save version {D2R_SAVE_VERSION}. This save is version {}.",
-            head.header.version
-        ));
+    let expected = crate::ruleset::native_save_version();
+    if head.header.version != expected {
+        return Err(format!("3.4 requires save version {expected}. This save is version {}.", head.header.version));
     }
     match head.header.ladder {
         HeaderLadder::LadderV104(ladder) => Ok(ladder.game_version),
@@ -167,12 +167,10 @@ fn native_image(bytes: &[u8], tables: &TxtSaveTables) -> Result<NativeImage, Str
     if bytes.len() >= D2R_UPLOAD_LIMIT as usize {
         return Err(format!("An open game takes saves below {D2R_UPLOAD_LIMIT} bytes."));
     }
-    let format = SaveFormat::detect(bytes).map_err(|e| e.to_string())?;
-    if format != SaveFormat::D2r(D2R_SAVE_VERSION) {
-        return Err(format!(
-            "3.4 requires save version {D2R_SAVE_VERSION}. This save is version {}.",
-            format.version()
-        ));
+    let format = SaveFormat::detect_for_profile(bytes, tables.profile()).map_err(|e| e.to_string())?;
+    let expected = crate::ruleset::save_version_for(tables.profile());
+    if format != SaveFormat::D2r(expected) {
+        return Err(format!("3.4 requires save version {expected}. This save is version {}.", format.version()));
     }
     // Never re-encode. A complete 0xB3 sequence can still contain a truncated
     // item list, corpse, hireling or bound demon followed by a fresh checksum.

@@ -20,6 +20,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const STALE: &str = "The offline character list changed. Refresh it before creating a character.";
 const UNAVAILABLE: &str = "Warlock creation requires verified offline game data for build 93847 or 95032.";
+const SERVED_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+// Mod tables differ from the retail ones this writer is built on: the warm server builds those starters.
+fn served(profile: Profile) -> bool {
+    profile.data_profile().is_extended()
+}
 
 #[derive(Default)]
 pub(super) struct Creator {
@@ -193,6 +199,9 @@ impl Creator {
         if displayed.is_some_and(|rows| rows != current.as_slice()) {
             return Err(STALE.into());
         }
+        if served(profile) {
+            return Ok((profile, root, current));
+        }
         if let Some(writer) = &self.writer {
             if writer.profile() != profile {
                 return Err(UNAVAILABLE.into());
@@ -279,7 +288,6 @@ impl Creator {
             return Err(UNAVAILABLE.into());
         }
         selected(profile, class, edition, &name, &worker.listed)?;
-        let writer = self.writer.as_ref().ok_or(UNAVAILABLE)?;
         // A private read compares with the offer without advancing the
         // publisher's three callbacks. Never rediscover paths on submission.
         if ordered(root.read()?)? != worker.listed {
@@ -297,7 +305,14 @@ impl Creator {
             item_seed: d2_bnet::session::random_u32(),
         };
         let root = root.prepare_for_publish()?;
-        let slot = create_new::native_character(root.directory(), writer, class, edition, request, || root.refresh())?;
+        let slot = if served(profile) {
+            let warm = &mut worker.warm;
+            let ask = |name: &str| warm.create_character(name, class, SERVED_WAIT);
+            create_new::served_character(root.directory(), class, edition, request, || root.refresh(), ask)?
+        } else {
+            let writer = self.writer.as_ref().ok_or(UNAVAILABLE)?;
+            create_new::native_character(root.directory(), writer, class, edition, request, || root.refresh())?
+        };
         let confirm = || -> Result<CreatedWarlock, String> {
             let saves = reconcile(&worker.listed, root.read()?, &name, class, edition, &slot)?;
             let created = CreatedWarlock {
@@ -357,6 +372,15 @@ mod tests {
     use std::time::Duration;
 
     const CLASS: u8 = 7;
+
+    #[test]
+    fn only_extended_data_is_served_and_still_passes_the_starter_profile_gate() {
+        let retail = profile_93847();
+        let wide = retail.with_data_profile(d2_tables::DataProfile::D2r34Extended);
+        assert!(!served(retail) && served(wide));
+        assert!(supports_profile(retail) && supports_profile(wide));
+        assert!(!supports_profile(Profile::new(95033, ALL_CAPABILITIES)));
+    }
 
     fn hero(name: &str, path: &str) -> LocalCharacter {
         LocalCharacter {

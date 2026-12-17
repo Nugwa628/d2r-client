@@ -30,6 +30,8 @@ use std::process::{Command as OsCommand, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use super::control::{self, Command, Event, GameSpec, ParseError};
 
 /// Where the server binary and its game data are.
@@ -498,7 +500,6 @@ impl<L: Launch> Warm<L> {
     /// Sends any other command object (a later addition such as the server root's draft `debug` command; the
     /// product never starts the server with `--debug-commands`). Without a string `id` it gets a fresh one (`c<n>`);
     /// returns the id. The events with that id are kept for [`Warm::replies`]; the state machine ignores them.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn command(&mut self, mut command: serde_json::Value) -> io::Result<String> {
         let Some(object) = command.as_object_mut().filter(|o| o.get("cmd").is_some_and(serde_json::Value::is_string)) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a command is an object with a string `cmd`"));
@@ -521,7 +522,6 @@ impl<L: Launch> Warm<L> {
     }
 
     /// Takes the events that the [`Warm::command`] with this id caused so far (after [`Warm::tick`] or a wait).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replies(&mut self, id: &str) -> Vec<Event> {
         let (mine, rest): (Vec<Event>, Vec<Event>) = std::mem::take(&mut self.replies).into_iter().partition(|e| e.id() == Some(id));
         self.replies = rest.into();
@@ -609,7 +609,7 @@ impl<L: Launch> Warm<L> {
                     run.bye = true;
                 }
             }
-            Event::Game { .. } | Event::Prepared { .. } | Event::Error { .. } | Event::Status { .. } | Event::Other { .. } => {}
+            Event::Game { .. } | Event::Prepared { .. } | Event::Error { .. } | Event::Status { .. } | Event::Created { .. } | Event::Other { .. } => {}
         }
         if event.id().is_some_and(|id| self.commands.iter().any(|c| c == id)) {
             self.replies.push_back(event.clone());
@@ -761,6 +761,32 @@ impl<L: Launch> Warm<L> {
                 let _ = self.send(&Command::StopHost { id });
                 return Err(HostFailure::Timeout { loading, after: started.elapsed() });
             }
+        }
+    }
+
+    /// Asks the warm server (started when down) for a level-one starter built from its loaded mod tables.
+    pub fn create_character(&mut self, name: &str, class: u8, wait: Duration) -> Result<Vec<u8>, String> {
+        self.drain();
+        if matches!(self.phase, Phase::Down(_)) {
+            self.start();
+        }
+        if let Phase::Down(down) = &self.phase {
+            return Err(format!("The game server is not running ({down:?})."));
+        }
+        let command = json!({"cmd": "create-character", "name": name, "class": class, "hardcore": false, "ladder": false});
+        let id = self.command(command).map_err(|e| format!("The game server did not take the request: {e}"))?;
+        let answered = |warm: &Self| warm.replies.iter().any(|e| e.id() == Some(id.as_str()));
+        if !self.wait_until(wait, |warm, _| answered(warm)) {
+            return Err(match &self.phase {
+                Phase::Down(down) => format!("The game server stopped before it answered ({down:?})."),
+                _ => "The game server did not answer in time.".into(),
+            });
+        }
+        match self.replies(&id).into_iter().next() {
+            Some(Event::Created { name: made, class: kind, save, .. }) if made == name && kind == class => Ok(save),
+            Some(Event::Created { .. }) => Err("The game server built another character than requested.".into()),
+            Some(Event::Error { message, .. }) => Err(message),
+            _ => Err("The game server answered with an unexpected event.".into()),
         }
     }
 

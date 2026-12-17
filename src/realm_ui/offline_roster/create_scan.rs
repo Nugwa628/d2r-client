@@ -84,6 +84,17 @@ pub(in crate::realm_ui) struct Roots {
     history: Cell<Option<History>>,
 }
 
+/// The version of a save that belongs to another data profile (or an older format), else None.
+fn foreign_version(bytes: &[u8], data: d2_tables::DataProfile) -> Option<u32> {
+    use d2_save::{FormatError, SaveFormat};
+    let foreign = match SaveFormat::detect_for_profile(bytes, data) {
+        Ok(fmt) => fmt != SaveFormat::D2r(crate::ruleset::save_version_for(data)),
+        Err(FormatError::Extended | FormatError::RequiresImport { .. }) => true,
+        Err(_) => false,
+    };
+    foreign.then(|| u32::from_le_bytes(bytes[4..8].try_into().expect("a detected version")))
+}
+
 impl Roots {
     pub(in crate::realm_ui) fn nearby() -> Result<Self> {
         let validate = native_validator()?;
@@ -214,13 +225,10 @@ impl Roots {
                 let bytes = read_image(&dir.join(leaf))?;
                 // Skip non-v105 saves (e.g. classic 1.14d v96 or older D2R v97..104) that the
                 // 3.4 roster ignores, so stray incompatible files never silently disable Create New.
-                if let Ok(fmt) = d2_save::SaveFormat::detect(&bytes)
-                    && fmt != d2_save::SaveFormat::D2r(crate::ruleset::D2R_SAVE_VERSION)
-                {
+                if let Some(version) = foreign_version(&bytes, crate::native_profile::data_profile()) {
                     eprintln!(
-                        "tcpip-ui: skipping non-3.4 save {} (version {}) during 3.4 roster scan",
-                        path.display(),
-                        fmt.version()
+                        "tcpip-ui: skipping non-3.4 save {} (version {version}) during 3.4 roster scan",
+                        path.display()
                     );
                     continue;
                 }

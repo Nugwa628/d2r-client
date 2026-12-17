@@ -16,6 +16,16 @@ pub fn bind_installed_profile() -> Result<(), String> {
     current().bind_profile(crate::native_profile::installed_profile)
 }
 
+/// The save version of the characters the active data profile reads and writes.
+pub fn native_save_version() -> u32 {
+    save_version_for(crate::native_profile::data_profile())
+}
+
+/// The save version of the characters of `profile`.
+pub fn save_version_for(profile: d2_tables::DataProfile) -> u32 {
+    if profile.is_extended() { d2_save::d2r::EXTENDED_VERSION } else { D2R_SAVE_VERSION }
+}
+
 /// Installed asset profile. Game-only extensions never change this profile.
 /// Only valid in a native worker after successful startup.
 pub fn d2r_profile() -> Profile {
