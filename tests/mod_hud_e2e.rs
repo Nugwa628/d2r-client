@@ -19,9 +19,11 @@ use d2_mod::ui_abi::{
 };
 use d2_mod::{HookFlow, LifecycleWorldEnter, LifecycleWorldEnterPayload, ModChannelMap, Phase, SerializedHookOutcome};
 use d2r_client_core::hero_speech::hooked_subtitle;
+use d2r_client_core::mods::combat_telemetry::TelemetryHandle;
 use d2r_client_core::mods::{self, ModsStartupConfig};
 use d2r_client_core::play::mod_net::{self, ModNetSessionGuard};
 use d2r_client_core::ui::mod_hud_bridge::{global_host, HudFrame, HudHost, UNATTRIBUTED_PLUGIN_ID};
+use d2r_client_core::ui::mod_panel_bridge::PanelHost;
 use d2r_ui::assets::Assets;
 use d2r_ui::draw::raster;
 use d2r_ui::mod_hud::AnchorRects;
@@ -711,8 +713,10 @@ fn disabling_the_wasm_plugin_tears_down_layers_floats_panels_and_the_telemetry_s
     assert_eq!(telemetry.active_streams(), STREAM_BUFFS | STREAM_DAMAGE);
     assert_eq!(telemetry.remove_subscriber("service"), STREAM_BUFFS | STREAM_DAMAGE, "the guest subscribed under its own id, not the anonymous service key");
 
+    let generation = mods::mod_state_generation();
     mods::with_manager(|manager| manager.disable_mod("probe-hud")).unwrap().expect("the guest disables cleanly");
-    assert_eq!(mods::reap_disabled_plugins(), vec!["probe-hud".to_owned()], "the host notices the plugin left the enabled set");
+    assert!(mods::mod_state_generation() > generation, "the disable is a counted transition");
+    assert!(mods::reap_disabled_plugins().is_empty(), "the disable already tore the plugin down, the frame reap finds nothing left");
     assert_eq!((host.layer_count(), host.float_count(), panels.is_open(PANEL)), (0, 0, false), "layers, floats and panels are gone");
     assert!(panels.open_panels("probe-hud").is_empty());
     assert_eq!(telemetry.active_streams(), 0, "the telemetry subscription is dropped");
@@ -723,6 +727,47 @@ fn disabling_the_wasm_plugin_tears_down_layers_floats_panels_and_the_telemetry_s
     env.server_frame(&timers_frame());
     env.server_frame(&damage_frame());
     assert_eq!((env.seen("timers").len(), host.layer_count(), host.float_count()), (seen, 0, 0), "later telemetry reaches nobody");
+}
+
+fn show_everything(env: &Env) -> (&'static HudHost, PanelHost, TelemetryHandle) {
+    let (host, panels, telemetry) = (global_host(), mods::panel_host(), mods::telemetry_handle());
+    env.enter_world();
+    env.outbound_on(TELEMETRY_CHANNEL);
+    env.server_frame(&timers_frame());
+    env.server_frame(&damage_frame());
+    drive(0);
+    assert_eq!((host.layer_count(), host.plugin_float_count("probe-hud"), panels.is_open(PANEL)), (1, 1, true));
+    assert_eq!(telemetry.active_streams(), STREAM_BUFFS | STREAM_DAMAGE);
+    (host, panels, telemetry)
+}
+
+#[test]
+fn disabling_the_last_enabled_plugin_tears_everything_down_before_the_next_frame() {
+    let env = Env::start("probe-hud", REWRITE);
+    let (host, panels, telemetry) = show_everything(&env);
+    let generation = mods::mod_state_generation();
+
+    mods::with_manager(|manager| manager.disable_all()).unwrap();
+    assert!(!mods::has_active_mods(), "no plugin is enabled any more");
+    assert!(mods::mod_state_generation() > generation, "1 -> 0 is a counted transition the window syncs on");
+    assert_eq!((host.layer_count(), host.float_count(), panels.is_open(PANEL)), (0, 0, false), "layers, floats and panels are gone at once");
+    assert!(panels.open_panels("probe-hud").is_empty());
+    assert_eq!(telemetry.active_streams(), 0, "the telemetry subscription is dropped with the last plugin");
+    assert!(mods::reap_disabled_plugins().is_empty(), "nothing is left for a later frame to reap");
+}
+
+#[test]
+fn a_disable_and_re_enable_between_two_frames_does_not_keep_the_old_state() {
+    let env = Env::start("probe-hud", REWRITE);
+    let (host, panels, _telemetry) = show_everything(&env);
+    let generation = mods::mod_state_generation();
+
+    mods::with_manager(|manager| manager.disable_mod("probe-hud")).unwrap().expect("disable");
+    mods::with_manager(|manager| manager.enable_mod("probe-hud")).unwrap().expect("re-enable");
+    assert!(mods::package_enabled("probe-hud"), "the plugin is enabled again when the frame comes");
+    assert!(mods::mod_state_generation() >= generation + 2, "both transitions were counted, so the window cannot miss the cycle");
+    assert_eq!((host.layer_count(), host.plugin_float_count("probe-hud"), panels.is_open(PANEL)), (0, 0, false), "the earlier layers, floats and panel did not survive");
+    assert!(panels.open_panels("probe-hud").is_empty());
 }
 
 #[test]

@@ -376,8 +376,9 @@ impl<L: server::Launch> Tcpip<L> {
     }
 
     /// Hands the open game at `address` to the window.
-    fn hand_over(&mut self, game: Game, c: &LocalCharacter, save: Vec<u8>, address: std::net::SocketAddrV4, hosted: Option<HostedRun>) -> Reply {
+    fn hand_over(&mut self, game: Game, c: &LocalCharacter, save: Vec<u8>, address: std::net::SocketAddrV4, hosted: Option<HostedRun>, policy: d2_mod::SessionPolicy) -> Reply {
         let sink = SaveSink::for_upload(c.path.clone(), &save);
+        sink.set_session_policy(policy);
         let name = c.row.name.clone();
         open::offer(OpenGame { address: *address.ip(), port: address.port(), character: name.clone(), save: Arc::new(save), sink: sink.clone() });
         let generation = self.returns.handoff(game);
@@ -424,7 +425,8 @@ impl<L: server::Launch> Tcpip<L> {
         let plan = if choice.public { StopPlan::PUBLIC } else { StopPlan::PRIVATE };
         let local = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
         let run = HostedRun { id: hosted.id, plan, character: c.row.name.clone() };
-        self.hand_over(game, &c, save, local, Some(run))
+        let policy = if choice.public { d2_mod::SessionPolicy::LanHost } else { d2_mod::SessionPolicy::SinglePlayer };
+        self.hand_over(game, &c, save, local, Some(run), policy)
     }
 
     fn join(&mut self, character: &str, address: &str) -> Reply {
@@ -469,7 +471,7 @@ impl<L: server::Launch> Tcpip<L> {
             return failure(connection_notice(false, &detail));
         }
         let Some(game) = self.returns.reserve(ReturnTo::CharacterSelect) else { return failure("A game is still running.") };
-        self.hand_over(game, &c, save, resolved, None)
+        self.hand_over(game, &c, save, resolved, None, d2_mod::SessionPolicy::ServerManaged)
     }
 
     fn delete_character(&mut self, name: &str, tx: &Sender<Reply>) {

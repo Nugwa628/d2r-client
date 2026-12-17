@@ -448,6 +448,12 @@ fn connect_profile(
     Ok(session)
 }
 
+/// Who owns the session an open game belongs to: the hosting client's private play or LAN game is player-owned;
+/// a joined game, a realm game (no open game) and anything unknown stay server-managed.
+fn session_policy_of(open: Option<&OpenGame>) -> d2_mod::SessionPolicy {
+    open.map_or(d2_mod::SessionPolicy::ServerManaged, |game| game.sink.session_policy())
+}
+
 fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config)>, witness_fault: bool, report: &mut WorkerReport) -> AttachedNetworkOutcome {
     use AttachedNetworkOutcome::{CancelledBeforeLogon, Ended, Failed};
     use AttachedNetworkPhase::{Logon, Session as Playing};
@@ -504,6 +510,8 @@ fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config
     } else {
         super::mod_net::ModNetSessionGuard::activate(d2_mod::ModChannelMap::new())
     };
+    // The guard's drop resets the policy; only this client's own hosted game is player-owned.
+    super::mod_packets_bridge::global_world_bridge().set_session_policy(session_policy_of(open.as_ref()));
     // Scope the inbox to the negotiated socket, including preparation failures and leave drains.
     let _shared = shared.map(|_| super::shared_session::install(open.as_ref().map(|game| game.sink.clone())));
     // Keep the accepted ticket's own sink. Realm logons have no save stream.
@@ -551,6 +559,23 @@ mod tests {
     use super::*;
     use d2_gs::d2r::{ALL_CAPABILITIES, CAP_NATIVE_SAVE, CAP_NATIVE_TABLES, CAP_TERROR_ZONES, CAP_WARLOCK, REQUIRED_CAPABILITIES};
     use std::cell::Cell;
+
+    #[test]
+    fn session_policy_follows_who_hosted_the_open_game() {
+        use d2_mod::SessionPolicy::{LanHost, ServerManaged, SinglePlayer};
+        let game_as = |policy| {
+            let sink = crate::open_game::SaveSink::new(std::env::temp_dir().join("policy-hero.d2s"));
+            if let Some(policy) = policy {
+                sink.set_session_policy(policy);
+            }
+            OpenGame { address: std::net::Ipv4Addr::LOCALHOST, port: 4123, character: "Hero".into(), save: std::sync::Arc::new(vec![1]), sink }
+        };
+        assert_eq!(session_policy_of(None), ServerManaged, "a realm game has no open game");
+        assert_eq!(session_policy_of(Some(&game_as(None))), ServerManaged, "a joined game is the host's");
+        assert_eq!(session_policy_of(Some(&game_as(Some(SinglePlayer)))), SinglePlayer, "private play");
+        assert_eq!(session_policy_of(Some(&game_as(Some(LanHost)))), LanHost, "public LAN host");
+        assert_eq!(session_policy_of(Some(&game_as(Some(ServerManaged)))), ServerManaged, "a remote joiner");
+    }
 
     #[test]
     fn shared_realm_requires_exact_profile_and_has_no_upload() {

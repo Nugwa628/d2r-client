@@ -737,6 +737,8 @@ struct SinkState {
     errors: Vec<String>,
     /// the join failed: the server's 0xB4 code when it refused, and the error
     join_failed: Option<(Option<u32>, String)>,
+    /// Who owns the game this sink belongs to: set by the local worker that started it, never by the wire.
+    session_policy: d2_mod::SessionPolicy,
 }
 
 #[derive(Debug)]
@@ -924,6 +926,16 @@ impl SaveSink {
         let mut state = SinkState { target, awaiting_native_admission, ..Default::default() };
         state.reset_parts();
         Arc::new(Self { path, state: Mutex::new(state), changed: Condvar::new() })
+    }
+
+    /// Marks the game as hosted by this client (private play or a LAN host); a joined game stays server-managed.
+    pub fn set_session_policy(&self, policy: d2_mod::SessionPolicy) {
+        self.lock().session_policy = policy;
+    }
+
+    /// Who owns the game of this sink; [`d2_mod::SessionPolicy::ServerManaged`] unless the local worker hosted it.
+    pub fn session_policy(&self) -> d2_mod::SessionPolicy {
+        self.lock().session_policy
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, SinkState> {

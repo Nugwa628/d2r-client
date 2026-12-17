@@ -184,6 +184,7 @@ use d2r_ui::vendor_panel::VendorInput;
 #[cfg(test)]
 mod combined_panel_preview;
 mod extra_pages;
+mod mod_layer;
 mod mod_overlays;
 
 use winit::application::ApplicationHandler;
@@ -988,16 +989,6 @@ struct GroundSample {
     accepted: GroundRouteOffer,
 }
 
-/// Bookkeeping of the mod layer between frames.
-#[derive(Default)]
-struct ModLayerState {
-    frame: u64,
-    keybinds: std::collections::BTreeSet<String>,
-    character: Option<String>,
-    policy: Option<d2_mod::SessionPolicy>,
-    pad_failed: bool,
-}
-
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
@@ -1104,7 +1095,7 @@ struct UiState {
     mod_keys: crate::ui::mod_keys::ModKeys,
     mod_pad: Option<crate::ui::gamepad::GamepadLayer>,
     mod_pad_bindings: d2r_ui::bindings::PadBindings,
-    mod_state: ModLayerState,
+    mod_state: mod_layer::ModLayerState,
     /// The inventory's extra pages strip (`player-pages`).
     inv_tabs: d2r_ui::inventory_tabs::InventoryTabs,
     /// The drop gold layout titled for the stash withdraw and deposit (module note); None without the drop layout.
@@ -1231,16 +1222,11 @@ mod trade_window; // The trade window's panel rules
 impl UiState {
     /// The mod layer of one frame: lazy overlays, package handles, Controls rows, gamepad poll, HUD feeds, queued messages.
     fn sync_mods(&mut self, dt: f32, focus: Option<[f32; 2]>, size: [u32; 2]) {
-        if !crate::mods::has_active_mods() {
-            if let Some(overlays) = self.mod_overlays.as_mut() {
-                overlays.set_vendor_refresh(None);
-                overlays.set_belt_refill(None);
-                overlays.set_dev_menu(None);
-            }
-            crate::mods::set_hud_camera(None);
-            return;
-        }
-        self.mod_state.frame = self.mod_state.frame.wrapping_add(1);
+        let resync = match self.mod_state.step(crate::mods::mod_state_generation(), crate::mods::has_active_mods()) {
+            mod_layer::Step::Idle => return,
+            mod_layer::Step::WindDown => return self.wind_down_mods(),
+            mod_layer::Step::Run { resync } => resync,
+        };
         if self.mod_overlays.is_none() {
             crate::mods::ensure_host_bridges();
             self.mod_overlays = Some(mod_overlays::ModOverlays::new(crate::mods::panel_host()));
@@ -1251,27 +1237,27 @@ impl UiState {
             overlays.set_belt_refill(handles.belt_refill.clone());
             overlays.set_dev_menu(handles.dev_menu.clone());
         }
-        if self.mod_state.frame % 30 == 1 {
+        if resync {
             crate::mods::reap_disabled_plugins();
             self.sync_mod_keybinds();
-            if let Some(menu) = &handles.dev_menu {
-                use d2_mod::ModWorldBridge;
-                let policy = crate::play::mod_packets_bridge::global_world_bridge().session_policy();
-                if self.mod_state.policy != Some(policy) {
-                    menu.set_session_policy(policy);
-                    self.mod_state.policy = Some(policy);
-                }
-            }
         }
+        self.sync_dev_menu_policy(handles.dev_menu.as_ref());
         if let Some(belt) = &handles.belt_refill {
             let name = &self.snapshot.hud.character_name;
             if self.mod_state.character.as_deref() != Some(name.as_str()) {
                 belt.set_character(Some(name));
                 self.mod_state.character = Some(name.clone());
             }
+        } else {
+            self.mod_state.character = None;
         }
-        crate::mods::set_hud_camera(focus.map(|f| (f, [size[0] as f32, size[1] as f32])));
-        crate::ui::mod_hud_bridge::publish_live_hero(|| hud_hero(&self.snapshot, focus));
+        // The kill switch turns the HUD feeds off; extra pages, stash tabs and keybinds keep running.
+        if self.mod_overlays.as_ref().is_some_and(mod_overlays::ModOverlays::is_enabled) {
+            crate::mods::set_hud_camera(focus.map(|f| (f, [size[0] as f32, size[1] as f32])));
+            crate::ui::mod_hud_bridge::publish_live_hero(|| hud_hero(&self.snapshot, focus));
+        } else {
+            crate::mods::set_hud_camera(None);
+        }
         self.poll_mod_pad(dt);
         let mut lines = handles.player_pages.take_messages();
         lines.extend(handles.stash_tabs.take_messages());
@@ -1283,20 +1269,37 @@ impl UiState {
         }
     }
 
+    /// Down to zero enabled plugins: reap what left, drop their Controls rows and held keys, and release the overlay handles.
+    fn wind_down_mods(&mut self) {
+        crate::mods::reap_disabled_plugins();
+        self.sync_mod_keybinds();
+        if let Some(overlays) = self.mod_overlays.as_mut() {
+            overlays.set_vendor_refresh(None);
+            overlays.set_belt_refill(None);
+            overlays.set_dev_menu(None);
+        }
+        crate::mods::set_hud_camera(None);
+    }
+
+    /// The dev menu follows the session owner; a menu (re)created by an enable starts server-managed until synced.
+    fn sync_dev_menu_policy(&mut self, menu: Option<&crate::mods::dev_menu::DevMenu>) {
+        let Some(menu) = menu else {
+            self.mod_state.policy = None;
+            return;
+        };
+        use d2_mod::ModWorldBridge;
+        let policy = crate::play::mod_packets_bridge::global_world_bridge().session_policy();
+        if self.mod_state.policy != Some(policy) {
+            menu.set_session_policy(policy);
+            self.mod_state.policy = Some(policy);
+        }
+    }
+
     /// Controls rows follow the enabled mods' `[[keybinds]]`; a disabled mod's rows and held keys go.
     fn sync_mod_keybinds(&mut self) {
-        for set in crate::mods::declared_keybinds() {
-            let registered = self.mod_state.keybinds.contains(&set.mod_id);
-            if set.enabled && !registered {
-                let report = crate::ui::mod_keys::register_mod_keybinds(&mut self.overlay.options, &set.mod_id, &set.decls);
-                for warning in report.warnings {
-                    crate::mods::record_startup_warning(warning);
-                }
-                self.mod_state.keybinds.insert(set.mod_id);
-            } else if !set.enabled && registered {
-                crate::ui::mod_keys::unregister_mod_keybinds(&mut self.overlay.options, &mut self.mod_keys, &set.mod_id);
-                self.mod_state.keybinds.remove(&set.mod_id);
-            }
+        let warnings = mod_layer::sync_keybinds(&mut self.mod_state.keybinds, crate::mods::declared_keybinds(), &mut self.overlay.options, &mut self.mod_keys);
+        for warning in warnings {
+            crate::mods::record_startup_warning(warning);
         }
     }
 

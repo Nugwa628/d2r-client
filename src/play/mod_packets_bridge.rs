@@ -25,7 +25,7 @@ use d2_gs::unit_states::SendWidth;
 use d2_items::item_stats::StatDefs;
 use d2_mod::{
     AtomicOpcodeMask, ModManager, ModNetSender, ModNetTarget, ModWorldBridge, OpcodeMask,
-    PacketDirection, PacketVerdict, WorldUnitSnapshot,
+    PacketDirection, PacketVerdict, SessionPolicy, WorldUnitSnapshot,
 };
 use d2_tables::table::Table;
 use d2_tables::{BaseColumns, SaveTables, StatColumns, TxtSaveTables};
@@ -1226,6 +1226,15 @@ pub struct ClientModWorldBridge {
     last_monster_rev: AtomicU64,
     last_transport_rev: AtomicU64,
     initialized: AtomicBool,
+    session_policy: AtomicU8,
+}
+
+fn policy_code(policy: SessionPolicy) -> u8 {
+    match policy {
+        SessionPolicy::SinglePlayer => 1,
+        SessionPolicy::LanHost => 2,
+        SessionPolicy::ServerManaged => 0,
+    }
 }
 
 impl ClientModWorldBridge {
@@ -1236,7 +1245,13 @@ impl ClientModWorldBridge {
             last_monster_rev: AtomicU64::new(0),
             last_transport_rev: AtomicU64::new(0),
             initialized: AtomicBool::new(false),
+            session_policy: AtomicU8::new(policy_code(SessionPolicy::ServerManaged)),
         }
+    }
+
+    /// Records who owns the live session; only the session start sets a player-owned policy, and teardown resets it.
+    pub fn set_session_policy(&self, policy: SessionPolicy) {
+        self.session_policy.store(policy_code(policy), Ordering::Release);
     }
 
     /// Refreshes the cached snapshot from `monsters` only when either the monster registry revision
@@ -1255,6 +1270,12 @@ impl ClientModWorldBridge {
         self.last_monster_rev.store(m_rev, Ordering::Relaxed);
         self.last_transport_rev.store(t_rev, Ordering::Relaxed);
         self.initialized.store(true, Ordering::Release);
+    }
+
+    /// Session teardown: drops the cached snapshot and falls back to [`SessionPolicy::ServerManaged`].
+    pub fn end_session(&self) {
+        self.clear();
+        self.set_session_policy(SessionPolicy::ServerManaged);
     }
 
     /// Clears the cached snapshot on act change or session teardown.
@@ -1277,6 +1298,14 @@ impl ModWorldBridge for ClientModWorldBridge {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone())
+    }
+
+    fn session_policy(&self) -> SessionPolicy {
+        match self.session_policy.load(Ordering::Acquire) {
+            1 => SessionPolicy::SinglePlayer,
+            2 => SessionPolicy::LanHost,
+            _ => SessionPolicy::ServerManaged,
+        }
     }
 
     fn set_corpse_airborne(&self, _unit_id: u32, _airborne: bool) -> Result<bool, String> {
@@ -1324,7 +1353,7 @@ pub fn sync_world_snapshot(monsters: &MonsterRegistry) {
 /// on disconnect.
 pub fn clear_session_bridge_state() {
     global_corpse_transport().clear();
-    global_world_bridge().clear();
+    global_world_bridge().end_session();
     clear_mod_packet_tables();
 }
 
@@ -1349,6 +1378,24 @@ mod tests {
     use crate::play::mod_net::{ClientModNetSender, ModNetSessionGuard};
     use crate::wire::Wire;
     use crate::wire::chat_input::PlayersScaling;
+
+    fn isolated_bridge() -> ClientModWorldBridge {
+        ClientModWorldBridge::new(Arc::new(ClientCorpseTransportStore::new()))
+    }
+
+    #[test]
+    fn client_bridge_session_policy_fails_closed_until_the_session_names_its_owner() {
+        let bridge = isolated_bridge();
+        assert_eq!(bridge.session_policy(), SessionPolicy::ServerManaged, "default is server-managed");
+        for policy in [SessionPolicy::SinglePlayer, SessionPolicy::LanHost] {
+            bridge.set_session_policy(policy);
+            assert_eq!(bridge.session_policy(), policy);
+            bridge.clear();
+            assert_eq!(bridge.session_policy(), policy, "an act change keeps the session owner");
+            bridge.end_session();
+            assert_eq!(bridge.session_policy(), SessionPolicy::ServerManaged, "disconnect resets to server-managed");
+        }
+    }
 
     struct PacketHookTestPlugin {
         id: &'static str,
