@@ -789,9 +789,10 @@ fn report_reference_issues(issues: Vec<RegisterIssue>) {
 
 /// Registers the enabled mods' `[[reference_panels]]` not registered yet and drops the rest; opens files itself, so call it off the UI thread.
 fn register_reference_panels(enabled: &[(ModManifest, PathBuf)]) {
+    let mut slots = crate::ui::ref_panel_host::OpenSlots::default();
     let mods = enabled
         .iter()
-        .map(|(manifest, dir)| PreparedMod { manifest: manifest.clone(), panels: crate::ui::ref_panel_host::prepare_decls(dir, &manifest.reference_panels) })
+        .map(|(manifest, dir)| PreparedMod { manifest: manifest.clone(), panels: crate::ui::ref_panel_host::prepare_decls(dir, &manifest.reference_panels, &mut slots, &|| false) })
         .collect();
     register_prepared_panels(mods);
 }
@@ -852,6 +853,8 @@ pub fn poll_reference_panels() {
 /// File a mod supplies at its root to replace the stat book's pages.
 pub const STATBOOK_FILE: &str = "statbook.txt";
 const MAX_STATBOOK_BYTES: u64 = 1024 * 1024;
+/// Stat books one sync opens (each is read and closed before the next, so never more than one handle is open).
+const MAX_STATBOOK_FILES: usize = 16;
 
 fn read_confined_text(mod_dir: &Path, rel: &str, limit: u64, cancelled: &dyn Fn() -> bool) -> Result<Option<String>, String> {
     use crate::ui::bounded_loader::{ReadError, read_limited};
@@ -870,11 +873,25 @@ fn read_confined_text(mod_dir: &Path, rel: &str, limit: u64, cancelled: &dyn Fn(
 /// The `statbook.txt` of the last enabled mod (load order) that has one, with the mods whose file was unreadable.
 fn statbook_text_of(manifests: &[(ModManifest, PathBuf)], cancelled: &dyn Fn() -> bool) -> (Option<String>, Vec<(String, String)>) {
     let (mut text, mut rejected) = (None, Vec::new());
+    let mut opened = 0;
     for (manifest, dir) in manifests {
+        if cancelled() {
+            break;
+        }
+        if opened >= MAX_STATBOOK_FILES {
+            rejected.push((manifest.id.clone(), format!("{STATBOOK_FILE}: not read, more than {MAX_STATBOOK_FILES} stat books in one sync")));
+            continue;
+        }
         match read_confined_text(dir, STATBOOK_FILE, MAX_STATBOOK_BYTES, cancelled) {
-            Ok(Some(found)) => text = Some(found),
+            Ok(Some(found)) => {
+                opened += 1;
+                text = Some(found);
+            }
             Ok(None) => {}
-            Err(err) => rejected.push((manifest.id.clone(), err)),
+            Err(err) => {
+                opened += 1;
+                rejected.push((manifest.id.clone(), err));
+            }
         }
     }
     (text, rejected)
@@ -937,13 +954,15 @@ fn prepare_info(dirs: &[(String, PathBuf)], cancelled: &dyn Fn() -> bool) -> Opt
     if cancelled() {
         return None;
     }
-    let mods = manifests
-        .into_iter()
-        .map(|(manifest, dir)| {
-            let panels = crate::ui::ref_panel_host::prepare_decls(&dir, &manifest.reference_panels);
-            PreparedMod { manifest, panels }
-        })
-        .collect();
+    let mut slots = crate::ui::ref_panel_host::OpenSlots::default();
+    let mut mods = Vec::with_capacity(manifests.len());
+    for (manifest, dir) in manifests {
+        let panels = crate::ui::ref_panel_host::prepare_decls(&dir, &manifest.reference_panels, &mut slots, cancelled);
+        if cancelled() {
+            return None;
+        }
+        mods.push(PreparedMod { manifest, panels });
+    }
     Some(InfoSyncDone { mods, stat_book })
 }
 
@@ -2947,6 +2966,25 @@ value = "25"
 
         assert!(read_confined_text(&root.join("a"), "../b/statbook.txt", 64, &|| false).is_err(), "no path leaves the mod directory");
         assert_eq!(read_confined_text(&root.join("a"), "missing.txt", 64, &|| false), Ok(None));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_sync_reads_at_most_a_bounded_number_of_stat_books_and_stops_when_cancelled() {
+        let root = info_fixture("statbook-cap");
+        let mods: Vec<_> = (0..MAX_STATBOOK_FILES + 2)
+            .map(|i| {
+                let dir = root.join(format!("m{i}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(STATBOOK_FILE), format!("statbook\t1\n# {i}\n")).unwrap();
+                (info_manifest(&format!("refwire-cap{i}"), &[]), dir)
+            })
+            .collect();
+        let (text, rejected) = statbook_text_of(&mods, &|| false);
+        assert_eq!(text.as_deref(), Some(format!("statbook\t1\n# {}\n", MAX_STATBOOK_FILES - 1).as_str()), "the books past the cap are not opened");
+        assert_eq!(rejected.len(), 2);
+        assert!(rejected.iter().all(|(_, why)| why.contains("not read")), "{rejected:?}");
+        assert_eq!(statbook_text_of(&mods, &|| true), (None, Vec::new()), "a superseded sync opens none");
         let _ = std::fs::remove_dir_all(root);
     }
 

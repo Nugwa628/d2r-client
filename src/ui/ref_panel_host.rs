@@ -4,6 +4,8 @@
 //!   under its mod directory ([`open_reference_file`]: `d2_mod::confined_fs`, no `..`, no absolute path, no symlink, regular files only, one
 //!   handle for check and read); a refused declaration is reported and never registered.
 //! - **Bounded.** Panel count, bytes per file, bytes over all files and parsed bytes over all tables are capped ([`MAX_REFERENCE_PANELS`] and the byte limits).
+//!   [`OpenSlots`] caps the files [`prepare_decls`] opens before any is read, and [`ParsedMemoryBudget`] charges a parsed table inside the worker, so a table
+//!   queued unread is already counted and a dropped one releases its bytes.
 //! - **Load once, off the UI thread.** Registering queues the read and parse on the host's one [`BoundedLoader`] worker; the UI thread only calls
 //!   [`RefPanelHost::poll_ready`] (a non-blocking channel check). A panel dropped (reloaded, unregistered, cleared) supersedes its job through its [`Lane`].
 //!   A panel opened while it loads opens as soon as it is ready.
@@ -16,6 +18,7 @@ use d2r_ui::ref_panel::{RefPanelState, RefTable};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// Most panels registered at once.
@@ -76,7 +79,51 @@ pub struct LoadEvent {
     pub result: Result<usize, String>,
 }
 
-type Loaded = Result<Arc<RefTable>, String>;
+/// Parsed bytes all tables (loaded or queued unread) may hold together; shared by every worker job.
+#[derive(Clone, Debug)]
+pub struct ParsedMemoryBudget {
+    used: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl Default for ParsedMemoryBudget {
+    fn default() -> Self {
+        Self::with_limit(MAX_TOTAL_PARSED_BYTES)
+    }
+}
+
+impl ParsedMemoryBudget {
+    pub fn with_limit(limit: usize) -> Self {
+        Self { used: Arc::new(AtomicUsize::new(0)), limit }
+    }
+
+    /// Charges `bytes` if the total stays within the limit; the reservation releases them when dropped.
+    pub fn try_reserve(&self, bytes: usize) -> Option<BudgetReservation> {
+        self.used.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| used.checked_add(bytes).filter(|&sum| sum <= self.limit)).ok()?;
+        Some(BudgetReservation { used: Arc::clone(&self.used), bytes })
+    }
+
+    /// Bytes currently charged.
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::SeqCst)
+    }
+}
+
+/// Bytes charged to a [`ParsedMemoryBudget`], released on drop (a cancelled, rejected, unregistered or reloaded table).
+#[derive(Debug)]
+pub struct BudgetReservation {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
+/// A parsed table with the budget it holds.
+type Loaded = Result<(Arc<RefTable>, BudgetReservation), String>;
 
 enum Load {
     Loading(Receiver<Loaded>),
@@ -93,6 +140,8 @@ struct HostPanel {
     want_open: bool,
     /// Bytes of the table file counted against [`MAX_TOTAL_FILE_BYTES`] (0 once a load failed).
     reserved: u64,
+    /// The parsed bytes of a ready table, charged to the host's [`ParsedMemoryBudget`] until the panel is dropped.
+    parsed: Option<BudgetReservation>,
     lane: Lane,
 }
 
@@ -119,13 +168,6 @@ impl HostPanel {
         }
     }
 
-    fn parsed_bytes(&self) -> usize {
-        match &self.load {
-            Load::Ready(state) => state.table().retained_bytes,
-            _ => 0,
-        }
-    }
-
     fn close(&mut self) {
         self.want_open = false;
         if let Load::Ready(state) = &mut self.load {
@@ -147,18 +189,54 @@ pub struct PreparedDecl {
     pub file: Result<(File, u64), String>,
 }
 
-/// Opens every declared file confined inside `mod_dir`, with its size from the open handle.
-pub fn prepare_decls(mod_dir: &Path, decls: &[ReferencePanelDecl]) -> Vec<PreparedDecl> {
-    decls
-        .iter()
-        .map(|decl| {
-            let file = open_reference_file(mod_dir, &decl.file).and_then(|file| {
+/// Reference files that may still be opened before registration; every successful open takes one, so excess declarations never hold a handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenSlots(usize);
+
+impl OpenSlots {
+    pub fn new(slots: usize) -> Self {
+        Self(slots)
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.0
+    }
+
+    fn take(&mut self) -> bool {
+        let free = self.0 > 0;
+        self.0 = self.0.saturating_sub(1);
+        free
+    }
+}
+
+impl Default for OpenSlots {
+    fn default() -> Self {
+        Self(MAX_REFERENCE_PANELS)
+    }
+}
+
+/// Opens the declared files confined inside `mod_dir`, each with its size from the open handle. Opening stops with the first `cancelled()`
+/// (the rest is not returned) and no file is opened once `slots` is used up; an empty or repeated id is not opened either (registration reports it).
+pub fn prepare_decls(mod_dir: &Path, decls: &[ReferencePanelDecl], slots: &mut OpenSlots, cancelled: &dyn Fn() -> bool) -> Vec<PreparedDecl> {
+    let mut prepared = Vec::with_capacity(decls.len().min(MAX_REFERENCE_PANELS));
+    for decl in decls {
+        if cancelled() {
+            break;
+        }
+        let repeated = prepared.iter().any(|p: &PreparedDecl| p.decl.id == decl.id);
+        let file = if decl.id.trim().is_empty() || repeated {
+            Err("not opened".to_owned())
+        } else if !slots.take() {
+            Err(format!("more than {MAX_REFERENCE_PANELS} reference panels"))
+        } else {
+            open_reference_file(mod_dir, &decl.file).and_then(|file| {
                 let len = file.metadata().map_err(|e| format!("file {:?}: cannot stat: {e}", decl.file))?.len();
                 Ok((file, len))
-            });
-            PreparedDecl { decl: decl.clone(), file }
-        })
-        .collect()
+            })
+        };
+        prepared.push(PreparedDecl { decl: decl.clone(), file });
+    }
+    prepared
 }
 
 /// Why a load gave no table; `Cancelled` is a superseded job and reports nothing.
@@ -175,11 +253,15 @@ fn load_table(file: File, limit: u64, ticket: &Ticket) -> Result<RefTable, Strin
     RefTable::parse(&text).map_err(|e| e.to_string())
 }
 
-/// Queues the read and parse of one table file on the worker.
-fn queue_load(loader: &BoundedLoader, lane: &Lane, file: File, limit: u64) -> Load {
+/// Queues the read and parse of one table file on the worker, which charges the parsed table to `budget` before it queues it for the UI thread.
+fn queue_load(loader: &BoundedLoader, lane: &Lane, budget: &ParsedMemoryBudget, file: File, limit: u64) -> Load {
+    let budget = budget.clone();
     let (tx, rx) = mpsc::channel();
     let queued = loader.submit(lane.next(), move |ticket| {
-        let loaded = load_table(file, limit, ticket).map(Arc::new);
+        let loaded = load_table(file, limit, ticket).and_then(|table| {
+            let reservation = budget.try_reserve(table.retained_bytes).ok_or_else(|| format!("the reference panels together would hold more than {} bytes", budget.limit))?;
+            Ok((Arc::new(table), reservation))
+        });
         if ticket.is_current() {
             let _ = tx.send(loaded);
         }
@@ -203,6 +285,7 @@ pub struct RefPanelHost {
     limit: Option<u64>,
     total_limit: Option<u64>,
     loader: BoundedLoader,
+    budget: ParsedMemoryBudget,
 }
 
 impl RefPanelHost {
@@ -221,9 +304,11 @@ impl RefPanelHost {
     }
 
     /// Registers one mod's declarations, replacing what the mod had registered, and queues their loads ([`prepare_decls`] then
-    /// [`RefPanelHost::register_prepared`]).
+    /// [`RefPanelHost::register_prepared`]); only the panel slots the other mods leave free are opened.
     pub fn register_mod(&mut self, mod_id: &str, mod_dir: &Path, decls: &[ReferencePanelDecl]) -> Vec<RegisterIssue> {
-        self.register_prepared(mod_id, prepare_decls(mod_dir, decls))
+        let others = self.panels.iter().filter(|p| p.mod_id != mod_id).count();
+        let mut slots = OpenSlots::new(MAX_REFERENCE_PANELS.saturating_sub(others));
+        self.register_prepared(mod_id, prepare_decls(mod_dir, decls, &mut slots, &|| false))
     }
 
     /// Registers a mod's prepared declarations (no disk work), replacing its earlier ones; a bad, repeated or over-cap declaration is rejected, a taken key is dropped.
@@ -268,9 +353,9 @@ impl RefPanelHost {
             }
             let title = if decl.title.trim().is_empty() { decl.id.clone() } else { decl.title.clone() };
             let lane = Lane::new();
-            let load = if oversized { Load::Failed(format!("larger than {limit} bytes")) } else { queue_load(&self.loader, &lane, file, limit) };
+            let load = if oversized { Load::Failed(format!("larger than {limit} bytes")) } else { queue_load(&self.loader, &lane, &self.budget, file, limit) };
             let reserved = if matches!(load, Load::Failed(_)) { 0 } else { reserved };
-            self.panels.push(HostPanel { mod_id: mod_id.to_owned(), id: decl.id.clone(), title, key, load, want_open: false, reserved, lane });
+            self.panels.push(HostPanel { mod_id: mod_id.to_owned(), id: decl.id.clone(), title, key, load, want_open: false, reserved, parsed: None, lane });
         }
         issues
     }
@@ -318,7 +403,6 @@ impl RefPanelHost {
     /// Collects the loads that finished since the last call (never blocks); a panel the player already asked to open opens now.
     pub fn poll_ready(&mut self) -> Vec<LoadEvent> {
         let mut events = Vec::new();
-        let mut parsed: usize = self.panels.iter().map(HostPanel::parsed_bytes).sum();
         for panel in &mut self.panels {
             let Load::Loading(rx) = &panel.load else { continue };
             let outcome = match rx.try_recv() {
@@ -326,17 +410,9 @@ impl RefPanelHost {
                 Err(TryRecvError::Empty) => continue,
                 Err(TryRecvError::Disconnected) => Err("the loader ended without a result".to_owned()),
             };
-            let outcome = outcome.and_then(|table| {
-                parsed += table.retained_bytes;
-                if parsed > MAX_TOTAL_PARSED_BYTES {
-                    parsed -= table.retained_bytes;
-                    Err(format!("the reference panels together would hold more than {MAX_TOTAL_PARSED_BYTES} bytes"))
-                } else {
-                    Ok(table)
-                }
-            });
             let result = match outcome {
-                Ok(table) => {
+                Ok((table, reservation)) => {
+                    panel.parsed = Some(reservation);
                     let entries = table.entries.len();
                     let mut state = RefPanelState::new(panel.title.clone(), table);
                     if panel.want_open {
@@ -477,6 +553,11 @@ impl RefPanelHost {
     #[cfg(test)]
     fn with_limit(limit: u64) -> Self {
         RefPanelHost { limit: Some(limit), ..Default::default() }
+    }
+
+    #[cfg(test)]
+    fn with_parsed_limit(limit: usize) -> Self {
+        RefPanelHost { budget: ParsedMemoryBudget::with_limit(limit), ..Default::default() }
     }
 
     #[cfg(test)]
@@ -851,7 +932,7 @@ mod tests {
     fn a_running_load_is_abandoned_when_its_panel_is_dropped() {
         let dir = TempDir::new();
         dir.write("a.tsv", &table_text(3));
-        let (file, len) = prepare_decls(&dir.0, &[decl("a", "a.tsv", None)]).remove(0).file.unwrap();
+        let (file, len) = prepare_decls(&dir.0, &[decl("a", "a.tsv", None)], &mut OpenSlots::default(), &|| false).remove(0).file.unwrap();
         assert!(len > 0);
         let lane = Lane::new();
         let ticket = lane.next();
@@ -867,11 +948,94 @@ mod tests {
         host.register_mod("m", &dir.0, &[decl("a", "a.tsv", None), decl("b", "a.tsv", None)]);
         let first = host.wait_ready(WAIT);
         assert!(first.iter().all(|e| e.result.is_ok()));
-        let retained = match &host.panels()[0].status {
-            PanelStatus::Ready { .. } => host.panels.iter().map(HostPanel::parsed_bytes).max().unwrap(),
-            other => panic!("{other:?}"),
+        assert_eq!(host.panels()[0].status, PanelStatus::Ready { entries: 40 });
+        let retained = host.budget.used();
+        assert!(retained > 0 && retained < MAX_TOTAL_PARSED_BYTES, "both tables are charged once");
+        assert_eq!(retained, host.panels.iter().map(|p| p.parsed.as_ref().unwrap().bytes).sum::<usize>());
+    }
+
+    #[test]
+    fn excess_declarations_are_never_opened_and_cancellation_stops_preparing() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(1));
+        let mut decls: Vec<_> = (0..MAX_REFERENCE_PANELS).map(|i| decl(&format!("p{i}"), "a.tsv", None)).collect();
+        decls.extend((0..5).map(|i| decl(&format!("x{i}"), "missing.tsv", None)));
+        let prepared = prepare_decls(&dir.0, &decls, &mut OpenSlots::default(), &|| false);
+        assert_eq!(prepared.len(), decls.len());
+        assert_eq!(prepared.iter().filter(|p| p.file.is_ok()).count(), MAX_REFERENCE_PANELS, "16 handles at most");
+        for excess in &prepared[MAX_REFERENCE_PANELS..] {
+            let why = excess.file.as_ref().unwrap_err();
+            assert!(why.contains("16 reference panels"), "an excess declaration is refused before any open (a missing file would say so): {why}");
+        }
+        let mut slots = OpenSlots::new(2);
+        let checks = std::cell::Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 3
         };
-        assert!(retained > 0 && retained * 2 < MAX_TOTAL_PARSED_BYTES);
+        let prepared = prepare_decls(&dir.0, &decls, &mut slots, &cancelled);
+        assert_eq!(prepared.len(), 3, "preparing stops at the first cancelled check");
+        assert_eq!(prepared.iter().filter(|p| p.file.is_ok()).count(), 2, "and the slots cap the opens");
+        assert_eq!(slots.remaining(), 0);
+        assert!(prepare_decls(&dir.0, &decls, &mut OpenSlots::default(), &|| true).is_empty(), "a cancelled sync opens nothing");
+    }
+
+    #[test]
+    fn registering_opens_only_the_panel_slots_other_mods_leave() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(1));
+        let mut host = RefPanelHost::new();
+        let first: Vec<_> = (0..14).map(|i| decl(&format!("a{i}"), "a.tsv", None)).collect();
+        assert!(host.register_mod("one", &dir.0, &first).is_empty());
+        let second: Vec<_> = (0..4).map(|i| decl(&format!("b{i}"), "missing.tsv", None)).collect();
+        let issues = host.register_mod("two", &dir.0, &second);
+        assert_eq!(issues.len(), 4);
+        assert!(issues[..2].iter().all(|i| !i.message.contains("16 reference panels")), "the two free slots were tried: {issues:?}");
+        assert!(issues[2..].iter().all(|i| i.message.contains("16 reference panels")), "{issues:?}");
+    }
+
+    #[test]
+    fn queued_tables_are_charged_before_the_ui_polls_and_release_when_dropped() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(40));
+        let one = RefTable::parse(&table_text(40)).unwrap().retained_bytes;
+        let mut host = RefPanelHost::with_parsed_limit(one * 2 + one / 2);
+        let loader = host.loader();
+        host.register_mod("m", &dir.0, &[decl("a", "a.tsv", None), decl("b", "a.tsv", None), decl("c", "a.tsv", None)]);
+        let (done_tx, done_rx) = mpsc::channel();
+        loader.submit(Lane::new().next(), move |_| done_tx.send(()).unwrap()).unwrap();
+        done_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(host.budget.used(), one * 2, "two parsed tables sit unread in their channels and are already charged");
+        let events = host.poll_ready();
+        let failed: Vec<_> = events.iter().filter(|e| e.result.is_err()).collect();
+        assert_eq!(failed.len(), 1, "the third table was rejected inside the worker: {events:?}");
+        assert!(failed[0].result.as_ref().unwrap_err().contains("would hold more than"));
+        assert_eq!(host.budget.used(), one * 2, "polling moves the charge to the panels, nothing is counted twice");
+        host.unregister_mod("m");
+        assert_eq!(host.budget.used(), 0, "unregistering releases every reservation");
+        host.register_mod("m", &dir.0, &[decl("a", "a.tsv", None), decl("b", "a.tsv", None)]);
+        let (done_tx, done_rx) = mpsc::channel();
+        loader.submit(Lane::new().next(), move |_| done_tx.send(()).unwrap()).unwrap();
+        done_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(host.budget.used(), one * 2);
+        host.clear();
+        assert_eq!(host.budget.used(), 0, "dropping the unread channels frees the budget for a fresh load");
+        host.register_mod("n", &dir.0, &[decl("a", "a.tsv", None)]);
+        assert_eq!(host.wait_ready(WAIT)[0].result, Ok(40));
+    }
+
+    #[test]
+    fn a_reservation_releases_on_drop() {
+        let budget = ParsedMemoryBudget::with_limit(10);
+        let a = budget.try_reserve(6).unwrap();
+        assert!(budget.try_reserve(5).is_none());
+        let b = budget.try_reserve(4).unwrap();
+        assert_eq!(budget.used(), 10);
+        drop(a);
+        assert_eq!(budget.used(), 4);
+        drop(b);
+        assert_eq!(budget.used(), 0);
+        assert!(budget.try_reserve(usize::MAX).is_none());
     }
 
     #[test]
