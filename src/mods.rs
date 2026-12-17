@@ -14,7 +14,7 @@ pub mod vendor_refresh;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use d2r_assets::mod_hooks::GameFilesAssetReader;
@@ -23,9 +23,18 @@ use d2_mod::{
     LifecycleFrameTick, LifecycleFrameTickPayload, LifecycleShutdown, LifecycleShutdownPayload,
     LifecycleStartup, LifecycleStartupPayload, LifecycleWorldEnter, LifecycleWorldEnterPayload,
     LifecycleWorldLeave, LifecycleWorldLeavePayload, LogLevel, ModError, ModLogger, ModManager,
-    ModContext, ModManifest, ModPlugin, ModResult, PluginId, PluginMetadata,
+    ModManifest, ModResult, PluginId,
 };
 use d2r_ui::item_tooltip::{Line as TooltipLine, Tint as TooltipTint};
+
+use crate::mods::belt_refill::BeltRefillPlugin;
+use crate::mods::combat_telemetry::{CombatTelemetryPlugin, TelemetryHandle};
+use crate::mods::dev_menu::{DevMenu, DevMenuPlugin};
+use crate::mods::player_pages::{PlayerPagesHandle, PlayerPagesPlugin};
+use crate::mods::stash_send::StashSend;
+use crate::mods::stash_tabs::{StashTabsHandle, StashTabsPlugin};
+use crate::mods::vendor_refresh::{VendorRefreshHandle, VendorRefreshPlugin};
+use crate::ui::mod_panel_bridge::PanelHost;
 
 /// Environment variable selecting the client mods directory.
 pub const MODS_DIR_ENV: &str = "D2R_MODS_DIR";
@@ -306,20 +315,8 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<ModsStartupConfig, S
     Ok(cfg)
 }
 
-/// Client placeholder of a feature package whose server side already exists: it loads cleanly and does nothing.
-struct NoopPlugin(&'static str);
-
-impl ModPlugin for NoopPlugin {
-    fn metadata(&self) -> PluginMetadata {
-        PluginMetadata::new(self.0, self.0, "0.1.0")
-    }
-
-    fn on_enable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
-        Ok(())
-    }
-}
-
 /// Feature packages that share one builtin name on the client and the server.
+#[cfg(test)]
 const FEATURE_PACKAGE_IDS: [&str; 7] = [
     player_pages::MOD_ID,
     stash_tabs::MOD_ID,
@@ -330,14 +327,169 @@ const FEATURE_PACKAGE_IDS: [&str; 7] = [
     dev_menu::MOD_ID,
 ];
 
+static PANEL_HOST: OnceLock<PanelHost> = OnceLock::new();
+static STASH_SEND: OnceLock<StashSend> = OnceLock::new();
+static TELEMETRY: OnceLock<TelemetryHandle> = OnceLock::new();
+
+/// The process-wide panel registry shared by the `mod:ui.panel.*` services, the dev menu and the window overlays.
+pub fn panel_host() -> PanelHost {
+    PANEL_HOST.get_or_init(PanelHost::new).clone()
+}
+
+/// The process-wide `player-pages` handle.
+pub fn player_pages_handle() -> PlayerPagesHandle {
+    PlayerPagesHandle::global()
+}
+
+/// The process-wide `stash-tabs` handle.
+pub fn stash_tabs_handle() -> StashTabsHandle {
+    StashTabsHandle::global()
+}
+
+/// The process-wide `stash-send` handle; the builtin plugin and the window share it.
+pub fn stash_send_handle() -> StashSend {
+    STASH_SEND.get_or_init(StashSend::new).clone()
+}
+
+/// The process-wide `combat-telemetry` handle.
+pub fn telemetry_handle() -> TelemetryHandle {
+    TELEMETRY.get_or_init(TelemetryHandle::default).clone()
+}
+
+#[derive(Default)]
+struct Retained {
+    belt_refill: Option<BeltRefillPlugin>,
+    vendor_refresh: Option<VendorRefreshHandle>,
+    dev_menu: Option<DevMenu>,
+}
+
+static RETAINED: Mutex<Retained> = Mutex::new(Retained { belt_refill: None, vendor_refresh: None, dev_menu: None });
+
+fn retain(f: impl FnOnce(&mut Retained)) {
+    f(&mut RETAINED.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Shared handles of the client feature packages for the window and its overlays.
+///
+/// The three session handles are process-wide and always usable (they report unavailable while their package is off);
+/// the others are `Some` only while the package is enabled, so the overlays hide its controls otherwise.
+#[derive(Clone)]
+pub struct ClientBuiltinHandles {
+    pub player_pages: PlayerPagesHandle,
+    pub stash_tabs: StashTabsHandle,
+    pub stash_send: StashSend,
+    pub combat_telemetry: TelemetryHandle,
+    pub belt_refill: Option<BeltRefillPlugin>,
+    pub vendor_refresh: Option<VendorRefreshHandle>,
+    pub dev_menu: Option<DevMenu>,
+}
+
+/// Whether the builtin package `id` is enabled on the active client manager.
+pub fn package_enabled(id: &str) -> bool {
+    with_manager(|manager| manager.enabled_mods().iter().any(|enabled| enabled.as_str() == id)).unwrap_or(false)
+}
+
+/// The current handles; the per-enable ones are filtered by whether their package is enabled.
+pub fn client_builtin_handles() -> ClientBuiltinHandles {
+    let retained = RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+    ClientBuiltinHandles {
+        player_pages: player_pages_handle(),
+        stash_tabs: stash_tabs_handle(),
+        stash_send: stash_send_handle(),
+        combat_telemetry: telemetry_handle(),
+        belt_refill: retained.belt_refill.clone().filter(|_| package_enabled(belt_refill::MOD_ID)),
+        vendor_refresh: retained.vendor_refresh.clone().filter(|_| package_enabled(vendor_refresh::MOD_ID)),
+        dev_menu: retained.dev_menu.clone().filter(|_| package_enabled(dev_menu::MOD_ID)),
+    }
+}
+
 /// Registers all compiled-in client-only Tier 3 [`d2_mod::ModPlugin`] factories on `manager`.
 pub fn register_client_builtins(manager: &mut ModManager) {
-    manager.builtins_mut().register(ragdoll_physics::MOD_ID, || {
-        Box::new(ragdoll_physics::RagdollPhysicsPlugin::default())
+    let builtins = manager.builtins_mut();
+    builtins.register(ragdoll_physics::MOD_ID, || Box::new(ragdoll_physics::RagdollPhysicsPlugin::default()));
+    builtins.register(player_pages::MOD_ID, || Box::new(PlayerPagesPlugin::default()));
+    builtins.register(stash_tabs::MOD_ID, || Box::new(StashTabsPlugin::default()));
+    builtins.register(stash_send::MOD_ID, || stash_send_handle().plugin());
+    builtins.register(belt_refill::MOD_ID, || {
+        let plugin = BeltRefillPlugin::default();
+        retain(|r| r.belt_refill = Some(plugin.clone()));
+        Box::new(plugin)
     });
-    for id in FEATURE_PACKAGE_IDS {
-        manager.builtins_mut().register(id, move || Box::new(NoopPlugin(id)));
+    builtins.register(vendor_refresh::MOD_ID, || {
+        let (plugin, handle) = VendorRefreshPlugin::new();
+        retain(|r| r.vendor_refresh = Some(handle));
+        Box::new(plugin)
+    });
+    builtins.register(combat_telemetry::MOD_ID, || Box::new(CombatTelemetryPlugin::with_handle(telemetry_handle())));
+    builtins.register(dev_menu::MOD_ID, || {
+        let plugin = DevMenuPlugin::new(panel_host());
+        retain(|r| r.dev_menu = Some(plugin.menu()));
+        Box::new(plugin)
+    });
+}
+
+/// Drops what a disabled plugin left on the shared hosts: HUD layers and floats, open panels, telemetry subscription.
+pub fn teardown_plugin(plugin_id: &str) {
+    if let Some(hud) = crate::ui::mod_hud_bridge::live_host() {
+        hud.on_plugin_disabled(plugin_id);
     }
+    panel_host().clear_plugin(plugin_id);
+    telemetry_handle().remove_subscriber(plugin_id);
+}
+
+static LAST_ENABLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Tears down every plugin that left the enabled set since the last call; returns their ids.
+pub fn reap_disabled_plugins() -> Vec<String> {
+    let Some(now) = with_manager(|manager| manager.enabled_mods().iter().map(|id| id.as_str().to_owned()).collect::<Vec<_>>()) else {
+        return Vec::new();
+    };
+    let gone: Vec<String> = {
+        let mut last = LAST_ENABLED.lock().unwrap_or_else(|e| e.into_inner());
+        let gone = last.iter().filter(|id| !now.contains(id)).cloned().collect();
+        *last = now;
+        gone
+    };
+    for id in &gone {
+        teardown_plugin(id);
+    }
+    gone
+}
+
+static HUD_CAMERA: Mutex<Option<([f32; 2], [f32; 2])>> = Mutex::new(None);
+
+/// The window's gameplay camera (focus in subtiles, output size in pixels) for the HUD unit projection; `None` clears it.
+pub fn set_hud_camera(camera: Option<([f32; 2], [f32; 2])>) {
+    *HUD_CAMERA.lock().unwrap_or_else(|e| e.into_inner()) = camera;
+}
+
+/// The gameplay view the HUD projects units with, as the world frame frames the hero; `None` before the window set one.
+pub fn hud_view() -> Option<crate::monster_view::GameplayView> {
+    let (focus, size) = (*HUD_CAMERA.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let mut view = crate::monster_view::GameplayView::new(Some(d2_gs::d2gs::Position { x: 0, y: 0 }), size, crate::monster_view::ViewPan::Closed)?
+        .with_zoom(crate::ui::live::camera_zoom_scale())
+        .with_perspective(crate::ui::live::camera_perspective_on());
+    view.focus = focus;
+    Some(view)
+}
+
+/// One mod's `[[keybinds]]` declarations and whether the mod is enabled now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModKeybindSet {
+    pub mod_id: String,
+    pub decls: Vec<d2_mod::data_patch::KeybindDecl>,
+    pub enabled: bool,
+}
+
+static DECLARED_KEYBINDS: Mutex<Vec<(String, Vec<d2_mod::data_patch::KeybindDecl>)>> = Mutex::new(Vec::new());
+
+/// The keybind declarations of every discovered directory mod with the live enabled flag, for the Controls rows.
+pub fn declared_keybinds() -> Vec<ModKeybindSet> {
+    let declared = DECLARED_KEYBINDS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    declared
+        .into_iter()
+        .map(|(mod_id, decls)| ModKeybindSet { enabled: package_enabled(&mod_id), mod_id, decls })
+        .collect()
 }
 
 fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&str>) {
@@ -484,6 +636,10 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     }
 
     mount_asset_overlays(&manager)?;
+    if !enabled.is_empty() {
+        ensure_host_bridges();
+    }
+    install_declared_assets(&manager);
 
     if !enabled.is_empty() {
         let mut payload = LifecycleStartupPayload {
@@ -507,24 +663,93 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     Ok(enabled)
 }
 
+/// Registers the HUD and panel host services on the process-wide hooks (a second call is a no-op).
+pub fn ensure_host_bridges() {
+    let _ = crate::ui::mod_hud_bridge::global_host();
+    crate::ui::mod_panel_bridge::register_host_services(d2_mod::global_hooks(), &panel_host());
+}
+
+/// Publishes what the mod manifests declare to the host: default loot filters, and keybinds for the Controls rows.
+fn install_declared_assets(manager: &ModManager) {
+    let (filters, rejected) = mod_loot_filters(&directory_manifests(manager, true));
+    for (mod_id, err) in rejected {
+        record_mod_load_error(&mod_id, err);
+    }
+    for err in crate::loot::store::set_mod_filters(filters) {
+        record_startup_warning(format!("mod loot filter rejected: {err}"));
+    }
+    let declared = directory_manifests(manager, false)
+        .into_iter()
+        .filter(|(manifest, _)| !manifest.keybinds.is_empty())
+        .map(|(manifest, _)| (manifest.id, manifest.keybinds))
+        .collect();
+    *DECLARED_KEYBINDS.lock().unwrap_or_else(|e| e.into_inner()) = declared;
+}
+
 static ASSET_OVERLAYS_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The `mod.toml` of every enabled directory mod, in load order.
-fn enabled_manifests(manager: &ModManager) -> Vec<ModManifest> {
-    let dirs: std::collections::HashMap<_, _> = manager
+/// The `mod.toml` and directory of every directory mod (`enabled_only`: the enabled ones, in load order).
+fn directory_manifests(manager: &ModManager, enabled_only: bool) -> Vec<(ModManifest, PathBuf)> {
+    let mut dirs: std::collections::HashMap<_, _> = manager
         .statuses()
         .into_iter()
         .filter_map(|status| match status.source {
-            d2_mod::ModSource::Directory(dir) => Some((status.id, dir)),
+            d2_mod::ModSource::Directory(dir) => Some((status.id, (dir, status.enabled))),
             _ => None,
         })
         .collect();
-    manager
-        .enabled_mods()
-        .iter()
-        .filter_map(|id| dirs.get(id))
-        .filter_map(|dir| ModManifest::load_from_file(&dir.join("mod.toml")).ok())
+    let ids: Vec<PluginId> = if enabled_only {
+        manager.enabled_mods().to_vec()
+    } else {
+        let mut ids: Vec<PluginId> = dirs.keys().cloned().collect();
+        ids.sort();
+        ids
+    };
+    ids.iter()
+        .filter_map(|id| dirs.remove(id))
+        .filter_map(|(dir, _)| ModManifest::load_from_file(&dir.join("mod.toml")).ok().map(|manifest| (manifest, dir)))
         .collect()
+}
+
+/// The `mod.toml` of every enabled directory mod, in load order.
+fn enabled_manifests(manager: &ModManager) -> Vec<ModManifest> {
+    directory_manifests(manager, true).into_iter().map(|(manifest, _)| manifest).collect()
+}
+
+/// `rel` under `mod_dir`, refusing absolute paths, `..` and anything that resolves outside the directory.
+fn resolve_in_mod_dir(mod_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if rel.trim().is_empty() {
+        return Err("empty path".to_owned());
+    }
+    if rel.split(['/', '\\']).any(|part| part == "..") {
+        return Err(format!("path {rel:?} leaves the mod directory"));
+    }
+    let relative = Path::new(rel);
+    if relative.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+        return Err(format!("path {rel:?} is not relative to the mod directory"));
+    }
+    let joined = mod_dir.join(relative);
+    if let (Ok(root), Ok(real)) = (mod_dir.canonicalize(), joined.canonicalize())
+        && !real.starts_with(&root)
+    {
+        return Err(format!("path {rel:?} resolves outside the mod directory"));
+    }
+    Ok(joined)
+}
+
+/// The enabled mods' `[[loot_filters]]` as (mod name, format, absolute path); rejected declarations are returned apart.
+fn mod_loot_filters(manifests: &[(ModManifest, PathBuf)]) -> (Vec<(String, d2_mod::data_patch::LootFilterFormat, PathBuf)>, Vec<(String, String)>) {
+    let (mut filters, mut rejected) = (Vec::new(), Vec::new());
+    for (manifest, dir) in manifests {
+        for decl in &manifest.loot_filters {
+            match resolve_in_mod_dir(dir, &decl.path) {
+                Ok(path) => filters.push((manifest.name.clone(), decl.format, path)),
+                Err(err) => rejected.push((manifest.id.clone(), format!("loot filter {}: {err}", decl.path))),
+            }
+        }
+    }
+    (filters, rejected)
 }
 
 /// The native data profile the enabled mods declare: all declarations must agree; none leaves the vanilla default.
@@ -2206,6 +2431,44 @@ value = "25"
 
         clear_mod_errors("wasm-oof-tooltip");
         manager.disable_all();
+    }
+
+    #[test]
+    fn declared_mod_paths_never_leave_the_mod_directory() {
+        let dir = Path::new("mods-fixture-that-does-not-exist");
+        assert_eq!(resolve_in_mod_dir(dir, "filters/a.filter").unwrap(), dir.join("filters/a.filter"));
+        assert!(resolve_in_mod_dir(dir, "./a.filter").is_ok());
+        for escape in ["../a.filter", "filters/../../a.filter", "filters\\..\\a.filter", "/etc/a.filter", ""] {
+            assert!(resolve_in_mod_dir(dir, escape).is_err(), "{escape:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn loot_filter_declarations_resolve_per_mod_and_report_the_rejected() {
+        use d2_mod::data_patch::{LootFilterDecl, LootFilterFormat};
+        let manifest = |id: &str, paths: &[&str]| {
+            let mut manifest = ModManifest::parse_toml(&format!("id = '{id}'\nname = 'Name {id}'\nversion = '1.0.0'\n")).unwrap();
+            manifest.loot_filters = paths.iter().map(|path| LootFilterDecl { format: LootFilterFormat::Advanced, path: (*path).to_owned() }).collect();
+            manifest
+        };
+        let manifests = vec![
+            (manifest("alpha", &["filters/a.filter", "../steal"]), PathBuf::from("mods/alpha")),
+            (manifest("beta", &["/abs"]), PathBuf::from("mods/beta")),
+        ];
+        let (filters, rejected) = mod_loot_filters(&manifests);
+        assert_eq!(filters.len(), 1);
+        assert_eq!((filters[0].0.as_str(), filters[0].2.as_path()), ("Name alpha", Path::new("mods/alpha/filters/a.filter")));
+        assert_eq!(rejected.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn hud_camera_projects_only_after_the_window_set_it() {
+        set_hud_camera(None);
+        assert!(hud_view().is_none());
+        set_hud_camera(Some(([5000., 5000.], [1920., 1080.])));
+        let view = hud_view().expect("camera set");
+        assert_eq!(view.focus, [5000., 5000.]);
+        set_hud_camera(None);
     }
 
     #[test]

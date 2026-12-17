@@ -282,6 +282,7 @@ fn real_compiled_maphack_wasm_full_end_to_end_verification() {
         snapshot: AutomapOverlayPayload::default(),
         collision: Some(Arc::new(synthetic_collision_with_wall())),
         rooms_fallback: None,
+        revealed_rooms: Default::default(),
         reveal_all: false,
     }));
 

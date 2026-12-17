@@ -10373,6 +10373,7 @@ impl PlayNetwork {
                         crate::inventory_actions::BagBirth::read(player, item)
                     }).collect());
                     let belt = world.items.belt_view();
+                    let extra_pages = Some(world.items.extra_page_views()).filter(|pages| !pages.is_empty()).map(Arc::from);
                     // The change key covers the hud, item revision, stat totals and active hireling;
                     // the price wire's header facts (affixes, item format) change with the same item packets.
                     let item_requirements = net.requirement_views.publish_with_totals(
@@ -10425,6 +10426,7 @@ impl PlayNetwork {
                         stash,
                         shared_negotiated,
                         shared_bank,
+                        extra_pages,
                         chronicle,
                         // ui: Some only while the server keeps the cube open (0x77 21; `crate::cube_view`).
                         cube,

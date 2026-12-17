@@ -988,6 +988,16 @@ struct GroundSample {
     accepted: GroundRouteOffer,
 }
 
+/// Bookkeeping of the mod layer between frames.
+#[derive(Default)]
+struct ModLayerState {
+    frame: u64,
+    keybinds: std::collections::BTreeSet<String>,
+    character: Option<String>,
+    policy: Option<d2_mod::SessionPolicy>,
+    pad_failed: bool,
+}
+
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
@@ -1089,6 +1099,14 @@ struct UiState {
     gold_for: Option<GoldTransfer>,
     page_carry: Option<shared_bank::PageCarry>,
     bank_dialog: Option<shared_bank::Target>,
+    /// The mod layer's overlays (HUD layers, panels, package controls); created once a mod is active.
+    mod_overlays: Option<mod_overlays::ModOverlays>,
+    mod_keys: crate::ui::mod_keys::ModKeys,
+    mod_pad: Option<crate::ui::gamepad::GamepadLayer>,
+    mod_pad_bindings: d2r_ui::bindings::PadBindings,
+    mod_state: ModLayerState,
+    /// The inventory's extra pages strip (`player-pages`).
+    inv_tabs: d2r_ui::inventory_tabs::InventoryTabs,
     /// The drop gold layout titled for the stash withdraw and deposit (module note); None without the drop layout.
     bank_gold_layouts: Option<[GoldDropLayout; 2]>,
     /// Ordered keys for the open gold dialog since the last frame.
@@ -1211,6 +1229,103 @@ struct UiState {
 mod trade_window; // The trade window's panel rules
 
 impl UiState {
+    /// The mod layer of one frame: lazy overlays, package handles, Controls rows, gamepad poll, HUD feeds, queued messages.
+    fn sync_mods(&mut self, dt: f32, focus: Option<[f32; 2]>, size: [u32; 2]) {
+        if !crate::mods::has_active_mods() {
+            if let Some(overlays) = self.mod_overlays.as_mut() {
+                overlays.set_vendor_refresh(None);
+                overlays.set_belt_refill(None);
+                overlays.set_dev_menu(None);
+            }
+            crate::mods::set_hud_camera(None);
+            return;
+        }
+        self.mod_state.frame = self.mod_state.frame.wrapping_add(1);
+        if self.mod_overlays.is_none() {
+            crate::mods::ensure_host_bridges();
+            self.mod_overlays = Some(mod_overlays::ModOverlays::new(crate::mods::panel_host()));
+        }
+        let handles = crate::mods::client_builtin_handles();
+        if let Some(overlays) = self.mod_overlays.as_mut() {
+            overlays.set_vendor_refresh(handles.vendor_refresh.clone());
+            overlays.set_belt_refill(handles.belt_refill.clone());
+            overlays.set_dev_menu(handles.dev_menu.clone());
+        }
+        if self.mod_state.frame % 30 == 1 {
+            crate::mods::reap_disabled_plugins();
+            self.sync_mod_keybinds();
+            if let Some(menu) = &handles.dev_menu {
+                use d2_mod::ModWorldBridge;
+                let policy = crate::play::mod_packets_bridge::global_world_bridge().session_policy();
+                if self.mod_state.policy != Some(policy) {
+                    menu.set_session_policy(policy);
+                    self.mod_state.policy = Some(policy);
+                }
+            }
+        }
+        if let Some(belt) = &handles.belt_refill {
+            let name = &self.snapshot.hud.character_name;
+            if self.mod_state.character.as_deref() != Some(name.as_str()) {
+                belt.set_character(Some(name));
+                self.mod_state.character = Some(name.clone());
+            }
+        }
+        crate::mods::set_hud_camera(focus.map(|f| (f, [size[0] as f32, size[1] as f32])));
+        crate::ui::mod_hud_bridge::publish_live_hero(|| hud_hero(&self.snapshot, focus));
+        self.poll_mod_pad(dt);
+        let mut lines = handles.player_pages.take_messages();
+        lines.extend(handles.stash_tabs.take_messages());
+        lines.extend(handles.stash_send.take_messages());
+        lines.extend(handles.belt_refill.iter().flat_map(|belt| belt.take_messages()));
+        lines.extend(handles.vendor_refresh.iter().flat_map(|vendor| vendor.take_messages()));
+        for line in lines {
+            self.message_log.push_local(line, 4);
+        }
+    }
+
+    /// Controls rows follow the enabled mods' `[[keybinds]]`; a disabled mod's rows and held keys go.
+    fn sync_mod_keybinds(&mut self) {
+        for set in crate::mods::declared_keybinds() {
+            let registered = self.mod_state.keybinds.contains(&set.mod_id);
+            if set.enabled && !registered {
+                let report = crate::ui::mod_keys::register_mod_keybinds(&mut self.overlay.options, &set.mod_id, &set.decls);
+                for warning in report.warnings {
+                    crate::mods::record_startup_warning(warning);
+                }
+                self.mod_state.keybinds.insert(set.mod_id);
+            } else if !set.enabled && registered {
+                crate::ui::mod_keys::unregister_mod_keybinds(&mut self.overlay.options, &mut self.mod_keys, &set.mod_id);
+                self.mod_state.keybinds.remove(&set.mod_id);
+            }
+        }
+    }
+
+    fn poll_mod_pad(&mut self, dt: f32) {
+        if self.mod_pad.is_none() && !self.mod_state.pad_failed {
+            match crate::ui::gamepad::GamepadLayer::live() {
+                Ok(layer) => self.mod_pad = Some(layer),
+                Err(err) => {
+                    self.mod_state.pad_failed = true;
+                    eprintln!("d2r-client: gamepad unavailable: {err}");
+                }
+            }
+        }
+        let menu = self.overlay.screen != Screen::Closed;
+        if let Some(pad) = self.mod_pad.as_mut() {
+            pad.set_context(if menu { d2r_ui::bindings::PadContext::Menu } else { d2r_ui::bindings::PadContext::Game });
+            pad.poll(d2_mod::global_hooks(), &self.mod_pad_bindings, dt);
+        }
+    }
+
+    /// A key event for the mod layer: panels see presses first, then bound mod keys; returns whether it was taken.
+    fn mod_key_event(&mut self, vk: u16, pressed: bool) -> bool {
+        if !crate::mods::has_active_mods() {
+            return false;
+        }
+        let input = if self.shift && !d2r_ui::bindings::VK_SHIFTS.contains(&vk) { KeyInput::ShiftKey(vk) } else { KeyInput::Key(vk) };
+        self.mod_keys.on_input(d2_mod::global_hooks(), self.overlay.options.mod_bindings(), input, pressed)
+    }
+
     /// Sync monster difficulty scaling between authoritative native S2C `0xE8` broadcasts,
     /// Options UI (`gameplay.difficulty_scaling_auto` + `gameplay.offline_difficulty_scaling`),
     /// and the connected play session.
@@ -3549,6 +3664,12 @@ impl App {
             gold_for: None,
             page_carry: None,
             bank_dialog: None,
+            mod_overlays: None,
+            mod_keys: Default::default(),
+            mod_pad: None,
+            mod_pad_bindings: Default::default(),
+            mod_state: Default::default(),
+            inv_tabs: Default::default(),
             bank_gold_layouts,
             gold_keys: Vec::new(),
             target_layout,
@@ -4549,6 +4670,7 @@ impl App {
         let trade_gold_keys = if ui.trade.gold_open() { std::mem::take(&mut ui.gold_keys) } else { Vec::new() };
         let gold_keys = std::mem::take(&mut ui.gold_keys);
         ui.follow_stash();
+        ui.sync_mods(input.dt, move_focus, [w, h]);
         // The hireling panel closes when the snapshot drops the hireling; a confirmed server open shows the waypoint
         // list and takes the left place.
         ui.hireling.follow(ui.snapshot.hireling.as_deref());
@@ -4631,7 +4753,16 @@ impl App {
                 |bank| super::panels::bank_caps(bank, &ui.overlay.assets),
             ));
         }
+        if stash_was && (crate::mods::has_active_mods() || !ui.stash.tabs.named_tabs().is_empty()) {
+            let tabs = crate::mods::stash_tabs_handle();
+            tabs.sync();
+            shared_bank::named::sync_named_tabs(&mut ui.stash.tabs, tabs.tabs());
+        }
         let target = shared_bank::Target::current(&ui.snapshot, &ui.stash);
+        let named_route = match shared_bank::named::MoveRoute::current(&ui.snapshot, &ui.stash) {
+            Some(shared_bank::named::MoveRoute::Named(named)) => Some(named),
+            _ => None,
+        };
         let bank_blocked = extended && target.is_none();
         if ui.bank_dialog.is_some() && ui.bank_dialog != target {
             ui.close_stash_gold();
@@ -4796,9 +4927,28 @@ impl App {
             ctrl: item_ctrl && (!vendor_qol || !vendor_carrying),
         };
         ui.vendor.block_input(gold_was_open || notice_modal);
+        let pages_handle = crate::mods::player_pages_handle();
+        if crate::mods::has_active_mods() || !ui.inv_tabs.pages().is_empty() {
+            extra_pages::sync_tabs(&mut ui.inv_tabs, &pages_handle);
+        }
+        let extent = [w as f32, h as f32];
+        let over_extra = ui.panel.is_open()
+            && ui.layout.as_ref().is_some_and(|l| {
+                ui.inv_tabs.page_bounds(l, extent).is_some_and(|r| r.contains(input.cursor))
+                    || ui.inv_tabs.tab_rects(l, extent).iter().any(|(_, r)| r.contains(input.cursor))
+            });
+        let extra_page_active = ui.panel.is_open() && ui.inv_tabs.active_page().is_some();
+        let send = crate::mods::stash_send_handle();
+        ui.panel.set_send_to_stash_available(crate::mods::has_active_mods() && send.available());
+        ui.panel.set_stash_open(ui.stash.is_open());
+        ui.panel.set_send_to_stash_tab(
+            ui.stash.tabs.strip_tabs().iter().position(|tab| matches!(tab, d2r_ui::stash_tabs::StripTab::Named(_))),
+        );
+        ui.panel.set_ctrl(item_ctrl);
         ui.panel.block_input(
             gold_was_open
                 || notice_modal
+                || over_extra
                 || bank_blocked
                 || stash_carrying
                 || cube_carrying
@@ -4859,7 +5009,32 @@ impl App {
         let mut belt_intent = None;
         let mut bag_belt_destination = None;
         let belt_pointer = &mut ui.belt_pointer;
-        let panel_frame = PanelFrame { inventory: &inventory, gold: ui.snapshot.gold, weapon_set: ui.snapshot.weapon_set };
+        // An active extra page covers the bag: the vanilla grid draws no bag items under it.
+        let equipment_only: Vec<d2r_ui::inventory::Item<'_>> = if extra_page_active {
+            inventory.items.iter().filter(|item| matches!(item.location, d2r_ui::inventory::Location::Equipment(_))).copied().collect()
+        } else {
+            Vec::new()
+        };
+        let page_inventory = d2r_ui::inventory::Inventory { size: inventory.size, equipment: inventory.equipment, items: &equipment_only };
+        let panel_frame = PanelFrame {
+            inventory: if extra_page_active { &page_inventory } else { &inventory },
+            gold: ui.snapshot.gold,
+            weapon_set: ui.snapshot.weapon_set,
+        };
+        let extra_items = match ui.inv_tabs.active() {
+            d2r_ui::inventory_tabs::Tab::Page(page) if extra_page_active => {
+                let views = ui.snapshot.extra_pages.as_deref().and_then(|pages| pages.iter().find(|(id, _)| *id == page)).map(|(_, views)| views.clone());
+                Some(extra_pages::PageItems::from_views(&pages_handle, page, views.unwrap_or_default()))
+            }
+            _ => None,
+        };
+        let extra_panel_items = extra_items.as_ref().map(extra_pages::PageItems::panel_items).unwrap_or_default();
+        let extra_visuals = extra_items.as_ref().map(|page| model::item_visuals(&page.items));
+        let extra_fill = ui.panel.fills().map(|fills| fills.stored);
+        let mod_overlays = &mut ui.mod_overlays;
+        let inv_tabs = &mut ui.inv_tabs;
+        let mut inv_tabs_event = None;
+        let mut named_nav = None;
         if bow_quiver_red_on() && (!fast_frame || ui.panel.is_open()) {
             let (red_mask, ghost_slot) = bow_quiver_slot_feedback(
                 &ui.tables,
@@ -5357,6 +5532,25 @@ impl App {
                 let top_offset = d2r_ui::hud::durability_top_offset_with_minimap(top_right_lines, automap_right_minimap);
                 let _ = d2r_ui::hud::durability_warning(u, &parts, top_offset);
             }
+            if let Some(overlays) = mod_overlays.as_mut() {
+                let view = crate::mods::hud_view();
+                let project = |x: f32, y: f32| view.as_ref().and_then(|v| v.project([x, y], 0.));
+                let frame = mod_overlays::OverlayFrame {
+                    panels: mod_overlays::PanelRects {
+                        automap_info: None,
+                        inventory: layout.filter(|_| panel.is_open()).map(|l| panel_rect(u, l)),
+                        stash: stash_layout.filter(|_| stash.is_open()).map(|l| StashPanel::bounds(u, l)),
+                        vendor: vendor.bounds(u),
+                        character: char_layout.filter(|_| char_panel.is_open()).map(|l| CharacterPanel::bounds(u, l)),
+                        belt: belt_panel.bounds(u, &belt_state),
+                    },
+                    vendor_npc: vendor_view.as_deref().map(|v| v.npc),
+                    area_id: u32::from(ui.snapshot.world_level.unwrap_or(0)),
+                    now,
+                    project: &project,
+                };
+                over_panel |= overlays.draw(u, &frame);
+            }
             if fps_overlay {
                 d2r_ui::hud::fps_ping_overlay(u, fps_now, ping_ms);
             }
@@ -5699,10 +5893,13 @@ impl App {
                     // Local selection describes the source only. Never lift it onto a classic server cursor.
                     let event = stash.draw_confirmed(u, l, &frame, target.map(|t| t.view), item_ctrl, press_shift);
                     navigation = stash.take_navigation();
+                    named_nav = navigation;
                     advanced = stash.take_advanced_click();
                     event
                 } else {
-                    stash.draw(u, l, &frame)
+                    let event = stash.draw(u, l, &frame);
+                    named_nav = stash.take_navigation();
+                    event
                 };
                 if stash_clicks.is_some() {
                     stash_hit = stash.hovered_item();
@@ -5747,6 +5944,17 @@ impl App {
                 let hovered = panel.hovered_item().or_else(|| vendor.hover(vendor_view.as_deref()).bag);
                 if let Some(item) = hovered.filter(|_| sockets_free).and_then(|id| inv_view?.items.iter().find(|i| i.id == id)) {
                     panel.draw_sockets(u, l, &inventory, item.id, &model::socket_pictures(item));
+                }
+                if panel.is_open() && !inv_tabs.pages().is_empty() {
+                    let mut contents = extra_pages_contents(&extra_items, &extra_panel_items);
+                    if let (Some(contents), Some(visuals)) = (contents.as_mut(), extra_visuals.as_ref()) {
+                        *contents = contents.visuals(visuals);
+                        if let Some(fill) = extra_fill {
+                            *contents = contents.stored_fill(fill);
+                        }
+                    }
+                    let blocked = chat_covers_trade || gold_was_open || notice_modal;
+                    inv_tabs_event = u.with_pointer_blocked(blocked, |u| inv_tabs.draw(u, l, contents.as_slice()));
                 }
             }
             // Last: the modal is drawn over the inventory.
@@ -6713,7 +6921,54 @@ impl App {
         {
             sent.push(Action::PickStashItem(press));
         }
+        if let Some(event) = named_nav
+            && let Some(Err(error)) = shared_bank::named::switch_named(&ui.stash.tabs, event, &crate::mods::stash_tabs_handle())
+        {
+            ui.message_log.push_local(error.to_string(), 1);
+        }
+        if let Some(request) = ui.panel.take_send_to_stash() {
+            let outcome = shared_bank::named::send_to_stash(&ui.snapshot, &ui.stash.tabs, request, None, &crate::mods::stash_send_handle());
+            if let Err(refusal) = outcome {
+                ui.message_log.push_local(refusal.to_string(), 1);
+            }
+        }
+        if let Some(event) = inv_tabs_event {
+            match event {
+                d2r_ui::inventory_tabs::TabsEvent::TabSelected(_) => {
+                    ui.panel.forget_press();
+                    ui.panel.clear_local_selection();
+                }
+                d2r_ui::inventory_tabs::TabsEvent::Cell(click) => {
+                    let items = extra_items.clone().unwrap_or_else(|| extra_pages::PageItems::empty(click.page));
+                    let outcome = match held.as_ref() {
+                        Some(carried) if item_ctrl && carried.size.is_some() => {
+                            extra_pages::ctrl_click_fit(&pages_handle, &ui.inv_tabs, &items, carried.id, carried.size.unwrap_or([1, 1]))
+                        }
+                        carried => extra_pages::left_click(&pages_handle, &items, carried.map(|c| c.id), click),
+                    };
+                    if let extra_pages::Outcome::Failed(error) = outcome {
+                        ui.message_log.push_local(error.to_string(), 1);
+                    }
+                }
+            }
+        }
+        let named_plan = named_route.as_ref().zip(match &stash_event {
+            Some(StashEvent::Move(request)) => Some(*request),
+            _ => None,
+        });
+        if let Some((named, request)) = named_plan {
+            match named.plan_move(&ui.snapshot, request, None) {
+                Ok(planned) => {
+                    if let Err(error) = planned.send(&crate::mods::stash_tabs_handle()) {
+                        ui.message_log.push_local(error.to_string(), 1);
+                    }
+                }
+                Err(refusal) => ui.message_log.push_local(named_move_refusal(refusal), 1),
+            }
+        }
         match (stash_event, stash_opened) {
+            // A named tab's move was planned above; the stock stash actions never see it.
+            (Some(StashEvent::Move(_)), _) if named_route.is_some() => {}
             // The product plans and guards it (open stash, known town, server grid); the server moves the item.
             (Some(StashEvent::Move(request)), _) if extended => {
                 bank_action = target.and_then(|t| match ui.page_carry {
@@ -11227,9 +11482,16 @@ impl App {
         // which see presses only (`d2r_ui::ground_labels`).
         // Do not leak key presses into Show Items / Bestiary / Quick Cast / movement holds while
         // any text input field (chat box, chat/friends input, gold drop/trade dialog, Bestiary search) owns keyboard focus.
+        let mut mod_key_taken = false;
         if let (WindowEvent::KeyboardInput { event: key, is_synthetic, .. }, Some(ui)) = (&event, self.ui.as_mut()) {
             if let Some(vk) = key_vk(key) {
                 let pressed = key.state == ElementState::Pressed;
+                // Bound mod keys: a release always reaches the mod that saw the press; a press waits for a free keyboard.
+                mod_key_taken = if pressed {
+                    ui.overlay.screen == Screen::Closed && !text_input_owns_keys(ui) && ui.mod_key_event(vk, true)
+                } else {
+                    ui.mod_key_event(vk, false)
+                };
                 #[cfg(all(windows, feature = "world"))]
                 if pressed && ui.loot_reveal.owns(loot_keys::Source::Keyboard(key.physical_key)) {
                     // Modifier changes and remaps during a hold must not reroute its repeats.
@@ -11254,6 +11516,10 @@ impl App {
                     ui.bestiary_pointer.key_state(vk, pressed); // W / S held
                 }
             }
+        }
+        if mod_key_taken {
+            self.redraw();
+            return;
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -11495,6 +11761,7 @@ impl App {
                         ui.trace_hold(hold, press_trace::HeldResult::FocusLoss, format_args!("focused=false action=clear-input floor=unobserved"));
                     }
                     ui.stat_spend_press.clear();
+                    ui.mod_keys.release_all(d2_mod::global_hooks());
                     ui.sorc.picker_hover = None;
                     ui.invalidate_ground_button("focus-loss");
                     ui.trace_release(MouseButton::Left, "focus-loss");
@@ -11791,6 +12058,14 @@ impl App {
                     if crate::ui::menu::key(&mut ui.overlay, &event) { // Menu, Options, Bestiary keys; Esc steps back
                         self.redraw();
                     }
+                    return;
+                }
+                // Open mod panels and their text boxes see the key before any game binding.
+                if let Some(overlays) = ui.mod_overlays.as_mut()
+                    && let Some(panel_key) = overlay_key(&event, ui.ctrl)
+                    && overlays.input(mod_overlays::OverlayInput::Key(&panel_key))
+                {
+                    self.redraw();
                     return;
                 }
                 // The open drop gold dialog takes its keys first (the belt keys are digits too), before the bindings.
@@ -12743,6 +13018,72 @@ fn stat_spend_count(available_points: u32, shift: bool, ctrl: bool) -> u8 {
 
 /// True whenever a text input owns keyboard focus so gameplay/movement/recorder
 /// hotkeys must not fire and held Backspace / character repeat must pass through.
+/// The active extra page's contents for [`InventoryTabs::draw`]; `None` while the backpack tab is active.
+fn extra_pages_contents<'a>(
+    items: &'a Option<extra_pages::PageItems>,
+    panel_items: &'a [d2r_ui::inventory::Item<'a>],
+) -> Option<d2r_ui::inventory_tabs::PageContents<'a>> {
+    items.as_ref().map(|page| d2r_ui::inventory_tabs::PageContents::new(page.page, panel_items))
+}
+
+/// The panel key of a window key event, if it is one the mod panels' text boxes and lists understand.
+fn overlay_key(event: &winit::event::KeyEvent, ctrl: bool) -> Option<d2r_ui::search_list::Key> {
+    use d2r_ui::search_list::Key as K;
+    match event.logical_key.as_ref() {
+        Key::Named(NamedKey::Backspace) => Some(K::Backspace),
+        Key::Named(NamedKey::Delete) => Some(K::Delete),
+        Key::Named(NamedKey::ArrowLeft) => Some(K::Left),
+        Key::Named(NamedKey::ArrowRight) => Some(K::Right),
+        Key::Named(NamedKey::ArrowUp) => Some(K::Up),
+        Key::Named(NamedKey::ArrowDown) => Some(K::Down),
+        Key::Named(NamedKey::Home) => Some(K::Home),
+        Key::Named(NamedKey::End) => Some(K::End),
+        Key::Named(NamedKey::PageUp) => Some(K::PageUp),
+        Key::Named(NamedKey::PageDown) => Some(K::PageDown),
+        Key::Named(NamedKey::Enter) => Some(K::Enter),
+        Key::Named(NamedKey::Escape) => Some(K::Escape),
+        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => Some(K::SelectAll),
+        _ if ctrl => None,
+        _ => event.text.as_deref().and_then(|text| text.chars().find(|c| !c.is_control())).map(K::Char),
+    }
+}
+
+fn named_move_refusal(refusal: shared_bank::named::MoveRefusal) -> &'static str {
+    use shared_bank::named::MoveRefusal as R;
+    match refusal {
+        R::Stale => "The stash was reopened; try again.",
+        R::NotBagToStash => "Named stash tabs take backpack items only.",
+        R::ItemMissing => "That item is not in your backpack.",
+        R::OutOfBounds => "That item does not fit there.",
+        R::Filtered => "This tab does not accept that item.",
+        R::TabOutOfRange(_) => "That stash tab is out of range.",
+    }
+}
+
+/// The local hero as the HUD host serves it; the vitals are the confirmed HUD values.
+fn hud_hero(snapshot: &Snapshot, focus: Option<[f32; 2]>) -> Option<d2_mod::ui_abi::HudHeroSnapshot> {
+    let hero = snapshot.world_hero?;
+    let hud = &snapshot.hud;
+    let at = focus.unwrap_or([f32::from(hero.position.x), f32::from(hero.position.y)]);
+    let vital = |value: Option<u32>| value.map_or(0, |v| i32::try_from(v).unwrap_or(i32::MAX));
+    Some(d2_mod::ui_abi::HudHeroSnapshot {
+        unit_id: hero.player,
+        class_id: hero.class,
+        level: snapshot.hero_level.unwrap_or(0),
+        hp: vital(hud.life),
+        max_hp: vital(hud.max_life),
+        mp: vital(hud.mana),
+        max_mp: vital(hud.max_mana),
+        stamina: vital(hud.stamina),
+        max_stamina: vital(hud.max_stamina),
+        world_x: at[0].round() as i32,
+        world_y: at[1].round() as i32,
+        area_id: u32::from(snapshot.world_level.unwrap_or(0)),
+        flags: 0,
+        active_states: Vec::new(),
+    })
+}
+
 fn text_input_owns_keys(ui: &UiState) -> bool {
     ui.chat_box.is_open()
         || (super::chat_window::chat_visible(ui.chat_box.is_open(), ui.trade_holds_panels())
@@ -12750,6 +13091,7 @@ fn text_input_owns_keys(ui: &UiState) -> bool {
         || ui.gold.is_open()
         || ui.trade.gold_open()
         || (ui.overlay.screen == Screen::Bestiary && ui.overlay.bestiary.search_owns_keys())
+        || ui.mod_overlays.as_ref().is_some_and(|overlays| overlays.captures_keyboard())
 }
 
 /// Classifies a bag item label into a belt-stacking category (`None` = not belt-eligible).

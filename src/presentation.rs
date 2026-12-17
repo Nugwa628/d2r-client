@@ -156,6 +156,8 @@ pub struct Snapshot {
     /// Negotiated independently of whether a complete Bank image can be drawn.
     pub shared_negotiated: bool,
     pub shared_bank: Option<Arc<SharedBank>>,
+    /// The local player's items on the `player-pages` extra pages, by page id, at bag cells; None: none known.
+    pub extra_pages: Option<Arc<[(u8, Vec<ItemView>)]>>,
     pub chronicle: Option<Arc<ChronicleView>>,
     pub stash_clicks: Option<Arc<[crate::inventory_actions::StashClick]>>,
     /// ui: the Horadric Cube, Some only while the game state owner holds the server's cube open (0x77 21,
@@ -1995,6 +1997,7 @@ pub fn offline_snapshot() -> Snapshot {
         item_targeting_cursor: None,
         shared_negotiated: false,
         shared_bank: None,
+        extra_pages: None,
         chronicle: None,
         stash_clicks: None,
         // The offline preview has no other players.

@@ -410,7 +410,10 @@ impl WorldFeed {
             }
         }
         #[cfg(feature = "world")]
-        crate::ui::automap_wasm_bridge::publish_live_monsters(&self.actors, now_ms);
+        {
+            crate::ui::automap_wasm_bridge::publish_live_monsters(&self.actors, now_ms);
+            crate::ui::mod_hud_bridge::publish_live_units(|| hud_units(&self.actors));
+        }
     }
 
     /// The queued commands, oldest first; the queue is empty afterwards.
@@ -429,6 +432,51 @@ impl WorldFeed {
     pub fn undrawable(&self) -> usize {
         self.undrawable.len()
     }
+}
+
+/// The live monsters as the HUD host serves them, projected with the window's camera; empty before the window set one.
+#[cfg(feature = "world")]
+fn hud_units(actors: &ActorSync) -> Vec<d2_mod::ui_abi::HudUnitSnapshot> {
+    use crate::monsters::MonsterRank;
+    let Some(view) = crate::mods::hud_view() else { return Vec::new() };
+    let rarity = |rank: Option<MonsterRank>| match rank {
+        Some(MonsterRank::Normal) | None => 0,
+        Some(MonsterRank::Champion) => 1,
+        Some(MonsterRank::Unique) => 2,
+        Some(MonsterRank::SuperUnique) => 3,
+        Some(MonsterRank::Minion) => 4,
+    };
+    let mut units: Vec<d2_mod::ui_abi::HudUnitSnapshot> = actors
+        .actors()
+        .filter(|a| !(a.class.npc || a.class.interact || a.class.pet_presence))
+        .map(|a| {
+            let alive = !a.corpse() && !a.dying() && a.life > 0.0;
+            let mut flags = 0;
+            if alive {
+                flags |= d2_mod::binary::WORLD_UNIT_FLAG_ALIVE;
+            }
+            if a.corpse() {
+                flags |= d2_mod::binary::WORLD_UNIT_FLAG_CORPSE;
+            }
+            d2_mod::ui_abi::HudUnitSnapshot {
+                unit_id: a.key.id.0,
+                unit_type: 1,
+                class_id: a.class.class.0,
+                rarity: rarity(a.instance.rank()),
+                flags,
+                hp: if alive { (a.life * 128.0).round() as i32 } else { 0 },
+                max_hp: 128,
+                world_x: a.subtile[0].round() as i32,
+                world_y: a.subtile[1].round() as i32,
+                screen_x: 0.0,
+                screen_y: 0.0,
+                hovered: false,
+                name: a.title().known().map_or_else(|| a.class.label.clone(), str::to_owned),
+            }
+        })
+        .collect();
+    crate::ui::mod_hud_bridge::project_units(&view, &mut units);
+    units
 }
 
 #[cfg(feature = "world")]

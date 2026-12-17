@@ -2130,6 +2130,28 @@ impl LiveItems {
         view
     }
 
+    /// The character's items on the extra personal pages as `(page, views)` in page order, views at their bag cells.
+    pub fn extra_page_views(&mut self) -> Vec<(u8, Vec<ItemView>)> {
+        let mut notes = Vec::new();
+        let mut pages: std::collections::BTreeMap<u8, Vec<ItemView>> = std::collections::BTreeMap::new();
+        let mut ids: Vec<u32> = self.items.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let item = &self.items[&id];
+            let Place::Extra { page, x, y } = item.place else { continue };
+            if !self.is_local(item) {
+                continue;
+            }
+            if let Some(view) = self.resolve_view(item, Location::Bag { column: x, row: y }, &mut notes) {
+                pages.entry(page).or_default().push(view);
+            }
+        }
+        for note in notes {
+            self.note(note);
+        }
+        pages.into_iter().collect()
+    }
+
     /// Resolve the same installed name, icon and hover facts for inventory and stash items.
     pub(crate) fn resolve_view(&self, item: &LiveItem, location: Location, notes: &mut Vec<String>) -> Option<ItemView> {
         let id = item.id;
