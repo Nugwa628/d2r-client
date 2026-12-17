@@ -83,6 +83,8 @@ wgpu = { workspace = true, features = ["metal", "vulkan"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); ownership_check: Win32_System_Registry (ACCOUNT_TS); sorceress: Win32_UI_Input_KeyboardAndMouse
+# gamepad: the live device backend of `ui::gamepad` (Windows Gaming Input), only with the feature `world`; tests use the synthetic backend.
+gilrs = { version = "=0.11.2", default-features = false, features = ["wgi"], optional = true }
 
 [features]
 vulkan = ["wgpu/vulkan", "d2r-render?/vulkan", "d2r-bestiary-view?/vulkan"]
@@ -90,7 +92,7 @@ private-whirlwind-owner-fixture = []
 # monsters step 6 (presentation-client): the engine world frame under the HUD (`presentation/window/world_host.rs`)
 # and the session's unit inbox (play.rs). Off by default: the default build compiles no d2r-render and `--ui-preview`
 # is unchanged. Check: cargo check --manifest-path d2r-client/Cargo.toml --features world
-world = ["dep:serde", "dep:d2r-render", "dep:png", "dep:d2r-bestiary-view", "d2r-bestiary-view/map-audio", "dep:d2r-map", "dep:bytemuck", "map-record", "dep:rusty_alloc-api", "dep:rusty_alloc"]
+world = ["dep:serde", "dep:d2r-render", "dep:png", "dep:d2r-bestiary-view", "d2r-bestiary-view/map-audio", "dep:d2r-map", "dep:bytemuck", "map-record", "dep:rusty_alloc-api", "dep:rusty_alloc", "dep:gilrs"]
 # wire console: the wire console's `send <hex>` (D2R_WIRE_CONSOLE=1) checks a raw frame with d2-gs's C->S
 # decoder, the server direction. Never in a release build (release_gate.py / the VPS gate do not enable it).
 wire-raw-send = ["d2-gs/server"]
