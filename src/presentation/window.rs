@@ -183,6 +183,8 @@ use d2r_ui::ui::{Input, Ui};
 use d2r_ui::vendor_panel::VendorInput;
 #[cfg(test)]
 mod combined_panel_preview;
+mod extra_pages;
+mod mod_overlays;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};

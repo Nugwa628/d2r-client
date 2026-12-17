@@ -289,6 +289,8 @@ pub enum Place {
     Cube { x: u8, y: u8 },
     Stash { x: u8, y: u8 },
     Trade { x: u8, y: u8 },
+    /// An extra personal page: wire page ids 5 and 6 (store page fields 6 and 7), stored with grid cells.
+    Extra { page: u8, x: u8, y: u8 },
     /// The partner's offer uses page field 2 (`InvPage::TradeOffer`) in 0x9C PutInContainer.
     /// Our offer uses page field 3 (`Trade`). See `crate::wire::trade_items`.
     TradeOffer { x: u8, y: u8 },
@@ -2689,6 +2691,9 @@ impl LiveItems {
     }
 }
 
+/// Wire page ids of the extra pages; the page field holds `page + 1`, so id 5 decodes as `InvPage::Belt` and 6 as `Other(6)`.
+const EXTRA_PAGE_IDS: [u8; 2] = [5, 6];
+
 fn place_of(packet: &ItemPacket, shop: bool) -> Option<Place> {
     let mode = packet.item.mode?;
     let location = packet.item.location?;
@@ -2711,7 +2716,8 @@ fn place_of(packet: &ItemPacket, shop: bool) -> Option<Place> {
             Some(InvPage::Stash) => Place::Stash { x, y },
             Some(InvPage::Trade) => Place::Trade { x, y },
             Some(InvPage::TradeOffer) => Place::TradeOffer { x, y }, // Partner's trade grid.
-            Some(InvPage::Belt) => Place::Belt(x),
+            Some(InvPage::Belt) => Place::Extra { page: EXTRA_PAGE_IDS[0], x, y },
+            Some(InvPage::Other(page)) if page == EXTRA_PAGE_IDS[1] => Place::Extra { page, x, y },
             _ => Place::Unplaced,
         },
         _ => Place::Unplaced,
@@ -2721,7 +2727,7 @@ fn place_of(packet: &ItemPacket, shop: bool) -> Option<Place> {
 fn transition_kind(action: ItemAction, from: Option<Place>, to: Place) -> Option<TransitionKind> {
     use TransitionKind::*;
     let stored = |p: Place| {
-        matches!(p, Place::Bag { .. } | Place::Cube { .. } | Place::Stash { .. } | Place::Trade { .. } | Place::TradeOffer { .. })
+        matches!(p, Place::Bag { .. } | Place::Extra { .. } | Place::Cube { .. } | Place::Stash { .. } | Place::Trade { .. } | Place::TradeOffer { .. })
     };
     Some(match (from, to) {
         (None, Place::Ground { .. }) if action == ItemAction::AddToGround => Appeared,
@@ -6450,6 +6456,37 @@ Odd	odd	1	1	x
         );
         // Inventory UI paperdoll still displays all 3 equipped items.
         assert_eq!(l.view().items.len(), 3, "broken items stay visible in Inventory UI");
+    }
+
+    /// Stored item bits as the server writes them: the store page field is the page id plus one.
+    fn stored_wire(mode: u32, x: u32, y: u32, page_id: u32) -> ItemBits {
+        let mut w = Bits::default();
+        w.put(F, 32).put(101, 10).put(mode, 3).put(0, 4).put(x, 4).put(y, 4).put(page_id + 1, 3);
+        w.put(u32::from_le_bytes(*b"cap "), 32);
+        d2_items::items::decode_item_bits(&w.bytes)
+    }
+
+    #[test]
+    fn extra_pages_map_from_the_wire_page_ids_and_the_vanilla_pages_stay() {
+        let mut l = live();
+        for (id, page_id, expected) in [
+            (201, 0, Place::Bag { x: 3, y: 2 }),
+            (202, 3, Place::Cube { x: 3, y: 2 }),
+            (203, 4, Place::Stash { x: 3, y: 2 }),
+            (204, 5, Place::Extra { page: 5, x: 3, y: 2 }),
+            (205, 6, Place::Extra { page: 6, x: 3, y: 2 }),
+        ] {
+            l.apply(&world(ItemAction::PutInContainer, id, stored_wire(0, 3, 2, page_id)));
+            assert_eq!(l.get(id).unwrap().place, expected, "wire page id {page_id}");
+        }
+        let decoded = |page_id| stored_wire(0, 3, 2, page_id).location;
+        assert_eq!(decoded(5), Some(stored(3, 2, Some(InvPage::Belt))), "id 5 is field 6");
+        assert_eq!(decoded(6), Some(stored(3, 2, Some(InvPage::Other(6)))), "id 6 is field 7");
+        // Other page fields stay unplaced, and a belt-mode item keeps its belt slot.
+        l.apply(&world(ItemAction::PutInContainer, 206, ItemBits { location: Some(stored(1, 0, Some(InvPage::Other(5)))), ..stored_wire(0, 1, 0, 0) }));
+        assert_eq!(l.get(206).unwrap().place, Place::Unplaced);
+        l.apply(&world(ItemAction::PutInContainer, 207, bits(F, ItemMode::InBelt, stored(2, 0, None), code(b"hp1 "))));
+        assert_eq!(l.get(207).unwrap().place, Place::Belt(2));
     }
 
 }

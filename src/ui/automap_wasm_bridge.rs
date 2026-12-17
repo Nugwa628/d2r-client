@@ -11,13 +11,14 @@
 //! - `"mod:automap.query_world"` — full live binary world snapshot
 //! - `"mod:automap.query_monsters"` — live known monsters with rarity tier byte
 //! - `"mod:automap.query_objectives"` — level exits/warps, waypoints, and DRLG quest goals
+//! - `"mod:automap.query_explored"` — explored/total DRLG room counts of the current level
 //!
 //! When no mod hooks `"automap.overlay"`, dispatch short-circuits on a single atomic check with
 //! zero overhead, and disabling a mod immediately clears full-reveal and custom overlays on the
 //! next frame.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,8 @@ pub const SERVICE_QUERY_WORLD: &str = "mod:automap.query_world";
 pub const SERVICE_QUERY_MONSTERS: &str = "mod:automap.query_monsters";
 /// Custom host service hook: level exits, waypoints, and DRLG quest goals (binary LE ABI v1).
 pub const SERVICE_QUERY_OBJECTIVES: &str = "mod:automap.query_objectives";
+/// Custom host service hook: explored/total room counts of the current level (binary LE ABI v1).
+pub const SERVICE_QUERY_EXPLORED: &str = "mod:automap.query_explored";
 
 const HOST_SERVICE_PLUGIN_ID: &str = "d2r-client.automap-host";
 const PATH_BLOCK_MASK: u16 = 0x1 | 0x8 | 0x1000; // Wall | BlockPlayer | NoPath (doors 0x0800 traversable for route planning)
@@ -856,6 +859,51 @@ fn decode_empty_query_request(bytes: &[u8]) -> Result<(), String> {
     let mut r = BinReader::new(bytes);
     r.read_abi_header()?;
     r.finish()
+}
+
+/// Encodes a `mod:automap.query_explored` binary response (13 bytes):
+/// `[abi_ver=1][level_id: u32 LE][explored: u32 LE][total: u32 LE]`.
+pub fn encode_query_explored_response(level_id: u32, explored: u32, total: u32) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(13);
+    w.write_u8(AUTOMAP_BIN_ABI_VERSION);
+    w.write_u32(level_id);
+    w.write_u32(explored);
+    w.write_u32(total);
+    w.into_bytes()
+}
+
+/// Decodes a `mod:automap.query_explored` binary response into `(level_id, explored, total)`.
+pub fn decode_query_explored_response(bytes: &[u8]) -> Result<(u32, u32, u32), String> {
+    let mut r = BinReader::new(bytes);
+    r.read_abi_header()?;
+    let level_id = r.read_u32()?;
+    let explored = r.read_u32()?;
+    let total = r.read_u32()?;
+    r.finish()?;
+    Ok((level_id, explored, total))
+}
+
+/// Counts `(explored, total)` DRLG rooms of `level_id` in `grid`; a room is explored when its index
+/// is in `revealed`. Without a grid there are no rooms to count.
+fn count_explored_rooms(
+    grid: Option<&AutomapGrid>,
+    level_id: u32,
+    revealed: &HashSet<u32>,
+) -> (u32, u32) {
+    let Some(grid) = grid else {
+        return (0, 0);
+    };
+    let (mut explored, mut total) = (0u32, 0u32);
+    for (idx, room) in grid.rooms.iter().enumerate() {
+        if u32::try_from(room.level).ok() != Some(level_id) {
+            continue;
+        }
+        total += 1;
+        if u32::try_from(idx).is_ok_and(|i| revealed.contains(&i)) {
+            explored += 1;
+        }
+    }
+    (explored, total)
 }
 
 /// Encodes a `mod:automap.query_monsters` binary response:
@@ -1979,6 +2027,8 @@ pub struct AutomapHostContext {
     pub collision: Option<Arc<CollisionGrid>>,
     pub rooms_fallback: Option<Arc<AutomapGrid>>,
     pub reveal_all: bool,
+    /// Indices into `rooms_fallback.rooms` the automap reveal has explored (fed per frame by the caller).
+    pub revealed_rooms: HashSet<u32>,
 }
 
 /// Registers the generic `"mod:automap.*"` synchronous binary host services onto `hooks`,
@@ -2111,6 +2161,29 @@ pub fn register_host_services(
             })
         },
     );
+
+    // 6. Explored/total room counts of the current level: "mod:automap.query_explored"
+    //    Req:  [abi_ver=1]
+    //    Resp: [abi_ver=1][level_id: u32 LE][explored: u32 LE][total: u32 LE]
+    let ctx_explored = Arc::clone(&context);
+    hooks.register_serialized(
+        SERVICE_QUERY_EXPLORED,
+        HOST_SERVICE_PLUGIN_ID,
+        Phase::Replace,
+        0,
+        move |bytes| {
+            decode_empty_query_request(bytes)?;
+            let guard = ctx_explored.lock().unwrap_or_else(|e| e.into_inner());
+            let level_id = guard.snapshot.level_id;
+            let (explored, total) =
+                count_explored_rooms(guard.rooms_fallback.as_deref(), level_id, &guard.revealed_rooms);
+            drop(guard);
+            Ok(SerializedHookOutcome::Mutated {
+                payload_json: encode_query_explored_response(level_id, explored, total),
+                flow: HookFlow::Continue,
+            })
+        },
+    );
 }
 
 /// Dispatches `"automap.overlay"` once over the mandatory LE binary ABI against an explicit
@@ -2232,6 +2305,14 @@ impl AutomapWasmBridge {
         self.cached_monster_rev = 0;
         self.last_dispatch = None;
         self.cached_commands = AutomapOverlayCommands::default();
+        self.context.lock().unwrap_or_else(|e| e.into_inner()).revealed_rooms.clear();
+    }
+
+    /// Feeds the explored room indices (into the current grid's rooms) served by `mod:automap.query_explored`.
+    pub fn set_revealed_rooms(&mut self, rooms: impl IntoIterator<Item = u32>) {
+        let mut guard = self.context.lock().unwrap_or_else(|e| e.into_inner());
+        guard.revealed_rooms.clear();
+        guard.revealed_rooms.extend(rooms);
     }
 
     /// Evaluates active `"automap.overlay"` Wasm/native mods for the current frame.
@@ -2423,6 +2504,99 @@ mod tests {
         assert_eq!(obj.quest_goals[0].name, "Cairn Stones");
     }
 
+    fn explored_fixture_ctx(level_id: u32, rooms: &[(i32, bool)]) -> Arc<Mutex<AutomapHostContext>> {
+        let grid = AutomapGrid {
+            rooms: rooms
+                .iter()
+                .map(|&(level, _)| Room { rect: [0, 0, 8, 8], level, cells: 0..0, at_init: false, warp: 0 })
+                .collect(),
+            ..Default::default()
+        };
+        let revealed = rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, seen))| *seen)
+            .map(|(i, _)| i as u32)
+            .collect();
+        Arc::new(Mutex::new(AutomapHostContext {
+            snapshot: AutomapOverlayPayload { level_id, ..Default::default() },
+            rooms_fallback: Some(Arc::new(grid)),
+            revealed_rooms: revealed,
+            ..Default::default()
+        }))
+    }
+
+    fn query_explored(ctx: Arc<Mutex<AutomapHostContext>>) -> Vec<u8> {
+        let hooks = HookRegistry::new();
+        register_host_services(&hooks, ctx);
+        let mut bytes = vec![AUTOMAP_BIN_ABI_VERSION];
+        let rep = hooks.dispatch_serialized(SERVICE_QUERY_EXPLORED, &mut bytes);
+        assert!(rep.errors.is_empty() && rep.invoked == 1, "{:?}", rep.errors);
+        bytes
+    }
+
+    #[test]
+    fn query_explored_reports_empty_partial_and_full_levels_in_the_13_byte_layout() {
+        // Empty: no grid at all and a grid with no rooms on the level.
+        let none = query_explored(Arc::new(Mutex::new(AutomapHostContext {
+            snapshot: AutomapOverlayPayload { level_id: 5, ..Default::default() },
+            ..Default::default()
+        })));
+        assert_eq!(none, [&[1u8][..], &5u32.to_le_bytes(), &0u32.to_le_bytes(), &0u32.to_le_bytes()].concat());
+        let other_level = query_explored(explored_fixture_ctx(5, &[(7, true), (7, false)]));
+        assert_eq!(decode_query_explored_response(&other_level).unwrap(), (5, 0, 0));
+
+        // Partial: 2 of 3 rooms on level 5 explored; rooms of other levels are ignored.
+        let partial = query_explored(explored_fixture_ctx(
+            5,
+            &[(5, true), (7, true), (5, false), (5, true), (0, true)],
+        ));
+        assert_eq!(partial.len(), 13);
+        assert_eq!(partial[0], 1u8);
+        assert_eq!(partial[1..5], 5u32.to_le_bytes());
+        assert_eq!(partial[5..9], 2u32.to_le_bytes());
+        assert_eq!(partial[9..13], 3u32.to_le_bytes());
+        assert_eq!(decode_query_explored_response(&partial).unwrap(), (5, 2, 3));
+
+        // Full: every room on the level explored.
+        let full = query_explored(explored_fixture_ctx(0x0102_0304, &[(0x0102_0304, true), (0x0102_0304, true)]));
+        assert_eq!(full.len(), 13);
+        assert_eq!(full[1..5], [0x04, 0x03, 0x02, 0x01]);
+        assert_eq!(decode_query_explored_response(&full).unwrap(), (0x0102_0304, 2, 2));
+    }
+
+    #[test]
+    fn query_explored_rejects_json_bad_abi_and_trailing_bytes() {
+        let hooks = HookRegistry::new();
+        register_host_services(&hooks, explored_fixture_ctx(5, &[(5, true)]));
+        for mut bad in [br#"{"abi":1}"#.to_vec(), vec![2u8], vec![1u8, 0u8]] {
+            let rep = hooks.dispatch_serialized(SERVICE_QUERY_EXPLORED, &mut bad);
+            assert!(!rep.errors.is_empty(), "malformed request must be rejected: {bad:?}");
+        }
+        assert!(decode_query_explored_response(&[1u8; 12]).is_err());
+        assert!(decode_query_explored_response(&[1u8; 14]).is_err());
+    }
+
+    #[test]
+    fn bridge_set_revealed_rooms_feeds_the_explored_query() {
+        let mut bridge = AutomapWasmBridge::default();
+        {
+            let mut g = bridge.context.lock().unwrap();
+            g.snapshot.level_id = 3;
+            g.rooms_fallback = explored_fixture_ctx(3, &[(3, false), (3, false), (3, false)])
+                .lock()
+                .unwrap()
+                .rooms_fallback
+                .clone();
+        }
+        bridge.set_revealed_rooms([0, 2, 2]);
+        let bytes = query_explored(Arc::clone(&bridge.context));
+        assert_eq!(decode_query_explored_response(&bytes).unwrap(), (3, 2, 3));
+        bridge.reset();
+        let bytes = query_explored(Arc::clone(&bridge.context));
+        assert_eq!(decode_query_explored_response(&bytes).unwrap(), (3, 0, 3));
+    }
+
     #[test]
     fn host_services_answer_binary_queries_and_reject_json_or_malformed_payloads() {
         let hooks = HookRegistry::new();
@@ -2460,6 +2634,7 @@ mod tests {
             collision: Some(Arc::new(synthetic_collision_with_wall())),
             rooms_fallback: None,
             reveal_all: false,
+            revealed_rooms: HashSet::new(),
         }));
         register_host_services(&hooks, Arc::clone(&ctx));
 
@@ -2698,6 +2873,7 @@ mod tests {
             collision: Some(Arc::new(synthetic_collision_with_wall())),
             rooms_fallback: None,
             reveal_all: false,
+            revealed_rooms: HashSet::new(),
         }));
 
         let payload = AutomapOverlayPayload {

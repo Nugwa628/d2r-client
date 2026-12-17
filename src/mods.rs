@@ -3,7 +3,14 @@
 //! When no mods directory exists or no mods are enabled, initialization is a fast no-op and leaves
 //! [`d2_mod::has_global_hooks`] false so unmodded runs incur zero overhead and zero behavior change.
 
+pub mod belt_refill;
+pub mod combat_telemetry;
+pub mod dev_menu;
+pub mod player_pages;
 pub mod ragdoll_physics;
+pub mod stash_send;
+pub mod stash_tabs;
+pub mod vendor_refresh;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,7 +23,7 @@ use d2_mod::{
     LifecycleFrameTick, LifecycleFrameTickPayload, LifecycleShutdown, LifecycleShutdownPayload,
     LifecycleStartup, LifecycleStartupPayload, LifecycleWorldEnter, LifecycleWorldEnterPayload,
     LifecycleWorldLeave, LifecycleWorldLeavePayload, LogLevel, ModError, ModLogger, ModManager,
-    ModManifest, ModResult, PluginId,
+    ModContext, ModManifest, ModPlugin, ModResult, PluginId, PluginMetadata,
 };
 use d2r_ui::item_tooltip::{Line as TooltipLine, Tint as TooltipTint};
 
@@ -299,11 +306,38 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<ModsStartupConfig, S
     Ok(cfg)
 }
 
+/// Client placeholder of a feature package whose server side already exists: it loads cleanly and does nothing.
+struct NoopPlugin(&'static str);
+
+impl ModPlugin for NoopPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata::new(self.0, self.0, "0.1.0")
+    }
+
+    fn on_enable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
+        Ok(())
+    }
+}
+
+/// Feature packages that share one builtin name on the client and the server.
+const FEATURE_PACKAGE_IDS: [&str; 7] = [
+    player_pages::MOD_ID,
+    stash_tabs::MOD_ID,
+    stash_send::MOD_ID,
+    belt_refill::MOD_ID,
+    vendor_refresh::MOD_ID,
+    combat_telemetry::MOD_ID,
+    dev_menu::MOD_ID,
+];
+
 /// Registers all compiled-in client-only Tier 3 [`d2_mod::ModPlugin`] factories on `manager`.
 pub fn register_client_builtins(manager: &mut ModManager) {
     manager.builtins_mut().register(ragdoll_physics::MOD_ID, || {
         Box::new(ragdoll_physics::RagdollPhysicsPlugin::default())
     });
+    for id in FEATURE_PACKAGE_IDS {
+        manager.builtins_mut().register(id, move || Box::new(NoopPlugin(id)));
+    }
 }
 
 fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&str>) {
@@ -2172,6 +2206,29 @@ value = "25"
 
         clear_mod_errors("wasm-oof-tooltip");
         manager.disable_all();
+    }
+
+    #[test]
+    fn client_builtins_register_every_feature_package_name() {
+        let mut manager = ModManager::new(Arc::new(HookRegistry::new()));
+        register_client_builtins(&mut manager);
+        let names = [
+            "player-pages",
+            "stash-tabs",
+            "stash-send",
+            "belt-refill",
+            "vendor-refresh",
+            "combat-telemetry",
+            "dev-menu",
+        ];
+        assert_eq!(FEATURE_PACKAGE_IDS, names);
+        let builtins = manager.builtins_mut();
+        for name in names {
+            assert!(builtins.contains(name), "{name} is registered");
+            assert_eq!(builtins.create(name).unwrap().metadata().id.as_str(), name);
+        }
+        assert!(builtins.contains(ragdoll_physics::MOD_ID));
+        assert!(builtins.create("not-a-package").is_err());
     }
 }
 

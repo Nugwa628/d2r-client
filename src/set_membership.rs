@@ -156,7 +156,7 @@ fn position(item: &LiveItem, active_slots: &[u8; 11]) -> Option<SetPresence> {
         },
         Place::Bag { .. } | Place::Equipped(11..=12) if item.flags.is_some() => Carried,
         // The carried colour for these locations is unconfirmed.
-        Place::Bag { .. } | Place::Equipped(_) | Place::Stash { .. } | Place::Cube { .. }
+        Place::Bag { .. } | Place::Equipped(_) | Place::Stash { .. } | Place::Cube { .. } | Place::Extra { .. }
         | Place::Belt(_) | Place::Cursor | Place::Unplaced => Unknown,
         Place::Ground { .. } | Place::Shop { .. } | Place::Trade { .. } | Place::Socket { .. } => return None,
         Place::TradeOffer { .. } => return None, // The trade partner's offer

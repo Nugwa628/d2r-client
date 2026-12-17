@@ -26,14 +26,19 @@ pub mod boot;
 pub mod char_bindings; // OP5.character-bindings persisted hotkeys & hands
 pub mod corner_logo; // the Loading Screen row's corner
 pub mod cursor; // the HD hand cursor
+pub mod gamepad;
 pub mod hud;
 pub mod intro;
 pub mod live;
 pub mod menu;
+pub mod mod_hud_bridge;
+pub mod mod_keys;
+pub mod mod_panel_bridge;
 pub mod pets;
 pub mod allies; // the party's other players and the hireling tooltip
 pub mod quick_cast;
 pub mod recorder;
+pub mod ref_panel_host;
 pub mod script;
 pub mod skill_cycle;
 pub mod skill_keys;
