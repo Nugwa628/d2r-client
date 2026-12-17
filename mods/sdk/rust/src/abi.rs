@@ -117,6 +117,9 @@ unsafe extern "C" {
     fn deregister_hook(handle_id: i64) -> i32;
     fn log(level: i32, ptr: i32, len: i32);
     fn read_asset(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32;
+    #[link_name = "host_info"]
+    fn host_info_raw(out_ptr: i32, out_cap: i32) -> i32;
+    fn read_mod_file(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32;
     fn dispatch_hook(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32, out_ptr: i32, out_cap: i32) -> i32;
     fn send_mod_message(target_kind: i32, target_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -> i32;
     fn get_mod_channel_id() -> i32;
@@ -134,6 +137,8 @@ mod host_stubs {
     pub unsafe fn deregister_hook(_handle_id: i64) -> i32 { 0 }
     pub unsafe fn log(_level: i32, _ptr: i32, _len: i32) { }
     pub unsafe fn read_asset(_path_ptr: i32, _path_len: i32, _out_ptr: i32, _out_cap: i32) -> i32 { -1 }
+    pub unsafe fn host_info_raw(_out_ptr: i32, _out_cap: i32) -> i32 { -3 }
+    pub unsafe fn read_mod_file(_path_ptr: i32, _path_len: i32, _out_ptr: i32, _out_cap: i32) -> i32 { -1 }
     pub unsafe fn dispatch_hook(_name_ptr: i32, _name_len: i32, _payload_ptr: i32, _payload_len: i32, _out_ptr: i32, _out_cap: i32) -> i32 { -1 }
     pub unsafe fn send_mod_message(_target_kind: i32, _target_id: u32, _channel_id: u32, _payload_ptr: i32, _payload_len: i32) -> i32 { 0 }
     pub unsafe fn get_mod_channel_id() -> i32 { 0 }
@@ -173,6 +178,123 @@ pub fn host_read_asset(virtual_path: &str) -> Option<Vec<u8>> {
     }
     buf.truncate(written as usize);
     Some(buf)
+}
+
+/// Byte length of the `host_info` descriptor.
+pub const HOST_INFO_LEN: usize = 14;
+/// `host_info` ABI revision this SDK understands.
+pub const HOST_INFO_ABI: u8 = 1;
+/// [`HostInfo::side`] value for the game client.
+pub const SIDE_CLIENT: u8 = 0;
+/// [`HostInfo::side`] value for the game server.
+pub const SIDE_SERVER: u8 = 1;
+/// Capability bit: retained HUD layers and floating text.
+pub const CAP_HUD: u32 = 1 << 0;
+/// Capability bit: declarative UI panels.
+pub const CAP_PANEL: u32 = 1 << 1;
+/// Capability bit: read-only world queries.
+pub const CAP_WORLD_READ: u32 = 1 << 2;
+/// Capability bit: input action and gamepad hooks.
+pub const CAP_INPUT: u32 = 1 << 3;
+/// Capability bit: debug services.
+pub const CAP_DEBUG: u32 = 1 << 4;
+/// Capability bit: combat telemetry streams.
+pub const CAP_TELEMETRY: u32 = 1 << 5;
+
+/// Hard cap the host enforces on one `read_mod_file` result.
+pub const MAX_MOD_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// `read_mod_file` error: no mod directory, missing, not a regular file, or unreadable.
+pub const READ_MOD_FILE_NOT_FOUND: i32 = -1;
+/// `read_mod_file` error: output buffer too small.
+pub const READ_MOD_FILE_BUFFER_TOO_SMALL: i32 = -2;
+/// `read_mod_file` error: invalid guest memory or non-UTF-8 path.
+pub const READ_MOD_FILE_INVALID_MEMORY: i32 = -3;
+/// `read_mod_file` error: rejected path (absolute, traversal, bad character, or escapes the mod directory).
+pub const READ_MOD_FILE_REJECTED_PATH: i32 = -4;
+/// `read_mod_file` error: file exceeds [`MAX_MOD_FILE_BYTES`].
+pub const READ_MOD_FILE_TOO_LARGE: i32 = -5;
+
+/// Host descriptor returned by `host_info`: `[abi: u8][side: u8][caps: u32 LE][frame: u64 LE]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HostInfo {
+    pub abi: u8,
+    /// [`SIDE_CLIENT`] or [`SIDE_SERVER`].
+    pub side: u8,
+    /// Bitmask of this mod's granted `CAP_*` capabilities.
+    pub caps: u32,
+    /// Host frame counter as of the most recent inbound call.
+    pub frame: u64,
+}
+
+impl HostInfo {
+    pub const fn is_client(&self) -> bool {
+        self.side == SIDE_CLIENT
+    }
+
+    pub const fn is_server(&self) -> bool {
+        self.side == SIDE_SERVER
+    }
+
+    pub const fn has_caps(&self, mask: u32) -> bool {
+        self.caps & mask == mask
+    }
+
+    /// Decodes the exact 14-byte descriptor; any other length or ABI revision is rejected.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let raw: &[u8; HOST_INFO_LEN] = bytes.try_into().ok()?;
+        if raw[0] != HOST_INFO_ABI {
+            return None;
+        }
+        Some(Self {
+            abi: raw[0],
+            side: raw[1],
+            caps: u32::from_le_bytes([raw[2], raw[3], raw[4], raw[5]]),
+            frame: u64::from_le_bytes([raw[6], raw[7], raw[8], raw[9], raw[10], raw[11], raw[12], raw[13]]),
+        })
+    }
+
+    pub fn encode(&self) -> [u8; HOST_INFO_LEN] {
+        let mut out = [0u8; HOST_INFO_LEN];
+        out[0] = self.abi;
+        out[1] = self.side;
+        out[2..6].copy_from_slice(&self.caps.to_le_bytes());
+        out[6..14].copy_from_slice(&self.frame.to_le_bytes());
+        out
+    }
+}
+
+/// Reads the host descriptor (side, granted capabilities, frame counter); `None` if the host lacks `host_info`.
+pub fn host_info() -> Option<HostInfo> {
+    let mut buf = [0u8; HOST_INFO_LEN];
+    let written = unsafe { host_info_raw(buf.as_mut_ptr() as i32, HOST_INFO_LEN as i32) };
+    if written != HOST_INFO_LEN as i32 {
+        return None;
+    }
+    HostInfo::decode(&buf)
+}
+
+/// Reads a file relative to this mod's directory; `Err` carries the negative `READ_MOD_FILE_*` code.
+pub fn host_read_mod_file(path: &str) -> Result<Vec<u8>, i32> {
+    let len = unsafe { read_mod_file(path.as_ptr() as i32, path.len() as i32, 0, 0) };
+    if len < 0 {
+        return Err(len);
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0u8; len as usize];
+    let written = unsafe { read_mod_file(path.as_ptr() as i32, path.len() as i32, buf.as_mut_ptr() as i32, len) };
+    if written < 0 {
+        return Err(written);
+    }
+    buf.truncate(written as usize);
+    Ok(buf)
+}
+
+/// Calls a host service (`mod:<namespace>.<event>`) with a binary request and returns its response bytes.
+pub fn host_call_service(service_id: &str, request: &[u8]) -> Result<Vec<u8>, String> {
+    host_dispatch_hook(service_id, request)
+        .ok_or_else(|| format!("host service {service_id} is unavailable or rejected the request"))
 }
 
 pub fn host_dispatch_hook(hook_id: &str, payload: &[u8]) -> Option<Vec<u8>> {
@@ -270,11 +392,14 @@ pub mod d2r_host {
         host_deregister_hook as deregister_hook,
         host_dispatch_hook as dispatch_hook,
         host_dispatch_hook as host_call,
+        host_call_service as call_service,
         host_get_mod_channel_id as get_mod_channel_id,
+        host_info as info,
         host_land_corpse as land_corpse,
         host_log as log,
         host_query_monsters_and_corpses as query_monsters_and_corpses,
         host_read_asset as read_asset,
+        host_read_mod_file as read_mod_file,
         host_register_hook as register_hook,
         host_send_mod_message as send_mod_message,
         host_send_packet as send_packet,
@@ -282,4 +407,57 @@ pub mod d2r_host {
         host_set_packet_output as set_packet_output,
         host_subscribe_packet as subscribe_packet,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_info_decodes_the_exact_14_byte_descriptor() {
+        let mut raw = alloc::vec![1u8, SIDE_CLIENT];
+        raw.extend_from_slice(&(CAP_HUD | CAP_TELEMETRY).to_le_bytes());
+        raw.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        let info = HostInfo::decode(&raw).unwrap();
+        assert_eq!(info, HostInfo { abi: 1, side: SIDE_CLIENT, caps: CAP_HUD | CAP_TELEMETRY, frame: 0x0102_0304_0506_0708 });
+        assert!(info.is_client() && !info.is_server());
+        assert!(info.has_caps(CAP_HUD) && info.has_caps(CAP_HUD | CAP_TELEMETRY) && !info.has_caps(CAP_PANEL));
+        assert_eq!(info.encode().as_slice(), raw.as_slice());
+    }
+
+    #[test]
+    fn host_info_reports_the_server_side_and_rejects_malformed_descriptors() {
+        let server = HostInfo { abi: 1, side: SIDE_SERVER, caps: 0, frame: 77 };
+        assert_eq!(HostInfo::decode(&server.encode()).unwrap(), server);
+        assert!(server.is_server());
+        let raw = server.encode();
+        assert!(HostInfo::decode(&raw[..13]).is_none());
+        assert!(HostInfo::decode(&[raw.as_slice(), &[0]].concat()).is_none());
+        let mut bad_abi = raw;
+        bad_abi[0] = 2;
+        assert!(HostInfo::decode(&bad_abi).is_none());
+    }
+
+    #[test]
+    fn host_wrappers_without_a_host_report_unavailable() {
+        assert_eq!(host_info(), None);
+        assert_eq!(host_read_mod_file("data/config.bin"), Err(READ_MOD_FILE_NOT_FOUND));
+        assert!(host_call_service("mod:hud.set_layer", &[1]).is_err());
+    }
+
+    #[test]
+    fn read_mod_file_error_codes_match_the_host_abi() {
+        assert_eq!(
+            [
+                READ_MOD_FILE_NOT_FOUND,
+                READ_MOD_FILE_BUFFER_TOO_SMALL,
+                READ_MOD_FILE_INVALID_MEMORY,
+                READ_MOD_FILE_REJECTED_PATH,
+                READ_MOD_FILE_TOO_LARGE,
+            ],
+            [-1, -2, -3, -4, -5]
+        );
+        assert_eq!(MAX_MOD_FILE_BYTES, 16 * 1024 * 1024);
+        assert_eq!((HOST_INFO_LEN, HOST_INFO_ABI), (14, 1));
+    }
 }

@@ -12,8 +12,12 @@ extern crate alloc;
 
 pub mod abi;
 pub mod binary;
+pub mod hud;
 pub mod packets;
+pub mod panel;
+pub mod relay;
 pub mod sdk;
+pub mod telemetry;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,6 +25,11 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub use abi::{
+    CAP_DEBUG, CAP_HUD, CAP_INPUT, CAP_PANEL, CAP_TELEMETRY, CAP_WORLD_READ, HOST_INFO_ABI,
+    HOST_INFO_LEN, HostInfo, MAX_MOD_FILE_BYTES, READ_MOD_FILE_BUFFER_TOO_SMALL,
+    READ_MOD_FILE_INVALID_MEMORY, READ_MOD_FILE_NOT_FOUND, READ_MOD_FILE_REJECTED_PATH,
+    READ_MOD_FILE_TOO_LARGE, SIDE_CLIENT, SIDE_SERVER, host_call_service, host_info,
+    host_read_mod_file,
     HookPhase, LogLevel, MAX_MOD_MESSAGE_PAYLOAD, MAX_MOD_PACKET_BIN, MOD_HANDSHAKE_OPCODE,
     MOD_MANIFEST_OPCODE, MOD_MESSAGE_OPCODE, MOD_REJECT_OPCODE, ModNetTarget, PacketDirection,
     PacketVerdictCode, UnitRarity, WorldUnit, WorldUnitSnapshot, d2r_host, host_deregister_hook,
@@ -39,6 +48,8 @@ pub use packets::{
     DecodedStateStat, DecodedUniqueInfo, DecodedUnitState, NpcMenuEntry, PacketCodec, Position,
     SkillLevel, UnitPosition, automap, c2s, c2s_opcode, s2c, s2c_opcode,
 };
+pub use hud::{JsonCodec, UI_ABI_VERSION, UiAbiCodec};
+pub use relay::{RELAY_VERSION, RelayEnvelope};
 pub use sdk::{ModApp, PacketContext, PacketRouter, PacketVerdict};
 
 struct AppCell {
