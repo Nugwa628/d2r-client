@@ -1295,9 +1295,10 @@ impl UiState {
         }
     }
 
-    /// Controls rows follow the enabled mods' `[[keybinds]]`; a disabled mod's rows and held keys go.
+    /// Controls rows follow the enabled mods' `[[keybinds]]`; a disabled or reloaded mod's rows and held keys go.
     fn sync_mod_keybinds(&mut self) {
-        let warnings = mod_layer::sync_keybinds(&mut self.mod_state.keybinds, crate::mods::declared_keybinds(), &mut self.overlay.options, &mut self.mod_keys);
+        let resets = crate::mods::take_pending_keybind_resets();
+        let warnings = mod_layer::sync_keybinds(&mut self.mod_state.keybinds, crate::mods::declared_keybinds(), &resets, &mut self.overlay.options, &mut self.mod_keys);
         for warning in warnings {
             crate::mods::record_startup_warning(warning);
         }

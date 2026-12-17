@@ -760,13 +760,34 @@ fn disabling_the_last_enabled_plugin_tears_everything_down_before_the_next_frame
 fn a_disable_and_re_enable_between_two_frames_does_not_keep_the_old_state() {
     let env = Env::start("probe-hud", REWRITE);
     let (host, panels, _telemetry) = show_everything(&env);
+    let _ = mods::take_pending_keybind_resets();
     let generation = mods::mod_state_generation();
 
     mods::with_manager(|manager| manager.disable_mod("probe-hud")).unwrap().expect("disable");
     mods::with_manager(|manager| manager.enable_mod("probe-hud")).unwrap().expect("re-enable");
     assert!(mods::package_enabled("probe-hud"), "the plugin is enabled again when the frame comes");
     assert!(mods::mod_state_generation() >= generation + 2, "both transitions were counted, so the window cannot miss the cycle");
+    assert!(mods::take_pending_keybind_resets().contains("probe-hud"), "the disable transition is queued for keybind reset");
     assert_eq!((host.layer_count(), host.plugin_float_count("probe-hud"), panels.is_open(PANEL)), (0, 0, false), "the earlier layers, floats and panel did not survive");
+    assert!(panels.open_panels("probe-hud").is_empty());
+}
+
+#[test]
+fn a_disable_and_re_enable_inside_one_manager_closure_still_tears_down_and_resets_keys() {
+    let env = Env::start("probe-hud", REWRITE);
+    let (host, panels, _telemetry) = show_everything(&env);
+    let _ = mods::take_pending_keybind_resets();
+    let generation = mods::mod_state_generation();
+
+    mods::with_manager(|manager| {
+        manager.disable_mod("probe-hud").expect("disable");
+        manager.enable_mod("probe-hud").expect("re-enable");
+    })
+    .unwrap();
+    assert!(mods::package_enabled("probe-hud"), "the plugin is enabled again");
+    assert!(mods::mod_state_generation() > generation, "even a same-closure cycle bumps generation");
+    assert!(mods::take_pending_keybind_resets().contains("probe-hud"), "the disable transition is queued for keybind reset");
+    assert_eq!((host.layer_count(), host.plugin_float_count("probe-hud"), panels.is_open(PANEL)), (0, 0, false), "old state was torn down despite matching enabled-set fingerprints");
     assert!(panels.open_panels("probe-hud").is_empty());
 }
 

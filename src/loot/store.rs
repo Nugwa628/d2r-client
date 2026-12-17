@@ -146,12 +146,36 @@ impl ModDefaults {
     }
 }
 
-fn read_mod_filter(path: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
+fn read_mod_filter_file(file: &File) -> Result<Vec<u8>, String> {
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("Not a regular file".into());
     }
-    bounded(&file).map_err(|e| e.to_string())
+    bounded(file).map_err(|e| e.to_string())
+}
+
+fn read_mod_filter(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    read_mod_filter_file(&file)
+}
+
+fn install_mod_filter_bytes(
+    defaults: &mut ModDefaults,
+    errors: &mut Vec<String>,
+    name: String,
+    format: LootFilterFormat,
+    bytes: Vec<u8>,
+) {
+    let parsed = match format {
+        LootFilterFormat::Advanced => Script::parse(&bytes).map(|script| {
+            defaults.advanced.get_or_insert((name.clone(), script));
+        }),
+        LootFilterFormat::Bh => Plugin::parse_bh(&bytes).map(|plugin| {
+            defaults.plugin.get_or_insert((name.clone(), plugin));
+        }),
+    };
+    if let Err(e) = parsed {
+        errors.push(format!("{name}: {e}"));
+    }
 }
 
 // Read each file with the user-file size cap. A rejected filter is reported
@@ -160,23 +184,21 @@ fn build_mod_defaults(filters: Vec<(String, LootFilterFormat, PathBuf)>) -> (Mod
     let mut defaults = ModDefaults::default();
     let mut errors = Vec::new();
     for (name, format, path) in filters {
-        let bytes = match read_mod_filter(&path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                errors.push(format!("{name}: {e}"));
-                continue;
-            }
-        };
-        let parsed = match format {
-            LootFilterFormat::Advanced => Script::parse(&bytes).map(|script| {
-                defaults.advanced.get_or_insert((name.clone(), script));
-            }),
-            LootFilterFormat::Bh => Plugin::parse_bh(&bytes).map(|plugin| {
-                defaults.plugin.get_or_insert((name.clone(), plugin));
-            }),
-        };
-        if let Err(e) = parsed {
-            errors.push(format!("{name}: {e}"));
+        match read_mod_filter(&path) {
+            Ok(bytes) => install_mod_filter_bytes(&mut defaults, &mut errors, name, format, bytes),
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    (defaults, errors)
+}
+
+fn build_mod_defaults_from_files(filters: Vec<(String, LootFilterFormat, File)>) -> (ModDefaults, Vec<String>) {
+    let mut defaults = ModDefaults::default();
+    let mut errors = Vec::new();
+    for (name, format, file) in filters {
+        match read_mod_filter_file(&file) {
+            Ok(bytes) => install_mod_filter_bytes(&mut defaults, &mut errors, name, format, bytes),
+            Err(e) => errors.push(format!("{name}: {e}")),
         }
     }
     (defaults, errors)
@@ -187,6 +209,14 @@ fn build_mod_defaults(filters: Vec<(String, LootFilterFormat, PathBuf)>) -> (Mod
 /// next `load`. Returns one message per rejected filter; the rest stay installed.
 pub fn set_mod_filters(filters: Vec<(String, LootFilterFormat, PathBuf)>) -> Vec<String> {
     let (defaults, errors) = build_mod_defaults(filters);
+    *MOD_DEFAULTS.lock().unwrap_or_else(PoisonError::into_inner) = defaults;
+    errors
+}
+
+/// Replace the read-only default filters supplied by enabled mods from already-opened
+/// confined [`File`] handles (avoiding any check-then-open race).
+pub fn set_mod_filter_files(filters: Vec<(String, LootFilterFormat, File)>) -> Vec<String> {
+    let (defaults, errors) = build_mod_defaults_from_files(filters);
     *MOD_DEFAULTS.lock().unwrap_or_else(PoisonError::into_inner) = defaults;
     errors
 }

@@ -12,7 +12,7 @@ pub mod stash_send;
 pub mod stash_tabs;
 pub mod vendor_refresh;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -439,11 +439,18 @@ pub fn teardown_plugin(plugin_id: &str) {
 }
 
 static LAST_ENABLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static PENDING_KEYBIND_RESETS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 static MOD_STATE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Counts every change of the enabled plugin set (enable, disable, reload), so the window re-syncs even from or to zero plugins.
 pub fn mod_state_generation() -> u64 {
     MOD_STATE_GENERATION.load(Ordering::Acquire)
+}
+
+/// Drains plugin ids that went through a disable transition since the last keybind sync, so the
+/// window drops their Controls rows and held keys even if the plugin was re-enabled before the next frame.
+pub fn take_pending_keybind_resets() -> BTreeSet<String> {
+    std::mem::take(&mut *PENDING_KEYBIND_RESETS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 fn enabled_ids(manager: &ModManager) -> Vec<String> {
@@ -457,18 +464,30 @@ fn enabled_fingerprint(manager: &ModManager) -> u64 {
     hasher.finish()
 }
 
-/// Records `now` as the enabled set and tears down every plugin that left it at once; bumps [`mod_state_generation`] on any change.
-fn settle_enabled_set(now: Vec<String>) -> Vec<String> {
-    let gone: Vec<String> = {
+/// Records `now` as the enabled set and tears down every plugin that left it or transitioned through
+/// disable (`extra_disabled`); bumps [`mod_state_generation`] and records pending keybind resets.
+fn settle_enabled_set(now: Vec<String>, extra_disabled: Vec<String>) -> Vec<String> {
+    let mut gone: Vec<String> = {
         let mut last = LAST_ENABLED.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == now {
+        if *last == now && extra_disabled.is_empty() {
             return Vec::new();
         }
         let gone = last.iter().filter(|id| !now.contains(id)).cloned().collect();
         *last = now;
         gone
     };
+    for id in extra_disabled {
+        if !gone.contains(&id) {
+            gone.push(id);
+        }
+    }
     MOD_STATE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if !gone.is_empty() {
+        let mut resets = PENDING_KEYBIND_RESETS.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &gone {
+            resets.insert(id.clone());
+        }
+    }
     for id in &gone {
         teardown_plugin(id);
     }
@@ -479,8 +498,16 @@ fn settle_enabled_set(now: Vec<String>) -> Vec<String> {
 ///
 /// [`with_manager`] and [`shutdown`] settle on the spot, so this only catches a manager changed outside them.
 pub fn reap_disabled_plugins() -> Vec<String> {
-    let now = with_manager(|manager| enabled_ids(manager)).unwrap_or_default();
-    settle_enabled_set(now)
+    let (now, disabled) = with_manager(|manager| {
+        let disabled = manager
+            .take_disabled_transitions()
+            .into_iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        (enabled_ids(manager), disabled)
+    })
+    .unwrap_or_else(|| (Vec::new(), Vec::new()));
+    settle_enabled_set(now, disabled)
 }
 
 static HUD_CAMERA: Mutex<Option<([f32; 2], [f32; 2])>> = Mutex::new(None);
@@ -684,8 +711,13 @@ pub fn initialize(config: &ModsStartupConfig) -> ModResult<Vec<PluginId>> {
     }
 
     let now = enabled_ids(&manager);
+    let disabled = manager
+        .take_disabled_transitions()
+        .into_iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
     *CLIENT_MOD_MANAGER.lock().unwrap_or_else(|e| e.into_inner()) = Some(manager);
-    settle_enabled_set(now);
+    settle_enabled_set(now, disabled);
     Ok(enabled)
 }
 
@@ -701,7 +733,7 @@ fn install_declared_assets(manager: &ModManager) {
     for (mod_id, err) in rejected {
         record_mod_load_error(&mod_id, err);
     }
-    for err in crate::loot::store::set_mod_filters(filters) {
+    for err in crate::loot::store::set_mod_filter_files(filters) {
         record_startup_warning(format!("mod loot filter rejected: {err}"));
     }
     let declared = directory_manifests(manager, false)
@@ -742,38 +774,20 @@ fn enabled_manifests(manager: &ModManager) -> Vec<ModManifest> {
     directory_manifests(manager, true).into_iter().map(|(manifest, _)| manifest).collect()
 }
 
-/// `rel` as a regular file under `mod_dir`, refusing absolute paths, `..`, anything missing and anything that resolves outside the directory.
-fn resolve_in_mod_dir(mod_dir: &Path, rel: &str) -> Result<PathBuf, String> {
-    use std::path::Component;
-    if rel.trim().is_empty() {
-        return Err("empty path".to_owned());
-    }
-    if rel.split(['/', '\\']).any(|part| part == "..") {
-        return Err(format!("path {rel:?} leaves the mod directory"));
-    }
-    let relative = Path::new(rel);
-    if relative.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
-        return Err(format!("path {rel:?} is not relative to the mod directory"));
-    }
-    let joined = mod_dir.join(relative);
-    let root = mod_dir.canonicalize().map_err(|err| format!("mod directory is not readable: {err}"))?;
-    let real = joined.canonicalize().map_err(|err| format!("path {rel:?} cannot be resolved: {err}"))?;
-    if !real.starts_with(&root) {
-        return Err(format!("path {rel:?} resolves outside the mod directory"));
-    }
-    if !std::fs::metadata(&real).is_ok_and(|meta| meta.is_file()) {
-        return Err(format!("path {rel:?} is not a regular file"));
-    }
-    Ok(joined)
+/// Opens `rel` as a regular file strictly confined inside `mod_dir`, reusing `d2_mod::confined_fs`
+/// so validation and opening share one handle with no check-then-open race or FIFO hang.
+fn open_in_mod_dir(mod_dir: &Path, rel: &str) -> Result<std::fs::File, String> {
+    d2_mod::confined_fs::open_confined_file(mod_dir, rel, true)
+        .map_err(|err| format!("path {rel:?}: {err}"))
 }
 
-/// The enabled mods' `[[loot_filters]]` as (mod name, format, absolute path); rejected declarations are returned apart.
-fn mod_loot_filters(manifests: &[(ModManifest, PathBuf)]) -> (Vec<(String, d2_mod::data_patch::LootFilterFormat, PathBuf)>, Vec<(String, String)>) {
+/// The enabled mods' `[[loot_filters]]` as (mod name, format, opened confined file); rejected declarations are returned apart.
+fn mod_loot_filters(manifests: &[(ModManifest, PathBuf)]) -> (Vec<(String, d2_mod::data_patch::LootFilterFormat, std::fs::File)>, Vec<(String, String)>) {
     let (mut filters, mut rejected) = (Vec::new(), Vec::new());
     for (manifest, dir) in manifests {
         for decl in &manifest.loot_filters {
-            match resolve_in_mod_dir(dir, &decl.path) {
-                Ok(path) => filters.push((manifest.name.clone(), decl.format, path)),
+            match open_in_mod_dir(dir, &decl.path) {
+                Ok(file) => filters.push((manifest.name.clone(), decl.format, file)),
                 Err(err) => rejected.push((manifest.id.clone(), format!("loot filter {}: {err}", decl.path))),
             }
         }
@@ -942,22 +956,34 @@ pub fn shutdown(reason: &str) {
         record_dispatch_errors(&report);
         manager.disable_all();
     }
-    settle_enabled_set(Vec::new());
+    let disabled = manager
+        .take_disabled_transitions()
+        .into_iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    settle_enabled_set(Vec::new(), disabled);
 }
 
 /// Runs `f` against the active client [`ModManager`], if initialized.
 ///
-/// A change of the enabled set made by `f` tears the left plugins down before this returns.
+/// Any plugin that leaves the enabled set or transitions through disable during `f` (including a
+/// disable and re-enable inside one closure) is torn down before this returns.
 pub fn with_manager<R>(f: impl FnOnce(&mut ModManager) -> R) -> Option<R> {
-    let (result, changed) = {
+    let (result, settle) = {
         let mut slot = CLIENT_MOD_MANAGER.lock().unwrap_or_else(|e| e.into_inner());
         let manager = slot.as_mut()?;
         let before = enabled_fingerprint(manager);
         let result = f(manager);
-        (result, (enabled_fingerprint(manager) != before).then(|| enabled_ids(manager)))
+        let disabled: Vec<String> = manager
+            .take_disabled_transitions()
+            .into_iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let needs_settle = enabled_fingerprint(manager) != before || !disabled.is_empty();
+        (result, needs_settle.then(|| (enabled_ids(manager), disabled)))
     };
-    if let Some(now) = changed {
-        settle_enabled_set(now);
+    if let Some((now, disabled)) = settle {
+        settle_enabled_set(now, disabled);
     }
     Some(result)
 }
@@ -1871,7 +1897,7 @@ number = 4
     #[cfg(all(windows, feature = "world"))]
     #[test]
     fn loot_evaluate_rust_and_wasm_compose_with_existing_filter_and_teardown() {
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         use d2_items::items::{ItemAction, ItemMode};
         use d2_mod::{
@@ -2481,13 +2507,17 @@ value = "25"
 
     #[test]
     fn declared_mod_paths_never_leave_the_mod_directory() {
+        use std::io::Read;
         let root = loot_fixture("loot_paths");
         let dir = root.join("mod");
-        assert_eq!(resolve_in_mod_dir(&dir, "filters/a.filter").unwrap(), dir.join("filters/a.filter"));
+        let mut f = open_in_mod_dir(&dir, "filters/a.filter").unwrap();
+        let mut body = String::new();
+        f.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "x");
         std::fs::write(dir.join("a.filter"), "x").unwrap();
-        assert!(resolve_in_mod_dir(&dir, "./a.filter").is_ok());
+        assert!(open_in_mod_dir(&dir, "./a.filter").is_ok());
         for escape in ["../outside.filter", "filters/../../outside.filter", "filters\\..\\a.filter", "/etc/a.filter", ""] {
-            assert!(resolve_in_mod_dir(&dir, escape).is_err(), "{escape:?} must be refused");
+            assert!(open_in_mod_dir(&dir, escape).is_err(), "{escape:?} must be refused");
         }
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2496,9 +2526,9 @@ value = "25"
     fn declared_mod_paths_must_resolve_to_an_existing_regular_file() {
         let root = loot_fixture("loot_missing");
         let dir = root.join("mod");
-        assert!(resolve_in_mod_dir(&dir, "filters/missing.filter").unwrap_err().contains("cannot be resolved"));
-        assert!(resolve_in_mod_dir(&dir, "filters/sub").unwrap_err().contains("not a regular file"), "a directory is no filter");
-        assert!(resolve_in_mod_dir(&root.join("no-such-mod"), "a.filter").unwrap_err().contains("mod directory is not readable"));
+        assert!(open_in_mod_dir(&dir, "filters/missing.filter").unwrap_err().contains("cannot be opened"));
+        assert!(open_in_mod_dir(&dir, "filters/sub").unwrap_err().contains("not a regular file"), "a directory is no filter");
+        assert!(open_in_mod_dir(&root.join("no-such-mod"), "a.filter").unwrap_err().contains("cannot be opened"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2512,7 +2542,7 @@ value = "25"
         let linked = std::os::unix::fs::symlink(root.join("outside.filter"), dir.join("filters/link.filter"));
         match linked {
             Ok(()) => {
-                let err = resolve_in_mod_dir(&dir, "filters/link.filter").expect_err("a link to a file outside the mod must be refused");
+                let err = open_in_mod_dir(&dir, "filters/link.filter").expect_err("a link to a file outside the mod must be refused");
                 eprintln!("symlink refusal: {err}");
             }
             Err(err) => eprintln!("symlink unavailable on this host ({err}); escape by link not exercised"),
@@ -2522,6 +2552,7 @@ value = "25"
 
     #[test]
     fn loot_filter_declarations_resolve_per_mod_and_report_the_rejected() {
+        use std::io::Read;
         use d2_mod::data_patch::{LootFilterDecl, LootFilterFormat};
         let root = loot_fixture("loot_decls");
         let manifest = |id: &str, paths: &[&str]| {
@@ -2535,9 +2566,11 @@ value = "25"
             (manifest("alpha", &["filters/a.filter", "../steal", "filters/missing.filter"]), alpha.clone()),
             (manifest("beta", &["/abs"]), beta),
         ];
-        let (filters, rejected) = mod_loot_filters(&manifests);
-        assert_eq!(filters.len(), 1, "only the existing in-directory file reaches set_mod_filters");
-        assert_eq!((filters[0].0.as_str(), filters[0].2.as_path()), ("Name alpha", alpha.join("filters/a.filter").as_path()));
+        let (mut filters, rejected) = mod_loot_filters(&manifests);
+        assert_eq!(filters.len(), 1, "only the existing in-directory file reaches set_mod_filter_files");
+        let mut body = String::new();
+        filters[0].2.read_to_string(&mut body).unwrap();
+        assert_eq!((filters[0].0.as_str(), body.as_str()), ("Name alpha", "x"));
         assert_eq!(rejected.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["alpha", "alpha", "beta"]);
         let _ = std::fs::remove_dir_all(root);
     }
