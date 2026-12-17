@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The Wasm mod SDK reads game tables and string tables cheaply for fuel-metered guests: `tsv` (zero-copy `Table` and `Picker`, `table_text`) and `jsonscan` (streaming reader for a JSON array of objects).
 - The client CLI reports its workspace version with `--version` before starting the UI or connecting to a server.
 - The client inherits its workspace version. [Cargo.toml](Cargo.toml) pins the protocol crates to a d2-proto revision.
 - The Cargo feature for the live scene renderer is now `world`.

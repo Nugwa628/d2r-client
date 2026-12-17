@@ -13,11 +13,14 @@ extern crate alloc;
 pub mod abi;
 pub mod binary;
 pub mod hud;
+pub mod jsonscan;
 pub mod packets;
 pub mod panel;
 pub mod relay;
 pub mod sdk;
+mod swar;
 pub mod telemetry;
+pub mod tsv;
 
 use alloc::string::String;
 use alloc::vec::Vec;
