@@ -2194,9 +2194,13 @@ impl UiState {
         let gold = self.gold.is_open();
         let inv_parts = InventoryParts::new(self.snapshot.inventory.as_deref());
         let inv_carry = self.panel.is_open() && self.panel.selected_item(&inv_parts.inventory()).is_some();
-        let visible = match (self.snapshot.shared_bank.as_deref(), self.stash.tabs.tab()) {
-            (Some(bank), d2r_ui::stash_tabs::SHARED) => bank.pages.get(usize::from(self.stash.tabs.page())),
-            _ => self.snapshot.stash.as_deref(),
+        let visible = if let Some(named) = self.stash.tabs.selected_named() {
+            self.snapshot.shared_bank.as_deref().and_then(|bank| bank.pages.get(usize::from(named.page)))
+        } else {
+            match (self.snapshot.shared_bank.as_deref(), self.stash.tabs.tab()) {
+                (Some(bank), d2r_ui::stash_tabs::SHARED) => bank.pages.get(usize::from(self.stash.tabs.page())),
+                _ => self.snapshot.stash.as_deref(),
+            }
         };
         let stash_parts = visible.map(StashParts::new);
         let stash_carry = self.stash.is_open() && (self.page_carry.is_some() || stash_parts.as_ref().is_some_and(|s| self.stash.carrying(&s.inventory())));
@@ -4845,7 +4849,13 @@ impl App {
             Some(shared_bank::named::MoveRoute::Named(named)) => Some(named),
             _ => None,
         };
-        let bank_blocked = extended && target.is_none();
+        let named_view = ui.stash.tabs.named_selected_index().and_then(|idx| {
+            let named = named_route.as_ref()?;
+            let bank = bank.as_deref().filter(|b| !b.pending)?;
+            let page = bank.pages.get(usize::from(named.tab().page))?;
+            Some((idx, page))
+        });
+        let bank_blocked = extended && target.is_none() && named_view.is_none();
         if ui.bank_dialog.is_some() && ui.bank_dialog != target {
             ui.close_stash_gold();
         }
@@ -4866,9 +4876,13 @@ impl App {
         let personal = ui.snapshot.stash.clone();
         // Keep the frame borrowing the published page, including its item pictures and limits.
         // On advanced tabs or while pending draw_confirmed suppresses the backing grid.
-        let stash_view = match (bank.as_deref(), ui.stash.tabs.tab()) {
-            (Some(bank), d2r_ui::stash_tabs::SHARED) => bank.pages.get(usize::from(ui.stash.tabs.page())).or(personal.as_deref()),
-            _ => personal.as_deref(),
+        let stash_view = if let Some((_, page)) = named_view {
+            Some(page)
+        } else {
+            match (bank.as_deref(), ui.stash.tabs.tab()) {
+                (Some(bank), d2r_ui::stash_tabs::SHARED) => bank.pages.get(usize::from(ui.stash.tabs.page())).or(personal.as_deref()),
+                _ => personal.as_deref(),
+            }
         };
         let stash_clicks = ui.snapshot.stash_clicks.clone().filter(|_| !extended);
         let mut navigation = None;
@@ -5623,24 +5637,25 @@ impl App {
                 let top_offset = d2r_ui::hud::durability_top_offset_with_minimap(top_right_lines, automap_right_minimap);
                 let _ = d2r_ui::hud::durability_warning(u, &parts, top_offset);
             }
+            let overlay_panels = mod_overlays::PanelRects {
+                automap_info: Some(d2r_ui::hud::top_right_line_rect(u, top_right_lines)),
+                inventory: layout.filter(|_| panel.is_open()).map(|l| panel_rect(u, l)),
+                stash: stash_layout.filter(|_| stash.is_open()).map(|l| StashPanel::bounds(u, l)),
+                vendor: vendor.bounds(u),
+                character: char_layout.filter(|_| char_panel.is_open()).map(|l| CharacterPanel::bounds(u, l)),
+                belt: belt_panel.bounds(u, &belt_state),
+            };
             if let Some(overlays) = mod_overlays.as_mut() {
                 let view = crate::mods::hud_view();
                 let project = |x: f32, y: f32| view.as_ref().and_then(|v| v.project([x, y], 0.));
                 let frame = mod_overlays::OverlayFrame {
-                    panels: mod_overlays::PanelRects {
-                        automap_info: Some(d2r_ui::hud::top_right_line_rect(u, top_right_lines)),
-                        inventory: layout.filter(|_| panel.is_open()).map(|l| panel_rect(u, l)),
-                        stash: stash_layout.filter(|_| stash.is_open()).map(|l| StashPanel::bounds(u, l)),
-                        vendor: vendor.bounds(u),
-                        character: char_layout.filter(|_| char_panel.is_open()).map(|l| CharacterPanel::bounds(u, l)),
-                        belt: belt_panel.bounds(u, &belt_state),
-                    },
+                    panels: overlay_panels,
                     vendor_npc: vendor_view.as_deref().map(|v| v.npc),
                     area_id: u32::from(ui.snapshot.world_level.unwrap_or(0)),
                     now,
                     project: &project,
                 };
-                over_panel |= overlays.draw(u, &frame);
+                overlays.draw_hud_layer(u, &frame);
             }
             if fps_overlay {
                 d2r_ui::hud::fps_ping_overlay(u, fps_now, ping_ms);
@@ -6001,8 +6016,10 @@ impl App {
                 let frame = StashFrame { stash: s, gold_bank: v.gold_bank, carried: cross_item.or(carried), inventory: layout.filter(|_| panel.is_open()).map(|l| (l, &inventory)) };
                 stash.set_confirmed_pickup(stash_clicks.is_some());
                 stash_event = if extended {
-                    // Local selection describes the source only. Never lift it onto a classic server cursor.
-                    let event = stash.draw_confirmed(u, l, &frame, target.map(|t| t.view), item_ctrl, press_shift);
+                    let confirmed = target.map(|t| t.view).or_else(|| {
+                        named_view.map(|(idx, _)| (d2r_ui::stash_tabs::NAMED_TAB_VIEW, u8::try_from(idx).unwrap_or(u8::MAX)))
+                    });
+                    let event = stash.draw_confirmed(u, l, &frame, confirmed, item_ctrl, press_shift);
                     navigation = stash.take_navigation();
                     named_nav = navigation;
                     advanced = stash.take_advanced_click();
@@ -6101,6 +6118,17 @@ impl App {
             // The open mod reference panel over the panels; its window took the pointer under it (`notice_modal`).
             if crate::mods::with_reference_panels(|host| host.active_panel_mut().map(|panel| panel.draw(u))).is_some_and(|frame| frame.consumed) {
                 over_panel = true;
+            }
+            if let Some(overlays) = mod_overlays.as_mut() {
+                let project = |_: f32, _: f32| None;
+                let frame = mod_overlays::OverlayFrame {
+                    panels: mod_overlays::PanelRects { vendor: vendor.bounds(u), ..overlay_panels },
+                    vendor_npc: vendor_view.as_deref().map(|v| v.npc),
+                    area_id: u32::from(ui.snapshot.world_level.unwrap_or(0)),
+                    now,
+                    project: &project,
+                };
+                over_panel |= overlays.draw_controls(u, &frame);
             }
             // Top layer: the hovered item's description while nothing is carried (the panel reports no hover while
             // blocked by the drop gold dialog).
@@ -13221,7 +13249,11 @@ mod info_panels {
             let stat = if stat == BLOCK_RATE_STAT { 20 } else { stat };
             let total = match self.snapshot.stat_totals.binary_search_by_key(&stat, |&(id, _)| id) {
                 Ok(at) => self.snapshot.stat_totals[at].1,
-                Err(_) => self.snapshot.hud.attributes.get(&stat).map_or(0, |&v| i32::try_from(v).unwrap_or(i32::MAX)),
+                Err(_) => match self.snapshot.hud.attributes.get(&stat) {
+                    Some(&v) => i32::try_from(v).unwrap_or(i32::MAX),
+                    None if matches!(stat, 67 | 68) && !self.snapshot.stat_totals.is_empty() => 100,
+                    None => 0,
+                },
             };
             if self.tables.stat_is_shifted(stat) { total >> VALUE_SHIFT } else { total }
         }

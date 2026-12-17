@@ -38,7 +38,9 @@ pub const ARMOR_OVERRIDE_PERCENT: u16 = 182;
 /// The table facts of the formula, read once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DefenseRules {
-    /// states.txt `*ID` of `holyshield`; `None` when not found (the defense stays unknown).
+    /// Whether `states.txt` was parsed with its `state` and `*ID` columns.
+    pub states_loaded: bool,
+    /// states.txt `*ID` of `holyshield`; `None` when the table defines no such state.
     pub holy_shield: Option<u8>,
     /// Dexterity's (`MinAccr`, `ValShift`) when `fMin` is set.
     pub dex_min: Option<(i32, u8)>,
@@ -67,8 +69,9 @@ impl DefenseRules {
         let (h, r) = rows(states_txt);
         let c = |n: &str| h.iter().position(|x| x.eq_ignore_ascii_case(n));
         let (state, sid) = (c("state"), c("*ID"));
+        let states_loaded = state.is_some() && sid.is_some();
         let holy_shield = r.iter().find(|row| cell(row, state) == "holyshield").and_then(|row| cell(row, sid).parse::<u8>().ok());
-        DefenseRules { holy_shield, dex_min }
+        DefenseRules { states_loaded, holy_shield, dex_min }
     }
 }
 
@@ -120,6 +123,7 @@ fn item_armorclass(h: &Held, stats: &[StatValue], ops: &OpRules, level: Option<i
         }
         match (op.op, op.base) {
             (13, _) => ac += apply_ratio(base, v, 100),
+            (1, _) if id == ITEM_ARMOR_PERCENT => ac += apply_ratio(base, v, 100),
             (4, Some((LEVEL, shift))) => {
                 let level = level.ok_or_else(|| format!("item {}: stat {id} needs the character level", h.id))?;
                 let l = level >> shift;
@@ -163,21 +167,20 @@ pub fn defense(
     hidden: &BTreeSet<u16>,
     holy_shield_on: impl Fn(u8) -> bool,
 ) -> Result<i32, String> {
-    match rules.holy_shield {
-        None => return Err("states.txt `holyshield` not read".into()),
-        Some(s) if holy_shield_on(s) => return Err("Holy Shield is on: its calc1 is a skill formula (not ported)".into()),
-        Some(_) => {}
+    if !rules.states_loaded {
+        return Err("states.txt not read".into());
+    }
+    if rules.holy_shield.is_some_and(holy_shield_on) {
+        return Err("Holy Shield is on: its calc1 is a skill formula (not ported)".into());
     }
     let ac_ops: Vec<u16> = ops.stats.iter().filter(|(_, o)| o.targets.contains(&ARMORCLASS)).map(|(&id, _)| id).collect();
     let inputs = [DEXTERITY, ARMORCLASS, ITEM_ARMOR_PERCENT, SKILL_ARMOR_PERCENT, ARMOR_OVERRIDE_PERCENT];
     if let Some(s) = inputs.iter().chain(&ac_ops).find(|s| hidden.contains(*s)) {
         return Err(format!("stat {s} is a hidden passive (nosend state)"));
     }
-    // Player lists: an op source on armor class there is not ported (op 13 does nothing on a player; it is a percent
-    // input below).
     for &id in &ac_ops {
         let op = ops.stats[&id].op;
-        if op != 13 && (sum(base, id)? != 0 || sum(states, id)? != 0) {
+        if !(op == 13 || (id == ITEM_ARMOR_PERCENT && op == 1)) && (sum(base, id)? != 0 || sum(states, id)? != 0) {
             return Err(format!("stat {id} (op {op}) on the player is not ported"));
         }
     }
@@ -272,8 +275,25 @@ mod tests {
     #[test]
     fn rules_from_installed_columns() {
         let r = DefenseRules::parse(ISC, STATES);
-        assert_eq!(r, DefenseRules { holy_shield: Some(101), dex_min: Some((1, 0)) });
-        assert_eq!(DefenseRules::parse(ISC, "state\t*ID\nnone\t0\n").holy_shield, None);
+        assert_eq!(r, DefenseRules { states_loaded: true, holy_shield: Some(101), dex_min: Some((1, 0)) });
+        let no_hs = DefenseRules::parse(ISC, "state\t*ID\nnone\t0\n");
+        assert_eq!((no_hs.states_loaded, no_hs.holy_shield), (true, None));
+        assert!(!DefenseRules::default().states_loaded);
+    }
+
+    #[test]
+    fn defense_computes_when_states_table_omits_holyshield_and_armor_ed_uses_op_one() {
+        let isc_op1 = ISC.replace("\t13\t", "\t1\t");
+        let rules = DefenseRules::parse(&isc_op1, "state\t*ID\nnone\t0\n");
+        let ops = OpRules::parse_for(&isc_op1, |_| true).unwrap();
+        let items = ItemRules::default();
+        let none = BTreeSet::new();
+        let base = [s(12, 1), s(2, 25)];
+        assert_eq!(defense(&rules, &base, NO, &[], &items, &ops, Some(1), &none, |_| false), Ok(6));
+        let body = armor(100, vec![(StatListKind::Base, vec![(16, 50)])]);
+        let gear = [held(1, Place::Equipped(3), ID, &body)];
+        assert_eq!(defense(&rules, &base, &[s(16, 20)], &gear, &items, &ops, Some(1), &none, |_| false), Ok(187));
+        assert!(defense(&DefenseRules::default(), &base, NO, &[], &items, &ops, Some(1), &none, |_| false).is_err());
     }
 
     #[test]

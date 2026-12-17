@@ -511,7 +511,7 @@ pub fn character_sheet<'a>(snapshot: &'a Snapshot, tables: &'a Tables, skills: &
             let index = snapshot.stat_totals.binary_search_by_key(&id, |&(stat, _)| stat).ok()?;
             u32::try_from(snapshot.stat_totals[index].1).ok()
         }),
-        stat_points: attribute(snapshot, stat::STAT_POINTS),
+        stat_points: attribute(snapshot, stat::STAT_POINTS).or_else(|| (!snapshot.stat_totals.is_empty()).then_some(0)),
         life: [hud.life, snapshot.vital_maxima[0].or(hud.max_life)],
         mana: [hud.mana, snapshot.vital_maxima[1].or(hud.max_mana)],
         stamina: [hud.stamina, snapshot.vital_maxima[2].or(hud.max_stamina)],
@@ -1165,6 +1165,9 @@ mod tests {
         assert_eq!((c.left.skill, c.right.skill), (Some("Attack"), Some("Fire Bolt")));
         let (blank, no_skills) = (Snapshot::default(), (None, None));
         assert_eq!(character_sheet(&blank, &t, &no_skills), CharacterSheet::default());
+        let mut zero_pts = with_totals.clone();
+        zero_pts.hud.attributes.remove(&u16::from(stat::STAT_POINTS));
+        assert_eq!(character_sheet(&zero_pts, &t, &skills).stat_points, Some(0));
     }
 
     #[test]

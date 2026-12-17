@@ -227,13 +227,28 @@ impl ModOverlays {
 
     /// Draws one frame of the overlays and takes their pointer input; whether the pointer was taken.
     pub fn draw(&mut self, ui: &mut Ui<'_>, frame: &OverlayFrame<'_>) -> bool {
+        self.draw_hud_layer(ui, frame);
+        self.draw_controls(ui, frame)
+    }
+
+    /// Draws the HUD layers and world-projected floats (drawn before open game panels).
+    pub fn draw_hud_layer(&mut self, ui: &mut Ui<'_>, frame: &OverlayFrame<'_>) {
+        if !self.enabled {
+            return;
+        }
+        let screen = Rect::new(0., 0., ui.w, ui.h);
+        let anchors = frame.panels.anchors(screen);
+        self.draw_hud(ui, frame, &anchors);
+    }
+
+    /// Draws open mod panels and overlay controls over the game panels; returns whether the pointer was taken.
+    pub fn draw_controls(&mut self, ui: &mut Ui<'_>, frame: &OverlayFrame<'_>) -> bool {
         if !self.enabled {
             return false;
         }
         self.hits.clear();
         let screen = Rect::new(0., 0., ui.w, ui.h);
         let anchors = frame.panels.anchors(screen);
-        self.draw_hud(ui, frame, &anchors);
         self.sync_panels();
         let over_panel = self.draw_panels(ui);
         let mut taken = over_panel;
@@ -964,5 +979,31 @@ mod tests {
         assert!(button.contains(target) && window.contains(target));
         assert!(rig.click_at(target, rects, Some(NPC), Duration::ZERO));
         assert_eq!(sent(&recorder), 0, "the window is on top, the button below it stays blocked");
+    }
+
+    #[test]
+    fn vendor_reroll_controls_paint_on_top_of_vendor_panel_and_receive_clicks() {
+        let mut rig = Rig::new();
+        let (_, recorder) = attached_vendor(&mut rig);
+        let vendor = vendor_rect();
+        let screen = Rect::new(0., 0., W as f32, H as f32);
+        let button = vendor_button_rect(vendor, screen, K);
+        assert!(button.w > 0. && button.h > 0.);
+        assert!(vendor.contains([button.x, button.y]) && button.right() <= vendor.right() && button.bottom() <= vendor.bottom());
+        let at = center(button);
+        let panels = store_open();
+        let project = |_: f32, _: f32| None;
+        for (pressed, down, released) in [(true, true, false), (false, false, true)] {
+            let input = Input { cursor: at, pressed, down, released, ..Input::default() };
+            let mut ui = Ui::new(&rig.assets, &mut rig.fonts, &input, &mut rig.st, W, H);
+            let frame = OverlayFrame { panels, vendor_npc: Some(NPC), area_id: 1, now: rig.t0, project: &project };
+            rig.overlays.draw_hud_layer(&mut ui, &frame);
+            ui.interact(id(&["vendor", "click_catcher"]), vendor, true);
+            ui.fill(vendor, [0.1, 0.1, 0.1, 1.]);
+            let after_vendor = ui.list.quads.len();
+            assert!(rig.overlays.draw_controls(&mut ui, &frame));
+            assert!(ui.list.quads.len() > after_vendor, "Reroll quads must emit after the vendor panel");
+        }
+        assert_eq!(sent(&recorder), 1, "Reroll click fires even after vendor click_catcher ran first");
     }
 }
