@@ -111,6 +111,8 @@ export interface D2RHostImports {
   deregister_hook(handleId: bigint): number;
   log(level: number, ptr: number, len: number): void;
   read_asset(pathPtr: number, pathLen: number, outPtr: number, outCap: number): number;
+  host_info(outPtr: number, outCap: number): number;
+  read_mod_file(pathPtr: number, pathLen: number, outPtr: number, outCap: number): number;
   dispatch_hook(namePtr: number, nameLen: number, payloadPtr: number, payloadLen: number, outPtr: number, outCap: number): number;
   send_mod_message(targetKind: number, targetId: number, channelId: number, payloadPtr: number, payloadLen: number): number;
   get_mod_channel_id(): number;
@@ -140,6 +142,10 @@ export interface D2RHostBridge {
   deregisterHook(handleId: bigint): boolean;
   log(level: LogLevel, message: string): void;
   readAsset(virtualPath: string): Uint8Array | null;
+  /** Decoded `host_info` descriptor, or `null` when the hostcall fails. */
+  hostInfo(): HostInfo | null;
+  /** Whole file relative to this mod's directory via `read_mod_file`, or `null` on any negative code. */
+  readModFile(path: string): Uint8Array | null;
   dispatchHook(hookId: string, payload: Uint8Array): Uint8Array | null;
   sendModMessage(targetKind: ModNetTargetKind, targetId: number, channelId: number, payload: Uint8Array): number;
   getModChannelId(): number;
@@ -567,4 +573,240 @@ export function decodeWorldUnits(data: Uint8Array): WorldUnitSnapshot[] {
   }
   r.finish();
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Host descriptor (`host_info`) and mod-relative file reads (`read_mod_file`)
+// ---------------------------------------------------------------------------
+
+/** ABI byte written at offset 0 of the `host_info` descriptor. */
+export const HOST_INFO_ABI_VERSION = 1 as const;
+/** Fixed byte length of the `host_info` descriptor: `[abi u8][side u8][caps u32 LE][frame u64 LE]`. */
+export const HOST_INFO_LEN = 14 as const;
+
+/** `HostInfo.side` value on the client. */
+export const SIDE_CLIENT = 0 as const;
+/** `HostInfo.side` value on the server. */
+export const SIDE_SERVER = 1 as const;
+
+/** Capability bit: draw HUD overlays. */
+export const CAP_HUD = 0x01 as const;
+/** Capability bit: open host panels. */
+export const CAP_PANEL = 0x02 as const;
+/** Capability bit: read world state. */
+export const CAP_WORLD_READ = 0x04 as const;
+/** Capability bit: receive input events. */
+export const CAP_INPUT = 0x08 as const;
+/** Capability bit: use debug facilities. */
+export const CAP_DEBUG = 0x10 as const;
+/** Capability bit: emit telemetry. */
+export const CAP_TELEMETRY = 0x20 as const;
+
+/** `host_info` error: `out_ptr < 0` or `out_cap` in `1..14`. */
+export const HOST_INFO_ERR_BUFFER_TOO_SMALL = -2 as const;
+/** `host_info` error: guest memory write failed. */
+export const HOST_INFO_ERR_MEMORY = -3 as const;
+
+/** `read_mod_file` error: no mod directory, file missing, not a regular file, or unreadable. */
+export const READ_MOD_FILE_ERR_UNAVAILABLE = -1 as const;
+/** `read_mod_file` error: output buffer too small. */
+export const READ_MOD_FILE_ERR_BUFFER_TOO_SMALL = -2 as const;
+/** `read_mod_file` error: invalid guest memory range or non-UTF-8 path. */
+export const READ_MOD_FILE_ERR_INVALID_MEMORY = -3 as const;
+/** `read_mod_file` error: absolute path, traversal, bad character, or symlink escape. */
+export const READ_MOD_FILE_ERR_REJECTED_PATH = -4 as const;
+/** `read_mod_file` error: file exceeds `MAX_MOD_FILE_BYTES`. */
+export const READ_MOD_FILE_ERR_TOO_LARGE = -5 as const;
+
+/** Largest file `read_mod_file` returns (16 MiB). */
+export const MAX_MOD_FILE_BYTES = 16 * 1024 * 1024;
+/** Longest UTF-8 path accepted by `read_mod_file`. */
+export const MAX_MOD_FILE_PATH_BYTES = 1024 as const;
+
+/** Which side of the connection a plugin is running on. */
+export type HostSide = typeof SIDE_CLIENT | typeof SIDE_SERVER;
+
+/** Decoded 14-byte `host_info` descriptor. */
+export interface HostInfo {
+  abi: number;
+  side: HostSide;
+  /** The mod's granted `CAP_*` bitmask. */
+  caps: number;
+  /** Host frame counter (`u64`), refreshed on every inbound call. */
+  frame: bigint;
+}
+
+/** Decode a `host_info` descriptor; bytes past the first 14 are ignored. */
+export function decodeHostInfo(data: Uint8Array): HostInfo {
+  if (data.length < HOST_INFO_LEN) {
+    throw new RangeError(`host_info descriptor is ${data.length} bytes (expected ${HOST_INFO_LEN})`);
+  }
+  const r = new BinReader(data.subarray(0, HOST_INFO_LEN));
+  const abi = r.readU8();
+  if (abi !== HOST_INFO_ABI_VERSION) {
+    throw new Error(`unsupported host_info ABI ${abi} (expected ${HOST_INFO_ABI_VERSION})`);
+  }
+  const side = r.readU8();
+  if (side !== SIDE_CLIENT && side !== SIDE_SERVER) {
+    throw new Error(`invalid host_info side ${side}`);
+  }
+  const caps = r.readU32();
+  const frame = r.readU64BigInt();
+  return { abi, side, caps, frame };
+}
+
+/** Encode a `host_info` descriptor (test harnesses and host adapters). */
+export function encodeHostInfo(info: HostInfo): Uint8Array {
+  const w = new BinWriter(HOST_INFO_LEN);
+  w.writeU8(info.abi);
+  w.writeU8(info.side);
+  w.writeU32(info.caps);
+  w.writeU64(info.frame);
+  return w.toBytes();
+}
+
+/** True when every bit of `cap` is granted in `info.caps`. */
+export function hostHasCap(info: HostInfo, cap: number): boolean {
+  return ((info.caps & cap) >>> 0) === (cap >>> 0);
+}
+
+// ---------------------------------------------------------------------------
+// UI ABI v1 (`d2_mod::ui_abi`): hook ids, service ids, hard caps and codec primitives
+// ---------------------------------------------------------------------------
+
+/** Version written as byte 0 of every UI ABI message. */
+export const UI_ABI_VERSION = 1 as const;
+
+/** Maximum number of HUD commands in one retained layer. */
+export const MAX_LAYER_COMMANDS = 4096 as const;
+/** Maximum number of floating texts in one spawn batch. */
+export const MAX_FLOATS = 256 as const;
+/** Maximum UTF-8 byte length of any display text. */
+export const MAX_TEXT_BYTES = 256 as const;
+/** Maximum UTF-8 byte length of any identifier (layer, panel, node ids, sprite sheet names). */
+export const MAX_ID_BYTES = 128 as const;
+/** Maximum number of slots in one icon strip. */
+export const MAX_ICON_SLOTS = 256 as const;
+/** Maximum number of units in one `query_units` response. */
+export const MAX_QUERY_UNITS = 1024 as const;
+/** Maximum number of active state ids in a hero snapshot. */
+export const MAX_ACTIVE_STATES = 256 as const;
+/** Maximum number of nodes in one panel tree. */
+export const MAX_PANEL_NODES = 1024 as const;
+/** Maximum nesting depth of a panel tree (root = depth 1). */
+export const MAX_PANEL_DEPTH = 8 as const;
+/** Maximum number of children of one container node. */
+export const MAX_PANEL_CHILDREN = 256 as const;
+/** Maximum number of tabs in one tab bar. */
+export const MAX_PANEL_TABS = 32 as const;
+/** Maximum number of rows in one `set_rows` request. */
+export const MAX_PANEL_ROWS = 1024 as const;
+
+/** Built-in hook fired once per frame so mods can refresh retained HUD layers. */
+export const HOOK_HUD_TICK = "hud.tick" as const;
+/** Built-in hook fired when the user interacts with a mod panel. */
+export const HOOK_UI_PANEL_EVENT = "ui.panel.event" as const;
+/** Built-in hook fired for each logical input action. */
+export const HOOK_INPUT_ACTION = "input.action" as const;
+/** Built-in hook fired with the polled gamepad state. */
+export const HOOK_INPUT_PAD = "input.pad" as const;
+/** Built-in hook fired when a subtitle is about to be shown. */
+export const HOOK_UI_SUBTITLE = "ui.subtitle" as const;
+
+export const SVC_HUD_SET_LAYER = "mod:hud.set_layer" as const;
+export const SVC_HUD_CLEAR_LAYER = "mod:hud.clear_layer" as const;
+export const SVC_HUD_SPAWN_FLOAT = "mod:hud.spawn_float" as const;
+export const SVC_HUD_QUERY_UNITS = "mod:hud.query_units" as const;
+export const SVC_HUD_QUERY_HERO = "mod:hud.query_hero" as const;
+export const SVC_UI_PANEL_OPEN = "mod:ui.panel.open" as const;
+export const SVC_UI_PANEL_CLOSE = "mod:ui.panel.close" as const;
+export const SVC_UI_PANEL_SET_TREE = "mod:ui.panel.set_tree" as const;
+export const SVC_UI_PANEL_SET_ROWS = "mod:ui.panel.set_rows" as const;
+/** Explored/total room counts of the current level (`[abi=1]` request, 13-byte response). */
+export const SVC_AUTOMAP_QUERY_EXPLORED = "mod:automap.query_explored" as const;
+
+/** Range-check an integer field before it is written (the cursor itself masks silently). */
+export function uiInt(v: number, min: number, max: number, what: string): number {
+  if (!Number.isInteger(v) || v < min || v > max) {
+    throw new RangeError(`${what} ${v} is not an integer in ${min}..=${max}`);
+  }
+  return v;
+}
+
+/** Require an `f32` value to be finite after rounding to single precision. */
+export function uiF32(v: number, what: string): number {
+  if (typeof v !== "number" || !Number.isFinite(Math.fround(v))) {
+    throw new RangeError(`${what} must be finite`);
+  }
+  return v;
+}
+
+/** Read an `f32` and require it to be finite. */
+export function uiReadF32(r: BinReader, what: string): number {
+  const v = r.readF32();
+  if (!Number.isFinite(v)) {
+    throw new RangeError(`${what} must be finite`);
+  }
+  return v;
+}
+
+/** Write `[len: u16 LE]` + UTF-8, enforcing a byte cap. */
+export function uiWriteStr(w: BinWriter, s: string, cap: number, what: string): void {
+  const bytes = encodeUtf8(s);
+  if (bytes.length > cap) {
+    throw new RangeError(`${what} is ${bytes.length} bytes (max ${cap})`);
+  }
+  w.writeBytes(bytes);
+}
+
+/** Read `[len: u16 LE]` + UTF-8, enforcing a byte cap before consuming the body and rejecting invalid UTF-8. */
+export function uiReadStr(r: BinReader, cap: number, what: string): string {
+  const len = r.readU16();
+  if (len > cap) {
+    throw new RangeError(`${what} is ${len} bytes (max ${cap})`);
+  }
+  const bytes = r.readRaw(len);
+  const text = decodeUtf8Exact(bytes);
+  const again = encodeUtf8(text);
+  if (again.length !== bytes.length || again.some((b, i) => b !== bytes[i])) {
+    throw new Error(`${what} is not valid UTF-8`);
+  }
+  return text;
+}
+
+/** Write a `u16` element count, enforcing a cap. */
+export function uiWriteCount(w: BinWriter, n: number, cap: number, what: string): void {
+  if (n > cap) {
+    throw new RangeError(`${what} count ${n} exceeds max ${cap}`);
+  }
+  w.writeU16(n);
+}
+
+/** Read a `u16` element count, enforcing a cap before any allocation sized by it. */
+export function uiReadCount(r: BinReader, cap: number, what: string): number {
+  const n = r.readU16();
+  if (n > cap) {
+    throw new RangeError(`${what} count ${n} exceeds max ${cap}`);
+  }
+  return n;
+}
+
+/** Build a UI ABI message: `[UI_ABI_VERSION]` + body. */
+export function uiEncode(writeBody: (w: BinWriter) => void): Uint8Array {
+  const w = new BinWriter();
+  w.writeU8(UI_ABI_VERSION);
+  writeBody(w);
+  return w.toBytes();
+}
+
+/** Parse a UI ABI message, rejecting wrong versions, truncation, and trailing bytes. */
+export function uiDecode<T>(data: Uint8Array, readBody: (r: BinReader) => T): T {
+  const r = new BinReader(data);
+  const ver = r.readU8();
+  if (ver !== UI_ABI_VERSION) {
+    throw new Error(`unsupported UI ABI version ${ver} (expected ${UI_ABI_VERSION})`);
+  }
+  const value = readBody(r);
+  r.finish();
+  return value;
 }

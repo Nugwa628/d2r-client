@@ -29,6 +29,29 @@ export const LOG_WARN: i32 = 1;
 export const LOG_INFO: i32 = 2;
 export const LOG_DEBUG: i32 = 3;
 
+export const HOST_INFO_ABI_VERSION: u8 = 1;
+export const HOST_INFO_LEN: i32 = 14;
+export const SIDE_CLIENT: u8 = 0;
+export const SIDE_SERVER: u8 = 1;
+
+export const CAP_HUD: u32 = 0x01;
+export const CAP_PANEL: u32 = 0x02;
+export const CAP_WORLD_READ: u32 = 0x04;
+export const CAP_INPUT: u32 = 0x08;
+export const CAP_DEBUG: u32 = 0x10;
+export const CAP_TELEMETRY: u32 = 0x20;
+
+export const HOST_INFO_ERR_BUFFER_TOO_SMALL: i32 = -2;
+export const HOST_INFO_ERR_MEMORY: i32 = -3;
+
+export const READ_MOD_FILE_ERR_UNAVAILABLE: i32 = -1;
+export const READ_MOD_FILE_ERR_BUFFER_TOO_SMALL: i32 = -2;
+export const READ_MOD_FILE_ERR_INVALID_MEMORY: i32 = -3;
+export const READ_MOD_FILE_ERR_REJECTED_PATH: i32 = -4;
+export const READ_MOD_FILE_ERR_TOO_LARGE: i32 = -5;
+export const MAX_MOD_FILE_BYTES: i32 = 16 * 1024 * 1024;
+export const MAX_MOD_FILE_PATH_BYTES: i32 = 1024;
+
 export const MOD_MESSAGE_OPCODE: u32 = 0xEC;
 export const MAX_MOD_MESSAGE_PAYLOAD: i32 = 16384;
 export const MAX_MOD_PACKET_BIN: i32 = 65536;
@@ -328,6 +351,12 @@ export declare function host_log(level: i32, ptr: i32, len: i32): void;
 @external("d2r_host", "read_asset")
 export declare function host_read_asset(pathPtr: i32, pathLen: i32, outPtr: i32, outCap: i32): i32;
 
+@external("d2r_host", "host_info")
+export declare function host_info(outPtr: i32, outCap: i32): i32;
+
+@external("d2r_host", "read_mod_file")
+export declare function host_read_mod_file(pathPtr: i32, pathLen: i32, outPtr: i32, outCap: i32): i32;
+
 @external("d2r_host", "dispatch_hook")
 export declare function host_dispatch_hook(namePtr: i32, nameLen: i32, payloadPtr: i32, payloadLen: i32, outPtr: i32, outCap: i32): i32;
 
@@ -527,6 +556,51 @@ export function sendModMessageBytes(targetKind: i32, targetId: u32, channelId: u
 export function sendModMessageUtf8(targetKind: i32, targetId: u32, channelId: u32, text: string): i32 {
   const buf = String.UTF8.encode(text, false);
   return host_send_mod_message(targetKind, targetId, channelId, changetype<i32>(buf), buf.byteLength);
+}
+
+export class HostInfo {
+  side: u8;
+  caps: u32;
+  frame: u64;
+  constructor(side: u8, caps: u32, frame: u64) {
+    this.side = side;
+    this.caps = caps;
+    this.frame = frame;
+  }
+
+  hasCap(cap: u32): bool { return (this.caps & cap) == cap; }
+}
+
+/** Reads the 14-byte `host_info` descriptor; `null` when the hostcall fails or the ABI byte is unknown. */
+export function hostInfo(): HostInfo | null {
+  const out = new Uint8Array(HOST_INFO_LEN);
+  const written = host_info(changetype<i32>(out.dataStart), HOST_INFO_LEN);
+  if (written != HOST_INFO_LEN) return null;
+  const r = new BinReader(out);
+  if (r.readU8() != HOST_INFO_ABI_VERSION) return null;
+  const side = r.readU8();
+  if (side != SIDE_CLIENT && side != SIDE_SERVER) return null;
+  const caps = r.readU32();
+  const frame = r.readU64();
+  return new HostInfo(side, caps, frame);
+}
+
+/** Byte length of a mod-relative file, or a negative `READ_MOD_FILE_ERR_*` code. */
+export function modFileSize(path: string): i32 {
+  const buf = String.UTF8.encode(path, false);
+  return host_read_mod_file(changetype<i32>(buf), buf.byteLength, 0, 0);
+}
+
+/** Whole mod-relative file via `read_mod_file`; `null` on any negative code. */
+export function readModFile(path: string): Uint8Array | null {
+  const buf = String.UTF8.encode(path, false);
+  const pathPtr = changetype<i32>(buf);
+  const size = host_read_mod_file(pathPtr, buf.byteLength, 0, 0);
+  if (size < 0) return null;
+  const out = new Uint8Array(size);
+  if (size == 0) return out;
+  const written = host_read_mod_file(pathPtr, buf.byteLength, changetype<i32>(out.dataStart), size);
+  return written == size ? out : null;
 }
 
 export function decodeWorldUnits(data: Uint8Array): WorldUnit[] {
