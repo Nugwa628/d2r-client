@@ -6,6 +6,7 @@
 pub mod belt_refill;
 pub mod combat_telemetry;
 pub mod dev_menu;
+pub mod package;
 pub mod player_pages;
 pub mod ragdoll_physics;
 pub mod stash_send;
@@ -373,8 +374,8 @@ fn retain(f: impl FnOnce(&mut Retained)) {
 
 /// Shared handles of the client feature packages for the window and its overlays.
 ///
-/// The three session handles are process-wide and always usable (they report unavailable while their package is off);
-/// the others are `Some` only while the package is enabled, so the overlays hide its controls otherwise.
+/// The session handles are process-wide and always usable (they report unavailable while their package is off);
+/// the others are `Some` only while the package is enabled under its manifest id, so the overlays hide its controls otherwise.
 #[derive(Clone)]
 pub struct ClientBuiltinHandles {
     pub player_pages: PlayerPagesHandle,
@@ -399,9 +400,9 @@ pub fn client_builtin_handles() -> ClientBuiltinHandles {
         stash_tabs: stash_tabs_handle(),
         stash_send: stash_send_handle(),
         combat_telemetry: telemetry_handle(),
-        belt_refill: retained.belt_refill.clone().filter(|_| package_enabled(belt_refill::MOD_ID)),
-        vendor_refresh: retained.vendor_refresh.clone().filter(|_| package_enabled(vendor_refresh::MOD_ID)),
-        dev_menu: retained.dev_menu.clone().filter(|_| package_enabled(dev_menu::MOD_ID)),
+        belt_refill: retained.belt_refill.clone().filter(BeltRefillPlugin::is_enabled),
+        vendor_refresh: retained.vendor_refresh.clone().filter(VendorRefreshHandle::is_enabled),
+        dev_menu: retained.dev_menu.clone().filter(DevMenu::is_enabled),
     }
 }
 
@@ -852,6 +853,8 @@ pub fn poll_reference_panels() {
 
 /// File a mod supplies at its root to replace the stat book's pages.
 pub const STATBOOK_FILE: &str = "statbook.txt";
+/// Where a mod package keeps its stat book: the asset overlay folder of the exported packages first, then the package root.
+const STATBOOK_PATHS: [&str; 2] = ["data/statbook/statbook.txt", STATBOOK_FILE];
 const MAX_STATBOOK_BYTES: u64 = 1024 * 1024;
 /// Stat books one sync opens (each is read and closed before the next, so never more than one handle is open).
 const MAX_STATBOOK_FILES: usize = 16;
@@ -870,7 +873,7 @@ fn read_confined_text(mod_dir: &Path, rel: &str, limit: u64, cancelled: &dyn Fn(
     String::from_utf8(bytes).map(Some).map_err(|_| format!("{rel}: not valid UTF-8"))
 }
 
-/// The `statbook.txt` of the last enabled mod (load order) that has one, with the mods whose file was unreadable.
+/// The stat book ([`STATBOOK_PATHS`]) of the last enabled mod (load order) that has one, with the mods whose file was unreadable.
 fn statbook_text_of(manifests: &[(ModManifest, PathBuf)], cancelled: &dyn Fn() -> bool) -> (Option<String>, Vec<(String, String)>) {
     let (mut text, mut rejected) = (None, Vec::new());
     let mut opened = 0;
@@ -882,15 +885,19 @@ fn statbook_text_of(manifests: &[(ModManifest, PathBuf)], cancelled: &dyn Fn() -
             rejected.push((manifest.id.clone(), format!("{STATBOOK_FILE}: not read, more than {MAX_STATBOOK_FILES} stat books in one sync")));
             continue;
         }
-        match read_confined_text(dir, STATBOOK_FILE, MAX_STATBOOK_BYTES, cancelled) {
-            Ok(Some(found)) => {
-                opened += 1;
-                text = Some(found);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                opened += 1;
-                rejected.push((manifest.id.clone(), err));
+        for rel in STATBOOK_PATHS {
+            match read_confined_text(dir, rel, MAX_STATBOOK_BYTES, cancelled) {
+                Ok(Some(found)) => {
+                    opened += 1;
+                    text = Some(found);
+                    break;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    opened += 1;
+                    rejected.push((manifest.id.clone(), err));
+                    break;
+                }
             }
         }
     }
@@ -2963,6 +2970,14 @@ value = "25"
         assert_eq!(rejected[0].0, "refwire-b");
         std::fs::write(root.join("b").join(STATBOOK_FILE), [0xff, 0xfe]).unwrap();
         assert!(statbook_text_of(&mods, &|| false).1[0].1.contains("UTF-8"));
+
+        std::fs::remove_file(root.join("b").join(STATBOOK_FILE)).unwrap();
+        let exported = root.join("b").join("data").join("statbook");
+        std::fs::create_dir_all(&exported).unwrap();
+        std::fs::write(exported.join(STATBOOK_FILE), "statbook\t1\nexported\n").unwrap();
+        assert_eq!(statbook_text_of(&mods, &|| false).0.as_deref(), Some("statbook\t1\nexported\n"), "the exporter's data/statbook folder is read");
+        std::fs::write(root.join("b").join(STATBOOK_FILE), "statbook\t1\nroot\n").unwrap();
+        assert_eq!(statbook_text_of(&mods, &|| false).0.as_deref(), Some("statbook\t1\nexported\n"), "the folder wins over the package root");
 
         assert!(read_confined_text(&root.join("a"), "../b/statbook.txt", 64, &|| false).is_err(), "no path leaves the mod directory");
         assert_eq!(read_confined_text(&root.join("a"), "missing.txt", 64, &|| false), Ok(None));

@@ -11,6 +11,8 @@ use d2_mod::{
     PluginMetadata,
 };
 
+use super::package::PackageId;
+
 /// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "stash-send";
 
@@ -94,6 +96,7 @@ impl TokenBucket {
 
 #[derive(Default)]
 struct State {
+    package: PackageId,
     enabled: bool,
     /// Sender the host handed the plugin; re-attached on every world enter.
     host_sender: Option<Arc<dyn ModNetSender>>,
@@ -237,7 +240,9 @@ impl ModPlugin for StashSendPlugin {
         });
         let mut state = self.handle.lock();
         state.enabled = true;
-        state.host_sender = ctx.net_sender().cloned();
+        state.package.bind(ctx);
+        let sender = ctx.net_sender().map(|sender| state.package.sender(MOD_ID, sender));
+        state.host_sender = sender;
         state.attached = state.host_sender.clone();
         Ok(())
     }
@@ -245,6 +250,7 @@ impl ModPlugin for StashSendPlugin {
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
         let mut state = self.handle.lock();
         state.enabled = false;
+        state.package.unbind();
         state.host_sender = None;
         state.clear_session();
         Ok(())

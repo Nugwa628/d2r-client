@@ -13,6 +13,8 @@ use d2_mod::{
 };
 use d2r_ui::inventory_tabs::{CellRect, ExtraPageLayout};
 
+use super::package::PackageId;
+
 /// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "player-pages";
 
@@ -66,6 +68,7 @@ struct State {
     next_seq: u32,
     pending: BTreeMap<u32, MoveMsg>,
     messages: Vec<String>,
+    package: PackageId,
 }
 
 impl State {
@@ -363,15 +366,23 @@ impl Default for PlayerPagesPlugin {
     }
 }
 
+impl PlayerPagesPlugin {
+    fn adopt_sender(&self, ctx: &ModContext) {
+        if let Some(sender) = ctx.net_sender() {
+            let package = self.handle.state().package.clone();
+            self.handle.set_net_sender(package.sender(MOD_ID, sender));
+        }
+    }
+}
+
 impl ModPlugin for PlayerPagesPlugin {
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata::new(MOD_ID, "Player Pages", env!("CARGO_PKG_VERSION"))
     }
 
     fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
-        if let Some(sender) = ctx.net_sender() {
-            self.handle.set_net_sender(Arc::clone(sender));
-        }
+        self.handle.state().package.bind(ctx);
+        self.adopt_sender(ctx);
         let handle = self.handle.clone();
         ctx.register_hook::<LifecycleWorldEnter, _>(Phase::After, 0, move |_| {
             handle.state().enter_world();
@@ -391,7 +402,9 @@ impl ModPlugin for PlayerPagesPlugin {
     }
 
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
-        self.handle.state().clear_session();
+        let mut state = self.handle.state();
+        state.clear_session();
+        state.package.unbind();
         Ok(())
     }
 
@@ -402,9 +415,7 @@ impl ModPlugin for PlayerPagesPlugin {
         _channel_id: u16,
         payload: &[u8],
     ) -> ModResult<()> {
-        if let Some(sender) = ctx.net_sender() {
-            self.handle.set_net_sender(Arc::clone(sender));
-        }
+        self.adopt_sender(ctx);
         let mut state = self.handle.state();
         state.sync_channel();
         state.on_frame(payload).map_err(|why| ModError::Plugin(format!("{MOD_ID}: {why}")))

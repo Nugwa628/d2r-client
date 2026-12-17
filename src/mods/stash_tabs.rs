@@ -15,6 +15,8 @@ use d2_mod::{
 };
 use d2r_ui::stash_tabs::NamedTab;
 
+use super::package::PackageId;
+
 /// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "stash-tabs";
 
@@ -114,6 +116,7 @@ struct Session {
 
 #[derive(Default)]
 struct State {
+    package: PackageId,
     sender: Option<Arc<dyn ModNetSender>>,
     world_active: bool,
     channel: Option<u16>,
@@ -334,7 +337,9 @@ impl ModPlugin for StashTabsPlugin {
     fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
         {
             let mut state = self.handle.lock();
-            state.sender = ctx.net_sender().cloned();
+            state.package.bind(ctx);
+            let sender = ctx.net_sender().map(|sender| state.package.sender(MOD_ID, sender));
+            state.sender = sender;
             state.sync();
         }
         let handle = self.handle.clone();
@@ -360,6 +365,7 @@ impl ModPlugin for StashTabsPlugin {
         state.leave_world();
         state.sender = None;
         state.channel = None;
+        state.package.unbind();
         Ok(())
     }
 

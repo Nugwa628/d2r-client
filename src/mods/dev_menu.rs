@@ -21,12 +21,13 @@ use d2_mod::{
     SessionPolicy,
 };
 
+use super::package::PackageId;
 use crate::ui::mod_panel_bridge::{PanelError, PanelHost};
 
 /// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "dev-menu";
-/// The `input.action` id of the key that opens and closes the menu.
-pub const TOGGLE_ACTION: &str = "toggle";
+/// The `input.action` id of the key that opens and closes the menu (the `[[keybinds]]` id of the package manifest).
+pub const TOGGLE_ACTION: &str = "dev-menu";
 /// Panel id of the catalog window.
 pub const PANEL_ID: &str = "dev-menu.panel";
 /// Node ids of the panel tree.
@@ -466,6 +467,7 @@ impl State {
 struct Shared {
     panels: PanelHost,
     state: Mutex<State>,
+    package: PackageId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -483,7 +485,7 @@ pub struct DevMenu {
 
 impl DevMenu {
     pub fn new(panels: PanelHost) -> Self {
-        Self { shared: Arc::new(Shared { panels, state: Mutex::new(State::new()) }) }
+        Self { shared: Arc::new(Shared { panels, state: Mutex::new(State::new()), package: PackageId::default() }) }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -496,6 +498,16 @@ impl DevMenu {
 
     pub fn panels(&self) -> &PanelHost {
         &self.shared.panels
+    }
+
+    /// The id the panel is owned under: the package's manifest id once enabled.
+    fn owner(&self) -> String {
+        self.shared.package.get(MOD_ID)
+    }
+
+    /// Whether the package is enabled under its manifest id.
+    pub fn is_enabled(&self) -> bool {
+        self.shared.package.is_bound()
     }
 
     pub fn session_policy(&self) -> SessionPolicy {
@@ -511,7 +523,7 @@ impl DevMenu {
     pub fn set_session_policy(&self, policy: SessionPolicy) {
         self.state().policy = policy;
         if !is_host_seat(policy) {
-            let _ = self.shared.panels.close(MOD_ID, PANEL_ID);
+            let _ = self.shared.panels.close(&self.owner(), PANEL_ID);
         }
     }
 
@@ -569,8 +581,8 @@ impl DevMenu {
             let s = self.state();
             (s.tree(), (what == Refresh::TreeAndRows).then(|| s.rows()))
         };
-        let result = self.shared.panels.set_tree(MOD_ID, tree).and_then(|()| match rows {
-            Some(rows) => self.shared.panels.replace_list(MOD_ID, PANEL_ID, LIST_ID, rows),
+        let result = self.shared.panels.set_tree(&self.owner(), tree).and_then(|()| match rows {
+            Some(rows) => self.shared.panels.replace_list(&self.owner(), PANEL_ID, LIST_ID, rows),
             None => Ok(()),
         });
         if let Err(e) = result {
@@ -603,7 +615,7 @@ impl DevMenu {
         if let Some(dir) = reload {
             self.load_catalog(&dir);
         }
-        self.shared.panels.open(MOD_ID, PANEL_ID)?;
+        self.shared.panels.open(&self.owner(), PANEL_ID)?;
         let (tree, rows) = {
             let s = self.state();
             (s.tree(), s.rows())
@@ -611,17 +623,17 @@ impl DevMenu {
         let shown = self
             .shared
             .panels
-            .set_tree(MOD_ID, tree)
-            .and_then(|()| self.shared.panels.replace_list(MOD_ID, PANEL_ID, LIST_ID, rows));
+            .set_tree(&self.owner(), tree)
+            .and_then(|()| self.shared.panels.replace_list(&self.owner(), PANEL_ID, LIST_ID, rows));
         if let Err(e) = shown {
-            let _ = self.shared.panels.close(MOD_ID, PANEL_ID);
+            let _ = self.shared.panels.close(&self.owner(), PANEL_ID);
             return Err(e.into());
         }
         Ok(())
     }
 
     pub fn close(&self) -> Result<bool, DevMenuError> {
-        Ok(self.shared.panels.close(MOD_ID, PANEL_ID)?)
+        Ok(self.shared.panels.close(&self.owner(), PANEL_ID)?)
     }
 
     /// Closes the panel when open, otherwise opens it (subject to the host-seat gate).
@@ -640,7 +652,7 @@ impl DevMenu {
     ///
     /// A seat that is not the host leaves the action unconsumed.
     pub fn on_input_action(&self, payload: &mut InputActionPayload) {
-        if payload.mod_id.as_deref() != Some(MOD_ID) || payload.action != TOGGLE_ACTION || !payload.pressed {
+        if !self.shared.package.matches(MOD_ID, payload.mod_id.as_deref()) || payload.action != TOGGLE_ACTION || !payload.pressed {
             return;
         }
         payload.consumed = !matches!(self.toggle(), Err(DevMenuError::NotHost));
@@ -688,7 +700,7 @@ impl DevMenu {
             return true;
         }
         if !self.is_available() {
-            let _ = self.shared.panels.close(MOD_ID, PANEL_ID);
+            let _ = self.shared.panels.close(&self.owner(), PANEL_ID);
             return true;
         }
         let refresh = match &event.kind {
@@ -720,7 +732,7 @@ impl DevMenu {
                 Refresh::Tree
             }
             PanelEventKind::ButtonClick { node_id } if node_id == CLOSE_ID => {
-                let _ = self.shared.panels.close(MOD_ID, PANEL_ID);
+                let _ = self.shared.panels.close(&self.owner(), PANEL_ID);
                 Refresh::Nothing
             }
             _ => Refresh::Nothing,
@@ -771,8 +783,9 @@ impl ModPlugin for DevMenuPlugin {
         if let Some(error) = self.menu.state().catalog_error.clone() {
             ctx.log(LogLevel::Warn, &format!("dev menu catalog unavailable: {error}"));
         }
+        self.menu.shared.package.bind(ctx);
         if let Some(sender) = ctx.net_sender() {
-            self.menu.bind_sender(Arc::clone(sender));
+            self.menu.bind_sender(self.menu.shared.package.sender(MOD_ID, sender));
         }
         let menu = self.menu.clone();
         let _ = ctx.register_hook::<InputAction, _>(Phase::Before, 0, move |payload| {
@@ -780,21 +793,22 @@ impl ModPlugin for DevMenuPlugin {
             HookFlow::Continue
         });
         let shared = self.menu.downgrade();
-        self.menu.panels().set_event_handler(MOD_ID, move |event| {
+        self.menu.panels().set_event_handler(&self.menu.owner(), move |event| {
             shared.upgrade().is_some_and(|shared| DevMenu { shared }.handle_event(event))
         });
         Ok(())
     }
 
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
-        self.menu.panels().clear_plugin(MOD_ID);
+        self.menu.panels().clear_plugin(&self.menu.owner());
         self.menu.state().sender = None;
+        self.menu.shared.package.unbind();
         Ok(())
     }
 
     fn on_net_message(&mut self, ctx: &mut ModContext, _sender_id: u32, _channel_id: u16, payload: &[u8]) -> ModResult<()> {
         if let Some(sender) = ctx.net_sender() {
-            self.menu.bind_sender(Arc::clone(sender));
+            self.menu.bind_sender(self.menu.shared.package.sender(MOD_ID, sender));
         }
         self.menu.on_reply_frame(payload);
         Ok(())

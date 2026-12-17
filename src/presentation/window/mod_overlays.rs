@@ -722,6 +722,16 @@ mod tests {
     }
 
     #[test]
+    fn an_area_level_line_anchored_to_the_automap_info_block_draws_only_with_its_place() {
+        let mut rig = Rig::new();
+        let line = vec![HudCommand::Text { pos: AnchoredPos::new(Anchor::AutomapInfo, 0., 0.), text: "Area Level 3".into(), rgba: 0xFFFFFFFF, pt: 16., align: d2_mod::ui_abi::TextAlign::Right }];
+        rig.hud.set_layer("qol", "qol.area_level", 0, line).unwrap();
+        assert_eq!(rig.frame(&hover([0., 0.]), PanelRects::default(), None).0.quads.len(), 0, "without the info block's rect the line is skipped");
+        let place = PanelRects { automap_info: Some(Rect::new(W as f32 - 50., 80., 0., 50.)), ..PanelRects::default() };
+        assert!(rig.frame(&hover([0., 0.]), place, None).0.quads.len() >= 12, "the glyphs of the line are drawn");
+    }
+
+    #[test]
     fn kill_switch_parses_the_env_value() {
         assert!(enabled_by(None));
         assert!(enabled_by(Some("1")));

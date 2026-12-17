@@ -278,12 +278,19 @@ impl ServerMod for TelemetryServer {
 
 struct Package {
     id: &'static str,
+    /// The builtin the manifest names; a package is named like its builtin unless it says otherwise.
+    builtin: &'static str,
     files: Vec<(&'static str, String)>,
 }
 
 impl Package {
     fn new(id: &'static str) -> Self {
-        Self { id, files: Vec::new() }
+        Self { id, builtin: id, files: Vec::new() }
+    }
+
+    fn running(mut self, builtin: &'static str) -> Self {
+        self.builtin = builtin;
+        self
     }
 
     fn with_file(mut self, path: &'static str, text: impl Into<String>) -> Self {
@@ -318,7 +325,7 @@ impl Rig {
         for package in &packages {
             let dir = root.path().join(package.id);
             fs::create_dir_all(&dir).unwrap();
-            let manifest = format!("id = \"{id}\"\nname = \"Feature {id}\"\nversion = \"1.0.0\"\nrequired = false\nbuiltin_plugin = \"{id}\"\n", id = package.id);
+            let manifest = format!("id = \"{id}\"\nname = \"Feature {id}\"\nversion = \"1.0.0\"\nrequired = false\nbuiltin_plugin = \"{builtin}\"\n", id = package.id, builtin = package.builtin);
             fs::write(dir.join("mod.toml"), manifest).unwrap();
             for (path, text) in &package.files {
                 let file = dir.join(path);
@@ -594,23 +601,23 @@ fn belt_refill_query_status_toggle_set_and_the_choice_survives_a_restart() {
     assert_eq!(rig.received_for(belt_refill::MOD_ID), vec![belt_wire::encode_request(belt_wire::Request::Query)], "a world entry asks for the status first");
     assert!(!belt.enabled() && belt.wanted().is_none(), "the server reports opted out and the character never chose");
 
-    assert!(!toggle_key(&rig, "some-other-package", "toggle", true), "another package's key is not ours");
+    assert!(!toggle_key(&rig, "some-other-package", belt_refill::ACTION_TOGGLE, true), "another package's key is not ours");
     assert!(!toggle_key(&rig, belt_refill::MOD_ID, "unrelated", true));
-    assert!(toggle_key(&rig, belt_refill::MOD_ID, "toggle", true), "the toggle key is consumed");
+    assert!(toggle_key(&rig, belt_refill::MOD_ID, belt_refill::ACTION_TOGGLE, true), "the toggle key is consumed");
     assert_eq!(rig.pump(), 1);
     assert_eq!(rig.received_for(belt_refill::MOD_ID).pop().unwrap(), vec![belt_wire::OP_SET, 1]);
     assert!(belt.enabled() && belt.wanted() == Some(true), "OP_STATUS 1 turns the indicator on");
     assert_eq!(belt.take_messages(), vec!["Belt refill: on".to_owned()]);
     assert!(fs::read_to_string(&state).unwrap().contains("\"Hero\": true"), "the choice is saved per character");
 
-    assert!(toggle_key(&rig, belt_refill::MOD_ID, "toggle", false), "the key release is consumed without toggling");
+    assert!(toggle_key(&rig, belt_refill::MOD_ID, belt_refill::ACTION_TOGGLE, false), "the key release is consumed without toggling");
     assert_eq!(rig.pump(), 0);
     assert!(belt.enabled());
 
-    toggle_key(&rig, belt_refill::MOD_ID, "toggle", true);
+    toggle_key(&rig, belt_refill::MOD_ID, belt_refill::ACTION_TOGGLE, true);
     rig.pump();
     assert!(!belt.enabled() && belt.wanted() == Some(false));
-    toggle_key(&rig, belt_refill::MOD_ID, "toggle", true);
+    toggle_key(&rig, belt_refill::MOD_ID, belt_refill::ACTION_TOGGLE, true);
     rig.pump();
     assert!(belt.enabled());
 
@@ -803,6 +810,51 @@ fn dev_menu_gate_refuses_a_lan_joiner_and_a_server_managed_seat_and_accepts_the_
     assert_eq!(lan_menu.latest_message().unwrap().severity, Severity::Error);
     host.push(dev_menu::MOD_ID, &[dev_wire::OP_REPLY, 1]).unwrap();
     assert_eq!(lan_menu.latest_message().unwrap().text, "malformed reply from the server");
+}
+
+/// The exported feature packages are `median-xl-2012-<name>` and name their builtin with `builtin_plugin`.
+const PREFIXED: &str = "median-xl-2012-";
+
+#[test]
+fn feature_packages_with_their_own_ids_reach_their_server_channel_keys_and_overlay_handles() {
+    let dev_id: &'static str = "median-xl-2012-dev-menu";
+    let panels = PanelHost::new();
+    let probe = Probe::default();
+    let plugin = DevMenuPlugin::new(panels.clone());
+    let menu = plugin.menu();
+    let package = Package::new(dev_id).running(dev_menu::MOD_ID).with_file("data/devmenu/catalog.tsv", CATALOG);
+    let server = DevServer { policy: SessionPolicy::SinglePlayer, probe: probe.clone() };
+    let mut rig = Rig::new("dev-prefixed", vec![package], vec![(dev_menu::MOD_ID, once(plugin))], vec![(dev_id, Box::new(server))]);
+    assert!(dev_id.starts_with(PREFIXED) && menu.is_enabled(), "the overlay handle sees the package enabled under its manifest id");
+    menu.set_session_policy(SessionPolicy::SinglePlayer);
+    assert!(!toggle_key(&rig, dev_menu::MOD_ID, dev_menu::TOGGLE_ACTION, true), "the builtin's own name is not a package id");
+    assert!(toggle_key(&rig, dev_id, dev_menu::TOGGLE_ACTION, true) && menu.is_open(), "the package's F12 key opens the menu");
+    assert_eq!(panels.owner_of(dev_menu::PANEL_ID).as_deref(), Some(dev_id));
+    menu.send(dev_wire::Request::Travel { level: 2 }).unwrap();
+    assert_eq!(rig.pump(), 1, "the request leaves over the channel the server assigned to the package");
+    assert_eq!(*probe.dev.lock().unwrap(), vec![dev_wire::Request::Travel { level: 2 }]);
+    rig.manager.disable_mod(dev_id).unwrap();
+    assert!(!menu.is_enabled() && !panels.is_open(dev_menu::PANEL_ID));
+
+    let belt_id: &'static str = "median-xl-2012-belt-refill";
+    let state = TempDir::new("belt-prefixed");
+    let belt = BeltRefillPlugin::new(Some(state.path().join(belt_refill::STATE_FILE)));
+    let mut rig = Rig::new("belt-prefixed", vec![Package::new(belt_id).running(belt_refill::MOD_ID)], vec![(belt_refill::MOD_ID, once(belt.clone()))], vec![(belt_id, Box::new(BeltServer { opted_in: false }))]);
+    assert!(belt.is_enabled());
+    rig.enter_world();
+    rig.pump();
+    assert_eq!(rig.received_for(belt_id), vec![belt_wire::encode_request(belt_wire::Request::Query)], "a world entry asks the package's channel for the status");
+    assert!(toggle_key(&rig, belt_id, belt_refill::ACTION_TOGGLE, true) && !toggle_key(&rig, belt_refill::MOD_ID, belt_refill::ACTION_TOGGLE, true));
+    rig.pump();
+    assert!(belt.enabled(), "the server's status reply reaches the plugin");
+
+    let pages_id: &'static str = "median-xl-2012-player-pages";
+    let handle = PlayerPagesHandle::new();
+    let server = PagesServer { pages: vec![page(5, 10, 4, "Satchel")], verdict: pages::Verdict::Accepted, items: Vec::new(), probe: Probe::default() };
+    let mut rig = Rig::new("pages-prefixed", vec![Package::new(pages_id).running(player_pages::MOD_ID)], vec![(player_pages::MOD_ID, once(PlayerPagesPlugin::with_handle(handle.clone())))], vec![(pages_id, Box::new(server))]);
+    rig.enter_world();
+    assert_eq!(rig.pump(), 1);
+    assert!(handle.is_accepted(), "the Hello went to the package's channel and the Welcome came back");
 }
 
 #[test]

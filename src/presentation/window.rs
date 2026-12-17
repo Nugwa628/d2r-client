@@ -5568,7 +5568,7 @@ impl App {
             let stats_layout = adv_layout.filter(|_| adv_descs.is_some());
             covered.extend(character_catchers(u, char_panel, char_layout, adv, stats_layout).into_iter().flatten());
             // The stat book's folder tabs sit above the character panel; its body is the panel's own place.
-            let book_layout = char_layout.filter(|_| char_panel.is_open()).map(|l| info_panels::book_layout(stat_book, CharacterPanel::bounds(u, l), u.h));
+            let book_layout = char_layout.filter(|_| char_panel.is_open()).map(|l| info_panels::book_layout(stat_book, CharacterPanel::bounds(u, l), u.h, CharacterPanel::book_art(u, l)));
             covered.extend(book_layout.as_ref().map(|b| b.tab_strip));
             covered.extend(ref_window);
             if let Some(l) = quest_layout.filter(|_| quest_log.is_open()) {
@@ -5628,7 +5628,7 @@ impl App {
                 let project = |x: f32, y: f32| view.as_ref().and_then(|v| v.project([x, y], 0.));
                 let frame = mod_overlays::OverlayFrame {
                     panels: mod_overlays::PanelRects {
-                        automap_info: None,
+                        automap_info: Some(d2r_ui::hud::top_right_line_rect(u, top_right_lines)),
                         inventory: layout.filter(|_| panel.is_open()).map(|l| panel_rect(u, l)),
                         stash: stash_layout.filter(|_| stash.is_open()).map(|l| StashPanel::bounds(u, l)),
                         vendor: vendor.bounds(u),
@@ -5693,8 +5693,10 @@ impl App {
                 let style = d2r_ui::text::Style::new(d2r_ui::mod_panel::PanelTheme::default().face, layout.line_h * 0.62 / u.scale.max(f32::EPSILON), [1.; 4]);
                 stat_book.pointer(layout, input, u.st.time, &|s| u.text_width(s, &style));
             }
+            let themed = book_layout.as_ref().is_some_and(|b| b.themed);
+            char_panel.set_book_chrome(themed.then(|| stat_book.chrome()));
             let sheet_view = book_layout.is_none() || stat_book.view() == d2r_ui::stat_book::BookView::Sheet;
-            if !fast_frame && sheet_view && let Some(l) = char_layout {
+            if !fast_frame && (sheet_view || themed) && let Some(l) = char_layout {
                 char_event = char_panel.draw(u, l, &sheet);
             }
             let pick_cursor = occlusion::title_cursor(cursor, ground_target.is_some());
@@ -13168,6 +13170,7 @@ fn extra_pages_contents<'a>(
 /// The native info panels' wiring: the stat book's folder tabs over the character panel and the mod reference panels.
 mod info_panels {
     use super::{Snapshot, Tables};
+    use d2r_ui::character_panel::BookArt;
     use d2r_ui::draw::Rect;
     use d2r_ui::mod_panel::{PanelScale, PanelTheme};
     use d2r_ui::ref_panel::RefPanelLayout;
@@ -13185,10 +13188,16 @@ mod info_panels {
     const VALUE_SHIFT: u32 = 8;
 
     /// The stat book's panel: the folder tabs sit above the character panel when there is room, else over its top edge.
-    pub(super) fn book_layout(book: &StatBookState, character: Rect, screen_h: f32) -> StatBookLayout {
+    pub(super) fn book_layout(book: &StatBookState, character: Rect, screen_h: f32, art: Option<BookArt>) -> StatBookLayout {
+        let line_h = (screen_h * LINE_HEIGHT).round().max(1.);
+        if let Some(art) = art
+            && let Some(themed) = book.layout_themed(character, art.tabs, art.body, line_h)
+        {
+            return themed;
+        }
         let tab_h = (screen_h * TAB_HEIGHT).round().max(1.);
         let panel = if character.y >= tab_h { Rect::new(character.x, character.y - tab_h, character.w, character.h + tab_h) } else { character };
-        book.layout(panel, tab_h, (screen_h * LINE_HEIGHT).round().max(1.))
+        book.layout(panel, tab_h, line_h)
     }
 
     /// The window of the open reference panel (the panel's own layout at the HD scale).
@@ -13331,6 +13340,11 @@ mod info_panels {
         }
     }
 
+    /// `size` scaled down so text of `width` pixels fits `room` pixels; text that fits, and empty text, keep the size.
+    pub(super) fn fit_size(size: f32, width: f32, room: f32) -> f32 {
+        if width <= room.max(1.) { size } else { size * room.max(1.) / width }
+    }
+
     /// Draws the folder tabs and, for a themed page or All Stats, the book's body over the character panel's place.
     pub(super) fn paint_book(u: &mut Ui<'_>, layout: &StatBookLayout, snapshot: &StatBookSnapshot) {
         let theme = PanelTheme::default();
@@ -13339,14 +13353,21 @@ mod info_panels {
         let center = base.align(HAlign::Center, VAlign::Center);
         let left = base.align(HAlign::Left, VAlign::Center);
         let right = base.align(HAlign::Right, VAlign::Center);
-        for tab in &snapshot.tabs {
-            let fill = if tab.active { theme.tab_selected } else if tab.hovered { theme.button_hover } else { theme.tab };
-            u.fill(tab.rect, fill);
-            u.text(&tab.label, &center, tab.rect);
+        // A themed panel draws its own folder tabs and page stone; the plain strip fits each label to its tab.
+        if !layout.themed {
+            for tab in &snapshot.tabs {
+                let fill = if tab.active { theme.tab_selected } else if tab.hovered { theme.button_hover } else { theme.tab };
+                u.fill(tab.rect, fill);
+                let room = tab.rect.w - 2. * (layout.line_h * 0.2).round();
+                let fitted = Style { size: fit_size(center.size, u.text_width(&tab.label, &center), room), ..center };
+                u.push_clip(tab.rect);
+                u.text(&tab.label, &fitted, tab.rect);
+                u.pop_clip();
+            }
         }
         let body = layout.body;
         let pad = (layout.line_h * 0.4).round();
-        if !matches!(snapshot.body, BodySnapshot::Sheet) {
+        if !layout.themed && !matches!(snapshot.body, BodySnapshot::Sheet) {
             u.fill(body, theme.window);
             let edge = (layout.line_h / 12.).round().max(1.);
             for b in [Rect::new(body.x, body.y, body.w, edge), Rect::new(body.x, body.bottom() - edge, body.w, edge), Rect::new(body.x, body.y, edge, body.h), Rect::new(body.right() - edge, body.y, edge, body.h)] {
@@ -13606,7 +13627,7 @@ mod info_panels {
             let values = HeroStats { snapshot: &snapshot, tables: &tables, strings: &strings };
             let mut book = StatBookState::plain();
             book.open();
-            let layout = book_layout(&book, Rect::new(100., 300., 800., 700.), 1080.);
+            let layout = book_layout(&book, Rect::new(100., 300., 800., 700.), 1080., None);
             assert!(book.select_tab(1), "the first themed page is tab 1");
             assert!(book.take_events().contains(&StatBookEvent::TabChanged { tab: 1 }));
             let BodySnapshot::Page(page) = book.snapshot(&layout, &values).body else { panic!("tab 1 is a themed page") };
@@ -13628,13 +13649,35 @@ mod info_panels {
         }
 
         #[test]
+        fn the_panels_own_folder_tabs_carry_the_book_and_a_different_count_falls_back_to_the_strip() {
+            let book = StatBookState::plain();
+            let count = book.tabs().count() as usize;
+            let panel = Rect::new(100., 300., 800., 700.);
+            let tabs = |n: usize| (0..n).map(|i| Rect::new(120. + 90. * i as f32, 340., 80., 50.)).collect::<Vec<_>>();
+            let art = |n| BookArt { tabs: tabs(n), body: Rect::new(110., 420., 780., 560.) };
+            let themed = book_layout(&book, panel, 1080., Some(art(count)));
+            assert!(themed.themed && themed.tabs == tabs(count), "the book's tabs are the art's tabs");
+            assert!(themed.body.x > 110. && themed.body.bottom() < 980., "the rows sit inside the stone");
+            let fallback = book_layout(&book, panel, 1080., Some(art(count - 1)));
+            assert!(!fallback.themed && fallback.tabs.len() == count, "eight art tabs cannot carry a nine tab book");
+        }
+
+        #[test]
+        fn a_tab_label_shrinks_to_its_tab_and_never_grows() {
+            assert_eq!(fit_size(20., 100., 150.), 20., "a label that fits keeps its size");
+            assert_eq!(fit_size(20., 300., 150.), 10., "a label twice as wide as its tab is half the size");
+            assert_eq!(fit_size(20., 0., 150.), 20., "an empty label keeps its size");
+            assert!(fit_size(20., 100., 0.) > 0., "a tab without room still has a positive size");
+        }
+
+        #[test]
         fn the_tab_strip_sits_above_the_character_panel_when_there_is_room() {
             let book = StatBookState::plain();
             let tab_h = (1080. * TAB_HEIGHT).round();
-            let roomy = book_layout(&book, Rect::new(100., 300., 800., 700.), 1080.);
+            let roomy = book_layout(&book, Rect::new(100., 300., 800., 700.), 1080., None);
             assert_eq!(roomy.tab_strip.y, 300. - tab_h);
             assert_eq!(roomy.body, Rect::new(100., 300., 800., 700.), "the body is the character panel's own place");
-            let tight = book_layout(&book, Rect::new(100., 4., 800., 700.), 1080.);
+            let tight = book_layout(&book, Rect::new(100., 4., 800., 700.), 1080., None);
             assert_eq!(tight.tab_strip.y, 4., "without room the strip covers the panel's top edge");
             assert_eq!(tight.tabs.len(), book.tabs().count() as usize);
         }

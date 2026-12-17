@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::package::PackageId;
+
 use d2_mod::hooks::{InputAction, InputActionPayload};
 use d2_mod::net::builtin_wire::belt_refill::{decode_status, encode_request, Request};
 use d2_mod::{
@@ -17,8 +19,8 @@ use d2_mod::{
 /// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "belt-refill";
 
-/// `input.action` name that flips the opt-in.
-pub const ACTION_TOGGLE: &str = "toggle";
+/// `input.action` name that flips the opt-in (the `[[keybinds]]` id of the package manifest).
+pub const ACTION_TOGGLE: &str = "refill-belt";
 
 /// File name of the per-character preference map inside the client config `mods` folder.
 pub const STATE_FILE: &str = "belt-refill-state.json";
@@ -41,6 +43,7 @@ struct State {
     in_world: bool,
     sender: Option<Arc<dyn ModNetSender>>,
     messages: Vec<String>,
+    package: PackageId,
 }
 
 impl State {
@@ -130,6 +133,11 @@ impl BeltRefillPlugin {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether the package is enabled under its manifest id.
+    pub fn is_enabled(&self) -> bool {
+        self.lock().package.is_bound()
+    }
+
     /// Whether the server reports this player as opted in (the overlay indicator).
     pub fn enabled(&self) -> bool {
         self.lock().enabled
@@ -212,7 +220,7 @@ impl BeltRefillPlugin {
     }
 
     fn input_action(&self, payload: &mut InputActionPayload) {
-        if payload.consumed || payload.mod_id.as_deref() != Some(MOD_ID) || payload.action != ACTION_TOGGLE {
+        if payload.consumed || !self.lock().package.matches(MOD_ID, payload.mod_id.as_deref()) || payload.action != ACTION_TOGGLE {
             return;
         }
         payload.consumed = true;
@@ -228,7 +236,12 @@ impl ModPlugin for BeltRefillPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
-        self.lock().sender = ctx.net_sender().cloned();
+        {
+            let mut state = self.lock();
+            state.package.bind(ctx);
+            let sender = ctx.net_sender().map(|sender| state.package.sender(MOD_ID, sender));
+            state.sender = sender;
+        }
         let this = self.clone();
         ctx.register_hook::<LifecycleWorldEnter, _>(Phase::After, 0, move |_| {
             this.world_enter();
@@ -252,6 +265,7 @@ impl ModPlugin for BeltRefillPlugin {
         state.clear_session();
         state.character = None;
         state.sender = None;
+        state.package.unbind();
         Ok(())
     }
 
@@ -387,7 +401,7 @@ mod tests {
         rig.enter();
         rig.recorder.take();
 
-        for (mod_id, action) in [(Some("other-mod"), "toggle"), (None, "toggle"), (Some(MOD_ID), "other")] {
+        for (mod_id, action) in [(Some("other-mod"), ACTION_TOGGLE), (None, ACTION_TOGGLE), (Some(MOD_ID), "other")] {
             assert!(!rig.input(mod_id, action, true).consumed, "{mod_id:?} {action}");
         }
         assert!(rig.input(Some(MOD_ID), ACTION_TOGGLE, false).consumed, "a release is swallowed too");

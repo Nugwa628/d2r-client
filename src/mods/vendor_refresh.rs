@@ -15,6 +15,8 @@ use d2_mod::{
     PluginMetadata,
 };
 
+use super::package::PackageId;
+
 /// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "vendor-refresh";
 
@@ -105,6 +107,7 @@ struct Shared {
     last_request: Option<Instant>,
     replies: BTreeMap<u32, VendorReply>,
     messages: VecDeque<String>,
+    package: PackageId,
 }
 
 impl Shared {
@@ -185,6 +188,11 @@ impl VendorRefreshHandle {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether the package is enabled under its manifest id.
+    pub fn is_enabled(&self) -> bool {
+        self.lock().package.is_bound()
+    }
+
     /// Attaches the network sender requests go out through.
     pub fn attach_sender(&self, sender: Arc<dyn ModNetSender>) {
         self.lock().sender = Some(sender);
@@ -253,7 +261,8 @@ impl VendorRefreshPlugin {
 
     fn adopt_sender(&self, ctx: &ModContext) {
         if let Some(sender) = ctx.net_sender() {
-            self.handle.attach_sender(Arc::clone(sender));
+            let package = self.handle.lock().package.clone();
+            self.handle.attach_sender(package.sender(MOD_ID, sender));
         }
     }
 }
@@ -264,6 +273,7 @@ impl ModPlugin for VendorRefreshPlugin {
     }
 
     fn on_enable(&mut self, ctx: &mut ModContext) -> ModResult<()> {
+        self.handle.lock().package.bind(ctx);
         self.adopt_sender(ctx);
         let shared = Arc::clone(&self.handle.shared);
         ctx.register_hook::<LifecycleWorldLeave, _>(Phase::After, 0, move |_| {
@@ -274,6 +284,7 @@ impl ModPlugin for VendorRefreshPlugin {
     }
 
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
+        self.handle.lock().package.unbind();
         self.handle.detach();
         Ok(())
     }
