@@ -320,7 +320,7 @@ fn prepare_logon<'a>(
         .and_then(|route| {
             let admission = open.filter(|_| mode == AdmissionMode::NativeTcpip).map(NativeAdmission::acquire).transpose()?;
             let upload = if let Some(profile) = shared {
-                if profile != Profile::new(95032, d2_gs::d2r::STASH_CAPABILITIES) || mode == AdmissionMode::Classic {
+                if !profile.shared_stash() || mode == AdmissionMode::Classic {
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid shared stash profile"));
                 }
                 // Read the pair under the same directory reservation as the character.
@@ -640,6 +640,10 @@ mod tests {
         assert!(matches!(ready, (LogonRoute::NativeRealm, None, None)));
         assert_eq!(report.attempts, 1);
         assert_eq!(negotiated_caps(profile, Some(profile)).unwrap(), d2_gs::d2r::STASH_CAPABILITIES);
+        let extended = Profile::new(95032, d2_gs::d2r::EXTENDED_STASH_CAPABILITIES);
+        let ready_ext = prepare_logon(AdmissionMode::NativeRealm, 7, None, &mut report, Some(extended)).unwrap();
+        assert!(matches!(ready_ext, (LogonRoute::NativeRealm, None, None)));
+        assert_eq!(negotiated_caps(extended, Some(extended)).unwrap(), d2_gs::d2r::EXTENDED_STASH_CAPABILITIES);
     }
 
     #[test]

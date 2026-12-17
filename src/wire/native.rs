@@ -148,8 +148,9 @@ pub(super) fn caps() -> u32 {
 }
 
 pub(super) fn checked_caps(bits: u32) -> u32 {
-    if bits == STASH_CAPABILITIES
-        || (bits & REQUIRED_CAPABILITIES == REQUIRED_CAPABILITIES && bits & !ALL_CAPABILITIES == 0)
+    let base = bits & !d2_gs::d2r::CAP_WIDE_STATS;
+    if base == STASH_CAPABILITIES
+        || (base & REQUIRED_CAPABILITIES == REQUIRED_CAPABILITIES && base & !ALL_CAPABILITIES == 0)
     {
         bits
     } else {

@@ -1033,10 +1033,11 @@ pub fn native_hireling_speeds(
     wire: &crate::wire::WireView,
     caps: u32,
 ) -> Option<crate::wire::native::HirelingSpeeds> {
-    use d2_gs::d2r::{ALL_CAPABILITIES, CAP_HIRELING_SPEEDS, REQUIRED_CAPABILITIES, STASH_CAPABILITIES};
+    use d2_gs::d2r::{ALL_CAPABILITIES, CAP_HIRELING_SPEEDS, CAP_WIDE_STATS, REQUIRED_CAPABILITIES, STASH_CAPABILITIES};
 
-    let valid_caps = caps == STASH_CAPABILITIES
-        || (caps & REQUIRED_CAPABILITIES == REQUIRED_CAPABILITIES && caps & !ALL_CAPABILITIES == 0);
+    let base = caps & !CAP_WIDE_STATS;
+    let valid_caps = base == STASH_CAPABILITIES
+        || (base & REQUIRED_CAPABILITIES == REQUIRED_CAPABILITIES && base & !ALL_CAPABILITIES == 0);
     if !valid_caps || caps & CAP_HIRELING_SPEEDS == 0 {
         return None;
     }
