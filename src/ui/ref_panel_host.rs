@@ -1,1 +1,690 @@
-//! Host for reference panels opened by client feature packages (placeholder until the panel host lands).
+//! Host registry of the reference panels the enabled mods declare (`[[reference_panels]]` of `mod.toml`).
+//!
+//! - **Register.** [`RefPanelHost::register_from_manifests`] takes the enabled mods' manifests with their directories. Each declared file is resolved
+//!   under its mod directory ([`resolve_reference_file`]: no `..`, no absolute path, no symlink out of the directory, regular files only); a refused
+//!   declaration is reported and never registered.
+//! - **Load once, off the UI thread.** Registering starts one loader thread per panel that reads and parses the table
+//!   (`d2r_ui::ref_panel::RefTable::parse`); the UI thread only calls [`RefPanelHost::poll_ready`] (a non-blocking channel check) and never waits
+//!   on a large table. A panel opened while it loads opens as soon as it is ready.
+//! - **Use.** The window toggles a panel by id or manifest key ([`RefPanelHost::toggle_by_id`], [`RefPanelHost::toggle_by_key`]), then forwards
+//!   keys and draws [`RefPanelHost::active_panel_mut`] while it is open. One panel is open at a time.
+use d2_mod::data_patch::{ModManifest, ReferencePanelDecl};
+use d2r_ui::ref_panel::{RefPanelState, RefTable};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+/// Largest table file a panel reads; a larger file fails to load.
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A declaration the host refused or adjusted at registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisterIssue {
+    pub mod_id: String,
+    pub panel_id: String,
+    pub message: String,
+    /// The panel was not registered (otherwise it was, with the adjustment the message names).
+    pub rejected: bool,
+}
+
+/// Where a registered panel's table is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelStatus {
+    Loading,
+    Ready { entries: usize },
+    Failed(String),
+}
+
+/// What toggling a panel did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Toggle {
+    Opened,
+    Closed,
+    /// The table is still loading; the panel opens when it is ready (toggle again to cancel).
+    Loading,
+    Failed(String),
+    Unknown,
+}
+
+/// A registered panel, as the window lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelInfo {
+    pub mod_id: String,
+    pub id: String,
+    pub title: String,
+    pub key: Option<String>,
+    pub status: PanelStatus,
+    pub open: bool,
+}
+
+/// A panel whose load finished ([`RefPanelHost::poll_ready`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadEvent {
+    pub mod_id: String,
+    pub panel_id: String,
+    /// The table's entry count, or why it failed.
+    pub result: Result<usize, String>,
+}
+
+type Loaded = Result<Arc<RefTable>, String>;
+
+enum Load {
+    Loading(Receiver<Loaded>),
+    Ready(Box<RefPanelState>),
+    Failed(String),
+}
+
+struct HostPanel {
+    mod_id: String,
+    id: String,
+    title: String,
+    key: Option<String>,
+    load: Load,
+    want_open: bool,
+}
+
+impl HostPanel {
+    fn is_open(&self) -> bool {
+        match &self.load {
+            Load::Ready(state) => state.is_open(),
+            Load::Loading(_) => self.want_open,
+            Load::Failed(_) => false,
+        }
+    }
+
+    fn status(&self) -> PanelStatus {
+        match &self.load {
+            Load::Loading(_) => PanelStatus::Loading,
+            Load::Ready(state) => PanelStatus::Ready { entries: state.table().entries.len() },
+            Load::Failed(why) => PanelStatus::Failed(why.clone()),
+        }
+    }
+
+    fn close(&mut self) {
+        self.want_open = false;
+        if let Load::Ready(state) = &mut self.load {
+            state.close();
+        }
+    }
+}
+
+/// `rel` under `mod_dir` as a canonical path to a regular file: refuses an empty path, `..`, an absolute path or drive prefix, a path whose real
+/// location (symlinks resolved) is outside the directory, a missing file and anything that is not a regular file.
+pub fn resolve_reference_file(mod_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.trim().is_empty() {
+        return Err("empty path".to_owned());
+    }
+    if rel.split(['/', '\\']).any(|part| part == "..") {
+        return Err(format!("path {rel:?} leaves the mod directory"));
+    }
+    let relative = Path::new(rel);
+    if relative.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+        return Err(format!("path {rel:?} is not relative to the mod directory"));
+    }
+    let root = mod_dir.canonicalize().map_err(|e| format!("mod directory unavailable: {e}"))?;
+    let real = root.join(relative).canonicalize().map_err(|e| format!("file {rel:?} unavailable: {e}"))?;
+    if !real.starts_with(&root) {
+        return Err(format!("path {rel:?} resolves outside the mod directory"));
+    }
+    let meta = std::fs::metadata(&real).map_err(|e| format!("file {rel:?} unavailable: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("path {rel:?} is not a regular file"));
+    }
+    Ok(real)
+}
+
+fn load_file(path: &Path, limit: u64) -> Result<RefTable, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot open: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| format!("cannot read: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("larger than {limit} bytes"));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| format!("not UTF-8 text: {e}"))?;
+    RefTable::parse(&text).map_err(|e| e.to_string())
+}
+
+/// Starts the loader thread of one table file.
+fn spawn_load(label: &str, path: PathBuf, limit: u64) -> Load {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new().name(format!("ref-panel-load:{label}")).spawn(move || {
+        let _ = tx.send(load_file(&path, limit).map(Arc::new));
+    });
+    match spawned {
+        Ok(_) => Load::Loading(rx),
+        Err(e) => Load::Failed(format!("cannot start the loader: {e}")),
+    }
+}
+
+fn normal_key(key: &str) -> Option<String> {
+    let key = key.trim();
+    (!key.is_empty()).then(|| key.to_ascii_uppercase())
+}
+
+/// The registered reference panels and which one is open.
+#[derive(Default)]
+pub struct RefPanelHost {
+    panels: Vec<HostPanel>,
+    active: Option<usize>,
+    limit: Option<u64>,
+}
+
+impl RefPanelHost {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers every enabled mod's declarations (`directory_manifests` order); returns what was refused or adjusted.
+    pub fn register_from_manifests(&mut self, mods: &[(ModManifest, PathBuf)]) -> Vec<RegisterIssue> {
+        mods.iter().flat_map(|(manifest, dir)| self.register_mod(&manifest.id, dir, &manifest.reference_panels)).collect()
+    }
+
+    /// Registers one mod's declarations, replacing what the mod had registered, and starts their loads. A declaration with a bad path, an empty or
+    /// repeated id is rejected; a key another panel already uses is dropped from this panel (it stays registered).
+    pub fn register_mod(&mut self, mod_id: &str, mod_dir: &Path, decls: &[ReferencePanelDecl]) -> Vec<RegisterIssue> {
+        self.unregister_mod(mod_id);
+        let mut issues = Vec::new();
+        let issue = |panel_id: &str, message: String, rejected: bool| RegisterIssue { mod_id: mod_id.to_owned(), panel_id: panel_id.to_owned(), message, rejected };
+        for decl in decls {
+            if decl.id.trim().is_empty() {
+                issues.push(issue(&decl.id, "empty panel id".to_owned(), true));
+                continue;
+            }
+            if self.panels.iter().any(|p| p.mod_id == mod_id && p.id == decl.id) {
+                issues.push(issue(&decl.id, format!("panel id {:?} declared twice", decl.id), true));
+                continue;
+            }
+            let path = match resolve_reference_file(mod_dir, &decl.file) {
+                Ok(path) => path,
+                Err(err) => {
+                    issues.push(issue(&decl.id, err, true));
+                    continue;
+                }
+            };
+            let mut key = decl.key.as_deref().and_then(normal_key);
+            if let Some(k) = &key {
+                if let Some(owner) = self.panels.iter().find(|p| p.key.as_ref() == Some(k)) {
+                    issues.push(issue(&decl.id, format!("key {k} is already used by panel {}/{}", owner.mod_id, owner.id), false));
+                    key = None;
+                }
+            }
+            let title = if decl.title.trim().is_empty() { decl.id.clone() } else { decl.title.clone() };
+            let load = spawn_load(&decl.id, path, self.limit.unwrap_or(MAX_FILE_BYTES));
+            self.panels.push(HostPanel { mod_id: mod_id.to_owned(), id: decl.id.clone(), title, key, load, want_open: false });
+        }
+        issues
+    }
+
+    /// Removes a mod's panels (a reload, a mod turned off); a load still running ends unseen.
+    pub fn unregister_mod(&mut self, mod_id: &str) {
+        let active = self.active.map(|i| (self.panels[i].mod_id.clone(), self.panels[i].id.clone()));
+        self.panels.retain(|p| p.mod_id != mod_id);
+        self.active = active.and_then(|(m, id)| self.panels.iter().position(|p| p.mod_id == m && p.id == id));
+    }
+
+    /// Removes every panel.
+    pub fn clear(&mut self) {
+        self.panels.clear();
+        self.active = None;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.panels.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.panels.len()
+    }
+
+    /// The registered panels in registration order.
+    pub fn panels(&self) -> Vec<PanelInfo> {
+        self.panels
+            .iter()
+            .map(|p| PanelInfo { mod_id: p.mod_id.clone(), id: p.id.clone(), title: p.title.clone(), key: p.key.clone(), status: p.status(), open: p.is_open() })
+            .collect()
+    }
+
+    /// The manifest keys in use (upper case) with the `(mod id, panel id)` each opens, for the window's key handling.
+    pub fn keys(&self) -> Vec<(String, String, String)> {
+        self.panels.iter().filter_map(|p| p.key.clone().map(|k| (k, p.mod_id.clone(), p.id.clone()))).collect()
+    }
+
+    /// Collects the loads that finished since the last call (never blocks); a panel the player already asked to open opens now.
+    pub fn poll_ready(&mut self) -> Vec<LoadEvent> {
+        let mut events = Vec::new();
+        for panel in &mut self.panels {
+            let Load::Loading(rx) = &panel.load else { continue };
+            let outcome = match rx.try_recv() {
+                Ok(done) => done,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => Err("the loader ended without a result".to_owned()),
+            };
+            let result = match outcome {
+                Ok(table) => {
+                    let entries = table.entries.len();
+                    let mut state = RefPanelState::new(panel.title.clone(), table);
+                    if panel.want_open {
+                        state.open();
+                    }
+                    panel.load = Load::Ready(Box::new(state));
+                    Ok(entries)
+                }
+                Err(why) => {
+                    panel.want_open = false;
+                    panel.load = Load::Failed(why.clone());
+                    Err(why)
+                }
+            };
+            events.push(LoadEvent { mod_id: panel.mod_id.clone(), panel_id: panel.id.clone(), result });
+        }
+        self.prune_active();
+        events
+    }
+
+    /// Blocks until every load is done or `timeout` passes per panel (tests only; the window uses [`RefPanelHost::poll_ready`]).
+    #[cfg(test)]
+    fn wait_ready(&mut self, timeout: std::time::Duration) -> Vec<LoadEvent> {
+        for panel in &mut self.panels {
+            let Load::Loading(rx) = &panel.load else { continue };
+            let outcome = match rx.recv_timeout(timeout) {
+                Ok(done) => done,
+                Err(_) => Err("load timed out".to_owned()),
+            };
+            let (tx, new_rx) = mpsc::channel();
+            let _ = tx.send(outcome);
+            panel.load = Load::Loading(new_rx);
+        }
+        self.poll_ready()
+    }
+
+    fn prune_active(&mut self) {
+        if self.active.is_some_and(|i| !self.panels[i].is_open()) {
+            self.active = None;
+        }
+    }
+
+    fn index_of_id(&self, id: &str) -> Option<usize> {
+        match id.split_once('/') {
+            Some((m, p)) => self.panels.iter().position(|x| x.mod_id == m && x.id == p),
+            None => self.panels.iter().position(|x| x.id == id),
+        }
+    }
+
+    /// Toggles the panel `id` (its panel id, or `mod id/panel id` when two mods use one id); the first registered match wins.
+    pub fn toggle_by_id(&mut self, id: &str) -> Toggle {
+        match self.index_of_id(id) {
+            Some(i) => self.toggle_at(i),
+            None => Toggle::Unknown,
+        }
+    }
+
+    /// Toggles the panel whose manifest `key` is `key` (trimmed, ASCII case-insensitive).
+    pub fn toggle_by_key(&mut self, key: &str) -> Toggle {
+        let Some(k) = normal_key(key) else { return Toggle::Unknown };
+        match self.panels.iter().position(|p| p.key.as_ref() == Some(&k)) {
+            Some(i) => self.toggle_at(i),
+            None => Toggle::Unknown,
+        }
+    }
+
+    fn toggle_at(&mut self, i: usize) -> Toggle {
+        self.prune_active();
+        if self.panels[i].is_open() {
+            self.panels[i].close();
+            self.active = None;
+            return Toggle::Closed;
+        }
+        if let Load::Failed(why) = &self.panels[i].load {
+            return Toggle::Failed(why.clone());
+        }
+        for (j, p) in self.panels.iter_mut().enumerate() {
+            if j != i {
+                p.close();
+            }
+        }
+        self.active = Some(i);
+        let panel = &mut self.panels[i];
+        match &mut panel.load {
+            Load::Ready(state) => {
+                state.open();
+                Toggle::Opened
+            }
+            _ => {
+                panel.want_open = true;
+                Toggle::Loading
+            }
+        }
+    }
+
+    /// Closes the open panel, if any.
+    pub fn close_all(&mut self) {
+        for p in &mut self.panels {
+            p.close();
+        }
+        self.active = None;
+    }
+
+    /// Whether a panel is open (or opens when its load ends).
+    pub fn any_open(&self) -> bool {
+        self.active.is_some_and(|i| self.panels[i].is_open())
+    }
+
+    /// Whether the open panel has the keyboard (its search box has focus).
+    pub fn captures_keyboard(&self) -> bool {
+        self.active_panel().is_some_and(RefPanelState::captures_keyboard)
+    }
+
+    /// The open panel, once its table is ready.
+    pub fn active_panel(&self) -> Option<&RefPanelState> {
+        match &self.panels.get(self.active?)?.load {
+            Load::Ready(state) if state.is_open() => Some(state),
+            _ => None,
+        }
+    }
+
+    /// The open panel to forward keys to and draw, once its table is ready.
+    pub fn active_panel_mut(&mut self) -> Option<&mut RefPanelState> {
+        let i = self.active?;
+        match &mut self.panels.get_mut(i)?.load {
+            Load::Ready(state) if state.is_open() => Some(state),
+            _ => None,
+        }
+    }
+
+    /// `(mod id, panel id)` of the open panel.
+    pub fn active_id(&self) -> Option<(&str, &str)> {
+        let p = self.panels.get(self.active?)?;
+        p.is_open().then_some((p.mod_id.as_str(), p.id.as_str()))
+    }
+
+    #[cfg(test)]
+    fn with_limit(limit: u64) -> Self {
+        RefPanelHost { limit: Some(limit), ..Default::default() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(60);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!("d2r-ref-host-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            std::fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn write(&self, rel: &str, text: &str) {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn table_text(entries: u32) -> String {
+        let mut t = String::from("V\t1\nC\tc\tCategory\n");
+        for i in 0..entries {
+            t.push_str(&format!("E\tc\tEntry {i}\tsub\tentry {i}\nL\twhite\tbody {i}\n"));
+        }
+        t
+    }
+
+    fn decl(id: &str, file: &str, key: Option<&str>) -> ReferencePanelDecl {
+        ReferencePanelDecl { id: id.to_owned(), title: format!("Title {id}"), file: file.to_owned(), key: key.map(str::to_owned) }
+    }
+
+    #[test]
+    fn resolve_accepts_files_under_the_mod_dir() {
+        let dir = TempDir::new();
+        dir.write("docs/a.tsv", "x");
+        for rel in ["docs/a.tsv", "./docs/a.tsv", "docs/./a.tsv"] {
+            let real = resolve_reference_file(&dir.0, rel).unwrap();
+            assert!(real.ends_with("a.tsv"), "{rel}");
+        }
+    }
+
+    #[test]
+    fn resolve_refuses_escapes_and_non_files() {
+        let dir = TempDir::new();
+        dir.write("docs/a.tsv", "x");
+        let outside = TempDir::new();
+        outside.write("secret.tsv", "x");
+        let abs = outside.0.join("secret.tsv").to_string_lossy().into_owned();
+        for rel in ["", "  ", "../x.tsv", "docs/../../x.tsv", "docs\\..\\..\\x.tsv", abs.as_str(), "missing.tsv", "docs"] {
+            assert!(resolve_reference_file(&dir.0, rel).is_err(), "{rel:?} must be refused");
+        }
+        #[cfg(windows)]
+        assert!(resolve_reference_file(&dir.0, "C:evil.tsv").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_follows_symlinks_only_inside_the_dir() {
+        let dir = TempDir::new();
+        let outside = TempDir::new();
+        dir.write("real.tsv", "x");
+        outside.write("secret.tsv", "x");
+        std::os::unix::fs::symlink(dir.0.join("real.tsv"), dir.0.join("inside.tsv")).unwrap();
+        std::os::unix::fs::symlink(outside.0.join("secret.tsv"), dir.0.join("escape.tsv")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, dir.0.join("linkdir")).unwrap();
+        assert!(resolve_reference_file(&dir.0, "inside.tsv").is_ok());
+        assert!(resolve_reference_file(&dir.0, "escape.tsv").unwrap_err().contains("outside"));
+        assert!(resolve_reference_file(&dir.0, "linkdir/secret.tsv").unwrap_err().contains("outside"));
+    }
+
+    #[test]
+    fn manifests_register_and_load_off_thread() {
+        let dir = TempDir::new();
+        dir.write("docs/help.tsv", &table_text(3));
+        dir.write("docs/other.tsv", &table_text(5));
+        let manifest = ModManifest::parse_toml(
+            "id = 'testmod'\nname = 'Test'\n[[reference_panels]]\nid = 'help'\ntitle = 'Help'\nfile = 'docs/help.tsv'\nkey = 'f1'\n[[reference_panels]]\nid = 'other'\ntitle = 'Other'\nfile = 'docs/other.tsv'\n",
+        )
+        .unwrap();
+        let mut host = RefPanelHost::new();
+        let issues = host.register_from_manifests(&[(manifest, dir.0.clone())]);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(host.len(), 2);
+        assert!(host.panels().iter().all(|p| p.status == PanelStatus::Loading), "nothing is ready before the first poll");
+        assert_eq!(host.keys(), [("F1".to_owned(), "testmod".to_owned(), "help".to_owned())]);
+        let mut events = host.wait_ready(WAIT);
+        events.sort_by(|a, b| a.panel_id.cmp(&b.panel_id));
+        assert_eq!(events.iter().map(|e| e.result.clone()).collect::<Vec<_>>(), [Ok(3), Ok(5)]);
+        assert_eq!(host.panels()[0].status, PanelStatus::Ready { entries: 3 });
+        assert!(host.poll_ready().is_empty());
+    }
+
+    #[test]
+    fn bad_declarations_are_reported_not_registered() {
+        let dir = TempDir::new();
+        dir.write("ok.tsv", &table_text(1));
+        let decls = [
+            decl("good", "ok.tsv", Some("F2")),
+            decl("good", "ok.tsv", None),
+            decl("", "ok.tsv", None),
+            decl("escape", "../ok.tsv", None),
+            decl("absent", "missing.tsv", None),
+            decl("clash", "ok.tsv", Some(" f2 ")),
+        ];
+        let mut host = RefPanelHost::new();
+        let issues = host.register_mod("m", &dir.0, &decls);
+        let rejected: Vec<_> = issues.iter().filter(|i| i.rejected).map(|i| i.panel_id.as_str()).collect();
+        assert_eq!(rejected, ["good", "", "escape", "absent"]);
+        let kept = issues.iter().find(|i| !i.rejected).unwrap();
+        assert_eq!(kept.panel_id, "clash");
+        assert!(kept.message.contains("F2") && kept.message.contains("m/good"), "{}", kept.message);
+        let ids: Vec<_> = host.panels().into_iter().map(|p| (p.id, p.key)).collect();
+        assert_eq!(ids, [("good".to_owned(), Some("F2".to_owned())), ("clash".to_owned(), None)]);
+    }
+
+    #[test]
+    fn toggle_opens_ready_panels_and_closes_the_previous_one() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(2));
+        dir.write("b.tsv", &table_text(2));
+        let mut host = RefPanelHost::new();
+        host.register_mod("m", &dir.0, &[decl("a", "a.tsv", Some("F1")), decl("b", "b.tsv", Some("F3"))]);
+        host.wait_ready(WAIT);
+        assert!(host.active_panel_mut().is_none());
+        assert_eq!(host.toggle_by_key("f1"), Toggle::Opened);
+        assert_eq!(host.active_id(), Some(("m", "a")));
+        assert_eq!(host.active_panel_mut().unwrap().title(), "Title a");
+        assert_eq!(host.toggle_by_id("m/b"), Toggle::Opened);
+        assert_eq!(host.active_id(), Some(("m", "b")));
+        assert!(!host.panels()[0].open);
+        assert_eq!(host.toggle_by_id("b"), Toggle::Closed);
+        assert!(!host.any_open());
+        assert_eq!(host.toggle_by_key("F9"), Toggle::Unknown);
+        assert_eq!(host.toggle_by_key(""), Toggle::Unknown);
+        assert_eq!(host.toggle_by_id("nope"), Toggle::Unknown);
+    }
+
+    #[test]
+    fn a_panel_closed_by_its_own_escape_toggles_open_again() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(2));
+        let mut host = RefPanelHost::new();
+        host.register_mod("m", &dir.0, &[decl("a", "a.tsv", None)]);
+        host.wait_ready(WAIT);
+        assert_eq!(host.toggle_by_id("a"), Toggle::Opened);
+        assert!(host.active_panel_mut().unwrap().key(&d2r_ui::search_list::Key::Escape));
+        assert!(!host.any_open());
+        assert!(host.active_panel_mut().is_none());
+        assert_eq!(host.toggle_by_id("a"), Toggle::Opened);
+    }
+
+    #[test]
+    fn opening_while_loading_opens_when_ready() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(2));
+        let mut host = RefPanelHost::new();
+        host.register_mod("m", &dir.0, &[decl("a", "a.tsv", None)]);
+        assert_eq!(host.toggle_by_id("a"), Toggle::Loading);
+        assert!(host.any_open());
+        assert!(host.active_panel_mut().is_none(), "no state before the table is ready");
+        host.wait_ready(WAIT);
+        assert!(host.active_panel_mut().is_some_and(|p| p.is_open()));
+        host.close_all();
+        assert_eq!(host.toggle_by_id("a"), Toggle::Opened);
+    }
+
+    #[test]
+    fn toggling_a_loading_panel_twice_cancels_the_open() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(2));
+        let mut host = RefPanelHost::new();
+        host.register_mod("m", &dir.0, &[decl("a", "a.tsv", None)]);
+        assert_eq!(host.toggle_by_id("a"), Toggle::Loading);
+        assert_eq!(host.toggle_by_id("a"), Toggle::Closed);
+        host.wait_ready(WAIT);
+        assert!(!host.any_open());
+    }
+
+    #[test]
+    fn unreadable_tables_fail_with_a_reason() {
+        let dir = TempDir::new();
+        dir.write("bad.tsv", "just some text\n");
+        dir.write("empty.tsv", "V\t1\n");
+        std::fs::write(dir.0.join("binary.tsv"), [0xff, 0xfe, 0x00, 0x9f]).unwrap();
+        let mut host = RefPanelHost::new();
+        host.register_mod("m", &dir.0, &[decl("bad", "bad.tsv", None), decl("empty", "empty.tsv", None), decl("binary", "binary.tsv", None)]);
+        let events = host.wait_ready(WAIT);
+        assert_eq!(events.len(), 3);
+        let reasons: Vec<_> = host.panels().into_iter().map(|p| p.status).collect();
+        assert_eq!(reasons[0], PanelStatus::Failed("no format line".to_owned()));
+        assert_eq!(reasons[1], PanelStatus::Failed("no categories".to_owned()));
+        assert!(matches!(&reasons[2], PanelStatus::Failed(why) if why.contains("UTF-8")));
+        assert_eq!(host.toggle_by_id("bad"), Toggle::Failed("no format line".to_owned()));
+        assert!(!host.any_open());
+    }
+
+    #[test]
+    fn a_failed_open_request_does_not_stay_open() {
+        let dir = TempDir::new();
+        dir.write("bad.tsv", "nonsense\n");
+        let mut host = RefPanelHost::new();
+        host.register_mod("m", &dir.0, &[decl("bad", "bad.tsv", None)]);
+        assert_eq!(host.toggle_by_id("bad"), Toggle::Loading);
+        host.wait_ready(WAIT);
+        assert!(!host.any_open());
+    }
+
+    #[test]
+    fn oversized_files_fail_to_load() {
+        let dir = TempDir::new();
+        dir.write("big.tsv", &table_text(50));
+        let mut host = RefPanelHost::with_limit(100);
+        host.register_mod("m", &dir.0, &[decl("big", "big.tsv", None)]);
+        host.wait_ready(WAIT);
+        assert!(matches!(&host.panels()[0].status, PanelStatus::Failed(why) if why.contains("larger than 100")));
+    }
+
+    #[test]
+    fn unregister_and_clear_drop_panels_and_keep_the_active_one() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(1));
+        let mut host = RefPanelHost::new();
+        host.register_mod("one", &dir.0, &[decl("a", "a.tsv", Some("F1"))]);
+        host.register_mod("two", &dir.0, &[decl("a", "a.tsv", Some("F2"))]);
+        host.wait_ready(WAIT);
+        assert_eq!(host.toggle_by_id("two/a"), Toggle::Opened);
+        host.unregister_mod("one");
+        assert_eq!(host.len(), 1);
+        assert_eq!(host.active_id(), Some(("two", "a")));
+        host.register_mod("two", &dir.0, &[decl("c", "a.tsv", None)]);
+        assert_eq!(host.panels().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["c"]);
+        assert!(!host.any_open());
+        host.clear();
+        assert!(host.is_empty());
+        assert_eq!(host.toggle_by_id("c"), Toggle::Unknown);
+    }
+
+    #[test]
+    fn a_large_table_loads_without_blocking_registration() {
+        let dir = TempDir::new();
+        dir.write("big.tsv", &table_text(90_000));
+        let mut host = RefPanelHost::new();
+        let started = std::time::Instant::now();
+        let issues = host.register_mod("m", &dir.0, &[decl("big", "big.tsv", Some("F4"))]);
+        let registered = started.elapsed();
+        assert!(issues.is_empty());
+        assert_eq!(host.panels()[0].status, PanelStatus::Loading);
+        assert_eq!(host.toggle_by_key("F4"), Toggle::Loading);
+        host.wait_ready(WAIT);
+        let ready = started.elapsed();
+        eprintln!("ref_panel_host 90k entries: register returned in {registered:?}, ready after {ready:?}");
+        let panel = host.active_panel_mut().expect("opened when ready");
+        assert_eq!(panel.table().entries.len(), 90_000);
+        assert_eq!(panel.results().len(), 90_000);
+        assert!(panel.set_query("entry 8999"));
+        assert_eq!(panel.results().len(), 19, "8999 itself, 18999..78999 and 89990..89999");
+    }
+
+    #[test]
+    fn captures_keyboard_follows_the_active_panels_search_box() {
+        let dir = TempDir::new();
+        dir.write("a.tsv", &table_text(3));
+        let mut host = RefPanelHost::new();
+        host.register_mod("m", &dir.0, &[decl("a", "a.tsv", None)]);
+        host.wait_ready(WAIT);
+        assert!(!host.captures_keyboard());
+        host.toggle_by_id("a");
+        assert!(host.active_panel_mut().unwrap().key(&d2r_ui::search_list::Key::Char('e')));
+        assert!(host.captures_keyboard());
+        host.toggle_by_id("a");
+        assert!(!host.captures_keyboard());
+    }
+}
