@@ -281,7 +281,7 @@ impl Tables {
         if !t.item_modifiers.is_empty() {
             t.load_stat_text(TableView::current(), || files.read(ITEMSTATCOST));
         }
-        match SkillNames::load(|p| files.read(p)) {
+        match SkillNames::load_from_files(files) {
             Ok(n) => t.item_skill_names = n,
             Err(e) => t.missing.push(format!("item skill names: {e}")),
         }
@@ -942,5 +942,50 @@ mod tests {
         assert_eq!(map.get("rin").map(Vec::as_slice), Some(&[body_loc::RIGHT_RING, body_loc::LEFT_RING][..]));
         assert_eq!(map.get("amu").map(Vec::as_slice), Some(&[body_loc::NECK][..]));
         assert_eq!(map.get("hp1"), None);
+    }
+
+    #[test]
+    fn tables_load_resolves_namespaced_skill_names_for_extended_oskill_tooltips() {
+        use d2r_ui::item_stat_lines::{self, StatSource, StatValue};
+        use d2r_ui::item_tooltip::Tint;
+
+        struct MemFiles {
+            files: HashMap<&'static str, Vec<u8>>,
+            namespaced: Vec<String>,
+        }
+        impl Files for MemFiles {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                self.files.get(path).cloned().ok_or_else(|| format!("missing {path}"))
+            }
+            fn namespaced_strings(&self) -> Vec<String> {
+                self.namespaced.clone()
+            }
+        }
+
+        let ns_path = "data/local/lng/strings/custompack/strings.json";
+        let files = MemFiles {
+            files: HashMap::from([
+                (ITEM_MODIFIERS, br#"[{"Key":"ItemModifierNonClassSkill","enUS":"%+d to %s"}]"#.to_vec()),
+                (SKILL_STRINGS, br#"[{"Key":"SkTeleport","enUS":"Teleport"}]"#.to_vec()),
+                (ns_path, br#"[{"Key":"SkillnameDarkSummon","enUS":"Dark Summoning"}]"#.to_vec()),
+                (ITEMSTATCOST, b"Stat\t*ID\tValShift\tSave Param Bits\top\tdescpriority\tdescfunc\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\nitem_nonclassskill\t97\t\t11\t\t81\t28\tItemModifierNonClassSkill\tItemModifierNonClassSkill\t\t\t\t\t\t\n".to_vec()),
+                (SKILLS, b"skill\t*Id\tcharclass\tskilldesc\nSummon Quest\t596\t\tquest_summon\n".to_vec()),
+                (SKILLDESC, b"skilldesc\tstr name\nquest_summon\tcustompack:SkillnameDarkSummon\n".to_vec()),
+                (PLAYERCLASS, b"Player Class\tCode\nAmazon\tama\n".to_vec()),
+                (item_stat_lines::CHARSTATS, b"class\tStrAllSkills\tStrSkillTab1\tStrSkillTab2\tStrSkillTab3\tStrClassOnly\nAmazon\t\t\t\t\t\n".to_vec()),
+            ]),
+            namespaced: vec![ns_path.to_string()],
+        };
+
+        let tables = Tables::load(&files);
+        assert_eq!(tables.item_skill_names().skill(596).and_then(|s| s.name.as_deref()), Some("Dark Summoning"));
+        let stat_text = tables.item_stat_text().expect("loaded itemstatcost");
+        let src = StatSource::Lists { stats: vec![StatValue { id: 97, param: 596, value: 1 }], complete: true };
+        let lines = item_stat_lines::property_lines_with_level(Some(stat_text), tables.item_skill_names(), &src, Some(6));
+        let rendered: Vec<(String, Tint)> = item_stat_lines::tooltip_lines(Some(stat_text), &lines)
+            .into_iter()
+            .map(|l| (l.text.into_owned(), l.tint))
+            .collect();
+        assert_eq!(rendered, [("+1 to Dark Summoning".to_string(), Tint::Magic)]);
     }
 }
