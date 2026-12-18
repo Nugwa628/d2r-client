@@ -352,9 +352,24 @@ fn plain_save(path: &std::path::Path) -> bool {
 
 fn read_preview(
     save: &LocalCharacter,
+    input: impl Read,
+    size: u64,
+    native: bool,
+) -> Option<Equipment> {
+    let profile = if native {
+        crate::native_profile::data_profile()
+    } else {
+        d2_tables::DataProfile::Legacy114d
+    };
+    read_preview_for(save, input, size, native, profile)
+}
+
+fn read_preview_for(
+    save: &LocalCharacter,
     mut input: impl Read,
     size: u64,
     native: bool,
+    profile: d2_tables::DataProfile,
 ) -> Option<Equipment> {
     use d2_save::d2r::{LAST_CLASSIC_CLASS, game_version};
     use d2_save::layout::{d2r_head, head};
@@ -363,7 +378,7 @@ fn read_preview(
     let name = row.name.as_bytes();
     if !(1..=15).contains(&name.len())
         || row.name.chars().any(char::is_control)
-        || !(1..=99).contains(&row.level)
+        || !(1..=profile.max_character_level()).contains(&row.level)
     {
         return None;
     }
@@ -391,7 +406,7 @@ fn read_preview(
             _ => return None,
         };
         let hardcore = h.status & 0x04 != 0;
-        if h.version != crate::ruleset::native_save_version()
+        if h.version != crate::ruleset::save_version_for(profile)
             || u64::from(h.size) != size
             || h.class != row.class
             || h.level != row.level
@@ -1508,6 +1523,31 @@ mod tests {
         let unarmed_look = super::native_look_from_reader(&unarmed, unarmed_bytes.as_slice(), unarmed_bytes.len() as u64);
         assert_eq!(unarmed_look.appearance[RIGHT_HAND], 0xff);
         assert!(unarmed_look.worn.is_empty());
+    }
+
+    #[test]
+    fn native_preview_level_ceiling_follows_data_profile() {
+        use d2_tables::DataProfile;
+
+        let check = |profile: DataProfile, level: u8| {
+            let (mut save, mut bytes) = native_fixture();
+            bytes[4..8].copy_from_slice(&crate::ruleset::save_version_for(profile).to_le_bytes());
+            save.row.level = level;
+            bytes[0x1b] = level;
+            super::read_preview_for(&save, bytes.as_slice(), NATIVE_SIZE, true, profile)
+        };
+
+        for level in [1, 99, 120, 127] {
+            assert_eq!(check(DataProfile::D2r34Extended, level), Some((GEAR, COLORS)));
+        }
+        for level in [0, 128] {
+            assert!(check(DataProfile::D2r34Extended, level).is_none());
+        }
+
+        assert_eq!(check(DataProfile::D2r34Vanilla, 99), Some((GEAR, COLORS)));
+        for level in [0, 100] {
+            assert!(check(DataProfile::D2r34Vanilla, level).is_none());
+        }
     }
 }
 

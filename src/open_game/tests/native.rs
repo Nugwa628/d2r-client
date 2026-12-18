@@ -946,3 +946,47 @@ fn early_leave_drains_classic_returns_and_skips_realm_reads() {
     }
     fs::remove_dir_all(d).unwrap();
 }
+
+#[test]
+fn native_level_ceiling_follows_data_profile() {
+    use d2_tables::DataProfile;
+
+    static EXTENDED_TABLES: std::sync::LazyLock<TxtSaveTables> =
+        std::sync::LazyLock::new(|| TxtSaveTables::default().with_profile(DataProfile::D2r34Extended));
+
+    let mut extended_base = character(1000);
+    extended_base[4..8].copy_from_slice(&d2_save::d2r::EXTENDED_VERSION.to_le_bytes());
+    extended_base[833..839].copy_from_slice(b"gf\xff\x03if");
+    seal(&mut extended_base);
+
+    let Target::Native(extended_target) = Target::native(&extended_base, &EXTENDED_TABLES) else {
+        panic!("expected extended native target");
+    };
+    for level in [1, 99, 120, 127] {
+        let save = altered(&extended_base, 0x1b, level);
+        assert!(native_image(&save, &EXTENDED_TABLES).is_ok(), "extended native_image level {level}");
+        let part = return_parts(&save).into_iter().next().unwrap();
+        assert!(extended_target.checkpoint_part(0, &part), "extended checkpoint_part level {level}");
+    }
+    for level in [0, 128] {
+        let save = altered(&extended_base, 0x1b, level);
+        assert!(native_image(&save, &EXTENDED_TABLES).is_err(), "extended native_image level {level}");
+        let part = return_parts(&save).into_iter().next().unwrap();
+        assert!(!extended_target.checkpoint_part(0, &part), "extended checkpoint_part level {level}");
+    }
+
+    let vanilla_base = character(1000);
+    let Target::Native(vanilla_target) = Target::native(&vanilla_base, &TABLES) else {
+        panic!("expected vanilla native target");
+    };
+    let lvl99 = altered(&vanilla_base, 0x1b, 99);
+    assert!(native_image(&lvl99, &TABLES).is_ok());
+    assert!(vanilla_target.checkpoint_part(0, &return_parts(&lvl99)[0]));
+
+    for level in [0, 100] {
+        let save = altered(&vanilla_base, 0x1b, level);
+        assert!(native_image(&save, &TABLES).is_err(), "vanilla native_image level {level}");
+        let part = return_parts(&save).into_iter().next().unwrap();
+        assert!(!vanilla_target.checkpoint_part(0, &part), "vanilla checkpoint_part level {level}");
+    }
+}

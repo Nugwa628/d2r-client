@@ -177,7 +177,7 @@ fn native_image(bytes: &[u8], tables: &TxtSaveTables) -> Result<NativeImage, Str
     let save = d2_save::d2r::D2rSave::parse_native(bytes, tables).map_err(|e| format!("Invalid 3.4 save: {e}"))?;
     let edition = save.game_version();
     let h = save.head.header;
-    if !(1..=99).contains(&h.level) {
+    if !(1..=tables.profile().max_character_level()).contains(&h.level) {
         return Err("Invalid 3.4 character level.".into());
     }
     // The v105 preview has 96 bytes. The logon field has 15 plus a terminator.
@@ -796,7 +796,7 @@ impl NativeTarget {
                     && data[0x14] & 0x44 == id.mode
                     && (!self.image.dead_hardcore || data[0x14] & 0x0c == 0x0c)
                     && data[0x18] == id.class
-                    && (1..=99).contains(&data[0x1b])
+                    && (1..=self.tables.profile().max_character_level()).contains(&data[0x1b])
                     && data[0x1c..0x20] == id.created.to_le_bytes()
                     && data[0xf8] == id.edition
             }

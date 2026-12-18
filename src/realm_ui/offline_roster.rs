@@ -331,6 +331,7 @@ impl Roster {
                     name,
                     h.class,
                     h.level,
+                    d2_tables::DataProfile::Legacy114d.max_character_level(),
                     h.status,
                     h.progression,
                     h.status & 0x20 != 0,
@@ -494,13 +495,17 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
 }
 
 fn native_row(bytes: &[u8]) -> Option<(CharacterRow, u8, u8, u32, [bool; 3])> {
+    native_row_for(bytes, crate::native_profile::data_profile())
+}
+
+fn native_row_for(bytes: &[u8], profile: d2_tables::DataProfile) -> Option<(CharacterRow, u8, u8, u32, [bool; 3])> {
     use d2_save::d2r::game_version;
     use d2_save::layout::d2r_head::{D2rHead, HeaderLadder, Params, Reader};
 
     // Read the fixed head only. The upload validator checks the complete image.
     let head = D2rHead::read(&mut Reader::new(bytes), &Params::default()).ok()?;
     let h = head.header;
-    if h.version != crate::ruleset::native_save_version() || h.size as usize != bytes.len() {
+    if h.version != crate::ruleset::save_version_for(profile) || h.size as usize != bytes.len() {
         return None;
     }
     let HeaderLadder::LadderV104(ladder) = h.ladder else { return None };
@@ -521,12 +526,30 @@ fn native_row(bytes: &[u8]) -> Option<(CharacterRow, u8, u8, u32, [bool; 3])> {
     let baal = std::array::from_fn(|i| {
         head.quests.records.get(i).and_then(|r| r.words.get(40)).is_some_and(|word| word & 0x8001 != 0)
     });
-    row(&h.preview_name[..end], h.class, h.level, h.status, h.progression & 0x1f, expansion, h.status & 0x40 != 0)
-        .map(|(row, progression)| (row, progression, ladder.game_version, h.create_time, baal))
+    row(
+        &h.preview_name[..end],
+        h.class,
+        h.level,
+        profile.max_character_level(),
+        h.status,
+        h.progression & 0x1f,
+        expansion,
+        h.status & 0x40 != 0,
+    )
+    .map(|(row, progression)| (row, progression, ladder.game_version, h.create_time, baal))
 }
 
-fn row(name: &[u8], class: u8, level: u8, status: u8, progression: u8, expansion: bool, ladder: bool) -> Option<(CharacterRow, u8)> {
-    if !(1..=15).contains(&name.len()) || !(1..=99).contains(&level) {
+fn row(
+    name: &[u8],
+    class: u8,
+    level: u8,
+    max_level: u8,
+    status: u8,
+    progression: u8,
+    expansion: bool,
+    ladder: bool,
+) -> Option<(CharacterRow, u8)> {
+    if !(1..=15).contains(&name.len()) || !(1..=max_level).contains(&level) {
         return None;
     }
     let name = std::str::from_utf8(name).ok()?;
@@ -1033,5 +1056,36 @@ mod tests {
         let at = |expansion, progression| LocalCharacter { row: CharacterRow { expansion, ..Default::default() }, path: PathBuf::new(), progression, native_edition: None, native_birth: None, baal: [false; 3] }.max_difficulty();
         assert_eq!([at(true, 0), at(true, 4), at(true, 5), at(true, 9), at(true, 10), at(true, 15)], [0, 0, 1, 1, 2, 2]);
         assert_eq!([at(false, 3), at(false, 4), at(false, 7), at(false, 8)], [0, 1, 1, 2]);
+    }
+
+    #[test]
+    fn native_row_level_ceiling_follows_data_profile() {
+        use d2_tables::DataProfile;
+
+        let make = |profile: DataProfile, level: u8| {
+            let mut bytes = native(b"Scout", 7, WARLOCK);
+            bytes[4..8].copy_from_slice(&crate::ruleset::save_version_for(profile).to_le_bytes());
+            bytes[0x1b] = level;
+            seal(&mut bytes);
+            bytes
+        };
+
+        for level in [1, 99, 120, 127] {
+            let row = native_row_for(&make(DataProfile::D2r34Extended, level), DataProfile::D2r34Extended)
+                .expect("extended level accepted")
+                .0;
+            assert_eq!(row.level, level);
+        }
+        for level in [0, 128] {
+            assert!(native_row_for(&make(DataProfile::D2r34Extended, level), DataProfile::D2r34Extended).is_none());
+        }
+
+        assert_eq!(
+            native_row_for(&make(DataProfile::D2r34Vanilla, 99), DataProfile::D2r34Vanilla).unwrap().0.level,
+            99
+        );
+        for level in [0, 100] {
+            assert!(native_row_for(&make(DataProfile::D2r34Vanilla, level), DataProfile::D2r34Vanilla).is_none());
+        }
     }
 }
