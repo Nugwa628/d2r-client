@@ -490,7 +490,7 @@ mod installed {
             if matches!(code, "lit" | "med" | "hvy") && statstring_decode_fix_on() {
                 continue;
             }
-            if !items.types.is(&items.row(code)?.type_code, kind) {
+            if !items.types.is(&items.component_row(code)?.type_code, kind) {
                 return Err(format!("item {code} does not belong in component {slot}"));
             }
         }
@@ -649,6 +649,50 @@ mod installed {
             bad[slot] = byte;
             assert!(decode(&items, "Amazon", &bad).is_err(), "{bad:02x?}");
         }
+    }
+
+    #[test]
+    fn component_lookups_resolve_alternategfx_without_code_and_misc_collisions() {
+        let items = Items::from_texts(
+            "Code\tEquiv1\tEquiv2\nswor\tweap\t\nhelm\tarmo\t\namul\tmisc\t\n",
+            [
+                "code\ttype\talternategfx\twclass\nw01\tswor\tg01\t1hs\nc01\tswor\tktr\t1hs\n",
+                "code\ttype\talternategfx\nh01\thelm\thg1\n",
+                "code\ttype\nktr\tamul\n",
+            ],
+            "class\tbaseWClass\nAmazon\thth\n",
+            br#"[{"w01":{"asset":"sword/short_sword"}},{"c01":{"asset":"sword/katar"}},{"h01":{"asset":"helmet/cap"}}]"#,
+        )
+        .unwrap();
+        assert!(items.row("g01").is_err());
+        assert!(items.row("hg1").is_err());
+        assert_eq!(items.row("ktr").unwrap().type_code, "amul");
+
+        let mut gfx = [0xff; 11];
+        gfx[HEAD] = items.component_index("h01").unwrap();
+        gfx[RIGHT_HAND] = items.component_index("w01").unwrap();
+        let decoded = decode(&items, "Amazon", &gfx).unwrap();
+        assert_eq!(decoded.family, "1hs");
+        assert_eq!(decoded.head.as_deref(), Some("data/hd/items/armor/helmet/cap.json"));
+        assert_eq!(
+            decoded.held,
+            vec![(RIGHT_HAND as u32, "data/hd/items/weapon/sword/short_sword.json".to_owned())]
+        );
+
+        gfx[RIGHT_HAND] = items.component_index("c01").unwrap();
+        let collided = decode(&items, "Amazon", &gfx).unwrap();
+        assert_eq!(collided.family, "1hs");
+        assert_eq!(
+            collided.held,
+            vec![(RIGHT_HAND as u32, "data/hd/items/weapon/sword/katar.json".to_owned())]
+        );
+
+        let mut wrong_slot = gfx;
+        wrong_slot[HEAD] = items.component_index("c01").unwrap();
+        assert!(decode(&items, "Amazon", &wrong_slot).is_err());
+        let mut wrong_hand = gfx;
+        wrong_hand[RIGHT_HAND] = items.component_index("h01").unwrap();
+        assert!(decode(&items, "Amazon", &wrong_hand).is_err());
     }
 }
 
