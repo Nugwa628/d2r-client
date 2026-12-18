@@ -128,6 +128,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("PSModulePath", build)
         self.assertEqual(build.count('windows-pins.ps1" Verify'), 2)
         self.assertIn('python -I -B "$PSScriptRoot/fetch_dxc.py" --out "$out/runtime"', build)
+        self.assertIn("Copy-Item -LiteralPath 'd2r-client/ids.cmd' -Destination \"$out/runtime\"", build)
         self.assertIn('cargo run --frozen --release -p d2r-test-saves -- --out "$out/saves"', build)
         self.assertIn('& "$PSScriptRoot/windows-stage.ps1"', build)
         self.assertIn('& python -I -B -X utf8 "$PSScriptRoot/package_release.py"', build)
@@ -318,6 +319,7 @@ class ReleasePackageTests(unittest.TestCase):
             self.assertIn(f"revision {self.case.sources['d2r-client']}", manifest)
             self.assertIn(f"source d2-gateway {fixtures.GATEWAY_REV}", manifest)
             self.assertIn(f"source d2-server {fixtures.REV}", manifest)
+            self.assertEqual(z.read("ids.cmd"), package_release.package.launcher_bytes(package_release.package.IDS_CMD))
         with self.assertRaisesRegex(package_release.Refused, "fresh dist"):
             package_release.release(self.case.root, self.env)
 

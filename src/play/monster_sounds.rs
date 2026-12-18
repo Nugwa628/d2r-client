@@ -115,6 +115,9 @@ pub(crate) fn boss_death_followup_for(monstats_id: &str, superunique_key: Option
         // `cycleoflife`/`vinecreature` have blank `MonSound`) use authentic CASC `druidbear_emerge` / `druidpod_death_1`.
         "druidbear" => Some(("druidbear_emerge", 0)),
         "plaguepoppy" | "cycleoflife" | "vinecreature" => Some(("druidpod_death_1", 0)),
+        // Assassin fire sentries (`wakeofdestruction`, `infernosentry`) have blank `monstats.txt` `MonSound`,
+        // while CASC `sounds.txt` supplies `turret_death_1` -> `turret_death_hd1..4` for their expiry burst.
+        "wakeofdestruction" | "infernosentry" => Some(("turret_death_1", 1)),
         _ => None,
     }
 }
@@ -727,14 +730,18 @@ impl MonsterSoundTables {
         // - `MinionSpawner` (302, Nihlathak Ice Spawn summon): `overseer_attract_1`.
         // - `Baal Tentacle` (315): `baal_summon`; `Baal Teleport` (329): `baal_teleport`.
         // - `MonCurseCast` (212, Oblivion Knight), `Defense Curse` (309), `Blood Mana` (310): `necromancer_curse_cast`.
+        // - Assassin fire sentries: `Wake Of Destruction Sentry` (281) -> `wake_of_fire_cast_hd`,
+        //   `mon inferno sentry` (311) -> `turret_inferno_cast_hd` (`wakeofdestruction/animation/combined.timelines`).
         match skill_id {
             107 | 352 => push("paladin_charge_hd_dupe", false),
+            281 => push("wake_of_fire_cast_hd", false),
             284 => push("monster_baal_taunt_1", false),
             285 => push("necromancer_corpseexp_1", true),
             290 | 302 => push("overseer_attract_1", false),
             291 => push("overseer_healcast_1", false),
             293 => push("reanimatedhorde_getup_1", false),
             295 => push("overseer_whipcrack_1", true),
+            311 => push("turret_inferno_cast_hd", false),
             315 => push("baal_summon", false),
             329 => push("baal_teleport", false),
             212 | 309 | 310 => push("necromancer_curse_cast", false),
@@ -777,7 +784,13 @@ impl MonsterSoundTables {
         if let Some(s) = sk.tgtsound.as_deref() {
             push(s, true);
         }
-        if let Some(m) = self.resolve_skill_missile(skill_id, monstats_id, necromage_elem) {
+        // Assassin trap skills (Wake of Fire 281, BoltSentry 306, mon inferno sentry 311, mon death sentry 312,
+        // sentry lightning 313, death sentry ltng 324) own their bounded missile TravelSound / HitEvent loops in
+        // `castapi::trap` (`host_cast_missiles`) with exact compound joining and flight stop timers; skip duplicating
+        // their `TravelSound` here.
+        if !matches!(skill_id, 281 | 306 | 311 | 312 | 313 | 324)
+            && let Some(m) = self.resolve_skill_missile(skill_id, monstats_id, necromage_elem)
+        {
             if let Some(ts) = self.missile_travel.get(m) {
                 push(ts.as_str(), true);
             }
@@ -2637,5 +2650,82 @@ impmiss21\t592\timp_missile_1\nimpmiss22\t593\timp_missile_1\nimpmiss23\t594\tim
         let mut fresh = MonsterSounds::default();
         let fresh_cues = fresh.decide_with(&tables, 5000, &ghost_assign, lookup);
         assert_eq!(fresh_cues.iter().filter(|c| c.sound == "izual_spirit_appear").count(), 1);
+    }
+
+    #[test]
+    fn assassin_trap_skills_dedupe_missile_loops_and_wire_turret_cues() {
+        let monstats = b"Id\tCode\tMonSound\tUMonSound\n\
+            wakeofdestruction\tW5\t\t\n\
+            infernosentry\tW5\t\t\n\
+            chargeboltsentry\tW4\tlightningsentry\t\n\
+            lightningsentry\tW4\tlightningsentry\t\n\
+            deathsentry\tW4\tlightningsentry\t\n";
+        let monsounds = b"Id\tHitSound\tHitDelay\tDeathSound\tDeaDelay\tInit\n\
+            lightningsentry\t\t0\tlightninggenerator_death_1\t1\tlightninggenerator_loop\n";
+        let skills = b"skill\t*Id\tstsound\tdosound\tsrvdofunc\tsrvmissile\tsrvmissilea\tcltmissile\tcltmissilea\n\
+            Wake Of Destruction Sentry\t281\t\t\t125\t\twake of destruction maker\t\twake of destruction maker\n\
+            BoltSentry\t306\t\t\t17\t\tsentrychargedbolt\t\tsentrychargedbolt\n\
+            mon inferno sentry\t311\t\t\t95\t\tinferno sentry 1\t\tinferno sentry 1\n\
+            mon death sentry\t312\t\t\t55\t\t\t\tcorpseexplosion\n\
+            sentry lightning\t313\t\t\t\tsentrylightningbolt\t\tsentrylightningbolt\t\n\
+            death sentry ltng\t324\t\t\t\tsentrylightningbolt2\t\tsentrylightningbolt2\t\n";
+        let missiles = b"Missile\t*ID\tTravelSound\tHitSound\tVel\n\
+            wake of destruction maker\t517\tsorceress_inferno\t\t10\n\
+            sentrychargedbolt\t495\tsorceress_chargedbolt_1\t\t12\n\
+            inferno sentry 1\t523\tsorceress_inferno\t\t12\n\
+            sentrylightningbolt\t526\tsorceress_lightning_1\t\t30\n\
+            sentrylightningbolt2\t641\tsorceress_lightning_1\t\t30\n";
+        let tables = MonsterSoundTables::parse(monstats, monsounds, None, Some(skills), Some(missiles)).unwrap();
+
+        // Fire turrets emit dedicated CASC cast cues without duplicating `sorceress_inferno`.
+        assert_eq!(tables.skill_cast_sounds(281, Some("wakeofdestruction")), vec!["wake_of_fire_cast_hd"]);
+        assert_eq!(tables.skill_cast_sounds(311, Some("infernosentry")), vec!["turret_inferno_cast_hd"]);
+        // Lightning/Death/Bolt sentries do not duplicate TravelSound loops owned by `castapi::trap`.
+        for (skill, mon) in [
+            (306, "chargeboltsentry"),
+            (312, "deathsentry"),
+            (313, "lightningsentry"),
+            (324, "deathsentry"),
+        ] {
+            assert!(
+                tables.skill_cast_sounds(skill, Some(mon)).is_empty(),
+                "trap skill {skill} ({mon}) must not duplicate missile TravelSound: {:?}",
+                tables.skill_cast_sounds(skill, Some(mon))
+            );
+        }
+        // Fire turrets emit `turret_death_1` (delay 1 tick) on expiry/death.
+        assert_eq!(boss_death_followup("wakeofdestruction"), Some(("turret_death_1", 1)));
+        assert_eq!(boss_death_followup("infernosentry"), Some(("turret_death_1", 1)));
+    }
+
+    #[test]
+    fn installed_assassin_trap_audio_cues_resolve_to_pcm() {
+        use std::sync::{Arc, Mutex};
+        use d2r_assets::casc::CascSource;
+        use d2r_audio::items::CueAt;
+        use d2r_audio::items::play::{ItemPlayer, Played, Reader};
+        use d2r_audio::mix::Mixer;
+
+        let game = CascSource::locate().unwrap_or_else(|e| panic!("the installed game: {}", e.0));
+        let game = Arc::new(Mutex::new(game));
+        let read: Reader = {
+            let g = game.clone();
+            Box::new(move |rel| g.lock().unwrap().read_raw(rel).map_err(|e| e.0))
+        };
+        let caps = ItemPlayer::voice_caps(&*read).expect("installed voice caps");
+        let mixer = Arc::new(Mutex::new(Mixer::new(48_000, caps)));
+        let mut player = ItemPlayer::load(read, Some(mixer.clone())).expect("installed item tables");
+        for cue in ["wake_of_fire_cast_hd", "turret_inferno_cast_hd", "turret_death_1"] {
+            let played = player.play(cue, CueAt::Item);
+            let Played::Started { voice, .. } = played else {
+                panic!("assassin trap cue {cue} did not start cleanly: {played:?}");
+            };
+            let pcm = mixer.lock().unwrap().pull(16_384).expect("48kHz stereo PCM");
+            mixer.lock().unwrap().stop(voice);
+            assert!(
+                pcm.iter().any(|v| v.abs() > 1e-4),
+                "assassin trap cue {cue} rendered silent 48 kHz PCM"
+            );
+        }
     }
 }

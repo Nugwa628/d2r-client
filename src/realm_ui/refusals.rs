@@ -32,6 +32,8 @@ pub struct Subject {
     pub expansion: bool,
     /// `None` when the selected character's roster summary is unavailable.
     pub ladder: Option<bool>,
+    /// Target class for `CreateCharacter` or the active hero when known.
+    pub class: Option<u8>,
 }
 
 /// The installed key for a refused step's code. `step` is the session's step name (`RealmError::Refused`).
@@ -88,17 +90,54 @@ pub fn encode(key: &str, args: &[&str], fallback: &str) -> String {
     s
 }
 
+/// True when a native 3.4 gateway refusal corresponds to missing `ROTW_DLC` entitlement.
+fn is_native_rotw_refusal(
+    step: &str,
+    code: u32,
+    subject: &Subject,
+    native_realm: bool,
+    rotw_available: bool,
+) -> bool {
+    if !native_realm || rotw_available {
+        return false;
+    }
+    match (step, code) {
+        // Gateway refuses edition-3 CreateGame, TerrorZones::Create and JoinGame with LOGON_FAILED.
+        ("game join" | "game creation", r::LOGON_FAILED) => true,
+        // Gateway refuses Expansion -> RotW CharUpgrade with CHAR_NOT_FOUND or LOGON_FAILED.
+        ("character upgrade", r::LOGON_FAILED) => true,
+        ("character upgrade", r::CHAR_NOT_FOUND) => subject.expansion,
+        // Gateway refuses Warlock (class 7) CharCreate with CHAR_INVALID_NAME.
+        ("character creation", r::CHAR_INVALID_NAME) => subject.class == Some(7),
+        _ => false,
+    }
+}
+
 /// A failed step as a notice for the user. Connection losses and timeouts take the installed Battle.net texts.
 pub fn notice(e: &RealmError, subject: &Subject) -> String {
+    notice_with_mode(e, subject, crate::ruleset::native_realm(), crate::ruleset::rotw_available())
+}
+
+pub(crate) fn notice_with_mode(
+    e: &RealmError,
+    subject: &Subject,
+    native_realm: bool,
+    rotw_available: bool,
+) -> String {
     let fallback = describe(e);
     match e {
-        RealmError::Refused { step, code, info } => match key_for(step, *code, subject) {
-            Some(key) => {
-                let arg = info.as_deref().or(subject.name.as_deref());
-                encode(key, &arg.into_iter().collect::<Vec<_>>(), &fallback)
+        RealmError::Refused { step, code, info } => {
+            if is_native_rotw_refusal(step, *code, subject, native_realm, rotw_available) {
+                return crate::ruleset::ROTW_UNAVAILABLE.to_owned();
             }
-            None => fallback,
-        },
+            match key_for(step, *code, subject) {
+                Some(key) => {
+                    let arg = info.as_deref().or(subject.name.as_deref());
+                    encode(key, &arg.into_iter().collect::<Vec<_>>(), &fallback)
+                }
+                None => fallback,
+            }
+        }
         RealmError::Io(_) | RealmError::Closed => encode("strBnetConnectionLost", &[], &fallback),
         RealmError::Timeout { .. } => encode("strBnetNotResponding", &[], &fallback),
         _ => fallback,
@@ -248,6 +287,46 @@ mod tests {
         assert_eq!(resolve(&line, lookup), "Failed to join channel: Op Test");
         assert_eq!(resolve(&line, |_| None), "The channel Op Test is full.");
         assert!(channel_refused(ev::TALK, "x").is_none());
+    }
+
+    #[test]
+    fn native_gateway_rotw_refusals_map_to_rotw_unavailable_only_when_rotw_off() {
+        let cases = [
+            ("game join", r::LOGON_FAILED, Subject::default()),
+            ("game creation", r::LOGON_FAILED, Subject::default()),
+            ("character upgrade", r::LOGON_FAILED, Subject { expansion: true, ..Subject::default() }),
+            ("character upgrade", r::CHAR_NOT_FOUND, Subject { expansion: true, ..Subject::default() }),
+            ("character creation", r::CHAR_INVALID_NAME, Subject { class: Some(7), ..Subject::default() }),
+        ];
+        for (step, code, subject) in cases {
+            let err = RealmError::Refused { step, code, info: None };
+            assert_eq!(
+                notice_with_mode(&err, &subject, true, false),
+                crate::ruleset::ROTW_UNAVAILABLE,
+                "native + RotW off must map ({step}, 0x{code:x}) to ROTW_UNAVAILABLE"
+            );
+            assert_ne!(
+                notice_with_mode(&err, &subject, true, true),
+                crate::ruleset::ROTW_UNAVAILABLE,
+                "native + RotW on must keep standard notice for ({step}, 0x{code:x})"
+            );
+            assert_ne!(
+                notice_with_mode(&err, &subject, false, false),
+                crate::ruleset::ROTW_UNAVAILABLE,
+                "legacy realm must keep standard notice for ({step}, 0x{code:x})"
+            );
+        }
+        // Classic character creation invalid-name and Classic upgrade not-found keep normal notices.
+        let invalid_sorc = RealmError::Refused { step: "character creation", code: r::CHAR_INVALID_NAME, info: None };
+        assert_ne!(
+            notice_with_mode(&invalid_sorc, &Subject { class: Some(1), ..Subject::default() }, true, false),
+            crate::ruleset::ROTW_UNAVAILABLE
+        );
+        let missing_classic = RealmError::Refused { step: "character upgrade", code: r::CHAR_NOT_FOUND, info: None };
+        assert_ne!(
+            notice_with_mode(&missing_classic, &Subject { expansion: false, ..Subject::default() }, true, false),
+            crate::ruleset::ROTW_UNAVAILABLE
+        );
     }
 
     /// Every key of [`key_for`] and the loss texts exist in the installed string tables, with as many `%s` / `%d`

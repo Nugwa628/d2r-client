@@ -144,13 +144,15 @@ function Assert-NativeCapabilities([string]$GatewayHelp, [string]$ServerHelp) {
     $nativeStash = '(?=[ \t])[^\r\n]*[ \t](?:\[--d2r\]|--d2r)(?=[ \t])[^\r\n]*[ \t](?:\[--shared-stash\]|--shared-stash)(?=\s|$)'
     if ($ServerHelp -cnotmatch ($command + 'serve-realm' + $nativeStash) -or
         $ServerHelp -cnotmatch ($command + 'serve-control' + $nativeStash) -or
+        $ServerHelp -cnotmatch '(?<![\w.-])--realm-proof-cert(?=[ \t=])' -or
+        $ServerHelp -cnotmatch '(?<![\w.-])--realm-proof-key(?=[ \t=])' -or
         $ServerHelp -cnotmatch ($command + 'create-realm-character(?=\s|$)') -or
         $ServerHelp -cnotmatch ($command + 'inspect-realm-character(?=\s|$)')) {
-        throw 'The packaged server lacks 3.4 realm or character support. Extract the full 3.4 package.'
+        throw 'The packaged server lacks 3.4 realm, login proof or character support. Extract the full 3.4 package.'
     }
 }
 
-function Get-ServiceArguments([string]$Profile, [string]$Database, [string]$DataDir, [string]$ServerExe) {
+function Get-ServiceArguments([string]$Profile, [string]$Database, [string]$DataDir, [string]$ServerExe, [string]$ProofCert = '', [string]$ProofKey = '') {
     # A final dot keeps even a drive root from escaping the closing quote.
     $gatewayMode = ''
     $serverMode = 'serve-realm'
@@ -158,11 +160,15 @@ function Get-ServiceArguments([string]$Profile, [string]$Database, [string]$Data
         $gatewayMode = "--profile 3.4 --server-exe ""$ServerExe"" --data-dir ""$DataDir\."" "
         $serverMode = 'serve-realm --d2r --shared-stash'
     }
+    $proofArgs = ''
+    if ($ProofCert -and $ProofKey) {
+        $proofArgs = " --realm-proof-cert ""$ProofCert"" --realm-proof-key ""$ProofKey"""
+    }
     return @{
         Gateway = ($gatewayMode + "--database ""$Database"" --bind 127.0.0.1:6112 --mcp-bind 127.0.0.1:6113 " +
                    '--store-bind 127.0.0.1:6380 --game-port 4000 --exit-on-input-end')
         Server = ("$serverMode --data-dir ""$DataDir\."" --store 127.0.0.1:6380 --listen 127.0.0.1:4000 " +
-                  '--gsid 1 --game-id 1 --game-count 100 --game-slots 4 --seats 8 --live-world --write-saves --exit-on-input-end')
+                  "--gsid 1 --game-id 1 --game-count 100 --game-slots 4 --seats 8 --live-world --write-saves --exit-on-input-end$proofArgs")
     }
 }
 
@@ -282,6 +288,7 @@ function Stop-RealmService($Service, [string]$Name) {
 }
 
 $gateway = $server = $play = $null
+$tlsDir = $proofCert = $proofKey = $null
 $code = 1
 $locks = [Collections.Generic.List[IO.FileStream]]::new()
 try {
@@ -327,9 +334,19 @@ try {
     if ($local -notmatch '^[A-Za-z]:\\') { throw 'The local application data folder is unavailable.' }
     $folder = Join-Path $local "d2r-client\realms\$RealmProfile"
     $database = Join-Path $folder 'realm.redb'
-    $serviceArgs = Get-ServiceArguments $RealmProfile $database $dataDir (Join-Path $PSScriptRoot 'd2-server.exe')
     Assert-Listeners $null $null
     $null = [IO.Directory]::CreateDirectory($folder)
+    # Generate a per-run ephemeral self-signed localhost identity in a private temp dir
+    # so the local private realm runs TLS 1.3 + 0xED v2 proof without shipping any static CA.
+    $tlsDir = Join-Path $folder ("tls-$PID-" + [Guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($tlsDir)
+    $proofCert = Join-Path $tlsDir 'cert.pem'
+    $proofKey = Join-Path $tlsDir 'key.pem'
+    & "$PSScriptRoot\d2r-realm.exe" ephemeral-cert --cert $proofCert --key $proofKey --name localhost
+    if ($LASTEXITCODE -ne 0 -or ![IO.File]::Exists($proofCert) -or ![IO.File]::Exists($proofKey)) {
+        throw 'Could not generate the ephemeral TLS certificate for the local private realm.'
+    }
+    $serviceArgs = Get-ServiceArguments $RealmProfile $database $dataDir (Join-Path $PSScriptRoot 'd2-server.exe') $proofCert $proofKey
     Write-Host "Starting the $RealmProfile local realm. Use a unique local test password and keep realm.redb private."
     # Both pinned services must accept their profile-specific switches, announce
     # readiness and own the expected listeners. Never retry with classic arguments.
@@ -342,9 +359,10 @@ try {
     Assert-Listeners $gateway $server
 
     # Fixed command, no credentials. Play.cmd selects the checked window and the launcher records the revisions.
+    $clientLaunchArgs = @($launchArgs) + @('--realm-proof-ca', """$proofCert""", '--realm-proof-server-name', 'localhost')
     $start = [Diagnostics.ProcessStartInfo]::new(
         (Join-Path ([Environment]::SystemDirectory) 'cmd.exe'),
-        ('/d /c .\Play.cmd ' + ($launchArgs -join ' ')))
+        ('/d /c .\Play.cmd ' + ($clientLaunchArgs -join ' ')))
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $PSScriptRoot
     $play = [Diagnostics.Process]::Start($start)
@@ -377,5 +395,18 @@ try {
         }
     }
     foreach ($lock in $locks) { $lock.Dispose() }
+    if ($tlsDir -and [IO.Directory]::Exists($tlsDir)) {
+        try {
+            if ($proofKey -and [IO.File]::Exists($proofKey)) {
+                $len = (Get-Item -LiteralPath $proofKey -Force).Length
+                if ($len -gt 0 -and $len -le 65536) {
+                    [IO.File]::WriteAllBytes($proofKey, [byte[]]::new($len))
+                }
+            }
+            [IO.Directory]::Delete($tlsDir, $true)
+        } catch {
+            [Console]::Error.WriteLine("Local realm: $($_.Exception.Message)")
+        }
+    }
 }
 exit $code

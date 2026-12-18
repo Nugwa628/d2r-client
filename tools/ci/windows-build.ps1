@@ -27,6 +27,7 @@ $launchers = @(
 foreach ($name in $launchers) {
     Copy-Item -LiteralPath "d2r-client/tools/package/$name" -Destination "$out/runtime"
 }
+Copy-Item -LiteralPath 'd2r-client/ids.cmd' -Destination "$out/runtime"
 
 function Get-ReleaseRemaps([string] $Workspace) {
     # Resolve relative Cargo paths from the current checkout. Keep the slash

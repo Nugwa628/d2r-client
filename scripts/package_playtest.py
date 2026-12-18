@@ -90,16 +90,24 @@ from typing import Callable, TextIO
 HERE = Path(__file__).resolve().parent
 LICENCES = "licenses/"
 PLAY_CMD = "Play.cmd"
+IDS_CMD = "ids.cmd"
 PRESET_DIR = HERE.parent / "tools/package"
 LOCAL_REALM = "LocalRealm.ps1"
 PRESET_NAMES = ("Play-1.14d-MadWars-online.cmd", "Play-1.14d-Gateway.cmd", "Play-1.14d-TCPIP.cmd",
                 "Play-3.4-Gateway.cmd", "Play-3.4-TCPIP.cmd", LOCAL_REALM)
 
 
+def launcher_path(name: str, client_root: Path | None = None) -> Path:
+    root = client_root if client_root is not None else HERE.parent
+    if name == IDS_CMD:
+        return root / IDS_CMD
+    if name in (PLAY_CMD, *PRESET_NAMES):
+        return root / "tools/package" / name
+    raise SystemExit("package_playtest: unexpected launcher")
+
+
 def launcher_bytes(name: str) -> bytes:
-    if name not in (PLAY_CMD, *PRESET_NAMES):
-        raise SystemExit("package_playtest: unexpected launcher")
-    data = gateway.regular(PRESET_DIR / name)
+    data = gateway.regular(launcher_path(name))
     stripped = data.replace(b"\r\n", b"")
     if not stripped.strip() or not data.endswith(b"\r\n") or b"\n" in stripped or b"\r" in stripped:
         raise SystemExit(f"package_playtest: {name} must use CRLF line ends")
@@ -301,7 +309,7 @@ def package_entries(tz: zipfile.ZipFile, new: dict[str, bytes], licences: dict[s
     dxc = dxc_entries(tz)
     if "licenses/DXC.txt" in licences:
         licences = licences | {"licenses/DXC.txt": PL.dxc_package_note(dxc)}
-    allowed = REPLACED | {PLAY_CMD, *PRESET_NAMES, *roster.archive_hashes()}
+    allowed = REPLACED | {PLAY_CMD, IDS_CMD, *PRESET_NAMES, *roster.archive_hashes()}
     for name in new:
         if name not in allowed:
             raise SystemExit(f"package_playtest: unexpected package entry {name!r}")
@@ -809,9 +817,10 @@ def _package(a: argparse.Namespace, receipt: TextIO | None = None) -> int:
     short = rev[:9]
     try:
         play = launcher_bytes(PLAY_CMD)
+        ids = launcher_bytes(IDS_CMD)
         presets = realm_presets()
-        for name, data in {PLAY_CMD: play, **presets}.items():
-            if gateway.regular(wt / "d2r-client/tools/package" / name) != data:
+        for name, data in {PLAY_CMD: play, IDS_CMD: ids, **presets}.items():
+            if gateway.regular(launcher_path(name, wt / "d2r-client")) != data:
                 raise ValueError("Launcher differs from the selected worktree")
             privacy.check_binary(name, data)
     except (OSError, ValueError, SystemExit):
@@ -853,12 +862,13 @@ def _package(a: argparse.Namespace, receipt: TextIO | None = None) -> int:
         "d2r-realm.manifest": manifest,
         "BUILD.json": (json.dumps(build, indent=2) + "\n").encode(),
         PLAY_CMD: play,
+        IDS_CMD: ids,
     } | gateway_files | presets | dict(sorted(saves.items()))
     name = zip_name(num, short)
     with zipfile.ZipFile(a.template) as tz:
         entries = dict(package_entries(tz, new, licences))
     # Check both verified inputs and the actual selection before creating even a private ZIP.
-    expected = (REPLACED | {PLAY_CMD, *PRESET_NAMES, *roster.archive_hashes()} | PL.dxc_pins().keys()
+    expected = (REPLACED | {PLAY_CMD, IDS_CMD, *PRESET_NAMES, *roster.archive_hashes()} | PL.dxc_pins().keys()
                 | inventory.CLIENT_FILES | inventory.SERVER_FILES)
     if entries.keys() != expected:
         print("package_playtest: refused: unexpected or missing package files", file=sys.stderr)

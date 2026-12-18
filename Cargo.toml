@@ -30,29 +30,30 @@ wgpu = { version = "=30.0.1", default-features = false, features = ["std", "park
 [dependencies]
 # d2-proto: the client direction only (C->S encoders, S->C decoders). The server direction (S->C encoders, C->S
 # decoders, `d2gs_send`) is for tests only, through [dev-dependencies]; the release exe never carries it.
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14", default-features = false, features = ["client"] }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14", default-features = false, features = ["client", "serde"] }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", default-features = false, features = ["client"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", default-features = false, features = ["client", "serde"] }
 # gambling prices: the 1.14d gameplay values of the item tables (the legacy server prices by them)
-d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14" }
-d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14" }
-d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14" } # Shared 3-tier mod system (data patches, wasmi Wasm runtime, Rust plugins)
-d2-realm-tls = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14" } # Pure-Rust TLS 1.3 transport and RFC 5705/8446 channel binding for CAP_REALM_PROOF
-d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14" }
-d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14" }
+d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" } # Shared 3-tier mod system (data patches, wasmi Wasm runtime, Rust plugins)
+d2-realm-tls = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" } # Pure-Rust TLS 1.3 transport and RFC 5705/8446 channel binding for CAP_REALM_PROOF
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190" }
 # cookie_check + realm proof: the bounded arithmetic VM that holds the issuer key inside its opaque
-# embedded image and performs the ownership gate (`gate_cookie`) and the channel-bound login proof
-# (`prove_cookie`). No key material lives in this source tree. Pure Rust, no C.
-bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "075dce453347a745caef406bec2c5cbf452f1692" }
+# embedded image and performs the startup cookie validation (`prepare_cookie`), per-join login
+# proofs (`prove`), and host-side authorization (`challenge`/`authorize`). No key material lives in
+# this source tree. Pure Rust, no C.
+bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "004dd3cc656eb7e7b421259ad8cac32f2fffe2a9" }
 sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-pki-types = "1"
-d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880" }
-d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880" }
-d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", features = ["device"] }
-d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", features = ["gpu"] }
+d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "1a826e14fd1a2e426d24886fcddaa30b63f6b552" }
+d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "1a826e14fd1a2e426d24886fcddaa30b63f6b552" }
+d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "1a826e14fd1a2e426d24886fcddaa30b63f6b552", features = ["device"] }
+d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "1a826e14fd1a2e426d24886fcddaa30b63f6b552", features = ["gpu"] }
 # cinema: the Cinematics menu with VP8 movie playback and the Credits roll
-d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", features = ["gpu", "device"] }
-d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880" } # The client module root (Bestiary catalogue)
+d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "1a826e14fd1a2e426d24886fcddaa30b63f6b552", features = ["gpu", "device"] }
+d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "1a826e14fd1a2e426d24886fcddaa30b63f6b552" } # The client module root (Bestiary catalogue)
 wgpu.workspace = true
 winit = "=0.30.13"
 pollster = "=0.4.0"
@@ -62,9 +63,9 @@ serde_json = "=1.0.154"
 # (serde_json only; the server direction stays in that tool).
 d2r-stage-scene = { path = "tools/d2r-stage-server/scene" }
 # monsters step 6: the engine world frame host (`WorldScene`, Windows), only with the feature `world`.
-d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", features = ["map-viewer"], optional = true }
+d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "1a826e14fd1a2e426d24886fcddaa30b63f6b552", features = ["map-viewer"], optional = true }
 # client UI: the viewer's automap tables and reveal (`ui::automap`), world only (d2r-render already builds it).
-d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "e30c4745b032cc169cc86d319557ccc80f9fb880", optional = true }
+d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "1a826e14fd1a2e426d24886fcddaa30b63f6b552", optional = true }
 # sorceress: PNG frames of the presented world for the unattended cast run (`cast_script`), world only.
 png = { version = "=0.18.1", optional = true }
 # cinema: the Bestiary render view (the d2r-es viewer's `bestiary_view`) on the world host's scene, world only.
@@ -79,8 +80,8 @@ rusty_alloc = { version = "=2.7.0", optional = true }
 
 [dev-dependencies]
 # tests: both directions (round trips, S->C test frames) and the recorded frame fixtures
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14", features = ["client", "server"] }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14", features = ["client", "server", "fixtures"] }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", features = ["client", "server"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", features = ["client", "server", "fixtures"] }
 # The crate under rusty_alloc-api (already in the graph, same version and patch), for the allocator tests
 # that look at its heap registry (`rusty_alloc::init`): a heap left behind by an ended thread stays registered.
 rusty_alloc = "=2.7.0"
@@ -94,7 +95,7 @@ wgpu = { workspace = true, features = ["metal", "vulkan"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); ownership_check: Win32_System_Registry (ACCOUNT_TS); sorceress: Win32_UI_Input_KeyboardAndMouse
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); cookie_check/ownership_check: Win32_System_Registry (MachineGuid/ACCOUNT_TS) + Win32_Storage_FileSystem (GetVolumeInformationW); sorceress: Win32_UI_Input_KeyboardAndMouse
 # gamepad: the live device backend of `ui::gamepad` (Windows Gaming Input), only with the feature `world`; tests use the synthetic backend.
 gilrs = { version = "=0.11.2", default-features = false, features = ["wgi"], optional = true }
 

@@ -109,7 +109,7 @@ def verify_components(root: Path, revisions: dict, server_rev: str) -> Component
     dxc = licences.dxc_pins()
     for name in licences.DXC_FILES:
         x64(runtime / name)
-    launchers = {name: gate.sha256(root / "d2r-client/tools/package" / name) for name in LAUNCHERS}
+    launchers = {name: gate.sha256(package.launcher_path(name, root / "d2r-client")) for name in LAUNCHERS}
     gateway = {name: hashes[f"runtime/{name}"] for name in GATEWAY_FILES}
     # Windows may retain a lower-case dxc directory on extraction. Canonicalize ZIP names.
     actual = {name.removeprefix("runtime/").lower(): h for name, h in hashes.items() if name.startswith("runtime/")}

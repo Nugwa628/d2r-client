@@ -22,7 +22,7 @@ use std::net::{Ipv4Addr, SocketAddrV4, ToSocketAddrs as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use server::ServerConfig;
+use server::{HostProofTls, ServerConfig};
 
 /// The settings ids (d2r-options `online`).
 pub(super) const PUBLIC_ID: &str = d2r_ui::options::store::online::ids::TCPIP_PUBLIC;
@@ -72,7 +72,20 @@ impl Flags {
             .or_else(|| env("D2R_TCPIP_SERVER_DATA_DIR").map(PathBuf::from))
             .or_else(|| env("D2R_GAME").map(PathBuf::from))
             .unwrap_or_else(installed_game);
-        ServerConfig { exe, data, data_dir, ready_timeout: READY_TIMEOUT }
+        let realm_proof_tls = if !crate::realm_proof::is_disabled()
+            && crate::realm_proof::prepared_login().is_some()
+        {
+            match crate::realm_proof::EphemeralHostCertFiles::generate() {
+                Ok(files) => HostProofTls::Ready(std::sync::Arc::new(files)),
+                Err(err) => {
+                    eprintln!("tcpip-ui: failed to generate ephemeral TLS identity for serve-control: {err}");
+                    HostProofTls::Failed(err)
+                }
+            }
+        } else {
+            HostProofTls::Disabled
+        };
+        ServerConfig { exe, data, data_dir, ready_timeout: READY_TIMEOUT, realm_proof_tls }
     }
 }
 

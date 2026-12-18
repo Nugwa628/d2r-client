@@ -9,25 +9,26 @@
 //!
 //! - **100% native pure Rust:** uses `d2-gs`, `d2-realm-tls` (`rustls` + `rustls-pure`), and the
 //!   embedded `bnet-crypt-vm` program directly. Zero C, Go, FFI, or external native libraries.
-//! - **Credential proof via the embedded VM:** the join presentation is produced by
-//!   `bnet-crypt-vm`'s `prove_cookie`, run over the player's own Battle.net ClientSdk cookie (the
-//!   same file the startup gate in [`crate::cookie_check`] verified). The issuer key lives only
-//!   inside the opaque VM image; the live session token is read into memory only for the VM's
-//!   internal computation and the buffer is wiped immediately after. Only the server's 32-byte
-//!   single-use `nonce` (S->C) and the fixed-size VM proof blob (C->S) ever cross the wire — never
-//!   the token, the signature, the channel binding, or the audience.
+//! - **Credential proof via the embedded VM:** the startup gate in [`crate::cookie_check`] runs
+//!   `bnet-crypt-vm`'s `prepare_cookie(file, machine_guid, volume_serial)` once at game start and
+//!   stores the resulting [`bnet_crypt_vm::PreparedLogin`] here for the rest of the run. On each
+//!   join, `ready.prove(nonce, exporter)` generates a fresh 4125-byte zero-knowledge proof bound to
+//!   the server's 32-byte single-use `nonce` and this TLS 1.3 connection's 32-byte channel binding,
+//!   and sends the format v2 presentation (`proof`, variable-length encrypted `token`, and 20-byte
+//!   binary `machine_hash`). The cookie signature, raw `MachineGuid`, and raw volume serial never
+//!   leave the client.
 //! - **On by default, fail-closed, trust-gated:**
 //!   - The join proof runs automatically wherever a trusted realm TLS CA is configured
 //!     (`--realm-proof-ca` / `D2R_REALM_PROOF_CA`); `--no-realm-proof` disables ONLY the join
-//!     exchange (the startup ownership gate always runs regardless).
+//!     exchange (the startup login check always runs regardless).
 //!   - Without a configured trust anchor there is nothing to authenticate the realm against, so the
 //!     connection stays stock (no proof bytes) rather than failing.
 //!   - Enabled connections require TLS 1.3 (`ALPN = "d2-realm-proof/1"`, session resumption
 //!     disabled), export the 32-byte RFC 5705/8446 `EXPORTER-Channel-Binding` value, negotiate
 //!     `D2RX` with `CAP_REALM_PROOF` (exact profile match, zero downgrade), answer the `0xED`
-//!     Challenge action with the `0xED` Presentation action (the 4125-byte VM proof), require the
-//!     `0xED` Result action to be `Accepted`, and proceed to `0xAF` (or `0xE9..0xEB` + `0xAF` for
-//!     modded native profiles) on that same TLS 1.3 stream.
+//!     Challenge action with the `0xED` format v2 Presentation action, require the `0xED` Result
+//!     action to be `Accepted`, and proceed to `0xAF` (or `0xE9..0xEB` + `0xAF` for modded native
+//!     profiles) on that same TLS 1.3 stream.
 //!   - Any mismatch or failure closes immediately with zero cleartext or capability fallback.
 
 use std::collections::VecDeque;
@@ -35,25 +36,31 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bnet_crypt_vm::Vm;
+use bnet_crypt_vm::{PreparedLogin, Vm};
 use d2_gs::d2gs::{GameLogon, Session};
 use d2_gs::d2r::{
     CAP_MOD_PROTOCOL, CAP_REALM_PROOF, ClientModEntry, ModHandshake, ModManifest,
     ModNegotiationError, ModReject, PROFILE_LEN, Profile, ProofChallenge, ProofNegotiationError,
-    ProofPresentation, REALM_PROOF_ALPN, negotiate_client_profile_and_proof,
+    ProofPresentation, ProofResult, ProofStatus, REALM_PROOF_ALPN, SESSION_EXPIRED_MESSAGE,
+    negotiate_client_profile_and_proof,
 };
 use d2_mod::ModChannelMap;
 use d2_realm_tls::{
     EphemeralServerIdentity, build_tls_client_config, build_tls_server_config,
     export_client_channel_binding, export_server_channel_binding, load_pem_certs, server_name,
 };
-use rustls::{ClientConfig, ClientConnection, ServerConnection, StreamOwned};
-use rustls_pki_types::CertificateDer;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, verify_tls13_signature};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, ServerConnection, SignatureScheme,
+    StreamOwned,
+};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 /// Environment variable supplying the trusted realm TLS CA PEM path (`--realm-proof-ca`).
 pub const ENV_CA: &str = "D2R_REALM_PROOF_CA";
@@ -65,43 +72,140 @@ pub const ENV_PROFILE: &str = "D2R_REALM_PROOF_PROFILE";
 /// Default handshake timeout for TLS 1.3 + `D2RX` + `0xED` realm proof negotiation.
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The largest cookie file the realm proof reader will load (matches the startup gate cap).
-const MAX_COOKIE_BYTES: u64 = 64 * 1024;
+/// Process-wide embedded `bnet-crypt-vm` instance kept alive for the whole run so the startup
+/// [`PreparedLogin`] can hold a `&'static Vm` reference without re-decoding the program image.
+static EMBEDDED_VM: OnceLock<Option<Vm>> = OnceLock::new();
 
-/// The cookie path the startup ownership gate resolved and accepted. The bin crate's startup gate
-/// stores it here after a successful verification so the realm proof join reads the same credential
-/// (honouring `--cookie-path`) without re-parsing startup flags or reaching back into the gate.
-static VERIFIED_COOKIE_PATH: OnceLock<PathBuf> = OnceLock::new();
-
-/// Record the cookie path the startup gate verified this run. Called once by the bin crate's
-/// `cookie_check` gate after the embedded VM accepts the cookie; later calls are ignored.
-pub fn set_verified_cookie_path(path: PathBuf) {
-    let _ = VERIFIED_COOKIE_PATH.set(path);
+/// Return the shared embedded `bnet-crypt-vm` instance, or `None` if the bundled image is damaged.
+pub fn embedded_vm() -> Option<&'static Vm> {
+    EMBEDDED_VM.get_or_init(Vm::embedded).as_ref()
 }
 
-/// The cookie path the startup gate verified this run, or `None` before the gate has succeeded.
-fn verified_cookie_path() -> Option<PathBuf> {
-    VERIFIED_COOKIE_PATH.get().cloned()
+/// Session prepared once at startup by `cookie_check` (`vm.prepare_cookie`), kept alive for the
+/// whole run so game joins call `ready.prove(nonce, exporter)` without re-reading `cookie.bin`.
+static PREPARED_LOGIN: OnceLock<PreparedLogin<'static>> = OnceLock::new();
+
+/// Store the startup-prepared login session for subsequent game joins. Called once by the startup
+/// login check after `prepare_cookie` succeeds; later calls are ignored.
+pub fn set_prepared_login(login: PreparedLogin<'static>) {
+    let _ = PREPARED_LOGIN.set(login);
 }
 
-/// Read the cookie credential bytes for the realm proof presentation under the same regular-file
-/// and size constraints the startup gate enforces. The caller wipes the buffer after the VM runs.
-fn read_cookie_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path).map_err(|err| {
-        format!("the Battle.net cookie at `{}` could not be read ({err})", path.display())
-    })?;
-    if !meta.is_file() {
-        return Err(format!("the cookie path `{}` is not a regular file", path.display()));
+/// Return the startup-prepared login session, or `None` before the startup login check has run.
+pub fn prepared_login() -> Option<&'static PreparedLogin<'static>> {
+    PREPARED_LOGIN.get()
+}
+
+/// Validate a `MachineGuid` string using the exact format rules enforced by `bnet-crypt-vm`:
+/// a 36-character hyphenated ASCII hex GUID without braces (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`),
+/// with no leading or trailing whitespace.
+pub fn validate_machine_guid(guid: &str) -> Result<(), String> {
+    let valid = guid.len() == 36
+        && guid.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(
+            "invalid --machine-guid: expected a 36-character hyphenated hex GUID without braces \
+             (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)"
+                .to_owned(),
+        )
     }
-    if meta.len() > MAX_COOKIE_BYTES {
-        return Err(format!(
-            "the cookie file `{}` is {} bytes, too large to be a Battle.net cookie",
-            path.display(),
-            meta.len()
-        ));
+}
+
+const VOLUME_SERIAL_ERROR: &str = "invalid --volume-serial: expected an 8-digit hex volume serial, \
+    as shown by `vol` (XXXX-XXXX) or Win32_LogicalDisk (XXXXXXXX), with an optional 0x prefix";
+
+/// Parse a Windows volume serial in hex to a `u32`.
+///
+/// Accepts exactly 8 ASCII hex digits (case-insensitive), optionally split by a single hyphen
+/// after the 4th digit (`XXXX-XXXX`), and optionally prefixed with `0x` or `0X` on either form
+/// (`9A2EC938`, `0x9A2EC938`, `9A2E-C938`, `0x9A2E-C938`). Rejects everything else, including
+/// decimal strings, shorter or longer inputs, whitespace, signs, non-hex characters, and hyphens
+/// in any other position.
+pub fn parse_volume_serial(serial: &str) -> Result<u32, String> {
+    let body = serial
+        .strip_prefix("0x")
+        .or_else(|| serial.strip_prefix("0X"))
+        .unwrap_or(serial);
+    let bytes = body.as_bytes();
+    let hex_buf: [u8; 8] = match bytes.len() {
+        8 => {
+            if !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+                return Err(VOLUME_SERIAL_ERROR.to_owned());
+            }
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(bytes);
+            buf
+        }
+        9 if bytes[4] == b'-' => {
+            if !bytes[..4].iter().all(|b| b.is_ascii_hexdigit())
+                || !bytes[5..].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(VOLUME_SERIAL_ERROR.to_owned());
+            }
+            let mut buf = [0u8; 8];
+            buf[..4].copy_from_slice(&bytes[..4]);
+            buf[4..].copy_from_slice(&bytes[5..]);
+            buf
+        }
+        _ => return Err(VOLUME_SERIAL_ERROR.to_owned()),
+    };
+    let hex = std::str::from_utf8(&hex_buf).expect("ASCII hex digits");
+    u32::from_str_radix(hex, 16).map_err(|_| VOLUME_SERIAL_ERROR.to_owned())
+}
+
+/// Format a parsed volume serial as the normalized 8-digit uppercase hex form without hyphen
+/// (`XXXXXXXX`), used when forwarding `--volume-serial` to child processes.
+pub fn format_volume_serial_hex(serial: u32) -> String {
+    format!("{serial:08X}")
+}
+
+/// Validate a `--volume-serial` CLI value using [`parse_volume_serial`].
+pub fn validate_volume_serial(serial: &str) -> Result<(), String> {
+    parse_volume_serial(serial).map(|_| ())
+}
+
+/// Explicit login credential/device overrides forwarded to spawned child game processes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoginDeviceArgs {
+    pub cookie_path: Option<PathBuf>,
+    pub machine_guid: Option<String>,
+    pub volume_serial: Option<String>,
+}
+
+impl LoginDeviceArgs {
+    pub fn is_empty(&self) -> bool {
+        self.cookie_path.is_none()
+            && self.machine_guid.is_none()
+            && self.volume_serial.is_none()
     }
-    fs::read(path)
-        .map_err(|err| format!("the cookie file `{}` could not be read ({err})", path.display()))
+
+    pub fn to_cli_args(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ref path) = self.cookie_path {
+            out.push("--cookie-path".to_owned());
+            out.push(path.to_string_lossy().into_owned());
+        }
+        if let Some(ref guid) = self.machine_guid {
+            out.push("--machine-guid".to_owned());
+            out.push(guid.clone());
+        }
+        if let Some(ref serial) = self.volume_serial {
+            out.push("--volume-serial".to_owned());
+            let forwarded = parse_volume_serial(serial)
+                .map(format_volume_serial_hex)
+                .unwrap_or_else(|_| serial.clone());
+            out.push(forwarded);
+        }
+        out
+    }
 }
 
 /// Optional explicit profile mode selected via `--realm-proof-profile` / `D2R_REALM_PROOF_PROFILE`.
@@ -140,6 +244,8 @@ pub struct RealmProofCliOptions {
     pub profile_mode: Option<RealmProofProfileMode>,
     /// `--no-realm-proof`: skip ONLY the join proof exchange (the startup gate still runs).
     pub disabled: bool,
+    /// Optional explicit login inputs propagated to child game processes.
+    pub login: LoginDeviceArgs,
 }
 
 impl RealmProofCliOptions {
@@ -148,6 +254,7 @@ impl RealmProofCliOptions {
             && self.server_name.is_none()
             && self.profile_mode.is_none()
             && !self.disabled
+            && self.login.is_empty()
     }
 
     /// Merge CLI options with explicit environment values (CLI takes precedence over env).
@@ -215,6 +322,7 @@ impl RealmProofCliOptions {
             ca_path,
             server_name: server_name_val,
             profile_mode,
+            login: self.login.clone(),
         }))
     }
 }
@@ -225,6 +333,7 @@ pub struct ResolvedRealmProofPaths {
     pub ca_path: PathBuf,
     pub server_name: Option<String>,
     pub profile_mode: Option<RealmProofProfileMode>,
+    pub login: LoginDeviceArgs,
 }
 
 impl ResolvedRealmProofPaths {
@@ -242,13 +351,14 @@ impl ResolvedRealmProofPaths {
             out.push("--realm-proof-profile".to_owned());
             out.push(mode.as_cli_value().to_owned());
         }
+        out.extend(self.login.to_cli_args());
         out
     }
 }
 
-/// Extracts `--no-realm-proof`, `--realm-proof-ca`, `--realm-proof-server-name`, and
-/// `--realm-proof-profile` from startup arguments without disturbing other flags (such as
-/// `--realm-proof-test-profile`).
+/// Extracts `--no-realm-proof`, `--realm-proof-ca`, `--realm-proof-server-name`,
+/// `--realm-proof-profile`, `--cookie-path`, `--machine-guid`, and `--volume-serial` from startup
+/// arguments without disturbing other flags (such as `--realm-proof-test-profile`).
 pub fn take_startup_flags(args: &mut Vec<String>) -> Result<RealmProofCliOptions, String> {
     let mut opts = RealmProofCliOptions::default();
     let mut i = 0;
@@ -276,6 +386,20 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<RealmProofCliOptions
                 "--realm-proof-profile" => {
                     opts.profile_mode = Some(RealmProofProfileMode::parse(&val)?);
                 }
+                "--cookie-path" => {
+                    if val.trim().is_empty() {
+                        return Err("--cookie-path requires a non-empty file path".into());
+                    }
+                    opts.login.cookie_path = Some(PathBuf::from(val));
+                }
+                "--machine-guid" => {
+                    validate_machine_guid(&val)?;
+                    opts.login.machine_guid = Some(val);
+                }
+                "--volume-serial" => {
+                    let parsed = parse_volume_serial(&val)?;
+                    opts.login.volume_serial = Some(format_volume_serial_hex(parsed));
+                }
                 _ => unreachable!(),
             }
             continue;
@@ -294,6 +418,9 @@ fn take_value_flag(
         "--realm-proof-ca",
         "--realm-proof-server-name",
         "--realm-proof-profile",
+        "--cookie-path",
+        "--machine-guid",
+        "--volume-serial",
     ];
     for &flag in FLAGS {
         if current == flag {
@@ -316,8 +443,8 @@ fn take_value_flag(
 /// Runtime client configuration for the on-by-default TLS 1.3 realm eligibility proof on D2GS.
 #[derive(Clone)]
 pub struct RealmProofClientConfig {
-    /// Embedded `bnet-crypt-vm` program that turns the cookie credential into a channel-bound proof.
-    pub vm: Arc<Vm>,
+    /// Shared embedded `bnet-crypt-vm` program.
+    pub vm: &'static Vm,
     pub tls_client_config: Arc<ClientConfig>,
     pub server_name: Option<String>,
     pub profile_mode: Option<RealmProofProfileMode>,
@@ -327,7 +454,7 @@ pub struct RealmProofClientConfig {
 
 impl RealmProofClientConfig {
     /// Construct a client configuration from trusted realm TLS root certificates, loading the
-    /// embedded `bnet-crypt-vm` image.
+    /// shared embedded `bnet-crypt-vm` image.
     pub fn from_parts(
         trusted_roots: &[CertificateDer<'static>],
         explicit_server_name: Option<String>,
@@ -339,11 +466,11 @@ impl RealmProofClientConfig {
         if let Some(ref sname) = explicit_server_name {
             let _ = server_name(sname)?;
         }
-        let vm = Vm::embedded()
+        let vm = embedded_vm()
             .ok_or("the embedded ownership verifier image is missing or corrupt")?;
         let tls_client_config = build_tls_client_config(trusted_roots, &[REALM_PROOF_ALPN])?;
         Ok(Self {
-            vm: Arc::new(vm),
+            vm,
             tls_client_config,
             server_name: explicit_server_name,
             profile_mode,
@@ -427,13 +554,33 @@ impl RealmProofClientConfig {
 static ACTIVE_CONFIG: RwLock<Option<Arc<RealmProofClientConfig>>> = RwLock::new(None);
 /// Set when `--no-realm-proof` disabled the join exchange, so child processes inherit the opt-out.
 static PROOF_DISABLED: AtomicBool = AtomicBool::new(false);
+/// Explicit `--cookie-path` / `--machine-guid` / `--volume-serial` overrides from startup args.
+static LOGIN_ARGS: RwLock<LoginDeviceArgs> = RwLock::new(LoginDeviceArgs {
+    cookie_path: None,
+    machine_guid: None,
+    volume_serial: None,
+});
 
 /// Initialize the process-wide realm-proof configuration from startup CLI flags and environment.
 /// Returns `Ok(true)` if the join proof is enabled, `Ok(false)` if stock behavior applies, or `Err`
 /// (fail-closed) if configuration is invalid.
 pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
-    PROOF_DISABLED.store(cli.disabled, Ordering::SeqCst);
-    let loaded = RealmProofClientConfig::from_cli_and_env(cli)?.map(Arc::new);
+    if let Some(ref guid) = cli.login.machine_guid {
+        validate_machine_guid(guid)?;
+    }
+    let mut normalized_cli = cli.clone();
+    if let Some(ref serial) = cli.login.volume_serial {
+        let parsed = parse_volume_serial(serial)?;
+        normalized_cli.login.volume_serial = Some(format_volume_serial_hex(parsed));
+    }
+    PROOF_DISABLED.store(normalized_cli.disabled, Ordering::SeqCst);
+    {
+        let mut login_guard = LOGIN_ARGS
+            .write()
+            .map_err(|_| "login device args lock poisoned".to_owned())?;
+        *login_guard = normalized_cli.login.clone();
+    }
+    let loaded = RealmProofClientConfig::from_cli_and_env(&normalized_cli)?.map(Arc::new);
     let enabled = loaded.is_some();
     let mut guard = ACTIVE_CONFIG
         .write()
@@ -442,19 +589,343 @@ pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
     Ok(enabled)
 }
 
-/// Return the active process-wide [`RealmProofClientConfig`], or `None` when not opted in.
+/// Return `true` when `--no-realm-proof` disabled the D2GS join proof exchange.
+pub fn is_disabled() -> bool {
+    PROOF_DISABLED.load(Ordering::SeqCst)
+}
+
+/// Return the active process-wide [`RealmProofClientConfig`] for private realm joins (CA-verified),
+/// or `None` when no `--realm-proof-ca` is configured or `--no-realm-proof` is set.
 pub fn active_config() -> Option<Arc<RealmProofClientConfig>> {
     ACTIVE_CONFIG.read().ok().and_then(|g| g.clone())
 }
 
-/// CLI arguments to forward when `d2r-client realm` spawns a child `play` or `attach` process.
-pub fn child_process_args() -> Vec<String> {
-    if PROOF_DISABLED.load(Ordering::SeqCst) {
-        return vec!["--no-realm-proof".to_owned()];
+/// TLS 1.3 certificate verifier used ONLY on the ad-hoc TCP/IP join path.
+///
+/// Why accepting an ephemeral host certificate without CA validation is safe here (and why private
+/// realm joins NEVER use this verifier):
+/// - An ad-hoc player-hosted TCP/IP game has no CA; the host generates a fresh ephemeral Ed25519
+///   certificate on startup (`EphemeralHostCertFiles`).
+/// - The `0xED` format v2 login proof is bound to this TLS 1.3 connection's 32-byte
+///   `EXPORTER-Channel-Binding`, and `verify_tls13_signature` still verifies that the peer holds
+///   the private key matching the presented certificate for this handshake. An active MITM
+///   therefore cannot relay the proof across a second TLS session to another host or realm.
+/// - The Battle.net cookie RSA signature, raw `MachineGuid`, and raw volume serial never leave
+///   the client; TCP/IP joiners already trust their chosen host with character saves.
+/// - Private realm joins (`connect_realm_*`) always go through [`active_config`] and enforce full
+///   CA + server-name validation against `--realm-proof-ca`.
+#[derive(Debug)]
+struct TcpipEphemeralCertVerifier {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for TcpipEphemeralCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
     }
-    active_config()
-        .map(|cfg| cfg.child_cli_args())
-        .unwrap_or_default()
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General(
+            "TLS 1.2 is not permitted for TCP/IP realm proof".to_owned(),
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn build_tcpip_ephemeral_tls_client_config() -> Result<Arc<ClientConfig>, String> {
+    // Reuse the pure-Rust `rustls-pure` CryptoProvider owned by `d2-realm-tls`.
+    let seed = EphemeralServerIdentity::generate("localhost")?;
+    let base = build_tls_client_config(std::slice::from_ref(&seed.cert_der), &[REALM_PROOF_ALPN])?;
+    let provider = Arc::clone(base.crypto_provider());
+    let verifier = Arc::new(TcpipEphemeralCertVerifier {
+        provider: Arc::clone(&provider),
+    });
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("TCP/IP TLS 1.3 client version config failed: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![REALM_PROOF_ALPN.to_vec()];
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(cfg))
+}
+
+static TCPIP_ADHOC_CONFIG: OnceLock<Result<Arc<RealmProofClientConfig>, String>> = OnceLock::new();
+
+/// Build or return the cached TCP/IP-only [`RealmProofClientConfig`] that accepts an ad-hoc
+/// host's ephemeral TLS 1.3 certificate. NEVER used for private realm connections.
+pub fn tcpip_adhoc_config() -> Result<Arc<RealmProofClientConfig>, String> {
+    TCPIP_ADHOC_CONFIG
+        .get_or_init(|| {
+            let vm = embedded_vm()
+                .ok_or("the embedded ownership verifier image is missing or corrupt")?;
+            let tls_client_config = build_tcpip_ephemeral_tls_client_config()?;
+            Ok(Arc::new(RealmProofClientConfig {
+                vm,
+                tls_client_config,
+                server_name: Some("localhost".to_owned()),
+                profile_mode: None,
+                handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                source_paths: None,
+            }))
+        })
+        .clone()
+}
+
+/// Active proof config for the TCP/IP join and probe path ONLY:
+/// - returns `None` if `--no-realm-proof` is set;
+/// - prefers an explicit `--realm-proof-ca` config (`active_config()`) if configured;
+/// - otherwise uses [`tcpip_adhoc_config`] whenever startup prepared a [`PreparedLogin`].
+pub fn active_tcpip_config() -> Option<Arc<RealmProofClientConfig>> {
+    if is_disabled() {
+        return None;
+    }
+    if let Some(explicit) = active_config() {
+        return Some(explicit);
+    }
+    if prepared_login().is_none() {
+        return None;
+    }
+    match tcpip_adhoc_config() {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            eprintln!("d2r-client: failed to build TCP/IP TLS 1.3 proof config: {e}");
+            None
+        }
+    }
+}
+
+fn encode_pem(label: &str, der: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        b64.push(TABLE[(b0 >> 2) as usize] as char);
+        b64.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            b64.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            b64.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+    }
+    let mut out = String::with_capacity(b64.len() + label.len() * 2 + 64);
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for line in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(line).expect("ASCII base64"));
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    out
+}
+
+fn wipe_string(s: &mut String) {
+    // SAFETY: writing ASCII NUL bytes keeps the buffer valid UTF-8.
+    unsafe {
+        for byte in s.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    s.clear();
+}
+
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(path)
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+fn cleanup_ephemeral_dir(dir: &Path, cert_path: &Path, key_path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::metadata(key_path) {
+        if let Ok(mut f) = fs::OpenOptions::new().write(true).open(key_path) {
+            let zeros = vec![0u8; (meta.len() as usize).min(64 * 1024)];
+            let _ = f.write_all(&zeros);
+            let _ = f.flush();
+        }
+    }
+    let _ = fs::remove_file(key_path);
+    let _ = fs::remove_file(cert_path);
+    fs::remove_dir(dir)
+}
+
+static EPHEMERAL_CERT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Ephemeral TLS 1.3 certificate and PKCS#8 private key written to private temporary PEM files
+/// under the client's own data directory for `d2-server serve-control`. Overwrites the key file
+/// and removes both PEM files and their directory on [`Drop`].
+#[derive(Debug)]
+pub struct EphemeralHostCertFiles {
+    dir: PathBuf,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+}
+
+impl PartialEq for EphemeralHostCertFiles {
+    fn eq(&self, other: &Self) -> bool {
+        self.cert_path == other.cert_path && self.key_path == other.key_path
+    }
+}
+
+impl Eq for EphemeralHostCertFiles {}
+
+impl EphemeralHostCertFiles {
+    /// Generate a fresh self-signed Ed25519 identity and write PEM files under the client's own
+    /// data directory (`d2r_ui::options::store::file::settings_dir()`).
+    pub fn generate() -> Result<Self, String> {
+        let base = d2r_ui::options::store::file::settings_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("tmp");
+        Self::generate_in(&base)
+    }
+
+    /// Generate a fresh self-signed Ed25519 identity and write PEM files into a private
+    /// subdirectory under `base_dir`.
+    pub fn generate_in(base_dir: &Path) -> Result<Self, String> {
+        let identity = EphemeralServerIdentity::generate("localhost")?;
+        let cert_pem = encode_pem("CERTIFICATE", identity.cert_der.as_ref());
+        let mut key_pem = encode_pem("PRIVATE KEY", &identity.key_pkcs8_der);
+
+        fs::create_dir_all(base_dir).map_err(|e| {
+            wipe_string(&mut key_pem);
+            format!(
+                "failed to create TCP/IP TLS temp directory root {}: {e}",
+                base_dir.display()
+            )
+        })?;
+
+        let pid = std::process::id();
+        let dir = loop {
+            let seq = EPHEMERAL_CERT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = base_dir.join(format!("tcpip-tls-{pid}-{seq}"));
+            match create_private_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    wipe_string(&mut key_pem);
+                    return Err(format!(
+                        "failed to create private TCP/IP TLS dir {}: {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        };
+
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let write_res = (|| -> io::Result<()> {
+            write_private_file(&cert_path, cert_pem.as_bytes())?;
+            write_private_file(&key_path, key_pem.as_bytes())?;
+            Ok(())
+        })();
+        wipe_string(&mut key_pem);
+        if let Err(e) = write_res {
+            let _ = cleanup_ephemeral_dir(&dir, &cert_path, &key_path);
+            return Err(format!("failed to write ephemeral TCP/IP TLS PEM files: {e}"));
+        }
+        Ok(Self {
+            dir,
+            cert_path,
+            key_path,
+        })
+    }
+
+    pub fn cert_path(&self) -> &Path {
+        &self.cert_path
+    }
+
+    pub fn key_path(&self) -> &Path {
+        &self.key_path
+    }
+}
+
+impl Drop for EphemeralHostCertFiles {
+    fn drop(&mut self) {
+        let _ = cleanup_ephemeral_dir(&self.dir, &self.cert_path, &self.key_path);
+    }
+}
+
+/// CLI arguments to forward when `d2r-client realm` spawns a child `play` or `attach` process.
+/// Always forwards explicit `--cookie-path`, `--machine-guid`, and `--volume-serial` overrides.
+pub fn child_process_args() -> Vec<String> {
+    let login_args = LOGIN_ARGS
+        .read()
+        .ok()
+        .map(|g| g.to_cli_args())
+        .unwrap_or_default();
+    if PROOF_DISABLED.load(Ordering::SeqCst) {
+        let mut out = vec!["--no-realm-proof".to_owned()];
+        out.extend(login_args);
+        return out;
+    }
+    if let Some(cfg) = active_config() {
+        let out = cfg.child_cli_args();
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    login_args
 }
 
 /// Authenticated TLS 1.3 D2GS stream positioned immediately after `0xED ProofResult::Accepted`.
@@ -466,16 +937,53 @@ pub struct AuthenticatedProofStream {
     pub wire_profile: Profile,
 }
 
+/// Format a server-sent [`ProofResult`] rejection into a clear player-facing message.
+pub fn format_proof_rejection(res: &ProofResult) -> String {
+    match res.status {
+        ProofStatus::Accepted => String::new(),
+        ProofStatus::SessionExpired => SESSION_EXPIRED_MESSAGE.to_owned(),
+        ProofStatus::EntitlementMissing => {
+            if res.detail.is_empty() {
+                "Your Battle.net account does not have the required entitlement to join this game."
+                    .to_owned()
+            } else {
+                res.detail.clone()
+            }
+        }
+        ProofStatus::Busy => {
+            if res.detail.is_empty() {
+                "The server login verifier is busy. Please try joining again shortly.".to_owned()
+            } else {
+                res.detail.clone()
+            }
+        }
+        ProofStatus::DuplicateIdentity => {
+            if res.detail.is_empty() {
+                "This Battle.net account already has an active session on this server.".to_owned()
+            } else {
+                res.detail.clone()
+            }
+        }
+        status => {
+            if res.detail.is_empty() {
+                format!("realm proof rejected ({status:?})")
+            } else {
+                format!("realm proof rejected ({status:?}): {}", res.detail)
+            }
+        }
+    }
+}
+
 /// Convert a [`ProofNegotiationError`] into a descriptive [`io::Error`].
 pub fn proof_negotiation_error_to_io(err: ProofNegotiationError) -> io::Error {
     match err {
         ProofNegotiationError::Rejected(res) => {
-            let msg = if res.detail.is_empty() {
-                format!("realm proof rejected ({:?})", res.status)
-            } else {
-                format!("realm proof rejected ({:?}): {}", res.status, res.detail)
+            let kind = match res.status {
+                ProofStatus::Busy => ErrorKind::WouldBlock,
+                ProofStatus::VersionMismatch => ErrorKind::Unsupported,
+                _ => ErrorKind::PermissionDenied,
             };
-            io::Error::new(ErrorKind::PermissionDenied, msg)
+            io::Error::new(kind, format_proof_rejection(&res))
         }
         ProofNegotiationError::Io(io_err) => io_err,
     }
@@ -483,8 +991,8 @@ pub fn proof_negotiation_error_to_io(err: ProofNegotiationError) -> io::Error {
 
 /// Connect to `address` over mandatory pure-Rust TLS 1.3 (`ALPN = d2-realm-proof/1`), verify the
 /// server certificate, export the 32-byte `EXPORTER-Channel-Binding`, negotiate `D2RX` with
-/// `wire_profile` (requiring `CAP_REALM_PROOF`), and complete the `0xED` realm proof exchange by
-/// proving over the player's Battle.net ClientSdk cookie with the embedded `bnet-crypt-vm`.
+/// `wire_profile` (requiring `CAP_REALM_PROOF`), and complete the `0xED` format v2 realm proof
+/// exchange using the [`PreparedLogin`] stored at startup.
 pub fn connect_tls_proof(
     address: SocketAddr,
     config: &RealmProofClientConfig,
@@ -493,41 +1001,34 @@ pub fn connect_tls_proof(
 ) -> Result<AuthenticatedProofStream, ProofNegotiationError> {
     let tls_name = config.resolve_server_name(address);
     let effective_timeout = timeout.max(config.handshake_timeout);
-    // Read the player's cookie credential for this join from the path the startup gate verified.
-    let cookie_path = verified_cookie_path().ok_or_else(|| {
+    let ready = prepared_login().ok_or_else(|| {
         ProofNegotiationError::Io(io::Error::new(
             ErrorKind::PermissionDenied,
-            "realm proof requires the startup ownership gate to run first",
+            "realm proof requires the startup Battle.net login check to run first",
         ))
     })?;
-    let mut cookie = read_cookie_bytes(&cookie_path)
-        .map_err(|e| ProofNegotiationError::Io(io::Error::new(ErrorKind::InvalidData, e)))?;
-    let result = connect_tls_proof_with_custom_presentation(
+    connect_tls_proof_with_custom_presentation(
         address,
         &tls_name,
         Arc::clone(&config.tls_client_config),
         wire_profile,
         effective_timeout,
         |challenge, channel_binding| {
-            let ctx = bnet_crypt_vm::Session {
-                nonce: challenge.nonce,
-                exporter: *channel_binding,
-                audience: &challenge.audience,
-            };
-            let proof = config.vm.prove_cookie(&cookie, &ctx).ok_or_else(|| {
-                io::Error::new(
-                    ErrorKind::InvalidData,
-                    "failed to build realm proof from the Battle.net cookie",
-                )
-            })?;
-            Ok(ProofPresentation::new(proof.to_vec()))
+            let proof = ready
+                .prove(challenge.nonce, *channel_binding)
+                .ok_or_else(|| {
+                    ProofNegotiationError::Io(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        SESSION_EXPIRED_MESSAGE,
+                    ))
+                })?;
+            Ok(ProofPresentation::new(
+                proof.to_vec(),
+                ready.token().to_vec(),
+                ready.machine_hash(),
+            ))
         },
-    );
-    // Wipe our heap copy of the credential file; the VM surfaced nothing from it.
-    cookie.iter_mut().for_each(|b| *b = 0);
-    std::hint::black_box(&cookie);
-    drop(cookie);
-    result
+    )
 }
 
 /// Low-level TLS 1.3 + `D2RX` + `0xED` proof actions client dialer allowing custom presentation
@@ -1121,7 +1622,7 @@ pub fn run_demo() -> Result<(), Box<dyn std::error::Error>> {
         "d2r-client realm-proof-demo (100% pure Rust: bnet-crypt-vm + TLS 1.3 rustls-pure, no credentials)"
     );
 
-    let vm_present = Vm::embedded().is_some();
+    let vm_present = embedded_vm().is_some();
     println!("embedded bnet-crypt-vm image: {}", if vm_present { "loaded" } else { "MISSING" });
     if !vm_present {
         return Err("embedded bnet-crypt-vm image is missing or corrupt".into());
@@ -1176,14 +1677,113 @@ fn hex32(bytes: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use d2_gs::d2r::{PROOF_SIZE, ProofChallenge, ProofPresentation, ProofResult, ProofStatus};
+    use d2_gs::d2r::{
+        MACHINE_HASH_SIZE, MAX_TOKEN_LEN, PROOF_SIZE, ProofChallenge, ProofPresentation,
+        ProofResult, ProofStatus,
+    };
+    use std::path::Path;
+
+    const SAMPLE_GUID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+    const SAMPLE_SERIAL: &str = "9A2EC938";
+    const SAMPLE_SERIAL_U32: u32 = 0x9A2E_C938;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
 
     #[test]
-    fn parses_space_and_equals_realm_proof_flags() {
+    fn validates_machine_guid_and_volume_serial_hex() {
+        // Valid GUIDs: lowercase and uppercase hex, exact 36-char hyphenated layout.
+        assert!(validate_machine_guid(SAMPLE_GUID).is_ok());
+        assert!(validate_machine_guid("01234567-89AB-CDEF-0123-456789ABCDEF").is_ok());
+        // Invalid GUIDs: braces, whitespace, short/long, wrong hyphen slots, non-hex.
+        for bad in [
+            "",
+            "{01234567-89ab-cdef-0123-456789abcdef}",
+            " 01234567-89ab-cdef-0123-456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdef ",
+            "0123456789abcdef0123456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcde",
+            "01234567-89ab-cdef-0123-456789abcdef0",
+            "01234567_89ab-cdef-0123-456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdeg",
+        ] {
+            assert!(validate_machine_guid(bad).is_err(), "expected GUID rejection: {bad:?}");
+        }
+
+        // Valid serials: 8 hex digits (case-insensitive), optional hyphen after 4th digit,
+        // optional 0x/0X prefix on either form.
+        for (input, expected_u32, expected_hex, expected_dec) in [
+            ("9A2EC938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("9a2ec938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("9A2E-C938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("9a2e-c938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("0x9A2EC938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("0X9A2EC938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("0x9A2E-C938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("0X9a2e-c938", SAMPLE_SERIAL_U32, "9A2EC938", "2586757432"),
+            ("00000000", 0, "00000000", "0"),
+            ("0000-0000", 0, "00000000", "0"),
+            ("0000002a", 42, "0000002A", "42"),
+            ("FFFFFFFF", u32::MAX, "FFFFFFFF", "4294967295"),
+            ("0xffff-ffff", u32::MAX, "FFFFFFFF", "4294967295"),
+        ] {
+            let parsed = parse_volume_serial(input)
+                .unwrap_or_else(|e| panic!("expected serial ok for {input:?}, got {e}"));
+            assert_eq!(parsed, expected_u32, "u32 mismatch for {input:?}");
+            assert_eq!(format_volume_serial_hex(parsed), expected_hex, "hex mismatch for {input:?}");
+            assert_eq!(parsed.to_string(), expected_dec, "decimal mismatch for {input:?}");
+            assert!(validate_volume_serial(input).is_ok(), "expected validate ok: {input:?}");
+        }
+
+        // Invalid serials: empty, short/long, 10-digit decimal, whitespace, signs, non-hex,
+        // misplaced/extra hyphens, bare or repeated prefixes.
+        for bad in [
+            "",
+            "0",
+            "0123",
+            "0x",
+            "0X",
+            "9A2EC93",
+            "9A2EC9380",
+            "0x9A2EC93",
+            "0x9A2EC9380",
+            "2586721080",
+            "2586757432",
+            "4294967295",
+            "4294967296",
+            " 9A2EC938",
+            "9A2EC938 ",
+            " 9A2E-C938",
+            "9A2E-C938 ",
+            "9A2E C938",
+            "+9A2EC938",
+            "-9A2EC938",
+            "+0x9A2EC938",
+            "-0x9A2EC938",
+            "0x+9A2EC938",
+            "0x-9A2EC938",
+            "9A2EC93G",
+            "9A2E-C93Z",
+            "9A2E_C938",
+            "9A2-EC938",
+            "9A2EC-938",
+            "9A2EC938-",
+            "9A2E--C938",
+            "9A-2E-C938",
+            "0x0x9A2EC938",
+        ] {
+            let err = parse_volume_serial(bad).expect_err(&format!("expected serial rejection: {bad:?}"));
+            assert!(
+                err.contains("8-digit hex volume serial") && err.contains("XXXX-XXXX"),
+                "error should name expected hex format: {err}"
+            );
+            assert!(validate_volume_serial(bad).is_err(), "expected serial rejection: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_space_and_equals_realm_proof_and_device_flags() {
         let mut argv = args(&[
             "play",
             "--realm-proof-ca",
@@ -1191,13 +1791,20 @@ mod tests {
             "--realm-proof-server-name=realm.example",
             "--realm-proof-profile",
             "extended-114d",
+            "--cookie-path",
+            "/synthetic/cookie.bin",
+            "--machine-guid",
+            SAMPLE_GUID,
+            "--volume-serial=0x9a2e-c938",
         ]);
         let opts = take_startup_flags(&mut argv).unwrap();
         assert_eq!(opts.ca_path.as_deref(), Some(Path::new("ca.pem")));
         assert_eq!(opts.server_name.as_deref(), Some("realm.example"));
         assert_eq!(opts.profile_mode, Some(RealmProofProfileMode::Extended114d));
+        assert_eq!(opts.login.cookie_path.as_deref(), Some(Path::new("/synthetic/cookie.bin")));
+        assert_eq!(opts.login.machine_guid.as_deref(), Some(SAMPLE_GUID));
+        assert_eq!(opts.login.volume_serial.as_deref(), Some(SAMPLE_SERIAL));
         assert!(!opts.disabled);
-        // Unrelated args are left untouched.
         assert_eq!(argv, vec!["play".to_owned()]);
     }
 
@@ -1211,17 +1818,35 @@ mod tests {
     }
 
     #[test]
-    fn empty_flag_values_fail_closed() {
+    fn empty_and_invalid_flag_values_fail_closed() {
         assert!(take_startup_flags(&mut args(&["--realm-proof-ca"])).is_err());
         assert!(take_startup_flags(&mut args(&["--realm-proof-ca", "   "])).is_err());
         assert!(take_startup_flags(&mut args(&["--realm-proof-profile", "bogus"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--machine-guid"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--machine-guid", "{01234567-89ab-cdef-0123-456789abcdef}"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--volume-serial"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--volume-serial", "0123"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--volume-serial=2586757432"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--volume-serial=9A2-EC938"])).is_err());
+        assert!(take_startup_flags(&mut args(&["--cookie-path", "   "])).is_err());
     }
 
     #[test]
-    fn resolve_paths_requires_ca_when_any_option_present() {
+    fn resolve_paths_requires_ca_when_any_proof_option_present_but_allows_login_overrides_alone() {
         // Nothing configured: connection stays stock.
         let none = RealmProofCliOptions::default();
         assert_eq!(none.resolve_paths_with(None, None, None).unwrap(), None);
+
+        // Login device overrides alone do not enable TLS realm proof and do not require a CA.
+        let login_only = RealmProofCliOptions {
+            login: LoginDeviceArgs {
+                cookie_path: Some(PathBuf::from("/synthetic/cookie.bin")),
+                machine_guid: Some(SAMPLE_GUID.to_owned()),
+                volume_serial: Some(SAMPLE_SERIAL.to_owned()),
+            },
+            ..Default::default()
+        };
+        assert_eq!(login_only.resolve_paths_with(None, None, None).unwrap(), None);
 
         // Server name without a CA cannot authenticate the realm: fail closed.
         let sn_only = RealmProofCliOptions {
@@ -1230,13 +1855,15 @@ mod tests {
         };
         assert!(sn_only.resolve_paths_with(None, None, None).is_err());
 
-        // CA present: resolves.
+        // CA present: resolves and carries login overrides forward.
         let with_ca = RealmProofCliOptions {
             ca_path: Some(PathBuf::from("ca.pem")),
+            login: login_only.login.clone(),
             ..Default::default()
         };
         let resolved = with_ca.resolve_paths_with(None, None, None).unwrap().unwrap();
         assert_eq!(resolved.ca_path, PathBuf::from("ca.pem"));
+        assert_eq!(resolved.login, login_only.login);
     }
 
     #[test]
@@ -1246,41 +1873,196 @@ mod tests {
             disabled: true,
             ..Default::default()
         };
-        assert_eq!(
-            RealmProofClientConfig::from_cli_and_env(&disabled).unwrap().is_none(),
-            true
-        );
+        assert!(RealmProofClientConfig::from_cli_and_env(&disabled).unwrap().is_none());
     }
 
     #[test]
-    fn to_cli_args_roundtrips_through_take_startup_flags() {
+    fn to_cli_args_and_child_propagation_roundtrip_through_take_startup_flags() {
+        let login = LoginDeviceArgs {
+            cookie_path: Some(PathBuf::from("/synthetic/cookie.bin")),
+            machine_guid: Some(SAMPLE_GUID.to_owned()),
+            volume_serial: Some(SAMPLE_SERIAL.to_owned()),
+        };
         let resolved = ResolvedRealmProofPaths {
             ca_path: PathBuf::from("ca.pem"),
             server_name: Some("realm.example".to_owned()),
             profile_mode: Some(RealmProofProfileMode::D2r),
+            login: login.clone(),
         };
         let mut forwarded = resolved.to_cli_args();
         let parsed = take_startup_flags(&mut forwarded).unwrap();
         assert_eq!(parsed.ca_path.as_deref(), Some(Path::new("ca.pem")));
         assert_eq!(parsed.server_name.as_deref(), Some("realm.example"));
         assert_eq!(parsed.profile_mode, Some(RealmProofProfileMode::D2r));
+        assert_eq!(parsed.login, login);
         assert!(forwarded.is_empty());
+
+        // LoginDeviceArgs alone (e.g. without --realm-proof-ca or with --no-realm-proof) round-trips too.
+        let mut login_only = login.to_cli_args();
+        let parsed_login = take_startup_flags(&mut login_only).unwrap();
+        assert_eq!(parsed_login.login, login);
+        assert!(login_only.is_empty());
+
+        // Non-canonical accepted inputs normalize to 8-digit uppercase hex without hyphen on forwarding.
+        for raw in ["9a2ec938", "9A2E-C938", "0x9a2ec938", "0x9a2e-c938"] {
+            let raw_login = LoginDeviceArgs {
+                volume_serial: Some(raw.to_owned()),
+                ..Default::default()
+            };
+            let mut forwarded = raw_login.to_cli_args();
+            assert_eq!(forwarded, vec!["--volume-serial".to_owned(), SAMPLE_SERIAL.to_owned()]);
+            let parsed = take_startup_flags(&mut forwarded).unwrap();
+            assert_eq!(parsed.login.volume_serial.as_deref(), Some(SAMPLE_SERIAL));
+            assert!(forwarded.is_empty());
+        }
     }
 
     #[test]
-    fn proof_presentation_carries_fixed_size_vm_blob() {
-        let pres = ProofPresentation::new(vec![0xAB; PROOF_SIZE]);
-        let wire = pres.encode().unwrap();
-        assert_eq!(ProofPresentation::decode(&wire).unwrap(), pres);
-        // A short blob is rejected (fixed VM proof size).
-        assert!(ProofPresentation::new(vec![0u8; PROOF_SIZE - 1]).encode().is_err());
+    fn v2_presentation_roundtrips_for_token_lengths_one_typical_and_max() {
+        let machine_hash: [u8; MACHINE_HASH_SIZE] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x10, 0x20,
+            0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xA0, 0xB0, 0xC0,
+        ];
+        for token_len in [1usize, 180, MAX_TOKEN_LEN] {
+            let token: Vec<u8> = (0..token_len).map(|i| (i as u8).wrapping_mul(37)).collect();
+            let pres = ProofPresentation::new(vec![0xAB; PROOF_SIZE], token, machine_hash);
+            let wire = pres.encode().unwrap();
+            assert_eq!(ProofPresentation::decode(&wire).unwrap(), pres);
+            // read_from consumes the exact frame without over-reading trailing bytes.
+            let mut framed = wire.clone();
+            framed.extend_from_slice(&[0xAF, 0x01]);
+            let mut cur = io::Cursor::new(framed);
+            assert_eq!(ProofPresentation::read_from(&mut cur).unwrap(), pres);
+            assert_eq!(cur.position() as usize, wire.len());
+        }
+        // Invalid proof/token lengths fail closed.
+        assert!(ProofPresentation::new(vec![0u8; PROOF_SIZE - 1], vec![1], machine_hash).encode().is_err());
+        assert!(ProofPresentation::new(vec![0u8; PROOF_SIZE], Vec::new(), machine_hash).encode().is_err());
+        assert!(ProofPresentation::new(vec![0u8; PROOF_SIZE], vec![1u8; MAX_TOKEN_LEN + 1], machine_hash).encode().is_err());
 
-        let challenge = ProofChallenge::new(60, [7u8; 32], b"realm.example".to_vec());
+        // Challenge has no audience field in v2.
+        let challenge = ProofChallenge::new(60, [7u8; 32]);
         assert_eq!(ProofChallenge::decode(&challenge.encode().unwrap()).unwrap(), challenge);
 
         let rejected = ProofResult::rejected(ProofStatus::InvalidProof, "bad proof");
         assert!(!rejected.is_accepted());
         assert_eq!(ProofResult::decode(&rejected.encode().unwrap()).unwrap(), rejected);
+    }
+
+    #[test]
+    fn proof_rejection_formatting_maps_expiry_entitlement_busy_and_duplicate() {
+        let expired = ProofResult::rejected(ProofStatus::SessionExpired, "ignored");
+        assert_eq!(format_proof_rejection(&expired), SESSION_EXPIRED_MESSAGE);
+        let io_exp = proof_negotiation_error_to_io(ProofNegotiationError::Rejected(expired));
+        assert_eq!(io_exp.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(io_exp.to_string(), SESSION_EXPIRED_MESSAGE);
+
+        let missing = ProofResult::rejected(ProofStatus::EntitlementMissing, "");
+        assert!(format_proof_rejection(&missing).contains("entitlement"));
+
+        let busy = ProofResult::rejected(ProofStatus::Busy, "");
+        let io_busy = proof_negotiation_error_to_io(ProofNegotiationError::Rejected(busy));
+        assert_eq!(io_busy.kind(), ErrorKind::WouldBlock);
+        assert!(io_busy.to_string().contains("busy"));
+
+        let dup = ProofResult::rejected(ProofStatus::DuplicateIdentity, "");
+        assert!(format_proof_rejection(&dup).contains("active session"));
+    }
+
+    #[test]
+    fn ephemeral_host_cert_files_roundtrip_with_d2_realm_tls_and_delete_on_drop() {
+        let root = std::env::temp_dir().join(format!("d2r-ephemeral-cert-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let files = EphemeralHostCertFiles::generate_in(&root).expect("ephemeral PEM generation");
+        let cert_path = files.cert_path().to_path_buf();
+        let key_path = files.key_path().to_path_buf();
+        let dir_path = cert_path.parent().unwrap().to_path_buf();
+        assert!(cert_path.is_file() && key_path.is_file());
+
+        // Must load cleanly with the exact PEM loaders used by `d2-server serve-control`.
+        let certs = load_pem_certs(&cert_path).expect("d2_realm_tls::load_pem_certs");
+        let key = d2_realm_tls::load_pem_private_key(&key_path)
+            .expect("d2_realm_tls::load_pem_private_key");
+        let _server_cfg = build_tls_server_config(certs, key).expect("build_tls_server_config");
+
+        drop(files);
+        assert!(!cert_path.exists(), "cert.pem must be deleted on drop");
+        assert!(!key_path.exists(), "key.pem must be deleted on drop");
+        assert!(!dir_path.exists(), "ephemeral dir must be deleted on drop");
+        let _ = fs::remove_dir(&root);
+    }
+
+    #[test]
+    fn tcpip_adhoc_tls_verifier_matches_channel_binding_and_never_affects_realm_config() {
+        use d2_gs::d2r::negotiate_server_profile_and_proof;
+
+        // Ad-hoc TCP/IP config must never leak into the realm `active_config()`.
+        assert!(active_config().is_none());
+
+        let root = std::env::temp_dir().join(format!("d2r-tcpip-adhoc-tls-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let files = EphemeralHostCertFiles::generate_in(&root).unwrap();
+        let certs = load_pem_certs(files.cert_path()).unwrap();
+        let key = d2_realm_tls::load_pem_private_key(files.key_path()).unwrap();
+        let server_cfg = build_tls_server_config(certs, key).unwrap();
+
+        let client_cfg = tcpip_adhoc_config().expect("tcpip_adhoc_config");
+        assert!(active_config().is_none(), "realm active_config must stay CA-gated");
+
+        let wire_profile = Profile::extended_114d_proof();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Case 1: ad-hoc TLS 1.3 handshake + matching EXPORTER-Channel-Binding + EntitlementMissing wire refusal.
+        let server = thread::spawn(move || -> io::Result<[u8; 32]> {
+            let (mut sock, _) = listener.accept()?;
+            let mut conn = ServerConnection::new(server_cfg)
+                .map_err(|e| io::Error::other(format!("server TLS init: {e}")))?;
+            while conn.is_handshaking() {
+                conn.complete_io(&mut sock)?;
+            }
+            let exporter = export_server_channel_binding(&conn)?;
+            let mut stream = StreamOwned::new(conn, sock);
+            let challenge = ProofChallenge::new(30, [0x44u8; 32]);
+            let _ = negotiate_server_profile_and_proof(&mut stream, wire_profile, &challenge, |_pres| {
+                ProofResult::rejected(
+                    ProofStatus::EntitlementMissing,
+                    "Reign of the Warlock entitlement (ROTW_DLC) is required",
+                )
+            });
+            Ok(exporter)
+        });
+
+        let mut client_binding = [0u8; 32];
+        let res = connect_tls_proof_with_custom_presentation(
+            addr,
+            "localhost",
+            Arc::clone(&client_cfg.tls_client_config),
+            wire_profile,
+            Duration::from_secs(5),
+            |_challenge, cb| {
+                client_binding = *cb;
+                Ok(ProofPresentation::new(
+                    vec![0xAB; PROOF_SIZE],
+                    vec![0xCD; 64],
+                    [0x12; MACHINE_HASH_SIZE],
+                ))
+            },
+        );
+        match res {
+            Err(ProofNegotiationError::Rejected(r)) => {
+                assert_eq!(r.status, ProofStatus::EntitlementMissing);
+            }
+            Err(other) => panic!("expected EntitlementMissing over ad-hoc TLS, got {other:?}"),
+            Ok(_) => panic!("expected EntitlementMissing over ad-hoc TLS, got Ok"),
+        }
+        let server_binding = server.join().unwrap().unwrap();
+        assert_eq!(
+            client_binding, server_binding,
+            "ad-hoc TCP/IP TLS 1.3 channel binding must match host exporter exactly"
+        );
+        drop(files);
+        let _ = fs::remove_dir(&root);
     }
 
     #[test]

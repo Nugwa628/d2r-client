@@ -97,8 +97,8 @@ class PromotionTests(unittest.TestCase):
         self.runtime = gateway.install(self, self.root)
         launchers = self.root / "d2r-client/tools/package"
         launchers.mkdir()
-        for name in (pp.PLAY_CMD, *pp.PRESET_NAMES):
-            (launchers / name).write_bytes(pp.launcher_bytes(name))
+        for name in (pp.PLAY_CMD, pp.IDS_CMD, *pp.PRESET_NAMES):
+            pp.launcher_path(name, self.root / "d2r-client").write_bytes(pp.launcher_bytes(name))
         self.client = self.root / "licence-stage"
         self.server = self.root / "d2-server-stage"
         self.enterContext(patch.object(pl, "DXC_FILES", {"dxcompiler.dll": pp.sha(b"compiler")}))
@@ -418,7 +418,8 @@ class PromotionTests(unittest.TestCase):
                 for name, data in gateway.FILES.items():
                     self.assertEqual(z.read(name), data)
                 self.assertEqual({name for name in z.namelist() if name.endswith((".cmd", ".ps1"))},
-                                 {pp.PLAY_CMD, *pp.PRESET_NAMES})
+                                 {pp.PLAY_CMD, pp.IDS_CMD, *pp.PRESET_NAMES})
+                self.assertEqual(z.read(pp.IDS_CMD), pp.launcher_bytes(pp.IDS_CMD))
                 self.assertEqual(build["realm_presets"], {k: pp.sha(z.read(k)) for k in pp.PRESET_NAMES})
                 self.assertEqual(build["d2_server"]["built_utc"], BUILT.replace("Z", "+00:00"))
                 self.assertEqual(build["d2_server"]["stage_json_sha256"], self.verdict["server"]["stage_json_sha256"])

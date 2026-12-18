@@ -2,7 +2,7 @@
 //! installed build, save files and peers cannot opt the client into D2R.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use d2_gs::d2r::Profile;
 
@@ -241,9 +241,106 @@ pub fn negotiated_caps() -> u32 {
     current().caps()
 }
 
+/// Reign of the Warlock content: edition-3 characters, the Warlock class and games
+/// that only such characters can enter. A runtime check sets this after startup;
+/// until it does, the installed RotW content stays available.
+static ROTW_AVAILABLE: AtomicBool = AtomicBool::new(true);
+
+// Compiled outside test builds too: the bin tests link d2r_client_core without cfg(test)
+// (cfg(test) is per crate). Nothing but a test sets it, so it stays None in the client.
+thread_local! {
+    /// Each test thread can force the flag without changing what parallel tests read.
+    static ROTW_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refusal shown whenever a RotW-only action is attempted while RotW is unavailable.
+pub const ROTW_UNAVAILABLE: &str = "Reign of the Warlock is not available. Only Classic and Expansion characters can be created and played.";
+
+pub fn rotw_available() -> bool {
+    if let Some(forced) = ROTW_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    ROTW_AVAILABLE.load(Ordering::Acquire)
+}
+
+/// Set by the runtime RotW check. Every create, convert, host and join path reads
+/// the flag at the moment of the action, so a change applies to the next action.
+pub fn set_rotw_available(available: bool) {
+    ROTW_AVAILABLE.store(available, Ordering::Release);
+}
+
+/// Tests only: force the flag for the calling thread; `None` restores the process value.
+#[doc(hidden)]
+pub fn override_rotw_for_thread(available: Option<bool>) {
+    ROTW_OVERRIDE.with(|cell| cell.set(available));
+}
+
+/// Native v105 editions 1 (Classic) and 2 (Expansion) are always available;
+/// edition 3 (Reign of the Warlock) only while RotW is available.
+pub fn edition_available(edition: u8) -> bool {
+    edition != d2_save::d2r::game_version::WARLOCK || rotw_available()
+}
+
+/// `CHARLIST2` `CharacterSummary.flags` bit 13 (`0x2000`) marks Reign of the Warlock (edition 3)
+/// on native 3.4 realms (`Profile::Native34`); legacy 1.14d realms never set it.
+pub const NATIVE_FLAG_ROTW: u16 = 0x2000;
+
+/// Decode the native 3.4 character edition (`1` Classic, `2` Expansion, `3` Reign of the Warlock)
+/// from a `CHARLIST2` `CharacterSummary` (`flags` + `class`):
+/// - `!expansion` (`flags & 0x20 == 0`) -> edition 1 (Classic);
+/// - expansion without `0x2000` (and not Warlock class 7) -> edition 2 (Expansion);
+/// - expansion with `0x2000`, or Warlock class 7 -> edition 3 (Reign of the Warlock).
+pub const fn native_summary_edition(flags: u16, class: u8) -> u8 {
+    use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+    const FLAG_EXPANSION: u16 = 0x20;
+    if class == 7 {
+        return WARLOCK;
+    }
+    if flags & FLAG_EXPANSION == 0 {
+        return CLASSIC;
+    }
+    if flags & NATIVE_FLAG_ROTW != 0 {
+        WARLOCK
+    } else {
+        EXPANSION
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotw_flag_gates_only_edition_three_and_overrides_per_thread() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+        override_rotw_for_thread(Some(false));
+        assert!(!rotw_available());
+        assert!(edition_available(CLASSIC) && edition_available(EXPANSION));
+        assert!(!edition_available(WARLOCK));
+        // The override is thread-local: another thread still reads the process default.
+        assert!(std::thread::spawn(rotw_available).join().unwrap());
+        override_rotw_for_thread(Some(true));
+        assert!(edition_available(WARLOCK));
+        override_rotw_for_thread(None);
+        assert!(rotw_available());
+    }
+
+    #[test]
+    fn native_summary_edition_decodes_classic_expansion_and_rotw_flag() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+        // Classic: bit 0x20 clear (even if bit 0x2000 were ever stray-set on non-expansion).
+        assert_eq!(native_summary_edition(0x0000, 1), CLASSIC);
+        assert_eq!(native_summary_edition(0x0004 | (4 << 8), 4), CLASSIC);
+        assert_eq!(native_summary_edition(NATIVE_FLAG_ROTW, 1), CLASSIC);
+        // Expansion: bit 0x20 set, bit 0x2000 clear.
+        assert_eq!(native_summary_edition(0x0020, 1), EXPANSION);
+        assert_eq!(native_summary_edition(0x0020 | 0x0040 | (10 << 8), 6), EXPANSION);
+        // Reign of the Warlock: expansion + bit 0x2000, or any Warlock (class 7).
+        assert_eq!(native_summary_edition(0x0020 | NATIVE_FLAG_ROTW, 1), WARLOCK);
+        assert_eq!(native_summary_edition(0x0020 | NATIVE_FLAG_ROTW | (15 << 8), 3), WARLOCK);
+        assert_eq!(native_summary_edition(0x0020, 7), WARLOCK);
+        assert_eq!(native_summary_edition(0x0020 | NATIVE_FLAG_ROTW, 7), WARLOCK);
+    }
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|s| s.to_string()).collect()

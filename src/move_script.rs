@@ -2413,8 +2413,8 @@ pub struct MoveScript {
     wp_progress: waypoint_progress::Watch,
     /// gate: the bag item the last drop step dropped ([`Move::DropCheck`]).
     pub drop: Option<u32>,
-    /// gate: the container the last container press pressed ([`Move::ChestCheck`]).
-    pub container: Option<crate::stash_pick::ObjectKey>,
+    /// gate: the container pressed by the active container-open attempt ([`Move::ChestCheck`]).
+    container: Option<crate::stash_pick::ObjectKey>,
     /// gate: the running approach (step name, its progress: closest straight distance and shortest route left
     /// so far, when either last shrank; stall `crate::gate_approach::Progress`).
     pub approach: Option<(&'static str, crate::gate_approach::Progress)>,
@@ -2668,6 +2668,10 @@ impl MoveScript {
             self.go = Some((name, now));
             self.travel_ms = None;
         }
+        if is_chest_attempt(step) {
+            // Reset before dispatch, including retries that find no position or target.
+            self.container = None;
+        }
         Some((name, step))
     }
 
@@ -2699,9 +2703,24 @@ impl MoveScript {
         self.walkout = None;
     }
 
+    /// Record a container actually pressed by the running container-open attempt.
+    pub fn record_chest_press(&mut self, key: crate::stash_pick::ObjectKey) {
+        self.container = Some(key);
+        self.chest_plan = None;
+    }
+
+    /// Consume the pressed container for [`Move::ChestCheck`].
+    pub fn take_chest_press(&mut self) -> Option<crate::stash_pick::ObjectKey> {
+        self.container.take()
+    }
+
     /// `rows`: the step that just ran runs again after [`AWAIT_RETRY_MS`] (an unmet [`Move::AwaitLevel`]).
     pub fn again(&mut self, now: u64) {
-        if let Some(limit) = step_timeout_ms()
+        self.again_with_limit(now, step_timeout_ms());
+    }
+
+    fn again_with_limit(&mut self, now: u64, limit: Option<u64>) {
+        if let Some(limit) = limit
             && self.at > 0
         {
             let at = self.at - 1;
@@ -2843,6 +2862,11 @@ impl MoveScript {
         self.sent.clear();
         format!("move script: {name}: {detail} -> {sent} (confirmed position {position:?})")
     }
+}
+
+/// Whether `step` starts or retries a container-open attempt whose outcome [`Move::ChestCheck`] reports.
+fn is_chest_attempt(step: Move) -> bool {
+    matches!(step, Move::Chest | Move::BossNav { action: 8, .. })
 }
 
 /// travel: the steps whose run starts a travel case's clock (`<case>.travel`, `.enter`, `.portal`, `.npc`, or a
@@ -3253,6 +3277,71 @@ mod gate_tests {
         assert_eq!(skip_scenario(&steps, 1, "chaos"), 2);
         assert_eq!(skip_scenario(&steps, 3, "chaos"), 0);
         assert_eq!(skip_scenario(&steps, 1, "chao"), 0);
+    }
+
+    #[test]
+    fn gate_chest_attempt_clears_previous_press_across_no_target_no_pos_pending_and_timeout() {
+        assert!(is_chest_attempt(Move::Chest));
+        assert!(is_chest_attempt(Move::BossNav { target: 0, action: 8 }));
+        assert!(!is_chest_attempt(Move::BossNav { target: 0, action: 7 }));
+        assert!(!is_chest_attempt(Move::Shot));
+        assert!(!is_chest_attempt(Move::ChestCheck));
+
+        let feed = CastFeed::default();
+        feed.set_ready(true);
+        let key = crate::stash_pick::ObjectKey { guid: 67, generation: 1 };
+        let key2 = crate::stash_pick::ObjectKey { guid: 99, generation: 2 };
+        let steps = parse_steps(
+            "frigid.chest 0 Chest\n\
+             frigid.chest-shot 0 Shot\n\
+             frigid.chest-check 0 ChestCheck\n\
+             wsk.chest 0 Chest\n\
+             wsk.chest-shot 0 Shot\n\
+             wsk.chest-check 0 ChestCheck\n\
+             retry.chest 0 Chest\n\
+             retry.chest-check 0 ChestCheck\n\
+             open.chest 0 Chest\n\
+             open.chest-check 0 ChestCheck\n",
+        )
+        .expect("parses");
+        let mut s = MoveScript { stash: Some(steps), started: true, ..MoveScript::default() };
+
+        // Frigid opens guid 67, shot keeps it, and ChestCheck consumes it.
+        assert_eq!(s.tick(100, &feed, Some((3687, 5084)), Some(false)), Some(("frigid.chest", Move::Chest)));
+        s.record_chest_press(key);
+        assert_eq!(s.tick(200, &feed, Some((3687, 5084)), Some(false)), Some(("frigid.chest-shot", Move::Shot)));
+        assert_eq!(s.container, Some(key));
+        assert_eq!(s.tick(300, &feed, Some((3687, 5084)), Some(false)), Some(("frigid.chest-check", Move::ChestCheck)));
+        assert_eq!(s.take_chest_press(), Some(key));
+        assert_eq!(s.take_chest_press(), None);
+
+        // Even if a prior press was left unconsumed, a new Chest attempt with no target/position clears it.
+        s.record_chest_press(key);
+        assert_eq!(s.tick(400, &feed, None, Some(false)), Some(("wsk.chest", Move::Chest)));
+        assert_eq!(s.container, None);
+        assert_eq!(s.tick(500, &feed, None, Some(false)), Some(("wsk.chest-shot", Move::Shot)));
+        assert_eq!(s.tick(600, &feed, None, Some(false)), Some(("wsk.chest-check", Move::ChestCheck)));
+        assert_eq!(s.take_chest_press(), None);
+
+        // Pending retries that time out before pressing leave no stale container for ChestCheck.
+        s.record_chest_press(key);
+        let t_retry = 700;
+        let limit = AWAIT_RETRY_MS * 2;
+        assert_eq!(s.tick(t_retry, &feed, Some((100, 100)), Some(false)), Some(("retry.chest", Move::Chest)));
+        assert_eq!(s.container, None);
+        s.again_with_limit(t_retry, Some(limit));
+        assert_eq!(s.tick(t_retry + AWAIT_RETRY_MS, &feed, Some((100, 100)), Some(false)), Some(("retry.chest", Move::Chest)));
+        assert_eq!(s.container, None);
+        let t_timeout = t_retry + limit;
+        s.again_with_limit(t_timeout, Some(limit));
+        assert_eq!(s.tick(t_timeout + 100, &feed, Some((100, 100)), Some(false)), Some(("retry.chest-check", Move::ChestCheck)));
+        assert_eq!(s.take_chest_press(), None);
+
+        // An actual press on a later attempt is still reported to its ChestCheck.
+        assert_eq!(s.tick(t_timeout + 200, &feed, Some((200, 200)), Some(false)), Some(("open.chest", Move::Chest)));
+        s.record_chest_press(key2);
+        assert_eq!(s.tick(t_timeout + 300, &feed, Some((200, 200)), Some(false)), Some(("open.chest-check", Move::ChestCheck)));
+        assert_eq!(s.take_chest_press(), Some(key2));
     }
 
     #[test]

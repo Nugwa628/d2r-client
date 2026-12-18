@@ -290,6 +290,11 @@ fn logon_route(mode: AdmissionMode, class: u8, save: Option<&[u8]>) -> io::Resul
         (Classic, Some(bytes)) => Ok(LogonRoute::ClassicOpen(bytes)),
         (NativeTcpip, Some(bytes)) => Ok(LogonRoute::NativeOpen(bytes)),
         (NativeTcpip, None) => Err(io::Error::new(io::ErrorKind::InvalidInput, "3.4 TCP/IP requires a matching local character save")),
+        // Without ROTW_DLC, Warlock (class 7) cannot enter a native realm game; Classic (edition 1)
+        // and Expansion (edition 2) characters remain playable while the worker and gateway refuse edition 3.
+        (NativeRealm, None) if !crate::ruleset::rotw_available() && class == 7 => {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, crate::ruleset::ROTW_UNAVAILABLE))
+        }
         (NativeRealm, None) if class <= 7 => Ok(LogonRoute::NativeRealm),
         (NativeRealm, None) => Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported native realm character class")),
         (NativeRealm, Some(_)) => Err(io::Error::new(io::ErrorKind::InvalidInput, "a native realm ticket cannot upload a character")),
@@ -414,7 +419,14 @@ fn connect_profile(
     shared: StashRoute<'_>,
 ) -> io::Result<Session> {
     let timeout = Duration::from_secs(10);
-    let proof_cfg = crate::realm_proof::active_config();
+    // Private realm joins require CA validation (`active_config`); TCP/IP joins also allow
+    // the ad-hoc ephemeral host verifier (`active_tcpip_config`).
+    let proof_cfg = match route {
+        LogonRoute::Realm | LogonRoute::NativeRealm => crate::realm_proof::active_config(),
+        LogonRoute::ClassicOpen(_) | LogonRoute::NativeOpen(_) => {
+            crate::realm_proof::active_tcpip_config()
+        }
+    };
     let save = match route {
         LogonRoute::Realm => {
             return crate::realm_proof::connect_realm_classic(

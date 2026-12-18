@@ -1,9 +1,11 @@
 //! Client bridge for live Authentic Diablo II Legacy 2D Graphics Mode (`G` toggle).
 //!
-//! Synchronizes the live connected session state (local hero, monsters/town NPCs,
-//! world objects, ground items, other players, server-revealed & player-cast missiles,
-//! Legacy Video Options, and `G` key toggling) into `d2r_render::world_host::legacy::LegacyWorldView`
-//! while keeping the 3D `WorldScene` warm for instantaneous 1-frame HD <-> Legacy switching.
+//! Synchronizes live connected session state (local hero, equipped item codes & colors,
+//! confirmed unit state IDs for auras/curses/shrines/tints, monsters/NPCs/hirelings/summons/bosses
+//! with ranks & `0xAC` part variants, world objects & portals, ground items, other players,
+//! hero/peer/monster skill casts, server-revealed missiles, Legacy Video Options, and `G` key
+//! toggling) into `d2r_render::world_host::legacy::LegacyWorldView` while keeping the 3D
+//! `WorldScene` warm for instantaneous 1-frame HD <-> Legacy switching.
 
 use std::time::Instant;
 
@@ -203,6 +205,15 @@ impl LegacyToggleSchedule {
     }
 }
 
+/// Parses a difficulty string (`"normal"`, `"nightmare"`, `"hell"`, `"0".."2"`) to `0..=2`.
+pub fn parse_difficulty_index(word: &str) -> u8 {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "nightmare" | "1" => 1,
+        "hell" | "2" => 2,
+        _ => 0,
+    }
+}
+
 #[cfg(feature = "world")]
 pub use live::LegacyClientBridge;
 
@@ -213,39 +224,39 @@ mod live {
     use std::time::{Duration, Instant};
 
     use d2_gs::d2gs::Position;
+    use d2r_assets::monster_catalog::parts::PartChoice;
     use d2r_render::d2r_legacy::blit::LegacyAspectMode;
     use d2r_render::d2r_legacy::cof::{delta_to_dir64, Component};
-    use d2r_render::equip::colour::{ColourItem, ColourTables};
+    use d2r_render::d2r_legacy::tints::{
+        EquipSlot, EquippedItem, MonsterRank as LegacyMonsterRank,
+    };
+    use d2r_render::equip::colour::ColourItem;
     use d2r_render::locomotion::{HeroMotion, Locomotion};
     use d2r_render::world_frame::unit_overlay::StagedOverlayOwner;
     use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose};
     use d2r_render::world_host::legacy::{
         LegacyFrameInput, LegacyFrameOutput, LegacyGroundItemInput, LegacyHeroInput,
         LegacyHeroMode, LegacyMissileInput, LegacyMonsterInput, LegacyObjectInput,
-        LegacyOtherPlayerInput, LegacyOverlayTracker, LegacyUiViewport, LegacyWorldView,
+        LegacyOtherPlayerInput, LegacyOverlayTracker, LegacySkillCastEvent, LegacyUiViewport,
+        LegacyWorldView,
     };
     use d2r_ui::options::store::display::LegacyVideoOptions;
 
     use crate::ground_pick::GroundItemView;
     use crate::monster_motion::MonsterPath;
     use crate::monster_view::ActorKey;
-    use crate::monsters::MonsterRank;
+    use crate::monsters::{MonsterInstance, MonsterRank};
     use crate::presentation::window::overhead::OverheadTarget;
     use crate::presentation::world_view::{actor_of_supplier, FrameBounds};
     use crate::world_feed::{MissileView, UnitCommand, WorldIdentity};
 
-    struct GameFilesSource<'a>(&'a d2r_assets::gamefiles::GameFiles);
-
-    impl d2r_assets::source::AssetSource for GameFilesSource<'_> {
-        fn read(&mut self, original_path: &str) -> d2r_assets::Result<d2r_assets::source::AssetBytes> {
-            let bytes = self.0.read(original_path)?;
-            Ok(d2r_assets::source::AssetBytes::new(original_path, bytes))
-        }
-    }
+    type WornColoursMap = BTreeMap<u32, Vec<(String, ColourItem)>>;
 
     #[derive(Clone, Debug)]
     struct SyncedMonster {
         class_id: u32,
+        monstats_id: Option<String>,
+        unit_id: u32,
         subtile: [f32; 2],
         path: Option<MonsterPath>,
         path_synced_at: Instant,
@@ -253,7 +264,15 @@ mod live {
         dir64: u8,
         mode: u8,
         mode_started: Instant,
-        palshift: Option<usize>,
+        rank: LegacyMonsterRank,
+        superunique_key: Option<String>,
+        name_seed: u16,
+        ghostly: bool,
+        component_overrides: Vec<(Component, String)>,
+        frozen: bool,
+        faded: bool,
+        color_shift: Option<u32>,
+        last_cast_rev: Option<u64>,
         is_npc: bool,
     }
 
@@ -265,14 +284,10 @@ mod live {
         mode_started: Instant,
     }
 
-    #[derive(Clone, Debug)]
-    struct ActiveCastMissile {
-        missile_id: u16,
-        from: [f32; 2],
-        to: [f32; 2],
-        dir64: u8,
-        started: Instant,
-        duration_s: f32,
+    #[derive(Clone, Copy, Debug)]
+    struct QueuedCast {
+        event: LegacySkillCastEvent,
+        queued_at: Instant,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -291,12 +306,12 @@ mod live {
         monsters: HashMap<u64, SyncedMonster>,
         objects: HashMap<u64, SyncedObject>,
         revealed_missiles: Vec<MissileView>,
-        cast_missiles: Vec<ActiveCastMissile>,
+        pending_casts: Vec<QueuedCast>,
         overlay_tracker: LegacyOverlayTracker,
         overlay_durations_seeded: HashSet<u32>,
-        local_worn: Option<Vec<(u8, String)>>,
-        worn_colours: Option<Arc<BTreeMap<u32, Vec<(String, ColourItem)>>>>,
-        colour_tables: Option<ColourTables>,
+        unit_states: HashMap<(u8, u32), Vec<u32>>,
+        local_worn: Vec<(String, String)>,
+        worn_colours: Option<Arc<WornColoursMap>>,
         peers: HashMap<(u32, u32), TrackedPeer>,
         last_hero_subtile: Option<[f32; 2]>,
         last_hero_dir64: u8,
@@ -318,12 +333,12 @@ mod live {
                 monsters: HashMap::new(),
                 objects: HashMap::new(),
                 revealed_missiles: Vec::new(),
-                cast_missiles: Vec::new(),
+                pending_casts: Vec::new(),
                 overlay_tracker: LegacyOverlayTracker::new(),
                 overlay_durations_seeded: HashSet::new(),
-                local_worn: None,
+                unit_states: HashMap::new(),
+                local_worn: Vec::new(),
                 worn_colours: None,
-                colour_tables: None,
                 peers: HashMap::new(),
                 last_hero_subtile: None,
                 last_hero_dir64: 0,
@@ -335,101 +350,6 @@ mod live {
                 aspect_override: None,
             }
         }
-    }
-
-    pub(super) fn body_loc_of_slot(slot: &str) -> Option<u8> {
-        match slot.trim().to_ascii_lowercase().as_str() {
-            "head" => Some(1),
-            "tors" => Some(3),
-            "rarm" => Some(4),
-            "larm" => Some(5),
-            "srarm" | "rarm2" => Some(11),
-            "slarm" | "larm2" => Some(12),
-            _ => None,
-        }
-    }
-
-    pub(super) fn worn_to_body_locs(worn: &[(String, String)]) -> Vec<(u8, String)> {
-        worn.iter()
-            .filter_map(|(code, loc)| Some((body_loc_of_slot(loc)?, code.clone())))
-            .collect()
-    }
-
-    fn is_shield_item(tables: &ColourTables, code: &str) -> bool {
-        !tables.is_type(code, "weap")
-            && (tables.is_type(code, "shld")
-                || tables.is_type(code, "shie")
-                || tables.is_type(code, "ashd")
-                || tables.is_type(code, "head"))
-    }
-
-    fn resolve_component_colors(
-        colour_tables: Option<&ColourTables>,
-        worn_colours: Option<&BTreeMap<u32, Vec<(String, ColourItem)>>>,
-        player_id: u32,
-        equipment: &[(Component, String)],
-    ) -> Vec<(Component, u8)> {
-        let (Some(tables), Some(entries)) = (colour_tables, worn_colours.and_then(|m| m.get(&player_id))) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(Component, u8)> = Vec::new();
-        let mut push_color = |comp: Component, color: u8| {
-            if let Some((_, existing)) = out.iter_mut().find(|(c, _)| *c == comp) {
-                *existing = color;
-            } else {
-                out.push((comp, color));
-            }
-        };
-        let has_comp = |comp: Component| equipment.iter().any(|(c, _)| *c == comp);
-        let larm_has_weapon = entries.iter().any(|(loc, it)| {
-            loc.eq_ignore_ascii_case("larm") && !is_shield_item(tables, &it.code)
-        });
-        for (slot_loc, item) in entries {
-            let Some((_, color_row, _)) = tables.selector(item) else {
-                continue;
-            };
-            let Ok(color_idx) = u8::try_from(color_row) else {
-                continue;
-            };
-            match slot_loc.trim().to_ascii_lowercase().as_str() {
-                "head" => push_color(Component::Hd, color_idx),
-                "tors" => {
-                    for comp in [
-                        Component::Tr,
-                        Component::Lg,
-                        Component::Ra,
-                        Component::La,
-                        Component::S1,
-                        Component::S2,
-                    ] {
-                        push_color(comp, color_idx);
-                    }
-                }
-                "rarm" => {
-                    if is_shield_item(tables, &item.code) {
-                        push_color(Component::Sh, color_idx);
-                    } else if has_comp(Component::Rh) {
-                        push_color(Component::Rh, color_idx);
-                        if has_comp(Component::Lh) && !larm_has_weapon {
-                            push_color(Component::Lh, color_idx);
-                        }
-                    } else if has_comp(Component::Lh) {
-                        push_color(Component::Lh, color_idx);
-                    }
-                }
-                "larm" => {
-                    if is_shield_item(tables, &item.code) {
-                        push_color(Component::Sh, color_idx);
-                    } else if has_comp(Component::Lh) {
-                        push_color(Component::Lh, color_idx);
-                    } else if has_comp(Component::Rh) {
-                        push_color(Component::Rh, color_idx);
-                    }
-                }
-                _ => {}
-            }
-        }
-        out
     }
 
     fn monster_pose_at(m: &SyncedMonster, now: Instant) -> ([f32; 2], u8) {
@@ -501,15 +421,54 @@ mod live {
         (u64::from(key.spawn) << 32) | u64::from(key.id.0)
     }
 
-    fn palshift_for_rank(rank: MonsterRank, color_shift: Option<u32>) -> Option<usize> {
-        if let Some(shift) = color_shift {
-            return Some((shift as usize) % 8);
-        }
+    fn convert_rank(rank: MonsterRank) -> LegacyMonsterRank {
         match rank {
-            MonsterRank::Normal | MonsterRank::Minion => None,
-            MonsterRank::Champion => Some(2),
-            MonsterRank::Unique | MonsterRank::SuperUnique => Some(4),
+            MonsterRank::Normal => LegacyMonsterRank::Normal,
+            MonsterRank::Champion => LegacyMonsterRank::Champion,
+            MonsterRank::Unique => LegacyMonsterRank::Unique,
+            MonsterRank::SuperUnique => LegacyMonsterRank::SuperUnique,
+            MonsterRank::Minion => LegacyMonsterRank::Minion,
         }
+    }
+
+    pub(super) fn slot_from_loc(loc: &str) -> Option<EquipSlot> {
+        match loc.trim().to_ascii_lowercase().as_str() {
+            "head" => Some(EquipSlot::Head),
+            "tors" | "torso" => Some(EquipSlot::Torso),
+            "rarm" | "right_arm" => Some(EquipSlot::RightArm),
+            "larm" | "left_arm" => Some(EquipSlot::LeftArm),
+            _ => None,
+        }
+    }
+
+    fn extract_component_overrides(
+        parts: &crate::monsters::ModelParts,
+    ) -> Vec<(Component, String)> {
+        let Some(sel) = parts.selection() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (idx, choice) in sel.parts.iter().enumerate() {
+            let Some(comp) = Component::from_u8(idx as u8) else {
+                continue;
+            };
+            match choice {
+                PartChoice::Code(c) => {
+                    if c.eq_ignore_ascii_case("nil") {
+                        out.push((comp, String::new()));
+                    } else if !c.is_empty() {
+                        out.push((comp, c.to_ascii_lowercase()));
+                    }
+                }
+                PartChoice::Blank => {
+                    out.push((comp, String::new()));
+                }
+                PartChoice::Unlisted
+                | PartChoice::OutOfRange { .. }
+                | PartChoice::ActUnknown { .. } => {}
+            }
+        }
+        out
     }
 
     fn hero_mode_from_motion(
@@ -531,14 +490,7 @@ mod live {
             Some(Locomotion::Run) => LegacyHeroMode::Run,
             Some(Locomotion::Walk | Locomotion::TownWalk) => LegacyHeroMode::Walk,
             Some(Locomotion::TownNeutral) => LegacyHeroMode::TownNeutral,
-            Some(Locomotion::Neutral) => {
-                if in_town {
-                    LegacyHeroMode::TownNeutral
-                } else {
-                    LegacyHeroMode::Neutral
-                }
-            }
-            None => {
+            Some(Locomotion::Neutral) | None => {
                 if in_town {
                     LegacyHeroMode::TownNeutral
                 } else {
@@ -560,6 +512,54 @@ mod live {
                 Locomotion::Neutral => LegacyHeroMode::Neutral,
             },
         }
+    }
+
+    /// Resolves equipped items for a player from `(code, loc)` worn slots and optional `WornColours`.
+    pub(super) fn build_equipped_items(
+        worn: &[(String, String)],
+        colour_items: Option<&[(String, ColourItem)]>,
+        resolve_color: impl Fn(&ColourItem) -> Option<String>,
+    ) -> Vec<EquippedItem> {
+        let mut out = Vec::new();
+        for (code, loc) in worn {
+            let Some(slot) = slot_from_loc(loc) else {
+                continue;
+            };
+            let trimmed = code.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let matched = colour_items.and_then(|list| {
+                list.iter()
+                    .find(|(cloc, _)| cloc.eq_ignore_ascii_case(loc))
+                    .map(|(_, ci)| ci)
+            });
+            let mut item = EquippedItem::new(slot, trimmed.to_ascii_lowercase());
+            if let Some(ci) = matched {
+                item.ethereal = ci.ethereal;
+                item.color_code = resolve_color(ci);
+            }
+            out.push(item);
+        }
+        // If `worn` was empty but `colour_items` already populated (e.g. peer colour snapshot), use those.
+        if out.is_empty() {
+            if let Some(list) = colour_items {
+                for (loc, ci) in list {
+                    let Some(slot) = slot_from_loc(loc) else {
+                        continue;
+                    };
+                    let trimmed = ci.code.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let mut item = EquippedItem::new(slot, trimmed.to_ascii_lowercase())
+                        .with_ethereal(ci.ethereal);
+                    item.color_code = resolve_color(ci);
+                    out.push(item);
+                }
+            }
+        }
+        out
     }
 
     impl LegacyClientBridge {
@@ -601,12 +601,27 @@ mod live {
             self.overlay_tracker.clear_active();
         }
 
-        pub fn set_local_worn(&mut self, worn: Option<&[(String, String)]>) {
-            self.local_worn = worn.map(worn_to_body_locs);
+        /// Updates live local player worn equipment `(item_code, body_loc)`.
+        pub fn set_local_worn(&mut self, worn: Option<Vec<(String, String)>>) {
+            self.local_worn = worn.unwrap_or_default();
         }
 
-        pub fn set_worn_colours(&mut self, colours: Arc<BTreeMap<u32, Vec<(String, ColourItem)>>>) {
+        /// Updates live worn item colour & ethereal metadata for all players.
+        pub fn set_worn_colours(&mut self, colours: Arc<WornColoursMap>) {
             self.worn_colours = Some(colours);
+        }
+
+        /// Synchronizes live confirmed `states.txt` state IDs for all known units (`(unit_type, unit_id)`).
+        pub fn sync_unit_states(&mut self, states: &[((u8, u32), Vec<u8>)]) {
+            self.unit_states.clear();
+            for &((unit_type, unit_id), ref list) in states {
+                if !list.is_empty() {
+                    self.unit_states.insert(
+                        (unit_type, unit_id),
+                        list.iter().copied().map(u32::from).collect(),
+                    );
+                }
+            }
         }
 
         pub fn sync_overlay_poses(
@@ -675,21 +690,22 @@ mod live {
                 let key = (p.id, p.generation);
                 let subtile = [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5];
                 let mode = hero_mode_from_other(p.pose);
-                let cast_serial = match p.pose {
-                    OtherPlayerPose::Cast { serial, .. } => Some(serial),
-                    _ => None,
-                };
-                let cast_dir = match p.pose {
+                let cast_info = match p.pose {
                     OtherPlayerPose::Cast {
-                        target_hd: Some(tgt),
+                        skill,
+                        serial,
+                        target_hd,
                         ..
-                    } => {
-                        let dx = tgt[0] * 0.5 - subtile[0];
-                        let dy = tgt[1] * 0.5 - subtile[1];
-                        (dx * dx + dy * dy > 1e-4).then(|| delta_to_dir64(dx, dy))
-                    }
+                    } => Some((skill, serial, target_hd)),
                     _ => None,
                 };
+                let cast_serial = cast_info.map(|(_, serial, _)| serial);
+                let cast_dir = cast_info.and_then(|(_, _, target_hd)| {
+                    let tgt = target_hd?;
+                    let dx = tgt[0] * 0.5 - subtile[0];
+                    let dy = tgt[1] * 0.5 - subtile[1];
+                    (dx * dx + dy * dy > 1e-4).then(|| delta_to_dir64(dx, dy))
+                });
                 let prev = self.peers.get(&key).copied();
                 let move_dir = prev.and_then(|old| {
                     let dx = subtile[0] - old.subtile[0];
@@ -713,6 +729,29 @@ mod live {
                     .or_else(|| prev.map(|t| t.dir64))
                     .or(corpse_dir)
                     .unwrap_or(0);
+                if let Some((skill, serial, target_hd)) = cast_info {
+                    if prev.and_then(|old| old.last_cast_serial) != Some(serial) {
+                        let target = target_hd
+                            .map(|t| [t[0] * 0.5, t[1] * 0.5])
+                            .unwrap_or_else(|| {
+                                let v = d2r_render::d2r_legacy::missiles::dir64_to_unit_vec(dir64);
+                                [subtile[0] + v[0] * 10.0, subtile[1] + v[1] * 10.0]
+                            });
+                        if let Ok(skill_id) = u16::try_from(skill) {
+                            self.push_queued_cast(
+                                LegacySkillCastEvent {
+                                    skill_id,
+                                    caster_subtile: subtile,
+                                    target_subtile: target,
+                                    skill_level: 1,
+                                    dir64: Some(dir64),
+                                    seed: (u64::from(p.id) << 32) | u64::from(serial),
+                                },
+                                now,
+                            );
+                        }
+                    }
+                }
                 let restart = prev.is_none_or(|old| {
                     old.mode != mode
                         || (cast_serial.is_some() && cast_serial != old.last_cast_serial)
@@ -745,10 +784,13 @@ mod live {
                         self.monsters.clear();
                         self.objects.clear();
                         self.revealed_missiles.clear();
-                        self.cast_missiles.clear();
+                        self.pending_casts.clear();
                         self.peers.clear();
                         self.overlay_tracker.clear_active();
                         self.overlay_tracker.clear_poses();
+                        if let Some(view) = self.view.as_mut() {
+                            view.reset_simulation();
+                        }
                     }
                     UnitCommand::Despawn(key) => {
                         self.monsters.remove(&supplier_key_of(*key));
@@ -779,10 +821,49 @@ mod live {
                         } else {
                             prev.map_or(now, |p| p.mode_started)
                         };
+                        let (rank, superunique_key, name_seed, ghostly) = match &u.instance {
+                            MonsterInstance::Special {
+                                rank,
+                                info,
+                                superunique,
+                                ..
+                            } => (
+                                convert_rank(*rank),
+                                superunique.as_ref().and_then(|su| su.key.clone()),
+                                info.name_seed,
+                                info.ghostly,
+                            ),
+                            _ => (LegacyMonsterRank::Normal, None, 0, false),
+                        };
+                        let prev_cast_rev = prev.and_then(|p| p.last_cast_rev);
+                        let mut next_cast_rev = prev_cast_rev;
+                        if let Some((skill_id, rev)) = u.cast {
+                            if prev_cast_rev != Some(rev) {
+                                next_cast_rev = Some(rev);
+                                let aim = d2r_render::d2r_legacy::missiles::dir64_to_unit_vec(dir64);
+                                let target = u.destination.unwrap_or([
+                                    u.subtile[0] + aim[0] * 10.0,
+                                    u.subtile[1] + aim[1] * 10.0,
+                                ]);
+                                self.push_queued_cast(
+                                    LegacySkillCastEvent {
+                                        skill_id,
+                                        caster_subtile: u.subtile,
+                                        target_subtile: target,
+                                        skill_level: 1,
+                                        dir64: Some(dir64),
+                                        seed: sk ^ rev,
+                                    },
+                                    now,
+                                );
+                            }
+                        }
                         self.monsters.insert(
                             sk,
                             SyncedMonster {
                                 class_id: u32::from(u.class.class.0),
+                                monstats_id: u.class.id.clone(),
+                                unit_id: u.key.id.0,
                                 subtile: u.subtile,
                                 path: u.path.clone(),
                                 path_synced_at: now,
@@ -790,10 +871,15 @@ mod live {
                                 dir64,
                                 mode: u.mode,
                                 mode_started,
-                                palshift: palshift_for_rank(
-                                    u.instance.rank().unwrap_or(MonsterRank::Normal),
-                                    u.color_shift,
-                                ),
+                                rank,
+                                superunique_key,
+                                name_seed,
+                                ghostly,
+                                component_overrides: extract_component_overrides(&u.parts),
+                                frozen: u.frozen,
+                                faded: u.faded,
+                                color_shift: u.color_shift,
+                                last_cast_rev: next_cast_rev,
                                 is_npc: u.class.npc,
                             },
                         );
@@ -836,7 +922,7 @@ mod live {
             }
         }
 
-        /// Syncs live object operating/opened modes (doors, chests, shrines).
+        /// Syncs live object operating/opened modes (doors, chests, shrines, portals).
         pub fn sync_object_modes(&mut self, source: &crate::world_pointer::ObjectInput) {
             let Some(inputs) = source.0.as_ref() else {
                 return;
@@ -852,17 +938,19 @@ mod live {
             }
         }
 
-        /// Records a player skill cast so the hero plays the classic cast pose and launches
-        /// a classic 2D projectile when the skill maps to a missile in `skills.txt`.
+        /// Records a player skill cast so the hero plays the classic cast pose and injects
+        /// the cast into `LegacyMissileSim` + one-shot cast overlays.
         pub fn record_player_cast(
             &mut self,
             skill_id: u16,
             from_subtile: [f32; 2],
             target_subtile: [f32; 2],
+            skill_level: u16,
         ) {
             let now = Instant::now();
-            let dx = target_subtile[0] - from_subtile[0];
-            let dy = target_subtile[1] - from_subtile[1];
+            let caster = self.last_hero_subtile.unwrap_or(from_subtile);
+            let dx = target_subtile[0] - caster[0];
+            let dy = target_subtile[1] - caster[1];
             let dir64 = if dx * dx + dy * dy > 1e-4 {
                 delta_to_dir64(dx, dy)
             } else {
@@ -872,33 +960,31 @@ mod live {
             self.cast_pose_until = Some(now + Duration::from_millis(360));
             self.hero_mode_started = now;
 
-            let missile_id = self
-                .view
-                .as_ref()
-                .and_then(|v| v.missile_for_skill(skill_id))
-                .or(match skill_id {
-                    36 => Some(30), // Fire Bolt
-                    39 => Some(41), // Ice Bolt
-                    47 => Some(54), // Fire Ball
-                    _ => None,
-                });
-            if let Some(mid) = missile_id {
-                let dist = dx.hypot(dy).max(1.0);
-                let travel = 24.0f32;
-                let nx = dx / dist;
-                let ny = dy / dist;
-                let to = [from_subtile[0] + nx * travel, from_subtile[1] + ny * travel];
-                self.cast_missiles.push(ActiveCastMissile {
-                    missile_id: mid,
-                    from: from_subtile,
-                    to,
-                    dir64,
-                    started: now,
-                    duration_s: 0.95,
-                });
-                if self.cast_missiles.len() > 48 {
-                    self.cast_missiles.remove(0);
-                }
+            let seed = u64::from(skill_id)
+                ^ now.saturating_duration_since(self.epoch).as_millis() as u64;
+            self.push_queued_cast(
+                LegacySkillCastEvent {
+                    skill_id,
+                    caster_subtile: caster,
+                    target_subtile,
+                    skill_level: skill_level.max(1),
+                    dir64: Some(dir64),
+                    seed,
+                },
+                now,
+            );
+        }
+
+        fn push_queued_cast(&mut self, event: LegacySkillCastEvent, now: Instant) {
+            self.pending_casts.retain(|c| {
+                now.saturating_duration_since(c.queued_at) < Duration::from_millis(1200)
+            });
+            self.pending_casts.push(QueuedCast {
+                event,
+                queued_at: now,
+            });
+            if self.pending_casts.len() > 64 {
+                self.pending_casts.remove(0);
             }
         }
 
@@ -911,6 +997,7 @@ mod live {
             swap: &wgpu::Texture,
             opts: &LegacyVideoOptions,
             identity: WorldIdentity,
+            difficulty: u8,
             level_id: Option<u16>,
             camera_subtile: [f32; 2],
             hero: Option<crate::connected_movement::ConfirmedHero>,
@@ -933,11 +1020,6 @@ mod live {
                         }
                         self.view = Some(v);
                         self.last_opts = Some(opts.clone());
-                        if self.colour_tables.is_none() {
-                            if let Some(gf) = d2r_assets::gamefiles::active() {
-                                self.colour_tables = ColourTables::load(&mut GameFilesSource(gf)).ok();
-                            }
-                        }
                     }
                     Err(e) => {
                         eprintln!("d2r-client legacy: failed to open LegacyWorldView: {e}");
@@ -947,19 +1029,31 @@ mod live {
                 }
             }
 
-            let (hovered_unit, hovered_object) = if let (Some(px), Some(prev)) = (cursor_px, self.last_output.as_ref()) {
-                let hit_rect = |r: &[f32; 4]| {
-                    px[0] >= r[0] && px[0] <= r[0] + r[2] && px[1] >= r[1] && px[1] <= r[1] + r[3]
+            let (hovered_unit, hovered_object) =
+                if let (Some(px), Some(prev)) = (cursor_px, self.last_output.as_ref()) {
+                    let hit_rect = |r: &[f32; 4]| {
+                        px[0] >= r[0] && px[0] <= r[0] + r[2] && px[1] >= r[1] && px[1] <= r[1] + r[3]
+                    };
+                    let hu = prev
+                        .unit_bounds
+                        .iter()
+                        .rev()
+                        .find(|(_, r)| hit_rect(r))
+                        .map(|&(k, _)| k);
+                    let ho = hu
+                        .is_none()
+                        .then(|| {
+                            prev.object_bounds
+                                .iter()
+                                .rev()
+                                .find(|(_, r)| hit_rect(r))
+                                .map(|&(k, _)| k)
+                        })
+                        .flatten();
+                    (hu, ho)
+                } else {
+                    (None, None)
                 };
-                let hu = prev.unit_bounds.iter().rev().find(|(_, r)| hit_rect(r)).map(|&(k, _)| k);
-                let ho = hu
-                    .is_none()
-                    .then(|| prev.object_bounds.iter().rev().find(|(_, r)| hit_rect(r)).map(|&(k, _)| k))
-                    .flatten();
-                (hu, ho)
-            } else {
-                (None, None)
-            };
 
             let now = Instant::now();
             let now_s = now.saturating_duration_since(self.epoch).as_secs_f32();
@@ -988,6 +1082,18 @@ mod live {
                 }
             }
 
+            // Detect new peer casts and update peer facing before draining `pending_casts`.
+            self.update_peers(now, hero, other_players);
+
+            // Drain fresh skill casts into `LegacyWorldView` (drop stale casts queued while in HD mode).
+            let skill_casts: Vec<LegacySkillCastEvent> = self
+                .pending_casts
+                .drain(..)
+                .filter(|c| now.saturating_duration_since(c.queued_at) < Duration::from_millis(1200))
+                .map(|c| c.event)
+                .collect();
+
+            // Resolve equipped item color codes using `view.resolve_worn_color_code`.
             let hero_input = hero.map(|h| {
                 let pos = hero_subtile.unwrap_or([f32::from(h.position.x), f32::from(h.position.y)]);
                 if let Some(prev) = self.last_hero_subtile {
@@ -1004,25 +1110,38 @@ mod live {
                     self.last_hero_mode = mode;
                     self.hero_mode_started = now;
                 }
-                let (weapon_class, equipment) = match (self.view.as_ref(), self.local_worn.as_deref()) {
-                    (Some(view), Some(worn)) => view.resolve_classic_worn_equipment(h.class, worn),
-                    _ => (String::new(), Vec::new()),
-                };
-                let component_colors = resolve_component_colors(
-                    self.colour_tables.as_ref(),
-                    self.worn_colours.as_deref(),
-                    h.player,
-                    &equipment,
-                );
+                let view_ref = self.view.as_ref().expect("view initialized");
+                let colour_slice = self
+                    .worn_colours
+                    .as_ref()
+                    .and_then(|m| m.get(&h.player))
+                    .map(Vec::as_slice);
+                let equipped = build_equipped_items(&self.local_worn, colour_slice, |ci| {
+                    view_ref.resolve_worn_color_code(ci)
+                });
+                let active_states = self
+                    .unit_states
+                    .get(&(0, h.player))
+                    .cloned()
+                    .unwrap_or_default();
+                let anim_rate_pct = hero_motion
+                    .map(|m| (m.rate * 100.0).round().clamp(25.0, 250.0) as u32)
+                    .unwrap_or(100);
                 LegacyHeroInput {
                     class: h.class,
+                    player_id: h.player,
                     subtile: pos,
                     dir64: self.last_hero_dir64,
                     mode,
-                    weapon_class,
-                    equipment,
-                    component_colors,
-                    anim_time_s: now.saturating_duration_since(self.hero_mode_started).as_secs_f32(),
+                    equipped,
+                    weapon_class: String::new(),
+                    equipment: Vec::new(),
+                    component_colors: Vec::new(),
+                    active_states,
+                    anim_rate_pct,
+                    anim_time_s: now
+                        .saturating_duration_since(self.hero_mode_started)
+                        .as_secs_f32(),
                 }
             });
 
@@ -1031,20 +1150,36 @@ mod live {
                 .iter()
                 .map(|(&sk, m)| {
                     let (pos, dir64) = monster_pose_at(m, now);
+                    let active_states = self
+                        .unit_states
+                        .get(&(1, m.unit_id))
+                        .cloned()
+                        .unwrap_or_default();
                     LegacyMonsterInput {
                         supplier_key: sk,
                         class_id: m.class_id,
+                        monstats_id: m.monstats_id.clone(),
                         subtile: pos,
                         dir64,
                         mode: m.mode,
                         anim_time_s: now.saturating_duration_since(m.mode_started).as_secs_f32(),
-                        palshift: m.palshift,
+                        rank: m.rank,
+                        superunique_key: m.superunique_key.clone(),
+                        unit_id: m.unit_id,
+                        name_seed: m.name_seed,
+                        ghostly: m.ghostly,
+                        component_overrides: m.component_overrides.clone(),
+                        active_states,
+                        frozen: m.frozen,
+                        faded: m.faded,
+                        color_shift: m.color_shift,
                         selected: hovered_unit == Some(sk),
                         is_npc: m.is_npc,
                     }
                 })
                 .collect();
 
+            // Server Objects (stash, waypoint, chests, shrines, doors, Town/Red Portals).
             let objects: Vec<LegacyObjectInput> = self
                 .objects
                 .iter()
@@ -1078,7 +1213,8 @@ mod live {
                 })
                 .collect();
 
-            self.update_peers(now, hero, other_players);
+            // Other players (equipped gear, item colors, states, facing).
+            let view_ref = self.view.as_ref().expect("view initialized");
             let peers: Vec<LegacyOtherPlayerInput> = other_players
                 .iter()
                 .map(|p| {
@@ -1089,66 +1225,68 @@ mod live {
                     let anim_time_s = tracked.map_or(now_s, |t| {
                         now.saturating_duration_since(t.mode_started).as_secs_f32()
                     });
-                    let worn_locs = worn_to_body_locs(&p.worn);
-                    let (weapon_class, equipment) = if let Some(view) = self.view.as_ref() {
-                        view.resolve_classic_worn_equipment(p.class, &worn_locs)
-                    } else {
-                        (String::new(), Vec::new())
+                    let colour_slice = self
+                        .worn_colours
+                        .as_ref()
+                        .and_then(|m| m.get(&p.id))
+                        .map(Vec::as_slice);
+                    let equipped = build_equipped_items(&p.worn, colour_slice, |ci| {
+                        view_ref.resolve_worn_color_code(ci)
+                    });
+                    let active_states = self
+                        .unit_states
+                        .get(&(0, p.id))
+                        .cloned()
+                        .unwrap_or_default();
+                    let anim_rate_pct = match p.pose {
+                        OtherPlayerPose::Loco(m) => {
+                            (m.rate * 100.0).round().clamp(25.0, 250.0) as u32
+                        }
+                        OtherPlayerPose::Cast {
+                            rates: Some(r), ..
+                        } => r.attack_rate_pct.clamp(25, 250),
+                        _ => 100,
                     };
-                    let component_colors = resolve_component_colors(
-                        self.colour_tables.as_ref(),
-                        self.worn_colours.as_deref(),
-                        p.id,
-                        &equipment,
-                    );
                     LegacyOtherPlayerInput {
                         player_id: p.id,
                         class: p.class,
                         subtile,
                         dir64,
                         mode,
-                        weapon_class,
-                        equipment,
-                        component_colors,
+                        equipped,
+                        weapon_class: String::new(),
+                        equipment: Vec::new(),
+                        component_colors: Vec::new(),
+                        active_states,
+                        anim_rate_pct,
                         anim_time_s,
                     }
                 })
                 .collect();
 
+            // Server-revealed missiles (e.g. Fire Wall, Bone Wall/Prison, monster projectiles).
             self.revealed_missiles.retain(|m| m.expires > now);
-            self.cast_missiles.retain(|m| {
-                now.saturating_duration_since(m.started).as_secs_f32() < m.duration_s
-            });
-            let mut missiles = Vec::with_capacity(self.revealed_missiles.len() + self.cast_missiles.len());
-            for m in &self.revealed_missiles {
-                let dir64 = m
-                    .first_point
-                    .map_or(0, |fp| delta_to_dir64((fp[0] - m.subtile[0]) as f32, (fp[1] - m.subtile[1]) as f32));
-                missiles.push(LegacyMissileInput {
-                    missile_id: m.missile,
-                    subtile: [m.subtile[0] as f32, m.subtile[1] as f32],
-                    dir64,
-                    anim_time_s: now.saturating_duration_since(m.received).as_secs_f32(),
-                    z_px: 20,
-                });
-            }
-            for m in &self.cast_missiles {
-                let age = now.saturating_duration_since(m.started).as_secs_f32();
-                let t = (age / m.duration_s).clamp(0.0, 1.0);
-                let sx = m.from[0] + (m.to[0] - m.from[0]) * t;
-                let sy = m.from[1] + (m.to[1] - m.from[1]) * t;
-                missiles.push(LegacyMissileInput {
-                    missile_id: m.missile_id,
-                    subtile: [sx, sy],
-                    dir64: m.dir64,
-                    anim_time_s: age,
-                    z_px: 24,
-                });
-            }
+            let missiles: Vec<LegacyMissileInput> = self
+                .revealed_missiles
+                .iter()
+                .map(|m| {
+                    let dir64 = m.first_point.map_or(0, |fp| {
+                        delta_to_dir64((fp[0] - m.subtile[0]) as f32, (fp[1] - m.subtile[1]) as f32)
+                    });
+                    LegacyMissileInput {
+                        missile_id: m.missile,
+                        subtile: [m.subtile[0] as f32, m.subtile[1] as f32],
+                        dir64,
+                        anim_time_s: now.saturating_duration_since(m.received).as_secs_f32(),
+                        z_px: 20,
+                    }
+                })
+                .collect();
 
             let view = self.view.as_mut()?;
             let input = LegacyFrameInput {
                 act: identity.act,
+                difficulty,
                 level_id: level_id.or(Some(identity.area)),
                 camera_subtile,
                 time_s: now_s,
@@ -1159,6 +1297,7 @@ mod live {
                 other_players: peers,
                 missiles,
                 overlays,
+                skill_casts,
             };
 
             match view.render_and_present(device, queue, swap, &input) {
@@ -1243,6 +1382,15 @@ mod live {
         pub(super) fn set_last_output_for_test(&mut self, out: LegacyFrameOutput) {
             self.last_output = Some(out);
         }
+
+        #[cfg(test)]
+        pub(super) fn debug_counts(&self) -> (usize, usize, usize) {
+            (
+                self.unit_states.len(),
+                self.local_worn.len(),
+                self.pending_casts.len(),
+            )
+        }
     }
 }
 
@@ -1309,7 +1457,11 @@ mod tests {
         for id in ids {
             let status = support::option(id);
             if cfg!(feature = "world") {
-                assert_eq!(status, Support::Applies, "expected {id} to apply with feature world");
+                assert_eq!(
+                    status,
+                    Support::Applies,
+                    "expected {id} to apply with feature world"
+                );
             } else {
                 assert!(matches!(status, Support::NotYet(_)));
             }
@@ -1441,6 +1593,16 @@ mod tests {
         assert_eq!(ref_size, [640.0, 480.0]);
     }
 
+    #[test]
+    fn difficulty_string_parsing_maps_all_classic_tiers() {
+        assert_eq!(parse_difficulty_index("normal"), 0);
+        assert_eq!(parse_difficulty_index("0"), 0);
+        assert_eq!(parse_difficulty_index("Nightmare"), 1);
+        assert_eq!(parse_difficulty_index("1"), 1);
+        assert_eq!(parse_difficulty_index("HELL"), 2);
+        assert_eq!(parse_difficulty_index("2"), 2);
+    }
+
     #[cfg(feature = "world")]
     #[test]
     fn zero_reload_legacy_hd_roundtrip_preserves_bridge_state() {
@@ -1521,6 +1683,7 @@ mod tests {
         use d2r_render::d2r_legacy::blit::LegacyAspectMode;
         use d2r_render::d2r_legacy::cof::delta_to_dir64;
         use d2r_render::d2r_legacy::renderer::LegacyViewport;
+        use d2r_render::d2r_legacy::tints::EquipSlot;
         use d2r_render::locomotion::{HeroMotion, Locomotion};
         use d2r_render::world_frame::unit_overlay::{StagedOverlayOwner, StagedOverlays};
         use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose};
@@ -1537,10 +1700,12 @@ mod tests {
             worn: vec![("cap".into(), "head".into()), ("sst".into(), "rarm".into())],
             corpse_of: None,
         };
-        assert_eq!(
-            live::worn_to_body_locs(&peer_a.worn),
-            vec![(1, "cap".into()), (4, "sst".into())]
-        );
+        let peer_eq = live::build_equipped_items(&peer_a.worn, None, |_| None);
+        assert_eq!(peer_eq.len(), 2);
+        assert_eq!(peer_eq[0].slot, EquipSlot::Head);
+        assert_eq!(peer_eq[0].code, "cap");
+        assert_eq!(peer_eq[1].slot, EquipSlot::RightArm);
+        assert_eq!(peer_eq[1].code, "sst");
         bridge.sync_overlay_poses(t0, None, None, std::slice::from_ref(&peer_a));
         let mut peer_b = peer_a.clone();
         peer_b.ground_hd = [308.0, 208.0];
@@ -1661,5 +1826,51 @@ mod tests {
             .expect("hovered skeleton populates native monster target");
         assert_eq!(target.name, "Skeleton");
         assert!((target.life - 0.75).abs() < 1e-4);
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn bridge_syncs_states_equipment_colors_and_skill_casts() {
+        use d2r_render::d2r_legacy::tints::EquipSlot;
+        use d2r_render::equip::colour::ColourItem;
+
+        let mut bridge = LegacyClientBridge::default();
+        bridge.sync_unit_states(&[((0, 1), vec![33, 128]), ((1, 42), vec![2, 9])]);
+        bridge.set_local_worn(Some(vec![
+            ("qui".into(), "tors".into()),
+            ("ssd".into(), "rarm".into()),
+            ("buc".into(), "larm".into()),
+        ]));
+        bridge.record_player_cast(112, [100.0, 100.0], [108.0, 102.0], 5);
+        assert_eq!(bridge.debug_counts(), (2, 3, 1));
+
+        let colours = vec![
+            (
+                "tors".into(),
+                ColourItem {
+                    code: "qui".into(),
+                    ethereal: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "rarm".into(),
+                ColourItem {
+                    code: "ssd".into(),
+                    ethereal: false,
+                    ..Default::default()
+                },
+            ),
+        ];
+        let worn = vec![("qui".into(), "tors".into()), ("ssd".into(), "rarm".into())];
+        let equipped = live::build_equipped_items(&worn, Some(&colours), |ci| {
+            (ci.code == "qui").then(|| "cblu".into())
+        });
+        assert_eq!(equipped.len(), 2);
+        assert_eq!(equipped[0].slot, EquipSlot::Torso);
+        assert_eq!(equipped[0].color_code.as_deref(), Some("cblu"));
+        assert!(equipped[0].ethereal);
+        assert_eq!(equipped[1].slot, EquipSlot::RightArm);
+        assert_eq!(equipped[1].color_code, None);
     }
 }

@@ -95,6 +95,9 @@ with (patch.object(pp.PL, "DXC_FILES", {name: pp.sha(data) for name, data in com
 play = pp.launcher_bytes(pp.PLAY_CMD)
 check("checked window", b'set "D2R_CLIENT_CHECKED_WINDOW=1"\r\n' in play, True)
 check("neutral launcher", play.count(b'"%~dp0d2r-realm.exe" launch '), 2)
+ids = pp.launcher_bytes(pp.IDS_CMD)
+check("ids.cmd prints device flags", b"echo --machine-guid %guid% --volume-serial %serial:-=%\r\n" in ids, True)
+check("ids.cmd at repo root", pp.launcher_path(pp.IDS_CMD), pp.HERE.parent / "ids.cmd")
 presets = pp.realm_presets()
 check("preset allowlist", sorted(presets), [
     "LocalRealm.ps1", "Play-1.14d-Gateway.cmd", "Play-1.14d-MadWars-online.cmd", "Play-1.14d-TCPIP.cmd",
@@ -109,7 +112,13 @@ for profile in ("1.14d", "3.4"):
     check(f"{profile} private gateway", b'%~dp0LocalRealm.ps1" -RealmProfile ' + profile.encode() in wrapper, True)
     check(f"{profile} offline check", b" -Check" in wrapper, True)
 check("MadWars classic", b'call "%~dp0Play.cmd" --server %MADWARS_IP% --in-window --require-email --registration-url https://madwars.ru/register' in presets["Play-1.14d-MadWars-online.cmd"], True)
+check("MadWars stays cleartext", b"--realm-proof-ca" in presets["Play-1.14d-MadWars-online.cmd"], False)
+check("no shipped CA file in tools/package", any(name.lower().endswith((".pem", ".crt", ".cer")) for name in package_files), False)
 check("gateway digest", b"gateway_sha256" in presets["LocalRealm.ps1"], True)
+check("local realm ephemeral cert", all(tok in presets["LocalRealm.ps1"] for tok in (
+    b"ephemeral-cert", b"--realm-proof-cert", b"--realm-proof-key",
+    b"--realm-proof-ca", b"--realm-proof-server-name", b"[IO.Directory]::Delete($tlsDir, $true)",
+)), True)
 with tempfile.TemporaryDirectory() as d:
     comp = Path(d)
     (comp / "Play-Other.cmd").write_bytes(b"old")
@@ -128,6 +137,8 @@ with tempfile.TemporaryDirectory() as d:
             (["--d2r", "--dry-run"], "--d2r --dry-run"), (["--tcpip", "--d2r"], "--tcpip --d2r"),
             (["--server", "192.0.2.1", "--in-window", "--require-email", "--registration-url", "https://example.invalid/register"],
              "--server 192.0.2.1 --in-window --require-email --registration-url https://example.invalid/register"),
+            (["--server", "127.0.0.1", "--in-window", "--rust-gateway", "--d2r", "--realm-proof-ca", r"C:\Local\tls\cert.pem", "--realm-proof-server-name", "localhost"],
+             r"--server 127.0.0.1 --in-window --rust-gateway --d2r --realm-proof-ca C:\Local\tls\cert.pem --realm-proof-server-name localhost"),
         ]:
             result = subprocess.run(["cmd", "/d", "/c", r".\Play.cmd", *args], cwd=comp, capture_output=True, text=True)
             check(f"launcher {args}", (result.returncode, result.stdout.strip()), (0, f"1 launch {expected}"))

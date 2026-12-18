@@ -658,6 +658,7 @@ mod tests {
                 data: "d2r".into(),
                 data_dir: PathBuf::new(),
                 ready_timeout: Duration::ZERO,
+                realm_proof_tls: Default::default(),
             };
             let mut worker = Tcpip {
                 warm: Warm::new(Spawner(config), Duration::ZERO),
@@ -1312,6 +1313,7 @@ mod tests {
             data: "d2r".into(),
             data_dir: PathBuf::new(),
             ready_timeout: Duration::ZERO,
+            realm_proof_tls: Default::default(),
         };
         let mut worker = Tcpip {
             warm: Warm::new(Spawner(config), Duration::ZERO),

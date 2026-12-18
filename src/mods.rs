@@ -12,6 +12,7 @@ pub mod ragdoll_physics;
 pub mod stash_send;
 pub mod stash_tabs;
 pub mod vendor_refresh;
+pub mod wasm_host;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -573,7 +574,7 @@ pub fn declared_keybinds() -> Vec<ModKeybindSet> {
 }
 
 fn bind_client_plugin_if_needed(manifest: &mut ModManifest, raw_toml: Option<&str>) {
-    if manifest.builtin_plugin.is_some() {
+    if manifest.builtin_plugin.is_some() || manifest.wasm_module.is_some() {
         return;
     }
     if let Some(plugin) = raw_toml.and_then(ragdoll_physics::extract_toml_client_plugin) {
@@ -1272,8 +1273,13 @@ fn activate_wanted_resilient(
         return Vec::new();
     }
 
+    wasm_host::register_host_services(manager.hooks());
+
     // Fast path: all wanted mods satisfy dependencies, conflicts, and Wasm init cleanly.
     if let Ok(enabled) = manager.enable_all() {
+        if !manager.hooks().has_hooks(wasm_host::HOOK_PHYSICS_EVENTS) {
+            wasm_host::deregister_host_services(manager.hooks());
+        }
         return enabled;
     }
 
@@ -1306,6 +1312,9 @@ fn activate_wanted_resilient(
         }
     }
 
+    if !manager.hooks().has_hooks(wasm_host::HOOK_PHYSICS_EVENTS) {
+        wasm_host::deregister_host_services(manager.hooks());
+    }
     manager.enabled_mods().to_vec()
 }
 
@@ -1323,6 +1332,7 @@ pub fn shutdown(reason: &str) {
         let report = manager.hooks().dispatch::<LifecycleShutdown>(&mut payload);
         record_dispatch_errors(&report);
         manager.disable_all();
+        wasm_host::deregister_host_services(manager.hooks());
     }
     let disabled = manager
         .take_disabled_transitions()

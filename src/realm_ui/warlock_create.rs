@@ -12,12 +12,22 @@ const WARLOCK: u8 = 7;
 
 /// Maximum selectable class ID for a native v105 edition:
 /// Classic (1): 0..=4, Expansion (2): 0..=6, Reign of the Warlock (3): 0..=7.
+/// Reign of the Warlock is offered only while RotW is available.
 pub(super) fn max_class_for_edition(edition: u8) -> Option<u8> {
     match edition {
         game_version::CLASSIC => Some(4),
         game_version::EXPANSION => Some(6),
-        game_version::WARLOCK => Some(WARLOCK),
+        game_version::WARLOCK if crate::ruleset::rotw_available() => Some(WARLOCK),
         _ => None,
+    }
+}
+
+/// A new draft starts in the newest available edition.
+pub(super) fn default_edition() -> u8 {
+    if crate::ruleset::rotw_available() {
+        game_version::WARLOCK
+    } else {
+        game_version::EXPANSION
     }
 }
 
@@ -145,9 +155,18 @@ impl Dialog {
     /// Recheck the roster and bound profile on each event, including a passive refresh.
     /// A closed dialog only accepts an explicit Open. Losing the context discards any draft.
     pub(super) fn update<'a>(&'a mut self, ctx: &Context<'a>, action: Action<'_>) -> Option<View<'a>> {
+        // An edition that became unavailable while the draft was open falls back
+        // to the default and drops a class that the fallback does not offer.
+        if let Some(draft) = self.draft.as_mut()
+            && max_class_for_edition(draft.edition).is_none()
+        {
+            draft.edition = default_edition();
+            let max = max_class_for_edition(draft.edition);
+            draft.selected = draft.selected.filter(|&c| max.is_some_and(|max| c <= max));
+        }
         let preview_edition = match action {
             Action::Edition(ed) if max_class_for_edition(ed).is_some() => ed,
-            _ => self.draft.as_ref().map_or(game_version::WARLOCK, |d| d.edition),
+            _ => self.draft.as_ref().map_or_else(default_edition, |d| d.edition),
         };
         let preview_class = match action {
             Action::Select(class) => max_class_for_edition(preview_edition)
@@ -176,7 +195,7 @@ impl Dialog {
                 self.draft.get_or_insert_with(|| Draft {
                     profile,
                     selected: None,
-                    edition: game_version::WARLOCK,
+                    edition: default_edition(),
                     name: String::new(),
                 });
             }
@@ -191,8 +210,9 @@ impl Dialog {
             }
             Action::Select(class) => {
                 let draft = self.draft.as_mut()?;
-                let max = max_class_for_edition(draft.edition).unwrap_or(WARLOCK);
-                draft.selected = (class <= max).then_some(class);
+                draft.selected = max_class_for_edition(draft.edition)
+                    .filter(|&max| class <= max)
+                    .map(|_| class);
             }
             Action::Edit(name) => {
                 // The installed field holds at most 15 characters. Keep multibyte
@@ -379,6 +399,38 @@ mod tests {
         assert!(dialog.update(&ctx, Action::Select(5)).unwrap().selected_class.is_none());
         let v = dialog.update(&ctx, Action::Select(4)).unwrap();
         assert_eq!(v.identity.unwrap(), Identity { profile: PROFILE, name: "Hero", class: 4, edition: 1 });
+    }
+
+    #[test]
+    fn without_rotw_the_creator_offers_only_classic_and_expansion() {
+        let (select, mut strings) = (offline(), strings());
+        for (&key, &desc) in CLASS_KEYS.iter().zip(CLASS_DESCRIPTIONS.iter()) {
+            strings.insert(key.into(), format!("@{key}"));
+            strings.insert(desc.into(), format!("@{desc}"));
+        }
+        let ctx = context(&select, &strings);
+        let mut dialog = Dialog::default();
+        dialog.update(&ctx, Action::Open).unwrap();
+        dialog.update(&ctx, Action::Edit("Hero")).unwrap();
+        assert_eq!(dialog.update(&ctx, Action::Select(7)).unwrap().identity.unwrap().edition, 3);
+
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        assert_eq!(max_class_for_edition(game_version::WARLOCK), None);
+        assert_eq!(default_edition(), game_version::EXPANSION);
+        // The open RotW draft falls back to Expansion and drops the Warlock.
+        let v = dialog.update(&ctx, Action::Refresh).unwrap();
+        assert_eq!((v.edition, v.selected_class, v.identity), (2, None, None));
+        // Neither the RotW edition nor the Warlock class can be chosen again.
+        let v = dialog.update(&ctx, Action::Edition(3)).unwrap();
+        assert_eq!(v.edition, 2);
+        assert!(dialog.update(&ctx, Action::Select(7)).unwrap().selected_class.is_none());
+        let v = dialog.update(&ctx, Action::Select(6)).unwrap();
+        assert_eq!(v.identity.unwrap(), Identity { profile: PROFILE, name: "Hero", class: 6, edition: 2 });
+        // A new draft starts in Expansion.
+        dialog.update(&ctx, Action::Back);
+        let v = dialog.update(&ctx, Action::Open).unwrap();
+        assert_eq!((v.edition, v.labels.edition_label), (2, "@Expansion"));
+        crate::ruleset::override_rotw_for_thread(None);
     }
 
     #[test]

@@ -247,6 +247,7 @@ impl std::fmt::Debug for JoinedGame {
 pub struct ReturnedGame {
     restored: RestoredGame,
     looks: Vec<Look>,
+    online_editions: Vec<Option<u8>>,
     rows: Option<CharacterRows>,
 }
 
@@ -267,7 +268,7 @@ impl ReturnedGame {
     #[cfg(test)]
     pub(crate) fn fixture_with_rows(generation: GameGeneration, destination: ReturnTo, looks: Vec<Look>, rows: Option<CharacterRows>) -> Self {
         let (restored, rows) = game_return::fixture(generation, destination, rows);
-        Self { restored, looks, rows }
+        Self { restored, looks, online_editions: Vec::new(), rows }
     }
 }
 
@@ -280,9 +281,17 @@ pub(crate) struct CommittedReturn(RestoredGame);
 impl AcceptedReturn {
     /// Call at the end of the reply batch. Any private roster must be installed before the
     /// capability is released. The frontend discards the accepted return on Closed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn commit(self, install: impl FnOnce(Vec<Look>, Option<CharacterRows>)) -> CommittedReturn {
-        let ReturnedGame { restored, looks, rows } = self.0;
-        install(looks, rows);
+        self.commit_with_editions(|looks, _editions, rows| install(looks, rows))
+    }
+
+    pub(crate) fn commit_with_editions(
+        self,
+        install: impl FnOnce(Vec<Look>, Vec<Option<u8>>, Option<CharacterRows>),
+    ) -> CommittedReturn {
+        let ReturnedGame { restored, looks, online_editions, rows } = self.0;
+        install(looks, online_editions, rows);
         CommittedReturn(restored)
     }
 }
@@ -348,6 +357,9 @@ pub enum Reply {
     RealmTerrorZones(Vec<(String, u8)>),
     /// the roster's appearance, sent just before each `Characters`
     Looks(Vec<Look>),
+    /// Per-character native 3.4 editions (`1` Classic, `2` Expansion, `3` RotW), parallel to
+    /// `Characters`, sent just before each `Characters` on native realms (empty on legacy realms).
+    OnlineEditions(Vec<Option<u8>>),
     CharacterChosen,
     Games(Vec<GameRow>),
     Details(GameDetailsRow),
@@ -451,6 +463,8 @@ pub fn describe(e: &RealmError) -> String {
         RealmError::Refused { step: "game info", code: ms::GAME_INFO_NONE | ms::GAME_LIST_END, .. } => "The realm has no details for this game.".into(),
         RealmError::Refused { step: "version check", code, info } => version_check_text(*code, info.as_deref()),
         RealmError::Protocol(m) if unsupported_check(m) => unsupported_check_text(m),
+        // A local RotW refusal, not a fault of the realm.
+        RealmError::Protocol(m) if m == crate::ruleset::ROTW_UNAVAILABLE => m.clone(),
         RealmError::Refused { step, code, info } => match info {
             Some(i) => format!("The realm refused the {step} (code 0x{code:02x}): {i}"),
             None => format!("The realm refused the {step} (code 0x{code:02x})."),
@@ -532,7 +546,7 @@ fn private_play_choice(roster: &[Character], name: &str, difficulty: u8) -> Real
     let wire = [mc::difficulty::NORMAL, mc::difficulty::NIGHTMARE, mc::difficulty::HELL];
     let difficulty = wire.get(usize::from(difficulty)).filter(|_| difficulty <= max_difficulty(c))
         .ok_or_else(|| RealmError::Protocol("that difficulty is unavailable for the selected character".into()))?;
-    let subject = Subject { name: None, expansion: summary.expansion(), ladder: Some(summary.ladder()) };
+    let subject = Subject { name: None, expansion: summary.expansion(), ladder: Some(summary.ladder()), class: Some(summary.class) };
     Ok(((c.name.clone(), summary.class), *difficulty, subject))
 }
 
@@ -1152,10 +1166,25 @@ impl Realm {
             .collect()
     }
 
-    /// Sends `r`; a character list goes after the roster's looks.
+    fn online_editions(&self) -> Vec<Option<u8>> {
+        if !crate::ruleset::native_realm() {
+            return Vec::new();
+        }
+        self.roster
+            .iter()
+            .map(|c| {
+                c.summary
+                    .as_ref()
+                    .map(|s| crate::ruleset::native_summary_edition(s.flags, s.class))
+            })
+            .collect()
+    }
+
+    /// Sends `r`; a character list goes after the roster's looks and native editions.
     fn send(&self, tx: &Sender<Reply>, r: Reply) {
         if matches!(r, Reply::Characters(_)) {
             let _ = tx.send(Reply::Looks(self.looks()));
+            let _ = tx.send(Reply::OnlineEditions(self.online_editions()));
         }
         send_with_zones(tx, r, crate::ruleset::realm_terror_zones(), &self.zones);
     }
@@ -1238,7 +1267,12 @@ impl Realm {
             ReturnTo::CharacterSelect => self.reselect_roster(rx, later).map(Some),
         });
         Some(match game.restored(restored) {
-            Ok((restored, rows)) => Reply::GameReturned(ReturnedGame { restored, looks: self.looks(), rows }),
+            Ok((restored, rows)) => Reply::GameReturned(ReturnedGame {
+                restored,
+                looks: self.looks(),
+                online_editions: self.online_editions(),
+                rows,
+            }),
             Err(e) => closed(&e, &Default::default()),
         })
     }
@@ -1401,17 +1435,38 @@ impl Realm {
             _ => None,
         };
         let target = match cmd {
-            Cmd::PlayPrivate { character, .. } | Cmd::PlayPrivateZones { character, .. } | Cmd::CreateGameZones { character, .. } => Some(character.as_str()),
+            Cmd::PlayPrivate { character, .. }
+            | Cmd::PlayPrivateZones { character, .. }
+            | Cmd::CreateGameZones { character, .. }
+            | Cmd::ConvertCharacter(character)
+            | Cmd::ChooseCharacter(character) => Some(character.as_str()),
             _ => self.chosen.as_ref().map(|(name, _)| name.as_str()),
         };
-        let summary = target.and_then(|name| self.roster.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
+        let summary = target
+            .and_then(|name| self.roster.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
             .and_then(|c| c.summary.as_ref());
-        let expansion = summary.is_some_and(|s| s.expansion());
+        let expansion = match cmd {
+            Cmd::CreateCharacter(c) => c.expansion,
+            _ => summary.is_some_and(|s| s.expansion()),
+        };
         let ladder = summary.map(|s| s.ladder());
-        Subject { name, expansion, ladder }
+        let class = match cmd {
+            Cmd::CreateCharacter(c) => Some(c.class),
+            _ => summary.map(|s| s.class).or_else(|| self.chosen.as_ref().map(|(_, class)| *class)),
+        };
+        Subject { name, expansion, ladder, class }
     }
 
     fn handle(&mut self, cmd: Cmd, rx: &Receiver<Cmd>, tx: &Sender<Reply>, later: &mut Vec<Cmd>) -> RealmResult<Option<Reply>> {
+        if rotw_refused(
+            &cmd,
+            crate::ruleset::rotw_available(),
+            crate::ruleset::native_realm(),
+            &self.roster,
+            self.chosen.as_ref(),
+        ) {
+            return Err(RealmError::Protocol(crate::ruleset::ROTW_UNAVAILABLE.into()));
+        }
         Ok(Some(match cmd {
             Cmd::RefreshWarlocks { generation } => Reply::WarlockRefreshed {
                 generation,
@@ -1521,6 +1576,59 @@ impl Realm {
             Cmd::HostTcpip { .. } | Cmd::JoinTcpip { .. } => return Err(RealmError::Protocol("a TCP/IP game needs the TCP/IP character select".into())),
             Cmd::Quit => return Ok(None),
         }))
+    }
+}
+
+fn is_rotw_character(roster: &[Character], name: &str, native_realm: bool) -> bool {
+    roster
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(name))
+        .and_then(|c| c.summary.as_ref())
+        .is_some_and(|s| {
+            s.class == 7
+                || (native_realm
+                    && crate::ruleset::native_summary_edition(s.flags, s.class)
+                        == d2_save::d2r::game_version::WARLOCK)
+        })
+}
+
+/// Realm commands that would create, upgrade to, select, or enter Reign of the Warlock
+/// (edition 3) content while `ROTW_DLC` is unavailable. Classic (edition 1) and Expansion
+/// (edition 2) characters stay playable on both native 3.4 and legacy 1.14d realms.
+fn rotw_refused(
+    cmd: &Cmd,
+    rotw: bool,
+    native_realm: bool,
+    roster: &[Character],
+    chosen: Option<&(String, u8)>,
+) -> bool {
+    const WARLOCK: u8 = 7;
+    if rotw {
+        return false;
+    }
+    match cmd {
+        Cmd::CreateCharacter(c) => c.class == WARLOCK,
+        Cmd::ChooseCharacter(name) => is_rotw_character(roster, name, native_realm),
+        Cmd::ConvertCharacter(name) => {
+            if is_rotw_character(roster, name, native_realm) {
+                return true;
+            }
+            // On a native 3.4 realm, upgrading an Expansion character targets edition 3 (RotW);
+            // upgrading a Classic character targets Expansion (edition 2) and remains allowed.
+            native_realm
+                && roster
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                    .and_then(|c| c.summary.as_ref())
+                    .is_some_and(|s| s.expansion())
+        }
+        Cmd::PlayPrivate { character, .. }
+        | Cmd::PlayPrivateZones { character, .. }
+        | Cmd::CreateGameZones { character, .. } => is_rotw_character(roster, character, native_realm),
+        Cmd::CreateGame(_) | Cmd::JoinGame { .. } => chosen.is_some_and(|(name, class)| {
+            *class == WARLOCK || is_rotw_character(roster, name, native_realm)
+        }),
+        _ => false,
     }
 }
 
@@ -1646,6 +1754,88 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/w
 mod tests {
     use super::*;
     use d2_bnet::statstring::CharacterSummary;
+
+    #[test]
+    fn without_rotw_native_realm_locks_only_edition_three_and_allows_classic_and_expansion() {
+        let make_char = |name: &str, class: u8, flags: u16| Character {
+            name: name.into(),
+            expiration: 0,
+            statstring: Vec::new(),
+            summary: Some(CharacterSummary {
+                class,
+                level: 40,
+                flags,
+                act: 0,
+                appearance: [0; 11],
+                colors: [0; 11],
+                guild_tag: Vec::new(),
+            }),
+        };
+        let roster = [
+            make_char("ClassicHero", 1, 0x0000),
+            make_char("ExpHero", 1, 0x0020),
+            make_char("RotwSorc", 1, 0x0020 | crate::ruleset::NATIVE_FLAG_ROTW),
+            make_char("WarlockHero", 7, 0x0020 | crate::ruleset::NATIVE_FLAG_ROTW),
+        ];
+        let create = |class, expansion| {
+            Cmd::CreateCharacter(NewCharacter {
+                name: "Hero".into(),
+                class,
+                hardcore: false,
+                ladder: false,
+                expansion,
+            })
+        };
+
+        // Classic & Expansion character creation remain allowed on native realm; Warlock (class 7) is refused.
+        assert!(!rotw_refused(&create(1, false), false, true, &roster, None));
+        assert!(!rotw_refused(&create(1, true), false, true, &roster, None));
+        assert!(rotw_refused(&create(7, true), false, true, &roster, None));
+        assert!(rotw_refused(&create(7, true), false, false, &roster, None));
+        assert!(!rotw_refused(&create(7, true), true, true, &roster, None));
+
+        // Convert: Classic -> Expansion is allowed; Expansion -> RotW and already-RotW are refused on native realm.
+        assert!(!rotw_refused(&Cmd::ConvertCharacter("ClassicHero".into()), false, true, &roster, None));
+        assert!(rotw_refused(&Cmd::ConvertCharacter("ExpHero".into()), false, true, &roster, None));
+        assert!(rotw_refused(&Cmd::ConvertCharacter("RotwSorc".into()), false, true, &roster, None));
+        assert!(!rotw_refused(&Cmd::ConvertCharacter("ExpHero".into()), true, true, &roster, None));
+
+        // Play, choose, and terror-zone create: allowed for Classic & Expansion, refused for edition 3 (bit 0x2000 or class 7).
+        for hero in ["ClassicHero", "ExpHero"] {
+            for cmd in [
+                Cmd::ChooseCharacter(hero.into()),
+                Cmd::PlayPrivate { character: hero.into(), difficulty: 0, timing: None },
+                Cmd::PlayPrivateZones { character: hero.into(), difficulty: 0, timing: None, terror_zones: true },
+            ] {
+                assert!(!rotw_refused(&cmd, false, true, &roster, None), "expected {hero} allowed: {cmd:?}");
+            }
+        }
+        for hero in ["RotwSorc", "WarlockHero"] {
+            for cmd in [
+                Cmd::ChooseCharacter(hero.into()),
+                Cmd::PlayPrivate { character: hero.into(), difficulty: 0, timing: None },
+                Cmd::PlayPrivateZones { character: hero.into(), difficulty: 0, timing: None, terror_zones: true },
+            ] {
+                assert!(rotw_refused(&cmd, false, true, &roster, None), "expected {hero} refused: {cmd:?}");
+                assert!(!rotw_refused(&cmd, true, true, &roster, None), "expected {hero} allowed with RotW: {cmd:?}");
+            }
+        }
+
+        // Lobby join/create: allowed for an Expansion chosen hero, refused for an edition-3 chosen hero.
+        let exp_chosen = ("ExpHero".into(), 1u8);
+        let rotw_chosen = ("RotwSorc".into(), 1u8);
+        let join = Cmd::JoinGame { name: "game".into(), password: String::new(), timing: None };
+        assert!(!rotw_refused(&join, false, true, &roster, Some(&exp_chosen)));
+        assert!(rotw_refused(&join, false, true, &roster, Some(&rotw_chosen)));
+        assert!(!rotw_refused(&join, true, true, &roster, Some(&rotw_chosen)));
+
+        // Lists and chat stay usable.
+        for cmd in [Cmd::ListGames, Cmd::Friends, Cmd::Chat("hi".into())] {
+            assert!(!rotw_refused(&cmd, false, true, &roster, Some(&exp_chosen)), "{cmd:?}");
+        }
+        let notice = describe(&RealmError::Protocol(crate::ruleset::ROTW_UNAVAILABLE.into()));
+        assert_eq!(notice, crate::ruleset::ROTW_UNAVAILABLE);
+    }
 
     #[test]
     fn version_check_refusals_read_as_version_or_cd_key() {

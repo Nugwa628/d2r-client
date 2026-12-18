@@ -169,6 +169,38 @@ fn cheb(a: [u16; 2], b: [u16; 2]) -> u32 {
     (i32::from(a[0]) - i32::from(b[0])).unsigned_abs().max((i32::from(a[1]) - i32::from(b[1])).unsigned_abs())
 }
 
+/// Whether `box_centre` lies within `reach` (Chebyshev sub-tiles) of `here` and, when a roof tour
+/// already started at `origin` (for example the camp on a second cottage check), of `origin` as well.
+pub fn roof_box_in_reach(here: (u16, u16), origin: Option<(u16, u16)>, box_centre: (u16, u16), reach: u16) -> bool {
+    let limit = u32::from(reach);
+    let box_pt = [box_centre.0, box_centre.1];
+    cheb([here.0, here.1], box_pt) <= limit && origin.is_none_or(|o| cheb([o.0, o.1], box_pt) <= limit)
+}
+
+/// Choose the nearest unvisited, reachable roof box within `reach` of `here` and `origin`.
+/// Enforcing `reach` from `origin` prevents a second cottage step from chaining out of the first
+/// cottage's area into deeper levels while preserving a valid second cottage within camp range.
+pub fn select_roof_box<'a>(
+    boxes: &'a [(String, (u16, u16), bool)],
+    done: &[String],
+    here: (u16, u16),
+    origin: Option<(u16, u16)>,
+    reach: u16,
+    mut reachable: impl FnMut(&str, (u16, u16)) -> bool,
+) -> Option<(&'a str, (u16, u16))> {
+    let mut near: Vec<&(String, (u16, u16), bool)> = boxes
+        .iter()
+        .filter(|(id, p, _)| !done.contains(id) && roof_box_in_reach(here, origin, *p, reach))
+        .collect();
+    near.sort_by_key(|(_, p, _)| {
+        let p = [p.0, p.1];
+        (cheb([here.0, here.1], p), origin.map_or(0, |o| cheb([o.0, o.1], p)))
+    });
+    near.into_iter()
+        .find(|(id, p, _)| reachable(id, *p))
+        .map(|(id, p, _)| (id.as_str(), *p))
+}
+
 /// The route left of a route answer `points` ([start, legs ..., end], act sub-tiles) toward `dest`: the legs'
 /// Chebyshev polyline, plus the end's distance to `dest` (an unreachable target's remainder). None without points.
 pub fn route_left(points: &[[u16; 2]], dest: [u16; 2]) -> Option<u32> {
@@ -719,6 +751,57 @@ mod tests {
         assert!(runs[1].outcome.contains("inside box"));
         let partial = replay_runs(&[run, wait].join("\n"));
         assert!(partial[0].outcome.is_empty());
+    }
+
+    #[test]
+    fn roof_second_cottage_enforces_reach_from_both_camp_origin_and_hero() {
+        let camp = (4304, 5430);
+        let first_box = (4743, 5543); // d 439 from camp
+        let after_first = (4752, 5550);
+        let level4_box = (5143, 5143); // d 407 from hero, d 839 from camp (> 700)
+        let second_in_camp_reach = (4620, 5260); // d 290 from hero, d 316 from camp (<= 700)
+        let camp_only_box = (3800, 5430); // d 504 from camp, d 952 from hero (> 700)
+        let reach = 700;
+
+        // First roof step (origin None): camp radius applies from hero at camp.
+        let boxes_only_far = vec![
+            ("cottage-1".to_string(), first_box, false),
+            ("cottage-far".to_string(), level4_box, false),
+        ];
+        assert_eq!(
+            select_roof_box(&boxes_only_far, &[], camp, None, reach, |_, _| true),
+            Some(("cottage-1", first_box)),
+        );
+
+        // Second roof step after entering cottage-1: cottage-far is within 700 of hero (407)
+        // but 839 from camp, so it must not chain out into level 4.
+        let done = vec!["cottage-1".to_string()];
+        assert!(!roof_box_in_reach(after_first, Some(camp), level4_box, reach));
+        assert_eq!(
+            select_roof_box(&boxes_only_far, &done, after_first, Some(camp), reach, |_, _| true),
+            None,
+        );
+
+        // A box within 700 of camp but farther than 700 from the current hero is also excluded.
+        assert!(!roof_box_in_reach(after_first, Some(camp), camp_only_box, reach));
+
+        // A valid second cottage within 700 of both hero and camp remains selectable.
+        let boxes_with_second = vec![
+            ("cottage-1".to_string(), first_box, false),
+            ("cottage-far".to_string(), level4_box, false),
+            ("cottage-camp-only".to_string(), camp_only_box, false),
+            ("cottage-2".to_string(), second_in_camp_reach, false),
+        ];
+        assert_eq!(
+            select_roof_box(&boxes_with_second, &done, after_first, Some(camp), reach, |_, _| true),
+            Some(("cottage-2", second_in_camp_reach)),
+        );
+
+        // An unreachable in-range candidate is skipped cleanly without falling back to out-of-range boxes.
+        assert_eq!(
+            select_roof_box(&boxes_with_second, &done, after_first, Some(camp), reach, |id, _| id != "cottage-2"),
+            None,
+        );
     }
 
     /// When (ms) a rule first stalls on the samples: `with_route` false is the old straight-distance rule.

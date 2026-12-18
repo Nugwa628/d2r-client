@@ -778,19 +778,15 @@ pub fn encode_request_corpse_transport(req: RequestCorpseTransport) -> [u8; 15] 
     out
 }
 
-/// Decodes a `ragdoll-physics` S2C `0xEC` payload (`0x01 CorpseAirborne` or `0x02 CorpseLanded`).
+/// Decodes a `ragdoll-physics` S2C `0xEC` payload (`0x01 CorpseAirborne` / `CorpseGrab`,
+/// `0x02 CorpseLanded` / `CorpseLaunch`, or `0x03 CorpseLand`) into the client hover/position
+/// bridge event.
 pub fn decode_corpse_transport_s2c(payload: &[u8]) -> Result<CorpseTransportS2c, String> {
     let Some(&sub_op) = payload.first() else {
         return Err("empty ragdoll-physics 0xEC payload".to_owned());
     };
-    match sub_op {
-        SUB_OP_CORPSE_AIRBORNE => {
-            if payload.len() != 8 {
-                return Err(format!(
-                    "CorpseAirborne (0x01) expects 8 bytes, got {}",
-                    payload.len()
-                ));
-            }
+    match (sub_op, payload.len()) {
+        (SUB_OP_CORPSE_AIRBORNE, 8) => {
             let unit_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
             let impulse_kind = CorpseImpulseKind::from_wire(payload[5])
                 .ok_or_else(|| format!("unknown CorpseAirborne impulse_kind {}", payload[5]))?;
@@ -801,13 +797,24 @@ pub fn decode_corpse_transport_s2c(payload: &[u8]) -> Result<CorpseTransportS2c,
                 flight_ticks,
             }))
         }
-        SUB_OP_CORPSE_LANDED => {
-            if payload.len() != 13 {
-                return Err(format!(
-                    "CorpseLanded (0x02) expects 13 bytes, got {}",
-                    payload.len()
-                ));
-            }
+        (SUB_OP_CORPSE_AIRBORNE, 15) => {
+            let unit_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            let skill_id = u16::from_le_bytes([payload[9], payload[10]]);
+            let impulse_kind = if skill_id == 151 {
+                CorpseImpulseKind::Whirlwind
+            } else {
+                CorpseImpulseKind::Tornado
+            };
+            Ok(CorpseTransportS2c::Airborne(CorpseAirborneEvent {
+                unit_id,
+                impulse_kind,
+                flight_ticks: 50,
+            }))
+        }
+        (SUB_OP_CORPSE_AIRBORNE, len) => Err(format!(
+            "CorpseAirborne/CorpseGrab (0x01) expects 8 or 15 bytes, got {len}"
+        )),
+        (SUB_OP_CORPSE_LANDED, 13) => {
             let unit_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
             let x = i32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
             let y = i32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]]);
@@ -817,7 +824,36 @@ pub fn decode_corpse_transport_s2c(payload: &[u8]) -> Result<CorpseTransportS2c,
                 y,
             }))
         }
-        other => Err(format!(
+        (SUB_OP_CORPSE_LANDED, 15) => {
+            let unit_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            let origin_x = f32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
+            let origin_y = f32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]]);
+            if !origin_x.is_finite() || !origin_y.is_finite() {
+                return Err("CorpseLaunch (0x02) contains non-finite coordinates".to_owned());
+            }
+            Ok(CorpseTransportS2c::Airborne(CorpseAirborneEvent {
+                unit_id,
+                impulse_kind: CorpseImpulseKind::Blast,
+                flight_ticks: 16,
+            }))
+        }
+        (SUB_OP_CORPSE_LANDED, len) => Err(format!(
+            "CorpseLanded/CorpseLaunch (0x02) expects 13 or 15 bytes, got {len}"
+        )),
+        (0x03, 13) => {
+            let unit_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            let target_x = f32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
+            let target_y = f32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]]);
+            if !target_x.is_finite() || !target_y.is_finite() {
+                return Err("CorpseLand (0x03) contains non-finite coordinates".to_owned());
+            }
+            Ok(CorpseTransportS2c::Landed(CorpseLandedEvent {
+                unit_id,
+                x: target_x.round() as i32,
+                y: target_y.round() as i32,
+            }))
+        }
+        (other, _) => Err(format!(
             "unknown ragdoll-physics S2C sub-opcode 0x{other:02X}"
         )),
     }
@@ -1132,6 +1168,11 @@ pub fn global_corpse_transport() -> Arc<ClientCorpseTransportStore> {
 
 /// Handles one inbound `ragdoll-physics` S2C `0xEC` payload on the process-wide store.
 pub fn handle_ragdoll_s2c_payload(world: &mut ClientWorld, payload: &[u8]) {
+    // S2C 0x04 GrabRelease (5 or 9 bytes) is handled directly by `mods/ragdoll-physics/client.wasm`;
+    // the corpse remains in flight until authoritative 0x03 CorpseLand arrives.
+    if payload.first() == Some(&0x04) && matches!(payload.len(), 5 | 9) {
+        return;
+    }
     if let Err(err) = global_corpse_transport().handle_s2c_payload(world, payload) {
         eprintln!("d2r-client mod-net: invalid ragdoll-physics S2C payload: {err}");
     }

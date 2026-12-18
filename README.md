@@ -5,15 +5,28 @@
 ![Status](https://img.shields.io/badge/status-work%20in%20progress-yellow)
 ![Development](https://img.shields.io/badge/development-alpha-orange)
 
-## Game installation and ownership check
+## Battle.net login check
 
 `d2r-client` ships no game data and requires an installed copy of **Diablo II: Resurrected**.
-At normal startup the client checks the signature in Blizzard's `cookie.bin` locally.
-Windows finds the file automatically. Linux and macOS require `--cookie-path PATH`.
+At startup the client checks your Battle.net ClientSdk `cookie.bin` locally to verify your session
+and entitlements (including Reign of the Warlock).
 
-The optional realm proof requires a compatible server and an explicitly configured TLS trust
-anchor. It sends a session-bound proof instead of the cookie or its signature. Standard
-connections use the local startup check without this exchange.
+- **Windows:** `cookie.bin`, `MachineGuid`, and the volume serial of the drive holding your
+  Diablo II: Resurrected installation are read automatically.
+- **Linux and macOS:** pass `--cookie-path <PATH>`, `--machine-guid <GUID>`, and
+  `--volume-serial <HEX>` from the Windows machine or Wine prefix that owns your Battle.net
+  install. `--volume-serial` accepts an 8-digit hex serial (`XXXXXXXX` or `vol` output
+  `XXXX-XXXX`), with an optional `0x` prefix.
+
+To print `--machine-guid` and `--volume-serial`, run `ids.cmd` (shipped in the Windows package
+and at the repository root):
+
+- **Windows:** run `ids.cmd` (or pass a path on the D2R drive, e.g. `ids.cmd "D:\Games\Diablo II Resurrected"`).
+- **Wine:** run `wine cmd /c ids.cmd` (optionally with a path on the D2R drive).
+
+When connecting to a realm or host that uses the TLS login proof (`--realm-proof-ca`), only a
+session-bound **zero-knowledge proof** is sent to the server, so the cookie signature (the actual
+credential) never leaves your machine; `MachineGuid` and the volume serial are sent only as a hash.
 
 ## Windows x64 package
 

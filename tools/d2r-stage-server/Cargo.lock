@@ -302,3 +302,7 @@ version = "0.1.0"
 [[patch.unused]]
 name = "d2-mod"
 version = "0.1.0"
+
+[[patch.unused]]
+name = "d2-realm-tls"
+version = "0.1.0"

@@ -45,7 +45,7 @@ fn live_config() -> ServerConfig {
         .or_else(|| std::env::var_os("D2R_GAME_FILES"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Diablo II Resurrected"));
-    ServerConfig { exe: exe.into(), data: "d2r".into(), data_dir, ready_timeout: LOAD }
+    ServerConfig { exe: exe.into(), data: "d2r".into(), data_dir, ready_timeout: LOAD, realm_proof_tls: super::server::HostProofTls::Disabled }
 }
 
 /// A level-1 expansion softcore v96 character in Act I of Normal, with no items.
@@ -113,7 +113,7 @@ struct Player {
 impl Player {
     fn join(address: SocketAddrV4, name: &str, class: u8, save: &[u8]) -> io::Result<Self> {
         let logon = GameLogon { game_hash: 0, game_token: OPEN_GAME_ID, character_class: class, locale: 0, character_name: name };
-        let proof_cfg = crate::realm_proof::active_config();
+        let proof_cfg = crate::realm_proof::active_tcpip_config();
         let session = crate::realm_proof::connect_open_classic(
             SocketAddr::V4(address),
             &logon,

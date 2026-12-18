@@ -28,9 +28,10 @@
 //!   [`super::Action::NpcTalkChoose`]. The one-choice guard resets on every Talk change (`TalkView::changes`), so a
 //!   choice after Talk or Back is allowed in the same server open. Quest topic rows have no menu text and are not
 //!   drawn (unavailable). While a line is said, the installed localized subtitle is shown in the installed speech
-//!   panel (`scrollspeechpanelhd.json`, see below); a click on the panel outside its scroll bar ends the line
-//!   ([`super::Action::NpcTalkDone`], once per line). With audio only or missing text, the voice owns completion.
-//!   Esc and Clear Screen still cancel the interaction.
+//!   panel (`scrollspeechpanelhd.json`, see below); a click on the panel outside its scroll bar, or a free click
+//!   outside the subtitle panel ([`NpcMenuPresenter::dismiss_talk_speech`]), ends the line
+//!   ([`super::Action::NpcTalkDone`], once per line) and returns to the Talk submenu. With audio only or missing text,
+//!   the voice owns completion. Esc and Clear Screen still cancel the interaction.
 //! - Quest speech (type-0 lines before the menu, [`NpcMenuPresenter::draw_quest`]): clicking (inside or outside the
 //!   subtitle panel, [`NpcMenuPresenter::advance_quest`]) or pressing Esc / Clear Screen
 //!   ([`NpcMenuPresenter::skip_quest_by_key`]) puts the shown line away and advances to any remaining line. After the
@@ -978,6 +979,18 @@ impl NpcMenuPresenter {
         self.requests.push(Action::NpcTalkChoose {
             npc: v.npc, opened: v.opened, talk_changes: v.talk_changes, row: row.row,
         });
+    }
+
+    /// A free click outside an active Talk subtitle ends the line (`NpcTalkDone`, once per line) and returns
+    /// to the Talk submenu without cancelling the NPC interaction. Returns true when a shown subtitle took the click.
+    pub fn dismiss_talk_speech(&mut self, view: Option<&NpcMenuView>) -> bool {
+        if self.blocked || !self.is_speaking(view) {
+            return false;
+        }
+        let Some(v) = view else { return false };
+        self.end_line(v);
+        self.drawn = None;
+        true
     }
 
     /// The said line ends: one `NpcTalkDone` per line.
@@ -2143,5 +2156,83 @@ mod tests {
         assert!(!p.advance_quest(Some(&bare)));
         assert!(!p.is_open());
         assert_eq!(p.take_requests(), [Action::NpcMenuCancel { npc: bare.npc, opened: bare.opened }]);
+    }
+
+    #[test]
+    fn outside_click_on_talk_subtitle_returns_to_talk_submenu_without_cancelling() {
+        use crate::item_sounds::npc_talk::NpcSpeech;
+        use crate::npc_menu_view::talk::{SpeechView, TalkView};
+        use d2_gs::npc_menu::talk::{SpeechKind, TalkRow};
+
+        let talk_rows = vec![
+            TalkRowView { row: TalkRow::Introduction, string_id: TalkRow::Introduction.string_id(), available: true },
+            TalkRowView { row: TalkRow::Gossip, string_id: TalkRow::Gossip.string_id(), available: true },
+            TalkRowView { row: TalkRow::Back, string_id: TalkRow::Back.string_id(), available: true },
+        ];
+        let speech_view = |changes: u32, mode: NpcSpeech, text: Option<&str>| NpcMenuView {
+            class: 150,
+            talk: Some(TalkView {
+                rows: talk_rows.clone(),
+                speech: Some(SpeechView {
+                    mode,
+                    kind: SpeechKind::Introduction,
+                    string: 24,
+                    key: "KashyaIntro",
+                    text: text.map(str::to_owned),
+                    voice: None,
+                }),
+                changes,
+            }),
+            talk_changes: changes,
+            ..gheed(41)
+        };
+
+        let mut p = NpcMenuPresenter::default();
+        // Not speaking (Talk submenu rows only): outside click is not a subtitle dismiss.
+        let rows_only = NpcMenuView {
+            class: 150,
+            talk: Some(TalkView { rows: talk_rows.clone(), speech: None, changes: 1 }),
+            talk_changes: 1,
+            ..gheed(41)
+        };
+        p.follow(Some(&rows_only));
+        assert!(!p.dismiss_talk_speech(Some(&rows_only)));
+        assert!(p.take_requests().is_empty());
+
+        // Audio-only mode draws no subtitle: outside click is not eaten by a hidden subtitle.
+        let audio_only = speech_view(2, NpcSpeech::AudioOnly, Some("Kashya intro"));
+        p.follow(Some(&audio_only));
+        assert!(!p.is_speaking(Some(&audio_only)));
+        assert!(!p.dismiss_talk_speech(Some(&audio_only)));
+        assert!(p.take_requests().is_empty());
+
+        // Active subtitle: modal blocks dismissal; unblocked outside click sends NpcTalkDone once
+        // and keeps the NPC interaction open for the Talk submenu.
+        let speaking = speech_view(3, NpcSpeech::AudioAndText, Some("Kashya intro"));
+        p.follow(Some(&speaking));
+        p.drawn = Some(Rect::new(560., 25., 400., 172.5));
+        p.block_input(true);
+        assert!(!p.dismiss_talk_speech(Some(&speaking)));
+        assert!(p.take_requests().is_empty());
+        p.block_input(false);
+        assert!(p.dismiss_talk_speech(Some(&speaking)));
+        assert!(p.is_open(), "outside subtitle click must keep the NPC interaction open");
+        assert!(p.drawn.is_none(), "subtitle rect cleared before Talk submenu redraw");
+        assert_eq!(
+            p.take_requests(),
+            [Action::NpcTalkDone { npc: speaking.npc, opened: speaking.opened, talk_changes: 3 }]
+        );
+        assert!(p.take_cancels().is_empty());
+        // Repeated click on the same line sends no duplicate NpcTalkDone.
+        assert!(p.dismiss_talk_speech(Some(&speaking)));
+        assert!(p.take_requests().is_empty());
+        // A later line in the same open dismisses cleanly again.
+        let gossip = speech_view(5, NpcSpeech::TextOnly, Some("Kashya gossip"));
+        p.follow(Some(&gossip));
+        assert!(p.dismiss_talk_speech(Some(&gossip)));
+        assert_eq!(
+            p.take_requests(),
+            [Action::NpcTalkDone { npc: gossip.npc, opened: gossip.opened, talk_changes: 5 }]
+        );
     }
 }

@@ -139,7 +139,10 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let mut args: Vec<_> = env::args().skip(1).collect();
     let mods_config = mods::take_startup_flags(&mut args)?;
     let ownership_config = ownership_check::take_startup_flags(&mut args)?;
-    let realm_proof_cli = realm_proof::take_startup_flags(&mut args)?;
+    let mut realm_proof_cli = realm_proof::take_startup_flags(&mut args)?;
+    if realm_proof_cli.login.cookie_path.is_none() {
+        realm_proof_cli.login.cookie_path = ownership_config.cookie_path.clone();
+    }
     ruleset::apply_startup_args(&mut args)?;
     if args.first().map(String::as_str) == Some("realm-proof-demo") {
         if !realm_proof_cli.is_empty() {
@@ -225,10 +228,12 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("       Optional: --realm-proof-ca PATH");
         println!("                 [--realm-proof-server-name HOST] [--realm-proof-profile extended-114d|d2r]");
         println!("                 (explicit opt-in TLS 1.3 + session-bound realm eligibility proof on D2GS game joins)");
-        println!("       Player entries verify the Blizzard-signed Diablo II: Resurrected ClientSdk cookie (ownership).");
-        println!("                 Windows: %LOCALAPPDATA%\\Blizzard Entertainment\\ClientSdk\\cookie.bin by default.");
-        println!("                 Linux/macOS: pass --cookie-path PATH to your cookie.bin.");
+        println!("       Player entries verify the Battle.net Diablo II: Resurrected ClientSdk cookie (login check).");
+        println!("                 Windows: reads cookie.bin, MachineGuid and the game drive volume serial automatically.");
+        println!("                 Linux/macOS: pass --cookie-path PATH, --machine-guid GUID and --volume-serial HEX.");
         println!("       Optional: --cookie-path PATH (override the cookie location on any platform)");
+        println!("                 --machine-guid GUID (36-char hyphenated hex GUID without braces; override on any platform)");
+        println!("                 --volume-serial HEX (8-digit hex volume serial: XXXXXXXX or XXXX-XXXX, optional 0x prefix; override on any platform)");
         println!("       Legacy (metadata only, not the gate): --realm-proof-test-profile, --ownership-path PATH");
         println!("                 (ACCOUNT_TS / Wine user.reg / Steam appmanifest_2536520.acf; superseded by the cookie signature check)");
         println!("Enter the decimal game ticket returned by MCP_JOINGAME.");
@@ -246,17 +251,24 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) == Some("bestiary3d") {
         return bestiary_check::run(&args[1..]).map(|()| false); // cinema: headless check of the Bestiary render view
     }
-    // The player entries ask for the local licence signal first; headless checks and test drivers do not.
+    // The player entries run the startup Battle.net login check first; headless checks and test drivers do not.
+    // Child `play`/`attach` processes also run it when realm proof is enabled so `PreparedLogin` is ready for join.
     let checked_run = test_drivers || args.iter().any(|arg| arg == "--check");
     let player_entry = matches!(args.first().map(String::as_str), Some("realm" | "cinema" | "--ui-preview"));
-    if player_entry && !checked_run {
-        // Default: verify the Blizzard-signed Diablo II: Resurrected ClientSdk cookie signature
+    let proof_ticket_entry = matches!(args.first().map(String::as_str), Some("play" | "attach"))
+        && realm_proof::active_config().is_some();
+    if (player_entry && !checked_run) || proof_ticket_entry {
+        // Default: verify the Battle.net Diablo II: Resurrected ClientSdk cookie via `prepare_cookie`
         // (fail-closed, does not start without a valid cookie). The legacy ACCOUNT_TS / Steam
         // metadata check runs only when the isolated opt-in test profile is explicitly selected.
         if ownership_config.is_test_profile() {
             ownership_check::require_with_config(&ownership_config)?;
         } else {
-            cookie_check::require(ownership_config.cookie_path.as_deref())?;
+            cookie_check::require(
+                realm_proof_cli.login.cookie_path.as_deref(),
+                realm_proof_cli.login.machine_guid.as_deref(),
+                realm_proof_cli.login.volume_serial.as_deref(),
+            )?;
         }
     }
     if args.first().map(String::as_str) == Some("cinema") {

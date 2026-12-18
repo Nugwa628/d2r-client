@@ -744,6 +744,22 @@ fn point(p: Position) -> [f32; 2] {
     [f32::from(p.x), f32::from(p.y)]
 }
 
+/// How long a locally halted point walk/run may still resume on server progress (ms).
+const HALTED_MOVE_MAX_MS: u64 = 10_000;
+
+/// A point move sent on the wire (`0x01` / `0x03`) whose local prediction stopped early on client-side
+/// unit collision without stopping the server. Cleared on any real server stop, reassign, cast, death,
+/// new move or timeout; resumed only when subsequent server updates show the server still advancing
+/// toward `target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HaltedMove {
+    target: Position,
+    run: bool,
+    sent_ms: u64,
+    stopped_at: Position,
+    confirmed_at_stop: Option<Position>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Request {
     /// Where the player was when it was written (the last confirmed point).
@@ -753,6 +769,8 @@ struct Request {
     /// The drawn point when it was written (the path continues from there).
     start: [f32; 2],
     target: Position,
+    /// The point written to the server on the wire (equals `target` unless local step-stop shortened the draw).
+    sent_target: Position,
     run: bool,
     sent_ms: u64,
     path: RequestPath,
@@ -771,6 +789,9 @@ struct Request {
     spin: bool,
     /// Effective base walk/run speed (subtiles/s) active when this segment was anchored; 0 when unset or skill travel.
     base_speed: f32,
+    /// True when this request resumed from server-confirmed movement past a local unit-collision stop;
+    /// client-side unit estimates must not immediately halt it again.
+    server_resumed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1324,6 +1345,8 @@ pub struct MovementLane {
     /// The drawn point where a live step stop left the hero and the open
     /// sub-tile `a` before the blocked step, kept as the start sub-tile of the next request while standing there.
     live_stop_cell: Option<([f32; 2], [u16; 2])>,
+    /// Sent point walk/run halted early by local unit collision while the server may still be running it.
+    halted_move: Option<HaltedMove>,
     /// Local 0x0D walk orders taken ([`Self::walk_order`]; log and tests).
     pub walk_orders: u32,
     /// Object presses that wrote the last point of their own path ([`Self::request_object_move`];
@@ -1424,6 +1447,7 @@ impl MovementLane {
             live_stops: 0,
             live_checked: None,
             live_stop_cell: None,
+            halted_move: None,
             walk_orders: 0,
             object_walks: 0,
             object_rewalk: None,
@@ -1580,6 +1604,7 @@ impl MovementLane {
         }
         self.npc_walk = false;
         self.unit_walk_expiry = false;
+        self.halted_move = None;
         self.rebase(from, now);
         let start = if path == RequestPath::ConfirmedNpc {
             // A point report from the previous prediction must not steer the new NPC approach.
@@ -1634,7 +1659,7 @@ impl MovementLane {
         } else {
             self.live_stop_cell = None;
             let base_speed = self.speed(run).unwrap_or(0.);
-            self.request = Some(Request { from, start, target, run, sent_ms: carried.unwrap_or(now), path, confirmed: nil && carried.is_none(), written_point: None, route, leap: false, speed: 0., spin: false, base_speed });
+            self.request = Some(Request { from, start, target, sent_target: sent, run, sent_ms: carried.unwrap_or(now), path, confirmed: nil && carried.is_none(), written_point: None, route, leap: false, speed: 0., spin: false, base_speed, server_resumed: false });
         }
         self.sent_moves += 1;
         self.counted_request(now);
@@ -1661,11 +1686,12 @@ impl MovementLane {
         }
         self.npc_walk = false;
         self.unit_walk_expiry = false;
+        self.halted_move = None;
         self.rebase(from, now);
         self.anchor = Some((point(from), now));
         self.display_confirmed_ground = false;
         self.trace_replaced_point(now, RequestPath::Unit, None);
-        self.request = Some(Request { from, start: point(from), target: from, run, sent_ms: now, path: RequestPath::Unit, confirmed: false, written_point: None, route: Via::default(), leap: false, speed: 0., spin: false, base_speed: 0. });
+        self.request = Some(Request { from, start: point(from), target: from, sent_target: from, run, sent_ms: now, path: RequestPath::Unit, confirmed: false, written_point: None, route: Via::default(), leap: false, speed: 0., spin: false, base_speed: 0., server_resumed: false });
         self.sent_moves += 1;
         self.counted_request(now);
         Ok(if run { MoveCommand::RunToUnit { unit_type, unit_id } } else { MoveCommand::WalkToUnit { unit_type, unit_id } })
@@ -1724,6 +1750,7 @@ impl MovementLane {
         let Some(drawn) = self.stride_position(now) else { return false };
         self.ground.retire_assignment();
         self.request = None;
+        self.halted_move = None;
         self.drift = None;
         self.anchor = Some((drawn, now));
         self.npc_walk = false;
@@ -1852,6 +1879,7 @@ impl MovementLane {
     /// The request drawn now ends on the drawn point (nothing was written
     /// for it).
     pub fn drop_request(&mut self, now: u64) {
+        self.halted_move = None;
         let Some(drawn) = self.stride_position(now) else { return };
         if self.request.take().is_some() {
             self.ground.retire_assignment();
@@ -1869,7 +1897,7 @@ impl MovementLane {
         if !self.strict || !live_step_stop_on() || self.life != LifeState::Alive {
             return false;
         }
-        let Some(r) = self.request.filter(|r| r.path == RequestPath::Point && !r.leap && !r.spin && r.speed == 0.) else {
+        let Some(r) = self.request.filter(|r| r.path == RequestPath::Point && !r.leap && !r.spin && r.speed == 0. && !r.server_resumed) else {
             self.live_checked = None;
             return false;
         };
@@ -1919,6 +1947,14 @@ impl MovementLane {
         self.drift = None;
         self.live_checked = None;
         self.live_stop_cell = Some((drawn, a));
+        let stopped_at = Position { x: drawn[0].round().clamp(0., 65_535.) as u16, y: drawn[1].round().clamp(0., 65_535.) as u16 };
+        self.halted_move = (stopped_at != r.sent_target).then_some(HaltedMove {
+            target: r.sent_target,
+            run: r.run,
+            sent_ms: r.sent_ms,
+            stopped_at,
+            confirmed_at_stop: self.confirmed.map(|(p, _)| p),
+        });
         self.live_stops += 1;
         if move_trace_on() {
             let server = self.confirmed.map(|(p, _)| p).map_or("none".to_owned(), at_text);
@@ -1953,11 +1989,12 @@ impl MovementLane {
         self.npc_walk = false;
         self.unit_walk_expiry = false;
         self.live_stop_cell = None;
+        self.halted_move = None;
         // nothing is sent and nothing is awaited (`confirmed`)
         let base_speed = self.speed(run).unwrap_or(0.);
         self.request = found.map(|(from, route)| Request {
-            from, written_point: None, start: drawn, target, run, sent_ms: now,
-            path: RequestPath::Point, confirmed: true, route, leap: false, speed: 0., spin: false, base_speed,
+            from, written_point: None, start: drawn, target, sent_target: target, run, sent_ms: now,
+            path: RequestPath::Point, confirmed: true, route, leap: false, speed: 0., spin: false, base_speed, server_resumed: false,
         });
         let how = if self.request.is_some() { "the hero walks there" } else { "no path from the drawn hero, it stands" };
         self.write_log(format!("move: classic {now} 0x0D walk order (message {message:#04x}) to {}: drawn {}, {how}", at_text(target), xy(Some(drawn))));
@@ -2336,9 +2373,105 @@ impl MovementLane {
         self.step_stop_request = false;
         self.live_checked = None;
         self.live_stop_cell = None;
+        self.halted_move = None;
         self.planless = None;
         self.replan = None;
         self.pace = 1.;
+    }
+
+    /// Resume client prediction toward `halted_move.target` when the server proves it is still running
+    /// the sent `0x01`/`0x03` past a premature local unit-collision stop.
+    fn try_resume_halted_move(
+        &mut self,
+        server: Position,
+        now: u64,
+        target_offset: Option<[i8; 2]>,
+        drawn_before: Option<[f32; 2]>,
+        rebased: bool,
+    ) -> bool {
+        if self.request.is_some() || !self.predict || self.life != LifeState::Alive {
+            return false;
+        }
+        let Some(h) = self.halted_move else { return false };
+        if target_offset == Some([0, 0]) || now.saturating_sub(h.sent_ms) > HALTED_MOVE_MAX_MS {
+            self.halted_move = None;
+            return false;
+        }
+        let dist_pos = |a: Position, b: Position| (f32::from(a.x) - f32::from(b.x)).hypot(f32::from(a.y) - f32::from(b.y));
+        let remaining = dist_pos(server, h.target);
+        if remaining < 1.0 {
+            self.halted_move = None;
+            return false;
+        }
+        let verify_matches = target_offset.is_some_and(|off| {
+            off != [0, 0]
+                && [server.x.wrapping_sub(h.target.x) as i8, server.y.wrapping_sub(h.target.y) as i8] == off
+        });
+        let server_advanced = if verify_matches {
+            true
+        } else {
+            let d_stop = dist_pos(h.stopped_at, h.target);
+            let step_from_stop = dist_pos(server, h.stopped_at);
+            let moved_from_conf = h.confirmed_at_stop.is_none_or(|c| c != server && dist_pos(server, c) >= 2.0);
+            let closer_than_conf = h.confirmed_at_stop.is_none_or(|c| remaining < dist_pos(c, h.target));
+            (rebased || step_from_stop >= 2.0) && moved_from_conf && remaining < d_stop && closer_than_conf
+        };
+        if !server_advanced {
+            return false;
+        }
+        let Some(base_speed) = self.speed(h.run).filter(|s| s.is_finite() && *s > 0.) else {
+            return false;
+        };
+        let s = point(server);
+        let (start, blend_from) = match drawn_before.filter(|_| !rebased) {
+            Some(d) if self.drift_correct => (s, Some(d)),
+            Some(d) => (d, None),
+            None => (s, None),
+        };
+        let start_cell = [start[0].round().clamp(0., 65_535.) as u16, start[1].round().clamp(0., 65_535.) as u16];
+        let route = self.planner.as_ref().and_then(|planner| {
+            let path = planner.server_path_units(start_cell, [h.target.x, h.target.y], WALK_PATH_MASK, &[])?;
+            let (last, before) = path.points.split_last()?;
+            (*last == [h.target.x, h.target.y])
+                .then(|| Via::of(before.iter().map(|&[x, y]| [f32::from(x), f32::from(y)])))
+                .flatten()
+        }).unwrap_or_default();
+        self.halted_move = None;
+        self.live_stop_cell = None;
+        self.live_checked = None;
+        self.step_stop_request = false;
+        self.display_confirmed_ground = false;
+        self.pace = 1.;
+        self.anchor = Some((start, now));
+        self.drift = blend_from.and_then(|d| {
+            let offset = [d[0] - start[0], d[1] - start[1]];
+            let len = offset[0].hypot(offset[1]);
+            (len > 1e-3).then(|| {
+                let ms = ((len / DRIFT_BLEND_SPEED * 1000.) as u64).max(DRIFT_BLEND_MIN_MS).min(SYNC_BLEND_MAX_MS);
+                Drift { offset, ms, visual_offset: offset, visual_ms: ms, anchor: (start, now), finish: None }
+            })
+        });
+        self.request = Some(Request {
+            from: server,
+            written_point: None,
+            start,
+            target: h.target,
+            sent_target: h.target,
+            run: h.run,
+            sent_ms: now,
+            path: RequestPath::Point,
+            confirmed: true,
+            route,
+            leap: false,
+            speed: 0.,
+            spin: false,
+            base_speed,
+            server_resumed: true,
+        });
+        if move_trace_on() {
+            eprintln!("move: trace {now} resuming halted run from {} toward {} (rebased {rebased})", at_text(server), at_text(h.target));
+        }
+        true
     }
 
     fn retire_placement(&mut self) {
@@ -2509,19 +2642,31 @@ impl MovementLane {
             self.spin_verify(r, server, now);
             return;
         }
+        let mut update_sync = None;
         match message {
             // eMoveType 0 without a previous target: the 0x95 / 0x96 tolerance of the hero's mode
             LocalMessage::Update => {
-                if self.sync(server, now, None) == Sync::Blend {
+                let sync = self.sync(server, now, None);
+                update_sync = Some(sync);
+                if sync == Sync::Blend {
                     // The drawn hero moves onto the server point; end an already-arrived request so it
                     // does not restart walking from the rebased server point.
+                    let prev_confirmed = self.confirmed.map(|(c, _)| c);
                     self.confirmed = Some((server, now));
                     self.anchor = Some((point(server), now));
                     self.drift = None;
-                    if self.request.is_some_and(|r| r.path == RequestPath::Point && !r.leap && !r.spin && now >= r.sent_ms.saturating_add(self.travel_ms(&r))) {
+                    if let Some(r) = self.request.filter(|r| r.path == RequestPath::Point && !r.leap && !r.spin && now >= r.sent_ms.saturating_add(self.travel_ms(r))) {
+                        let halted = (r.speed == 0. && r.sent_target != r.target && server != r.sent_target).then_some(HaltedMove {
+                            target: r.sent_target,
+                            run: r.run,
+                            sent_ms: r.sent_ms,
+                            stopped_at: r.target,
+                            confirmed_at_stop: prev_confirmed,
+                        });
                         self.ground.retire_assignment();
                         self.request = None;
                         self.clear_stale_walk_state();
+                        self.halted_move = halted;
                     }
                 }
             }
@@ -2546,6 +2691,21 @@ impl MovementLane {
         // the drawn path keeps its start while the server's point is recorded
         self.anchor = self.anchor.or(self.confirmed.map(|(p, t)| (point(p), t)));
         self.confirmed = Some((server, now));
+        match message {
+            LocalMessage::SoftHit if self.request.is_none() && self.pending_sync.is_none() => {
+                self.try_resume_halted_move(server, now, None, Some(drawn), false);
+            }
+            LocalMessage::Update if self.request.is_none() => match update_sync {
+                Some(Sync::Blend) => {
+                    self.try_resume_halted_move(server, now, None, Some(point(server)), true);
+                }
+                Some(Sync::Keep) => {
+                    self.try_resume_halted_move(server, now, None, Some(drawn), false);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
         if message != LocalMessage::Update {
             self.hits_kept += 1;
             let off = |own: f32, theirs: u16| (own.round() - f32::from(theirs)).abs() > NEUTRAL_WALK_SUBTILES;
@@ -2576,8 +2736,8 @@ impl MovementLane {
             // HOST POLICY: the local walk is a straight line at the walk speed; nothing is sent and nothing is
             // awaited (`confirmed`: the server already stands there)
             self.request = (off(drawn[0], server.x) || off(drawn[1], server.y)).then_some(Request {
-                from: server, written_point: None, start: drawn, target: server, run: false, sent_ms: now,
-                path: RequestPath::Point, confirmed: true, route: Via::default(), leap: false, speed: 0., spin: false, base_speed,
+                from: server, written_point: None, start: drawn, target: server, sent_target: server, run: false, sent_ms: now,
+                path: RequestPath::Point, confirmed: true, route: Via::default(), leap: false, speed: 0., spin: false, base_speed, server_resumed: false,
             });
         }
     }
@@ -2796,6 +2956,16 @@ impl MovementLane {
                     self.request = (!done).then_some(r);
                     if is_reassign {
                         self.clear_stale_walk_state();
+                    } else if target_offset == Some([0, 0]) {
+                        self.halted_move = None;
+                    } else if done && r.path == RequestPath::Point && !r.leap && !r.spin && r.speed == 0. && r.sent_target != r.target && p != r.sent_target {
+                        self.halted_move = Some(HaltedMove {
+                            target: r.sent_target,
+                            run: r.run,
+                            sent_ms: r.sent_ms,
+                            stopped_at: r.target,
+                            confirmed_at_stop: Some(p),
+                        });
                     }
                     if self.strict && tolerated && matches!(sync, Sync::Report(_)) && self.predict && r.path == RequestPath::Point {
                         // The report goes out, the drawn path stays
@@ -2907,14 +3077,27 @@ impl MovementLane {
                     }
                 } else if matches!(event, WorldEvent::Position { .. }) {
                     self.clear_stale_walk_state();
-                } else if sync == Sync::Blend && target_offset == Some([0, 0]) {
-                    // A stopped walk verify outside tolerance has no active route to blend.
-                    // Keep the new server anchor and retire any drift from the old stop.
-                    self.drift = None;
+                } else if target_offset == Some([0, 0]) {
+                    // A stopped walk verify means the server is standing: retire any halted move.
+                    self.halted_move = None;
+                    if sync == Sync::Blend {
+                        // A stopped walk verify outside tolerance has no active route to blend.
+                        // Keep the new server anchor and retire any drift from the old stop.
+                        self.drift = None;
+                    } else if tolerated {
+                        // A standing verify leaves existing visual settling in place unless it really disagrees.
+                        self.anchor = anchor;
+                        self.verifies_tolerated += 1;
+                    }
                 } else if tolerated {
                     // A standing verify leaves existing visual settling in place unless it really disagrees.
                     self.anchor = anchor;
                     self.verifies_tolerated += 1;
+                    if matches!(sync, Sync::Keep | Sync::Blend) {
+                        self.try_resume_halted_move(p, now, target_offset, drawn_before, false);
+                    }
+                } else if matches!(event, WorldEvent::WalkVerified { .. }) {
+                    self.try_resume_halted_move(p, now, target_offset, Some(point(p)), true);
                 }
             } else if verify && !matches!(sync, Sync::Rebase | Sync::Blend) && self.confirmed.is_some() {
                 // a 0x95 the sync keeps: the server point is recorded, the drawn point stays
@@ -2924,15 +3107,31 @@ impl MovementLane {
                         *t = now;
                     }
                 }
+                if sync == Sync::Keep && self.request.is_none() {
+                    let drawn_before = self.stride_position(now);
+                    self.try_resume_halted_move(p, now, None, drawn_before, false);
+                }
             } else if verify && self.anchor.is_some_and(|(a, _)| a != point(p)) {
                 // a 0x95 the sync rebases, also at the point a kept 0x95 already recorded
+                let prev_confirmed = self.confirmed.map(|(c, _)| c);
                 self.confirmed = Some((p, now));
                 self.anchor = Some((point(p), now));
                 self.drift = None;
-                if self.request.is_some_and(|r| r.path == RequestPath::Point && !r.leap && !r.spin && now >= r.sent_ms.saturating_add(self.travel_ms(&r))) {
+                if let Some(r) = self.request.filter(|r| r.path == RequestPath::Point && !r.leap && !r.spin && now >= r.sent_ms.saturating_add(self.travel_ms(r))) {
+                    let halted = (r.speed == 0. && r.sent_target != r.target && p != r.sent_target).then_some(HaltedMove {
+                        target: r.sent_target,
+                        run: r.run,
+                        sent_ms: r.sent_ms,
+                        stopped_at: r.target,
+                        confirmed_at_stop: prev_confirmed,
+                    });
                     self.ground.retire_assignment();
                     self.request = None;
                     self.clear_stale_walk_state();
+                    self.halted_move = halted;
+                }
+                if self.request.is_none() {
+                    self.try_resume_halted_move(p, now, None, Some(point(p)), true);
                 }
             } else {
                 self.rebase(p, now);
@@ -3014,6 +3213,7 @@ impl MovementLane {
         self.ground.retire_assignment();
         self.life = to;
         self.request = None;
+        self.halted_move = None;
         self.drift = None;
     }
 
@@ -3124,7 +3324,8 @@ impl MovementLane {
         if move_trace_on() {
             eprintln!("move: trace {now} {label}: server {} drawn {} to {} at {speed:.3} subtiles/s", at_text(from), xy(Some(start)), at_text(target));
         }
-        self.request = Some(Request { from, start, target, run: false, sent_ms: now, path: RequestPath::Point, confirmed: false, written_point: None, route, leap: true, speed: speed, spin: true, base_speed: 0. });
+        self.halted_move = None;
+        self.request = Some(Request { from, start, target, sent_target: target, run: false, sent_ms: now, path: RequestPath::Point, confirmed: false, written_point: None, route, leap: true, speed: speed, spin: true, base_speed: 0., server_resumed: false });
         Ok(())
     }
 
@@ -3229,7 +3430,8 @@ impl MovementLane {
         if move_trace_on() {
             eprintln!("move: trace {now} leap: server {} drawn {} to {} lift at {lift}", at_text(from), xy(Some(start)), at_text(target));
         }
-        self.request = Some(Request { from, start, target, run: true, sent_ms: lift, path: RequestPath::Point, confirmed: false, written_point: None, route: Via::default(), leap: true, speed: LEAP_SUBTILES_PER_SECOND, spin: false, base_speed: 0. });
+        self.halted_move = None;
+        self.request = Some(Request { from, start, target, sent_target: target, run: true, sent_ms: lift, path: RequestPath::Point, confirmed: false, written_point: None, route: Via::default(), leap: true, speed: LEAP_SUBTILES_PER_SECOND, spin: false, base_speed: 0., server_resumed: false });
         Ok(())
     }
 
@@ -4403,7 +4605,7 @@ pub mod tests {
         let from = at(4327, 5760);
         verify(&mut l, from, 121_000);
         let req = |l: &mut MovementLane| {
-            l.request = Some(Request { from, start: point(from), target: at(4370, 5692), run: false, sent_ms: 121_508, path: RequestPath::Point, confirmed: false, written_point: None, route: Via::default(), leap: false, speed: 0., spin: false, base_speed: 0. });
+            l.request = Some(Request { from, start: point(from), target: at(4370, 5692), sent_target: at(4370, 5692), run: false, sent_ms: 121_508, path: RequestPath::Point, confirmed: false, written_point: None, route: Via::default(), leap: false, speed: 0., spin: false, base_speed: 0., server_resumed: false });
         };
         req(&mut l);
         l.npc_walk = true;
@@ -7243,5 +7445,279 @@ pub mod tests {
         assert!(!l.moving(), "late disagreeing 0x95 must end the finished request instead of restarting it");
         assert_eq!(l.predicted(late), Some(point(server_behind)));
         assert_eq!(l.predicted(late + 500), Some(point(server_behind)), "no zombie walk oscillating back toward old target");
+    }
+
+    /// Reproduces the rogue.depth2-front sequence from the release gate log: a run to (5147, 5147)
+    /// through a Fallen pack where local unit collision stops client prediction early, followed by
+    /// non-interrupting 0x0D SoftHit packets, a 0x95 Vitals update, and the server's 0x96 arrival
+    /// 1771 ms after the run request. The client must resume predicting the remaining server-side
+    /// run instead of staying frozen until the late 0x96 arrival triggers a drift-after-stop rebase.
+    #[test]
+    fn server_run_resumes_after_unit_step_stop_soft_hits_and_vitals_rebase() {
+        let open_grid = || {
+            let (w, h, origin) = (80u32, 80u32, [5110i64, 5120]);
+            let grid = d2r_game::walkability::CollisionGrid {
+                width: w,
+                height: h,
+                flags: vec![0u16; (w * h) as usize],
+                known: vec![1; (w * h) as usize],
+                sha256: String::new(),
+            };
+            d2r_game::click_path::WalkPlanner { grid: std::sync::Arc::new(grid), origin }
+        };
+        let fallen = |id, p| units::UnitFact { id, at: p, walk: None, speed: None, big: false, size: 2, drawn: None };
+        let start = at(5133, 5143);
+        let target = at(5147, 5147);
+
+        let mut l = MovementLane {
+            strict: true,
+            classic: true,
+            classic_sync: true,
+            drift_correct: true,
+            sync_blend: true,
+            log: true,
+            planner: Some(open_grid()),
+            ..lane()
+        };
+        l.heartbeat.last_round_trip_ms = Some(80);
+        verify(&mut l, start, 201_801);
+        l.request_move(target, true, Some(ME), Some(start), 202_507).unwrap();
+        assert!(l.moving());
+
+        // A Fallen steps onto the client's predicted line and triggers a local live_step_stop
+        // without notifying the server, freezing prediction short of (5147, 5147).
+        let on = l.request_path().unwrap().frame_point(202_627.).unwrap().0;
+        let blocker = at(on[0].round() as u16 + 2, on[1].round() as u16 + 1);
+        l.units.set([fallen(10, blocker)].into_iter(), 202_627);
+        let mut t = 202_627;
+        while l.moving() && t < 202_999 {
+            t += 16;
+            l.tick(Some(ME), t);
+        }
+        assert_eq!(l.live_stops, 1, "local unit collision must halt the initial prediction");
+        assert!(!l.moving());
+        let stopped_drawn = l.predicted(t).unwrap();
+
+        // Server routed around the Fallen and keeps running through two non-interrupting SoftHits.
+        l.observe(&own_message(0x13, at(5135, 5149)), Some(at(5135, 5149)), Some(ME), 202_999);
+        assert!(l.moving(), "SoftHit showing server progress past local unit stop must resume prediction");
+        let after_hit1 = l.predicted(202_999).unwrap();
+        assert!(
+            (after_hit1[0] - stopped_drawn[0]).hypot(after_hit1[1] - stopped_drawn[1]) <= CORRECTION_LOG_SUBTILES,
+            "resuming on SoftHit must blend smoothly without a jump: {stopped_drawn:?} -> {after_hit1:?}"
+        );
+        for tick_ms in (203_015..203_239).step_by(16) {
+            l.tick(Some(ME), tick_ms);
+        }
+        assert!(l.moving(), "resumed server-confirmed run must not be re-halted by stale unit presence");
+
+        l.observe(&own_message(0x13, at(5138, 5149)), Some(at(5138, 5149)), Some(ME), 203_239);
+        assert!(l.moving(), "second SoftHit keeps the resumed run going");
+        for tick_ms in (203_255..203_477).step_by(16) {
+            l.tick(Some(ME), tick_ms);
+        }
+
+        // 0x95 Vitals at (5141, 5149), then in-flight 0x96 at (5146, 5148), then terminal 0x96 at (5147, 5147).
+        l.observe(
+            &WorldEvent::Vitals { life: 80, mana: 40, stamina: 90, position: at(5141, 5149) },
+            Some(at(5141, 5149)),
+            Some(ME),
+            203_477,
+        );
+        for tick_ms in (203_493..203_950).step_by(16) {
+            l.tick(Some(ME), tick_ms);
+        }
+        l.observe(
+            &WorldEvent::WalkVerified { position: at(5146, 5148), stamina: 85, target_offset: [-1, 1] },
+            Some(at(5146, 5148)),
+            Some(ME),
+            203_950,
+        );
+        for tick_ms in (203_966..204_278).step_by(16) {
+            l.tick(Some(ME), tick_ms);
+        }
+        let before_arrival = l.predicted(204_278).unwrap();
+        l.observe(
+            &WorldEvent::WalkVerified { position: target, stamina: 82, target_offset: [0, 0] },
+            Some(target),
+            Some(ME),
+            204_278,
+        );
+        let arrival_gap = (before_arrival[0] - f32::from(target.x)).hypot(before_arrival[1] - f32::from(target.y));
+        assert!(
+            arrival_gap <= 1.0,
+            "drawn hero must reach target before terminal 0x96 at 204278 ms (gap {arrival_gap:.2}, logs: {:?})",
+            l.log_lines
+        );
+        assert!(
+            !l.log_lines.iter().any(|line| line.contains("move: correction 204278")),
+            "terminal 0x96 at 1771 ms must not log a drift-after-stop rebase: {:?}",
+            l.log_lines
+        );
+        assert!(!l.moving(), "terminal 0x96 [0, 0] ends the resumed run cleanly");
+    }
+
+    /// After a local unit-collision stop, either a 0x95 Vitals rebase ahead of the stop or an
+    /// in-flight 0x96 WalkVerified with non-zero target_offset matching the sent target resumes
+    /// predicting the remaining run so the terminal 0x96 lands without a late drift-after-stop jump.
+    #[test]
+    fn server_run_resumes_on_vitals_rebase_and_nonzero_verify_offset_after_unit_stop() {
+        let open_grid = || {
+            let (w, h, origin) = (80u32, 80u32, [5110i64, 5120]);
+            let grid = d2r_game::walkability::CollisionGrid {
+                width: w,
+                height: h,
+                flags: vec![0u16; (w * h) as usize],
+                known: vec![1; (w * h) as usize],
+                sha256: String::new(),
+            };
+            d2r_game::click_path::WalkPlanner { grid: std::sync::Arc::new(grid), origin }
+        };
+        let fallen = |id, p| units::UnitFact { id, at: p, walk: None, speed: None, big: false, size: 2, drawn: None };
+        let start = at(5133, 5143);
+        let target = at(5147, 5147);
+        let setup_halted = || {
+            let mut l = MovementLane {
+                strict: true,
+                classic: true,
+                classic_sync: true,
+                drift_correct: true,
+                sync_blend: true,
+                log: true,
+                planner: Some(open_grid()),
+                ..lane()
+            };
+            l.heartbeat.last_round_trip_ms = Some(80);
+            verify(&mut l, start, 201_801);
+            l.request_move(target, true, Some(ME), Some(start), 202_507).unwrap();
+            let on = l.request_path().unwrap().frame_point(202_627.).unwrap().0;
+            let blocker = at(on[0].round() as u16 + 2, on[1].round() as u16 + 1);
+            l.units.set([fallen(10, blocker)].into_iter(), 202_627);
+            let mut t = 202_627;
+            while l.moving() && t < 202_999 {
+                t += 16;
+                l.tick(Some(ME), t);
+            }
+            assert_eq!((l.live_stops, l.moving()), (1, false));
+            l
+        };
+
+        // Case 1: Direct 0x95 Vitals rebase at (5141, 5149) with no prior SoftHit.
+        let mut l = setup_halted();
+        l.observe(
+            &WorldEvent::Vitals { life: 80, mana: 40, stamina: 90, position: at(5141, 5149) },
+            Some(at(5141, 5149)),
+            Some(ME),
+            203_477,
+        );
+        assert!(l.moving(), "0x95 rebase ahead toward sent target must resume the remaining run");
+        for tick_ms in (203_493..204_278).step_by(16) {
+            l.tick(Some(ME), tick_ms);
+        }
+        let before_arrival = l.predicted(204_278).unwrap();
+        l.observe(
+            &WorldEvent::WalkVerified { position: target, stamina: 82, target_offset: [0, 0] },
+            Some(target),
+            Some(ME),
+            204_278,
+        );
+        let gap = (before_arrival[0] - f32::from(target.x)).hypot(before_arrival[1] - f32::from(target.y));
+        assert!(gap <= 1.0, "hero must finish the resumed run after 0x95 rebase (gap {gap:.2})");
+        assert!(!l.log_lines.iter().any(|line| line.contains("move: correction 204278")));
+
+        // Case 2: In-flight 0x96 with non-zero target_offset pointing at (5147, 5147).
+        let mut l = setup_halted();
+        let before_verify = l.predicted(203_477).unwrap();
+        l.observe(
+            &WorldEvent::WalkVerified { position: at(5141, 5149), stamina: 88, target_offset: [-6, 2] },
+            Some(at(5141, 5149)),
+            Some(ME),
+            203_477,
+        );
+        assert!(l.moving(), "non-zero 0x96 target_offset matching sent target must resume the run");
+        let after_verify = l.predicted(203_477).unwrap();
+        assert!(
+            (after_verify[0] - before_verify[0]).hypot(after_verify[1] - before_verify[1]) <= CORRECTION_LOG_SUBTILES,
+            "resuming on 0x96 must blend without jumping: {before_verify:?} -> {after_verify:?}"
+        );
+        for tick_ms in (203_493..204_278).step_by(16) {
+            l.tick(Some(ME), tick_ms);
+        }
+        let before_arrival = l.predicted(204_278).unwrap();
+        l.observe(
+            &WorldEvent::WalkVerified { position: target, stamina: 82, target_offset: [0, 0] },
+            Some(target),
+            Some(ME),
+            204_278,
+        );
+        let gap = (before_arrival[0] - f32::from(target.x)).hypot(before_arrival[1] - f32::from(target.y));
+        assert!(gap <= 1.0, "hero must finish the resumed run after non-zero 0x96 (gap {gap:.2})");
+        assert!(!l.log_lines.iter().any(|line| line.contains("move: correction 204278")));
+    }
+
+    /// Genuine server stops (stationary SoftHit, 0x96 [0, 0], 0x0D GetHit/Block, 0x15 reassign,
+    /// or server movement away from the target) must never resume a locally halted move.
+    #[test]
+    fn genuine_server_stop_after_unit_step_stop_never_resumes() {
+        let start = at(5000, 5000);
+        let target = at(5016, 5000);
+        let unit = |p| units::UnitFact { id: 7, at: p, walk: None, speed: None, big: false, size: 2, drawn: None };
+        let setup_halted = || {
+            let mut l = MovementLane {
+                strict: true,
+                classic: true,
+                classic_sync: true,
+                drift_correct: true,
+                sync_blend: true,
+                planner: Some(planner(|_, _| false)),
+                ..lane()
+            };
+            verify(&mut l, start, 0);
+            l.request_move(target, true, Some(ME), Some(start), 0).unwrap();
+            let on = l.request_path().unwrap().frame_point(200.).unwrap().0;
+            l.units.set([unit(at(on[0].round() as u16 + 2, 5000))].into_iter(), 200);
+            let mut t = 200;
+            while l.moving() && t < 1000 {
+                t += 16;
+                l.tick(Some(ME), t);
+            }
+            assert_eq!((l.live_stops, l.moving()), (1, false));
+            (l, t)
+        };
+
+        // Stationary SoftHit at the stop point stays standing.
+        let (mut l, t) = setup_halted();
+        let stopped = l.predicted(t).unwrap();
+        let stop_cell = at(stopped[0].round() as u16, 5000);
+        l.observe(&own_message(0x13, stop_cell), Some(stop_cell), Some(ME), t + 100);
+        assert!(!l.moving(), "stationary SoftHit must not resume");
+        assert_eq!(l.predicted(t + 1000), Some(stopped));
+
+        // 0x96 [0, 0] retires halted_move so a later 0x95 never resumes.
+        let (mut l, t) = setup_halted();
+        let stopped = l.predicted(t).unwrap();
+        let stop_cell = at(stopped[0].round() as u16, 5000);
+        l.observe(&WorldEvent::WalkVerified { position: stop_cell, stamina: 50, target_offset: [0, 0] }, Some(stop_cell), Some(ME), t + 100);
+        l.observe(&WorldEvent::Vitals { life: 80, mana: 40, stamina: 50, position: at(5010, 5000) }, Some(at(5010, 5000)), Some(ME), t + 300);
+        assert!(!l.moving(), "0x96 [0, 0] must permanently retire halted_move");
+
+        // 0x0D GetHit (0x06) and Block (0x12) interrupt the server walker in 1.14d and retire halted_move.
+        for code in [0x06, 0x12] {
+            let (mut l, t) = setup_halted();
+            l.observe(&own_message(code, at(5004, 5000)), Some(at(5004, 5000)), Some(ME), t + 100);
+            l.observe(&WorldEvent::Vitals { life: 80, mana: 40, stamina: 50, position: at(5010, 5000) }, Some(at(5010, 5000)), Some(ME), t + 300);
+            assert!(!l.moving(), "0x0D {code:#x} must retire halted_move");
+        }
+
+        // 0x15 reassign retires halted_move.
+        let (mut l, t) = setup_halted();
+        l.observe(&WorldEvent::Position { unit_type: 0, id: ME, position: at(5004, 5000) }, Some(at(5004, 5000)), Some(ME), t + 100);
+        l.observe(&WorldEvent::Vitals { life: 80, mana: 40, stamina: 50, position: at(5010, 5000) }, Some(at(5010, 5000)), Some(ME), t + 300);
+        assert!(!l.moving(), "0x15 reassign must retire halted_move");
+
+        // Server moving AWAY from target (e.g. knockback) must not resume.
+        let (mut l, t) = setup_halted();
+        l.observe(&own_message(0x13, at(4996, 5000)), Some(at(4996, 5000)), Some(ME), t + 100);
+        assert!(!l.moving(), "movement away from target must not resume");
     }
 }

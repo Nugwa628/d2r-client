@@ -28,6 +28,12 @@ fn realm_admission_never_claims_an_open_game_or_accepts_a_returned_save() {
     assert_eq!(report.attempts, 1);
     assert!(logon_route(mode, 1, Some(b"save")).is_err());
     assert!(logon_route(mode, 8, None).is_err());
+    // Without RotW, Warlock (class 7) is refused while Classic/Expansion classes remain playable.
+    crate::ruleset::override_rotw_for_thread(Some(false));
+    assert_eq!(logon_route(mode, 1, None).unwrap(), LogonRoute::NativeRealm);
+    assert_eq!(logon_route(mode, 7, None).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    crate::ruleset::override_rotw_for_thread(None);
+    assert_eq!(logon_route(mode, 7, None).unwrap(), LogonRoute::NativeRealm);
     crate::play::observe_save_frame(true, &[0xb0]).unwrap();
     assert_eq!(
         crate::play::observe_save_frame(true, &[0xb3])

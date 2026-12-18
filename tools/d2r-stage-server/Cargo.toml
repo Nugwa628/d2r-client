@@ -17,11 +17,11 @@ members = [".", "scene"]
 [dependencies]
 d2r-stage-scene = { path = "scene" }
 # The server direction only (S->C encoders). Tests also decode with the client direction.
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14", default-features = false, features = ["server"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", default-features = false, features = ["server"] }
 serde_json = "=1.0.154"
 
 [dev-dependencies]
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "68b7d3f02868a6daba100c01841350546efbfc14", features = ["client", "server"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "749f382211ea3941b55942fc2a2bea5e47cd0190", features = ["client", "server"] }
 
 # Profiles are read from the workspace root only: builds pass --profile (iter or release), as for d2r-client.
 [profile.iter]

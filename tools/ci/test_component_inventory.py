@@ -103,7 +103,7 @@ class ComponentFixture:
         for name in ci.LAUNCHERS:
             data = ci.package.launcher_bytes(name)
             write(self.base / "runtime" / name, data)
-            write(self.root / "d2r-client/tools/package" / name, data)
+            write(ci.package.launcher_path(name, self.root / "d2r-client"), data)
         pin = self.root / "d2r-client/tools/ci/gateway.rev"
         write(pin, (GATEWAY_REV + "\n").encode())
         notice = b"reviewed gateway notice\n"

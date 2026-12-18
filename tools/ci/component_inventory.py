@@ -17,7 +17,7 @@ import package_playtest as package
 layout, licences, server, gate = package.LAYOUT, package.PL, package.PS, package.GATE
 REPOS = {"d2r-client", "d2r-engine", "d2-proto", "casc-reader-rs", "dxbc-shader-translator"}
 RELEASE = f"target/{licences.TRIPLE}/release"
-LAUNCHERS = (package.PLAY_CMD, *package.PRESET_NAMES)
+LAUNCHERS = (package.PLAY_CMD, package.IDS_CMD, *package.PRESET_NAMES)
 GATEWAY_FILES = (package.GATEWAY_EXE, package.GATEWAY_NOTICE)
 CLIENT_FILES = package.inventory.CLIENT_FILES
 SERVER_FILES = package.inventory.SERVER_FILES

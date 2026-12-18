@@ -115,6 +115,10 @@ pub struct LaunchOptions {
     pub require_email: bool,
     /// Optional validated `https://` account registration page shown on the sign-in screen.
     pub registration_url: Option<String>,
+    /// Optional trusted realm TLS CA PEM path forwarded to `d2r-client` (`--realm-proof-ca`).
+    pub realm_proof_ca: Option<PathBuf>,
+    /// Optional TLS server name / SAN forwarded to `d2r-client` (`--realm-proof-server-name`).
+    pub realm_proof_server_name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,6 +244,26 @@ pub fn parse(args: &[String]) -> Result<LaunchOptions, String> {
                 let v = a.value(option)?;
                 o.registration_url = Some(validate_registration_url(v)?);
             }
+            "--realm-proof-ca" => {
+                if o.realm_proof_ca.is_some() {
+                    return Err("Supply --realm-proof-ca once.".into());
+                }
+                let v = a.value(option)?;
+                if v.trim().is_empty() || v.starts_with("--") || v.bytes().any(|b| b < 0x20 || b == b'"') {
+                    return Err("--realm-proof-ca needs a valid file path.".into());
+                }
+                o.realm_proof_ca = Some(PathBuf::from(v));
+            }
+            "--realm-proof-server-name" => {
+                if o.realm_proof_server_name.is_some() {
+                    return Err("Supply --realm-proof-server-name once.".into());
+                }
+                let v = a.value(option)?.trim();
+                if v.is_empty() || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+                    return Err("--realm-proof-server-name needs a DNS name or an IPv4 address.".into());
+                }
+                o.realm_proof_server_name = Some(v.to_owned());
+            }
             _ if gateway => {
                 return Err("Use --rust-gateway with in-window sign-in only. Omit TCP/IP and console options.".into());
             }
@@ -290,6 +314,9 @@ pub fn parse(args: &[String]) -> Result<LaunchOptions, String> {
     if gateway && o.check && o.help {
         return Err("Run --help separately from --check.".into());
     }
+    if o.realm_proof_server_name.is_some() && o.realm_proof_ca.is_none() {
+        return Err("--realm-proof-server-name requires --realm-proof-ca.".into());
+    }
     if o.help || o.check {
         return Ok(o);
     }
@@ -299,6 +326,9 @@ pub fn parse(args: &[String]) -> Result<LaunchOptions, String> {
         }
         if o.require_email || o.registration_url.is_some() {
             return Err("--tcpip starts the TCP/IP game without a realm: use it without --require-email and --registration-url.".into());
+        }
+        if o.realm_proof_ca.is_some() || o.realm_proof_server_name.is_some() {
+            return Err("--tcpip starts the TCP/IP game without a realm: use it without --realm-proof-ca and --realm-proof-server-name.".into());
         }
         if o.console || o.new_profile || o.game.is_some() || o.slot != 0 || o.account.is_some() || o.password.is_some() {
             return Err("--tcpip chooses the character and the game in the window: use it without --id, --pwd, --charslot, --create, --join, --new-profile and --console.".into());
@@ -543,6 +573,14 @@ fn in_window_args(o: &LaunchOptions) -> Vec<String> {
     if let Some(url) = &o.registration_url {
         args.push("--registration-url".into());
         args.push(url.clone());
+    }
+    if let Some(ca) = &o.realm_proof_ca {
+        args.push("--realm-proof-ca".into());
+        args.push(ca.to_string_lossy().into_owned());
+    }
+    if let Some(sname) = &o.realm_proof_server_name {
+        args.push("--realm-proof-server-name".into());
+        args.push(sname.clone());
     }
     args
 }
@@ -791,7 +829,15 @@ fn launch(args: &[String], log: &Arc<RunLog>, stage: &mut &'static str) -> Resul
     tracer.mcp(log, &mcp);
     tracer.bncs(log, &bncs);
     let ticket = GameTicket { character: Some((hero.name.clone(), class)), ..ticket };
-    let client_args = ticket.client_args(o.console).expect("character set above");
+    let mut client_args = ticket.client_args(o.console).expect("character set above");
+    if let Some(ca) = &o.realm_proof_ca {
+        client_args.push("--realm-proof-ca".into());
+        client_args.push(ca.to_string_lossy().into_owned());
+    }
+    if let Some(sname) = &o.realm_proof_server_name {
+        client_args.push("--realm-proof-server-name".into());
+        client_args.push(sname.clone());
+    }
 
     *stage = "Start connected client";
     log.stage(stage);
@@ -1615,6 +1661,66 @@ mod tests {
             &["--d2r", "--require-email"],
             &["--console", "--require-email"],
             &["--id", "acc", "--charslot", "1", "--registration-url", "https://example.invalid/register"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn realm_proof_ca_and_server_name_parse_validate_and_forward() {
+        let gw34 = parse(&args(&[
+            "--server", "127.0.0.1",
+            "--in-window",
+            "--rust-gateway",
+            "--d2r",
+            "--realm-terror-zones",
+            "--shared-stash",
+            "--realm-proof-ca", "C:\\Local\\tls\\cert.pem",
+            "--realm-proof-server-name", "localhost",
+        ]))
+        .expect("3.4 gateway with realm proof CA");
+        assert_eq!(
+            in_window_args(&gw34),
+            [
+                "--rust-gateway",
+                "--d2r",
+                "--realm-terror-zones",
+                "--shared-stash",
+                "realm",
+                "--server", "127.0.0.1",
+                "--realm-proof-ca", "C:\\Local\\tls\\cert.pem",
+                "--realm-proof-server-name", "localhost",
+            ]
+        );
+
+        let gw114 = parse(&args(&[
+            "--server", "127.0.0.1",
+            "--in-window",
+            "--rust-gateway",
+            "--realm-proof-ca", "/tmp/local ca/cert.pem",
+            "--realm-proof-server-name", "localhost",
+        ]))
+        .expect("1.14d gateway with realm proof CA");
+        assert_eq!(
+            in_window_args(&gw114),
+            [
+                "--rust-gateway",
+                "realm",
+                "--server", "127.0.0.1",
+                "--realm-proof-ca", "/tmp/local ca/cert.pem",
+                "--realm-proof-server-name", "localhost",
+            ]
+        );
+
+        for bad in [
+            &["--server", "127.0.0.1", "--realm-proof-ca"][..],
+            &["--server", "127.0.0.1", "--realm-proof-ca", "   "],
+            &["--server", "127.0.0.1", "--realm-proof-ca", "--in-window"],
+            &["--server", "127.0.0.1", "--realm-proof-server-name", "localhost"],
+            &["--server", "127.0.0.1", "--realm-proof-ca", "a.pem", "--realm-proof-ca", "b.pem"],
+            &["--server", "127.0.0.1", "--realm-proof-ca", "a.pem", "--realm-proof-server-name", "bad host"],
+            &["--tcpip", "--realm-proof-ca", "a.pem"],
+            &["--d2r", "--realm-proof-ca", "a.pem"],
         ] {
             assert!(parse(&args(bad)).is_err(), "expected error for {bad:?}");
         }

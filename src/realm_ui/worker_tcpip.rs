@@ -279,6 +279,11 @@ fn check_roster_admission_with_source(listed: &[LocalCharacter], c: &LocalCharac
 }
 
 fn check_playable(c: &LocalCharacter, name: &str, difficulty: Option<u8>) -> Result<(), String> {
+    // Hosting or joining with an edition-3 character enters a RotW game. A host
+    // refuses a joiner from another edition, so this also keeps RotW games closed.
+    if c.native_edition.is_some_and(|edition| !crate::ruleset::edition_available(edition)) {
+        return Err(crate::ruleset::ROTW_UNAVAILABLE.into());
+    }
     if c.row.hardcore && c.row.dead {
         // the server would refuse the join with 0xB4 0x15 (a dead hardcore character): its classic text, at once
         let key = d2_gs::system_error::system_error_key(d2_gs::system_error::code::DEAD_HARDCORE, c.row.expansion);
@@ -445,7 +450,7 @@ impl<L: server::Launch> Tcpip<L> {
         };
         let address = std::net::SocketAddr::V4(resolved);
         let d2r = crate::ruleset::d2r();
-        let proof_cfg = crate::realm_proof::active_config();
+        let proof_cfg = crate::realm_proof::active_tcpip_config();
         // This is a separate socket. Only the subsequent game logon can publish capabilities.
         if d2r {
             let installed_mods = crate::mods::installed_mod_entries();
@@ -533,6 +538,10 @@ impl<L: server::Launch> Tcpip<L> {
         }
         let (target_edition, result) = match c.native_edition {
             Some(CLASSIC) => (EXPANSION, open::convert_edition1_file(&c.path, &c.row.name, c.row.class)),
+            Some(EXPANSION) if !crate::ruleset::edition_available(WARLOCK) => {
+                let _ = tx.send(failure(crate::ruleset::ROTW_UNAVAILABLE));
+                return;
+            }
             Some(EXPANSION) => (WARLOCK, open::convert_edition2_file(&c.path, &c.row.name, c.row.class)),
             Some(WARLOCK) => {
                 let _ = tx.send(failure(format!("{} is already a Reign of the Warlock save (edition {WARLOCK}).", c.row.name)));
@@ -631,7 +640,7 @@ impl<L: server::Launch> Tcpip<L> {
         if let Ok((restored, rows)) = game.restored(Ok::<_, ()>(Some(rows(scan.saves())))) {
             let (saves, looks) = scan.resolve(&self.listed);
             self.listed = saves;
-            let _ = tx.send(Reply::GameReturned(ReturnedGame { restored, looks, rows }));
+            let _ = tx.send(Reply::GameReturned(ReturnedGame { restored, looks, online_editions: Vec::new(), rows }));
         }
         for n in notices {
             let _ = tx.send(Reply::Error(n));
@@ -1119,6 +1128,20 @@ mod tests {
         LocalCharacter { row: CharacterRow { name: name.into(), expansion: true, level: 10, ..Default::default() }, path, progression, native_edition: None, native_birth: None, baal: [false; 3] }
     }
 
+    #[test]
+    fn without_rotw_only_edition_three_characters_cannot_host_or_join() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+        let with = |edition| LocalCharacter { native_edition: edition, ..character("Hero", PathBuf::new(), 0) };
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        assert_eq!(check_playable(&with(Some(WARLOCK)), "Hero", None), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
+        for edition in [None, Some(CLASSIC), Some(EXPANSION)] {
+            assert_eq!(check_playable(&with(edition), "Hero", None), Ok(()), "{edition:?}");
+        }
+        crate::ruleset::override_rotw_for_thread(Some(true));
+        assert_eq!(check_playable(&with(Some(WARLOCK)), "Hero", None), Ok(()));
+        crate::ruleset::override_rotw_for_thread(None);
+    }
+
     /// Every class's 1.14d starter encodes and decodes back on the installed tables: the starter weapons are complete
     /// items (D2R's weapons.txt leaves compactsave blank) and each carries exactly one base stat list, empty unless
     /// it is the first item of a class with a StartSkill (Sorceress, Necromancer).
@@ -1509,7 +1532,7 @@ mod tests {
     fn the_worker_sends_the_local_roster_and_refuses_a_join_nobody_answers() {
         let dir = std::env::temp_dir().join(format!("tcpip-ui-worker-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1) };
+        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1), realm_proof_tls: server::HostProofTls::Disabled };
         let w = Worker::tcpip(config, Saves::In(vec![dir.clone()]));
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Looks(l)) if l.is_empty()));
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Characters(r)) if r.is_empty()));
@@ -1539,7 +1562,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let save = dir.join("Scout.d2s");
         std::fs::write(&save, live::v96_save("Scout", 3)).unwrap();
-        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1) };
+        let config = ServerConfig { exe: "./no-such-d2-server.exe".into(), data: "d2r".into(), data_dir: ".".into(), ready_timeout: Duration::from_secs(1), realm_proof_tls: server::HostProofTls::Disabled };
         let w = Worker::tcpip(config, Saves::In(vec![dir.clone()]));
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Looks(l)) if l.len() == 1));
         assert!(matches!(w.replies.recv_timeout(Duration::from_secs(5)), Ok(Reply::Characters(r)) if r.len() == 1 && r[0].0.name == "Scout"));

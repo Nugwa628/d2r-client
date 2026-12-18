@@ -146,6 +146,10 @@ fn selected(profile: Profile, class: u8, edition: u8, name: &str, listed: &[Loca
     if !supports_profile(profile) || check_edition_class(edition, class).is_err() {
         return Err(UNAVAILABLE.into());
     }
+    // Only edition 3 admits the Warlock, so the edition decides both.
+    if !crate::ruleset::edition_available(edition) {
+        return Err(crate::ruleset::ROTW_UNAVAILABLE.into());
+    }
     let names: Vec<_> = listed.iter().map(|c| c.row.name.as_str()).collect();
     check_new_name(name.as_bytes(), &names)?;
     Ok(())
@@ -406,6 +410,7 @@ mod tests {
             data: "d2r".into(),
             data_dir: PathBuf::new(),
             ready_timeout: Duration::from_secs(1),
+            realm_proof_tls: Default::default(),
         };
         Tcpip {
             warm: Warm::new(Spawner(config), Duration::from_secs(1)),
@@ -591,6 +596,19 @@ mod tests {
         ] {
             assert!(selected(profile, class, edition, name, &listed).is_err());
         }
+    }
+
+    #[test]
+    fn without_rotw_the_worker_refuses_edition_three_and_the_warlock() {
+        let listed = [hero("Already", "old.d2s")];
+        let p = profile_93847();
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        assert_eq!(selected(p, 7, 3, "Qa-Hero", &listed), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
+        assert_eq!(selected(p, 1, 3, "Qa-Hero", &listed), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
+        assert!(selected(p, 6, 2, "Qa-Hero", &listed).is_ok());
+        assert!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok());
+        crate::ruleset::override_rotw_for_thread(None);
+        assert!(selected(p, 7, 3, "Qa-Hero", &listed).is_ok());
     }
 
     #[test]

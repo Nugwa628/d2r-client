@@ -27,12 +27,25 @@ use std::io::{self, BufRead as _, Write as _};
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
 use std::process::{Command as OsCommand, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 
 use super::control::{self, Command, Event, GameSpec, ParseError};
+
+/// Ephemeral TLS 1.3 realm-proof credentials passed to `d2-server serve-control`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::realm_ui) enum HostProofTls {
+    /// No `--realm-proof-cert`/`--realm-proof-key` (test runs without a prepared login or `--no-realm-proof`).
+    #[default]
+    Disabled,
+    /// Ephemeral cert/key PEM files under the client's data directory; deleted on drop.
+    Ready(Arc<crate::realm_proof::EphemeralHostCertFiles>),
+    /// Fail closed when ephemeral identity setup failed.
+    Failed(String),
+}
 
 /// Where the server binary and its game data are.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +56,8 @@ pub(in crate::realm_ui) struct ServerConfig {
     pub data_dir: PathBuf,
     /// how long the data load may take before `ready`
     pub ready_timeout: Duration,
+    /// Ephemeral TLS 1.3 realm-proof identity forwarded to `d2-server serve-control`.
+    pub realm_proof_tls: HostProofTls,
 }
 
 /// The data source is independent of the rules. Check the effective config on
@@ -64,7 +79,17 @@ fn server_args(
         return Err(super::NO_DATA_DIR.into());
     }
     let dir = config.data_dir.display().to_string();
-    let reserved = ["--d2r", "--shared-stash", "--mods-dir", "--no-mods"];
+    let reserved = [
+        "--d2r",
+        "--shared-stash",
+        "--mods-dir",
+        "--no-mods",
+        "--realm-proof-cert",
+        "--realm-proof-key",
+        "--realm-proof-bans",
+        "--realm-proof-ttl",
+        "--realm-proof-login-limit",
+    ];
     if reserved.iter().any(|&flag| dir == flag || config.data == flag) {
         return Err("invalid server data path or source".into());
     }
@@ -79,6 +104,18 @@ fn server_args(
         args.push("--d2r".into());
         if shared_stash {
             args.push("--shared-stash".into());
+        }
+    }
+    match &config.realm_proof_tls {
+        HostProofTls::Disabled => {}
+        HostProofTls::Ready(files) => {
+            args.push("--realm-proof-cert".into());
+            args.push(files.cert_path().display().to_string());
+            args.push("--realm-proof-key".into());
+            args.push(files.key_path().display().to_string());
+        }
+        HostProofTls::Failed(err) => {
+            return Err(format!("TCP/IP realm-proof TLS setup failed: {err}"));
         }
     }
     mods.push_cli_args(&mut args);

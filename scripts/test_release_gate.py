@@ -234,7 +234,9 @@ def main():
     check("sidestep that does not move the hero: move-loop at the 10th send", loops(verdict(*stuck)), [15])
 
     hand_drift_tests()
+    route_tests()
     generated_producer_tests()
+    chest_tests()
     output_root_tests()
     check_diagnostic_tests()
     build_slot_tests()
@@ -283,6 +285,39 @@ def hand_drift_tests():
           (drift(v), v["legs_started"], any(c.startswith("leg b:") for c in v["coverage_failures"])), ([4, 8], ["a"], True))
 
 
+def route_tests():
+    import io
+    from contextlib import redirect_stdout
+    from unittest.mock import patch
+
+    route = rg.build_route()
+    embedded = rg.EMBEDDED_ROUTE.read_text(encoding="utf-8").replace("\r\n", "\n")
+    check("route parity: embedded gate_route.txt matches build_route()", embedded, route)
+
+    out = io.StringIO()
+    with patch.object(sys, "argv", ["release_gate.py", "route", "--check"]), redirect_stdout(out):
+        rc = rg.main()
+    check("route parity: route --check passes", (rc, "matches build_route()" in out.getvalue()), (0, True))
+
+    leg_a = [line for line in rg.route_leg(route, "a").splitlines() if line and not line.startswith("#")]
+    leg_b = [line for line in rg.route_leg(route, "b").splitlines() if line and not line.startswith("#")]
+    tp_step = "rogue.tp 100 SelectRight 54"
+    roof1_step = "rogue.roof1 200 Roof 700"
+    panel_close_step = "rogue.panel-close 300 Panel 4"
+    check("route ordering: leg a contains explicit Teleport selection before rogue.roof1",
+          (leg_a.count(tp_step), leg_b.count(tp_step)), (1, 0))
+    idx_close = leg_a.index(panel_close_step)
+    idx_tp = leg_a.index(tp_step)
+    idx_roof1 = leg_a.index(roof1_step)
+    check("route ordering: rogue.tp runs after rogue.panel-close and immediately before rogue.roof1",
+          (idx_close < idx_tp, idx_tp + 1 == idx_roof1), (True, True))
+    select_right_steps = [line for line in leg_a if " SelectRight " in line]
+    check("route ordering: SelectRight steps in leg a",
+          select_right_steps, ["rogue.tp 100 SelectRight 54", "chaos.tp 100 SelectRight 54"])
+    check("route ordering: chaos.tp still immediately precedes chaos.enter",
+          leg_a.index("chaos.tp 100 SelectRight 54") + 1 == leg_a.index("chaos.enter 200 BossNav 108 5"), True)
+
+
 def generated_producer_tests():
     line = "906 frame 2188 generated producer FAILED 80-80: unsupported or invalid encoded graph: re-produced window differs from its catalogued row"
     v = verdict(line)
@@ -291,6 +326,61 @@ def generated_producer_tests():
     check("generated producer FAILED count recorded", v["rule_counts"].get("generated-producer-failed"), 1)
     clean = verdict("906 SRCCACHE frame 978: srccache: released after 5.0 s idle")
     check("clean log has no generated-producer-failed", clean["rule_counts"].get("generated-producer-failed"), None)
+
+
+def chest_tests():
+    def line(sc, detail):
+        return f"move script: {sc}.chest-check: {detail} -> none (confirmed position Some((3687, 5084)))"
+
+    def chest_fails(v):
+        return [(f["scenario"], f["line"]) for f in v["hard_failures"] if f["rule"] == "chest-no-server-operate"]
+
+    ok_frigid = line("frigid", "gate chest: server operate response: container rec=430 guid=67 at [3685.0, 5085.0] mode 2")
+    unattempted_frigid = line("frigid", "gate chest: no container was pressed (none in AOI)")
+    unattempted_wsk = line("wsk", "gate chest: no container was pressed (none in AOI)")
+    gone_wsk = line("wsk", "gate chest: no server operate response: container guid=67 is no longer live")
+    still_mode0_wsk = line("wsk", "gate chest: no server operate response: container rec=430 guid=67 at [3685.0, 5085.0] still mode 0")
+    gone_frigid = line("frigid", "gate chest: no server operate response: container guid=67 is no longer live")
+    still_mode0_frigid = line("frigid", "gate chest: no server operate response: container rec=430 guid=67 at [3685.0, 5085.0] still mode 0")
+
+    v = verdict(ok_frigid)
+    check("chest: successful Frigid chest passes check and coverage",
+          (chest_fails(v), v["checks"]["chest"], "chest" in v["coverage"]["frigid"]["missing"]),
+          ([], [{"scenario": "frigid", "ok": True, "exercised": True, "line": 2}], False))
+
+    v = verdict(unattempted_frigid)
+    check("chest: unattempted required Frigid chest fails coverage without hard failure",
+          (chest_fails(v), v["checks"]["chest"], "chest" in v["coverage"]["frigid"]["missing"],
+           any(c.startswith("frigid:") and "chest" in c for c in v["coverage_failures"])),
+          ([], [{"scenario": "frigid", "ok": False, "exercised": False, "line": 2}], True, True))
+    v = verdict()
+    check("chest: absent required Frigid chest fails coverage without hard failure",
+          (chest_fails(v), "chest" in v["coverage"]["frigid"]["missing"]), ([], True))
+
+    v = verdict(unattempted_wsk)
+    check("chest: unattempted optional WSK chest has no hard failure or WSK coverage failure",
+          (chest_fails(v), v["checks"]["chest"], "chest" in v["coverage"]["wsk"]["missing"]),
+          ([], [{"scenario": "wsk", "ok": False, "exercised": False, "line": 2}], False))
+    v = verdict(ok_frigid, unattempted_wsk)
+    check("chest: Frigid success with unattempted optional WSK chest has no hard failure or chest coverage failure",
+          (chest_fails(v), "chest" in v["coverage"]["frigid"]["missing"], "chest" in v["coverage"]["wsk"]["missing"]),
+          ([], False, False))
+
+    for label, sc, entry in (
+        ("WSK gone", "wsk", gone_wsk),
+        ("WSK still mode 0", "wsk", still_mode0_wsk),
+        ("Frigid gone", "frigid", gone_frigid),
+        ("Frigid still mode 0", "frigid", still_mode0_frigid),
+    ):
+        v = verdict(entry)
+        check(f"chest: negative {label} triggers chest-no-server-operate",
+              (chest_fails(v), v["checks"]["chest"], v["rule_counts"].get("chest-no-server-operate"), v["result"]),
+              ([(sc, 2)], [{"scenario": sc, "ok": False, "exercised": True, "line": 2}], 1, "fail"))
+
+    v = verdict(ok_frigid, gone_wsk)
+    check("chest: successful Frigid followed by negative WSK still fails",
+          (chest_fails(v), v["rule_counts"].get("chest-no-server-operate"), v["result"]),
+          ([("wsk", 3)], 1, "fail"))
 
 
 # Front-end fixture covering the header, loop arming, stage open, guard failures and timeout.

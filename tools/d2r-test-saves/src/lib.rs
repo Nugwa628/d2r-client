@@ -398,6 +398,13 @@ fn compact_item(code: [u8; 4], mode: u32, body_loc: u32, x: u32, y: u32, page: u
     }
 }
 
+/// Sort modifier stats into canonical ascending `(id, param)` key order so saved
+/// item bitstreams match the game server's `ModList` serialization order.
+fn canonical_stats(mut stats: Vec<Stat>) -> Vec<Stat> {
+    stats.sort_by_key(|s| (s.id, s.param));
+    stats
+}
+
 fn equipped_armor(spec: ArmorSpec, body_loc: u32, seed: u32, stats: Vec<Stat>) -> ItemSpec {
     ItemSpec::plain(Item {
         flags: F_IDENTIFIED | F_JUSTSAVED,
@@ -430,7 +437,7 @@ fn equipped_armor(spec: ArmorSpec, body_loc: u32, seed: u32, stats: Vec<Stat>) -
             quantity: None,
             sockets: None,
             set_mask: None,
-            lists: vec![stats],
+            lists: vec![canonical_stats(stats)],
         }),
     })
 }
@@ -471,12 +478,12 @@ fn equipped_weapon(spec: WeaponSpec, body_loc: u32, seed: u32, stats: Vec<Stat>)
             quantity: spec.quantity,
             sockets: None,
             set_mask: None,
-            lists: vec![stats],
+            lists: vec![canonical_stats(stats)],
         }),
     })
 }
 
-fn equipped_jewelry(code: [u8; 4], body_loc: u32, seed: u32, stats: Vec<Stat>) -> ItemSpec {
+fn equipped_jewelry(code: [u8; 4], body_loc: u32, seed: u32, gfx: u32, stats: Vec<Stat>) -> ItemSpec {
     ItemSpec::plain(Item {
         flags: F_IDENTIFIED | F_JUSTSAVED,
         format: 101,
@@ -498,7 +505,8 @@ fn equipped_jewelry(code: [u8; 4], body_loc: u32, seed: u32, stats: Vec<Stat>) -
             seed,
             ilvl: 85,
             quality: Quality::Normal(NormalData::default()),
-            gfx: None,
+            // Amulets (VarInvGfx=3) and rings (VarInvGfx=5) always serialize the 3-bit graphic variant.
+            gfx: Some(gfx),
             auto_affix: None,
             runeword: None,
             defense: None,
@@ -508,7 +516,7 @@ fn equipped_jewelry(code: [u8; 4], body_loc: u32, seed: u32, stats: Vec<Stat>) -
             quantity: None,
             sockets: None,
             set_mask: None,
-            lists: vec![stats],
+            lists: vec![canonical_stats(stats)],
         }),
     })
 }
@@ -592,7 +600,7 @@ fn mosaic_claw(body_loc: u32, seed: u32) -> ItemSpec {
             quantity: None,
             sockets: Some(3),
             set_mask: None,
-            lists: vec![Vec::new(), runeword_stats],
+            lists: vec![Vec::new(), canonical_stats(runeword_stats)],
         }),
     };
     let socketed = MOSAIC_RUNES
@@ -644,30 +652,33 @@ fn tome_item(code: [u8; 4], x: u32, y: u32, seed: u32) -> ItemSpec {
 fn build_arm_slot(slot: ArmSlot, body_loc: u32, seed: u32, hero: &HeroSpec) -> ItemSpec {
     match slot {
         ArmSlot::Weapon(weapon) => {
-            let mut stats = vec![
-                Stat { id: 127, param: 0, value: 2 }, // +2 All Skills
-            ];
-            if hero.caster {
-                stats.push(Stat { id: 105, param: 0, value: 40 }); // 40% FCR
-                stats.push(Stat { id: 9, param: 0, value: 150 });  // +150 Max Mana
+            let stats = if hero.caster {
+                vec![
+                    Stat { id: 9, param: 0, value: 150 },  // +150 Max Mana
+                    Stat { id: 105, param: 0, value: 40 }, // 40% FCR
+                    Stat { id: 127, param: 0, value: 2 },  // +2 All Skills
+                ]
             } else {
-                stats.push(Stat { id: 17, param: 0, value: 250 }); // 250% Enhanced Damage
-                stats.push(Stat { id: 18, param: 0, value: 250 });
-                stats.push(Stat { id: 93, param: 0, value: 40 });  // 40% IAS
-                stats.push(Stat { id: 60, param: 0, value: 10 });  // 10% Life Leech
-                stats.push(Stat { id: 62, param: 0, value: 10 });  // 10% Mana Leech
-            }
+                vec![
+                    Stat { id: 17, param: 0, value: 250 }, // 250% Enhanced Damage
+                    Stat { id: 18, param: 0, value: 250 },
+                    Stat { id: 60, param: 0, value: 10 },  // 10% Life Leech
+                    Stat { id: 62, param: 0, value: 10 },  // 10% Mana Leech
+                    Stat { id: 93, param: 0, value: 40 },  // 40% IAS
+                    Stat { id: 127, param: 0, value: 2 },  // +2 All Skills
+                ]
+            };
             equipped_weapon(weapon, body_loc, seed, stats)
         }
         ArmSlot::Armor(armor) => {
             let stats = vec![
-                Stat { id: 127, param: 0, value: 2 },  // +2 All Skills
-                Stat { id: 105, param: 0, value: 35 }, // 35% FCR
-                Stat { id: 99, param: 0, value: 30 },  // 30% FHR
                 Stat { id: 39, param: 0, value: 35 },  // +35% All Res
                 Stat { id: 41, param: 0, value: 35 },
                 Stat { id: 43, param: 0, value: 35 },
                 Stat { id: 45, param: 0, value: 35 },
+                Stat { id: 99, param: 0, value: 30 },  // 30% FHR
+                Stat { id: 105, param: 0, value: 35 }, // 35% FCR
+                Stat { id: 127, param: 0, value: 2 },  // +2 All Skills
             ];
             equipped_armor(armor, body_loc, seed, stats)
         }
@@ -691,10 +702,10 @@ fn build_hero_items(hero: &HeroSpec, seed_base: u32) -> Vec<ItemSpec> {
         LOC_HEAD,
         next_seed(),
         vec![
-            Stat { id: 127, param: 0, value: 2 },  // +2 All Skills
             Stat { id: 7, param: 0, value: 150 },  // +150 Max Life
             Stat { id: 9, param: 0, value: 150 },  // +150 Max Mana
             Stat { id: 36, param: 0, value: 10 },  // 10% Damage Reduced
+            Stat { id: 127, param: 0, value: 2 },  // +2 All Skills
         ],
     ));
 
@@ -703,14 +714,15 @@ fn build_hero_items(hero: &HeroSpec, seed_base: u32) -> Vec<ItemSpec> {
         *b"amu ",
         LOC_NECK,
         next_seed(),
+        0,
         vec![
-            Stat { id: 83, param: u32::from(hero.class_id), value: 2 }, // +2 Class Skills
-            Stat { id: 105, param: 0, value: 20 },                      // 20% FCR
-            Stat { id: 93, param: 0, value: 20 },                       // 20% IAS
             Stat { id: 39, param: 0, value: 30 },                       // +30% All Res
             Stat { id: 41, param: 0, value: 30 },
             Stat { id: 43, param: 0, value: 30 },
             Stat { id: 45, param: 0, value: 30 },
+            Stat { id: 83, param: u32::from(hero.class_id), value: 2 }, // +2 Class Skills
+            Stat { id: 93, param: 0, value: 20 },                       // 20% IAS
+            Stat { id: 105, param: 0, value: 20 },                      // 20% FCR
         ],
     ));
 
@@ -720,7 +732,6 @@ fn build_hero_items(hero: &HeroSpec, seed_base: u32) -> Vec<ItemSpec> {
         LOC_TORSO,
         next_seed(),
         vec![
-            Stat { id: 127, param: 0, value: 2 },  // +2 All Skills
             Stat { id: 7, param: 0, value: 400 },  // +400 Max Life
             Stat { id: 36, param: 0, value: 30 },  // 30% Damage Reduced
             Stat { id: 39, param: 0, value: 75 },  // +75% Fire Res
@@ -728,6 +739,7 @@ fn build_hero_items(hero: &HeroSpec, seed_base: u32) -> Vec<ItemSpec> {
             Stat { id: 43, param: 0, value: 75 },  // +75% Cold Res
             Stat { id: 45, param: 0, value: 75 },  // +75% Poison Res
             Stat { id: 60, param: 0, value: 15 },  // 15% Life Leech
+            Stat { id: 127, param: 0, value: 2 },  // +2 All Skills
         ],
     ));
 
@@ -742,20 +754,22 @@ fn build_hero_items(hero: &HeroSpec, seed_base: u32) -> Vec<ItemSpec> {
         *b"rin ",
         LOC_RRING,
         next_seed(),
+        0,
         vec![
-            Stat { id: 127, param: 0, value: 1 },  // +1 All Skills
-            Stat { id: 105, param: 0, value: 10 }, // 10% FCR
             Stat { id: 9, param: 0, value: 100 },  // +100 Max Mana
+            Stat { id: 105, param: 0, value: 10 }, // 10% FCR
+            Stat { id: 127, param: 0, value: 1 },  // +1 All Skills
         ],
     ));
     items.push(equipped_jewelry(
         *b"rin ",
         LOC_LRING,
         next_seed(),
+        1,
         vec![
-            Stat { id: 127, param: 0, value: 1 },  // +1 All Skills
-            Stat { id: 105, param: 0, value: 10 }, // 10% FCR
             Stat { id: 7, param: 0, value: 100 },  // +100 Max Life
+            Stat { id: 105, param: 0, value: 10 }, // 10% FCR
+            Stat { id: 127, param: 0, value: 1 },  // +1 All Skills
         ],
     ));
 
@@ -765,9 +779,9 @@ fn build_hero_items(hero: &HeroSpec, seed_base: u32) -> Vec<ItemSpec> {
         LOC_BELT,
         next_seed(),
         vec![
-            Stat { id: 127, param: 0, value: 1 },  // +1 All Skills
-            Stat { id: 105, param: 0, value: 20 }, // 20% FCR
             Stat { id: 99, param: 0, value: 24 },  // 24% FHR
+            Stat { id: 105, param: 0, value: 20 }, // 20% FCR
+            Stat { id: 127, param: 0, value: 1 },  // +1 All Skills
         ],
     ));
 
@@ -788,9 +802,9 @@ fn build_hero_items(hero: &HeroSpec, seed_base: u32) -> Vec<ItemSpec> {
         LOC_GLOVES,
         next_seed(),
         vec![
+            Stat { id: 60, param: 0, value: 10 },  // 10% Life Leech
             Stat { id: 93, param: 0, value: 20 },  // 20% IAS
             Stat { id: 105, param: 0, value: 20 }, // 20% FCR
-            Stat { id: 60, param: 0, value: 10 },  // 10% Life Leech
         ],
     ));
 
@@ -1075,6 +1089,50 @@ mod tests {
             assert!(parsed.items.player.iter().any(|i| i.item.code == *b"box "));
             assert!(parsed.items.player.iter().any(|i| i.item.code == *b"tbk "));
             assert!(parsed.items.player.iter().any(|i| i.item.code == *b"ibk "));
+            assert_canonical_item_encoding(save.name, &parsed.items.player);
+        }
+    }
+
+    fn assert_canonical_item_encoding(hero_name: &str, items: &[SavedItem]) {
+        for saved in items {
+            let Some(ext) = &saved.item.ext else {
+                continue;
+            };
+            match &saved.item.code {
+                b"amu " => assert!(
+                    ext.gfx.is_some_and(|g| g < 3),
+                    "{hero_name} amulet must carry a VarInvGfx variant in 0..3, got {:?}",
+                    ext.gfx
+                ),
+                b"rin " => assert!(
+                    ext.gfx.is_some_and(|g| g < 5),
+                    "{hero_name} ring must carry a VarInvGfx variant in 0..5, got {:?}",
+                    ext.gfx
+                ),
+                other => assert_eq!(
+                    ext.gfx,
+                    None,
+                    "{hero_name} item {:?} must not carry a graphic variant",
+                    String::from_utf8_lossy(other)
+                ),
+            }
+            for list in &ext.lists {
+                for stat in list {
+                    assert_ne!(stat.value, 0, "{hero_name} item {:?} has zero stat {}", saved.item.code_str(), stat.id);
+                }
+                for pair in list.windows(2) {
+                    assert!(
+                        (pair[0].id, pair[0].param) < (pair[1].id, pair[1].param),
+                        "{hero_name} item {:?} stats out of canonical key order: ({}, {}) before ({}, {})",
+                        saved.item.code_str(),
+                        pair[0].id,
+                        pair[0].param,
+                        pair[1].id,
+                        pair[1].param,
+                    );
+                }
+            }
+            assert_canonical_item_encoding(hero_name, &saved.socketed);
         }
     }
 
@@ -1123,6 +1181,30 @@ mod tests {
             for wp in &parsed.head.waypoints.records {
                 assert_eq!(&wp.history[..4], &[0x0102, 0xFFFF, 0xFFFF, 0x007F]);
             }
+            for rec in &parsed.items.player.items {
+                let (item, _) = d2_items::d2r_item_codec::item_from_d2r(&rec.item, &D2rTables)
+                    .expect("decode d2r item");
+                let saved = SavedItem {
+                    item,
+                    pad_bits: rec.item.pad_bits,
+                    d2r: D2rItemData::default(),
+                    socketed: rec
+                        .socketed
+                        .iter()
+                        .map(|child| {
+                            let (child_item, _) = d2_items::d2r_item_codec::item_from_d2r(&child.item, &D2rTables)
+                                .expect("decode d2r socketed item");
+                            SavedItem {
+                                item: child_item,
+                                pad_bits: child.item.pad_bits,
+                                d2r: D2rItemData::default(),
+                                socketed: Vec::new(),
+                            }
+                        })
+                        .collect(),
+                };
+                assert_canonical_item_encoding(save.name, std::slice::from_ref(&saved));
+            }
         }
 
         // Verify MosaicSin carries dual socketed Mosaic Greater Talons (Mal+Gul+Amn).
@@ -1140,5 +1222,14 @@ mod tests {
         let warlock = D2rSave::parse_native(&saves[7].bytes, &D2rTables).unwrap();
         assert_eq!(warlock.head.header.class, WARLOCK);
         assert!(warlock.items.tail.as_ref().and_then(|t| t.demon.as_ref()).is_some());
+    }
+
+    #[test]
+    #[ignore = "writes generated saves to D2R_TEST_SAVES_OUT for local server verification"]
+    fn dump_generated_roster_to_env_dir() {
+        let out_dir = std::env::var_os("D2R_TEST_SAVES_OUT")
+            .expect("set D2R_TEST_SAVES_OUT to the destination directory");
+        let saves = generate_all().expect("generate all saves");
+        write_saves(Path::new(&out_dir), &saves).expect("write generated saves");
     }
 }

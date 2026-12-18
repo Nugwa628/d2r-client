@@ -12,24 +12,24 @@ D2R_DIR = "d2r-saves"
 # tools/d2r-test-saves outputs (7 classic v96 saves + 8 D2R 3.4 v105 saves).
 # Review generator recipe and byte changes together. Never source pins from a runner manifest.
 CLASSIC_SAVE_SHA256 = {
-    "TestAmazon.d2s": "1b86caab35b128a76ad1f1221dfeb678e3f696b40ad489b147bb9be915c512e5",
-    "TestSorc.d2s": "0e73a711bc5b96ded644ce1a0dcaadccd0be9ed074cc2eb91a759352ed5789f5",
-    "TestNecro.d2s": "1056df87beb2e1b158f74dcce714d684a06970368dfd3e5c76b5dbfde123a6b0",
-    "TestPaladin.d2s": "eb6c76e7b0044087c83fd8230637f11805fc06c995f74dab9dc84cc64a8794fb",
-    "TestBarb.d2s": "f80dc8d70ac4310aa19f98f47024c44f4a80811a2199040506ba1a16f618d3ac",
-    "TestDruid.d2s": "32ab181e0fe73bf18071b781533464c3c37aa189649bff9fda115f013b1694dc",
-    "TestAssassin.d2s": "d54af4f5f41734ff9c7e333fc903a165caf8cb127af681b2dee7b9954c5f1e44",
+    "TestAmazon.d2s": "caaed04acefd05ef5af899c995f7dfe4e868a2d21161dee9fbee11e8d446f61a",
+    "TestSorc.d2s": "b6297f269605c8401eeafaa844901de110c264b12cde672b7696a4c0491d9b4d",
+    "TestNecro.d2s": "38b2a223aa3facd899ece70f06e23e7f526b01c71a528f020314c1845240d7b9",
+    "TestPaladin.d2s": "2b2e5dfbb696fae61bc56e8cd4783e339ccb897bea92a1e5a2ab450024a145bc",
+    "TestBarb.d2s": "03f421af45f8272043bcd281988d1bbddfec764166f186f8825571bd8a310f91",
+    "TestDruid.d2s": "381ef7909beaf8b8fbdee91dc76f5ab30c6fe356edeed26231cca00aab12f53f",
+    "TestAssassin.d2s": "787f57c504fcfe7b57b5ff9b7454b4fe469f4282454ef4206993799c9eefd4f3",
 }
 
 D2R_SAVE_SHA256 = {
-    "TestAmazon.d2s": "92c8efe846a63c47eee37a59363aeac88a7731532103128e895a2b437373e332",
-    "TestSorc.d2s": "6ba4da41e1a9377073526912a168328dd3f7cc61d0d2be82cfa705c43e044a0a",
-    "TestNecro.d2s": "78b2fdafd04021fe62c54065f79e3247232156d7be3f7ccf79c9fd4fa22222e0",
-    "TestPaladin.d2s": "470919dda308d5fbb2c07ea4fcfc1598a08aec825743cce30d9bd71fb24aea4c",
-    "TestBarb.d2s": "82c84e4bcd7299903cb9562db31cdc53b535ee26e7df164b198708a2fcdcc04e",
-    "TestDruid.d2s": "068946494e1b008881fada17c58549ff9d4bf24537c86c5b404643ca163c796c",
-    "MosaicSin.d2s": "d4af8d4dc268c7c0eb3fc2851d2bc1f65c27a05045e185dde928c92946c49daa",
-    "TestWarlock.d2s": "0e7269e45d399f53d6d6afc72a01d23293e90bf206ec07dbaedbf882a5aac80b",
+    "TestAmazon.d2s": "60fe3c1f02791e8ffdcbe241278fd64b10a27b7f28093061d1077ce401fa8805",
+    "TestSorc.d2s": "d3a6070db9068c80fedfebc2c64f975b9479e03f3f7b85bb04b549724cb96a4c",
+    "TestNecro.d2s": "a8af63f541797b8c41c9d2974f2dacf3f0a624e8bacb50ff150309f2f09d2c9d",
+    "TestPaladin.d2s": "2c6ab7a0cbc4c2e966c5b10149df6cc417ed6a91747ac16e6f29159c853c2891",
+    "TestBarb.d2s": "a44a4794667852affb5cdc78a6469f71c268ad648a382bb7d075bbe0cec606e1",
+    "TestDruid.d2s": "b4bf08672b12d5953bbe02a159ac13305ec5520992d076ec062b621ae398908c",
+    "MosaicSin.d2s": "8ebc2af65afc0efe24d10ddf03f2739607ef75dbb683b82da9c9c2cd8ff509f1",
+    "TestWarlock.d2s": "e0513f5f461b902ddb4e563f656868160a80fab967cc74522f14ebad5e0b0c16",
 }
 
 

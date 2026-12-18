@@ -1,0 +1,22 @@
+[package]
+name = "d2r-mod-ragdoll-physics"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "WebAssembly Ragdoll & World Physics showcase mod (Idea by 4Spartah)."
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+d2r-mod-sdk = { path = "../sdk/rust" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

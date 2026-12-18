@@ -337,7 +337,10 @@ def build_route() -> str:
     # The roof check targets a Blood Moor cottage outside the palisade (ESOUNDENVIRON_ACT1_COTTAGE).
     # Its INSIDE boxes lie 180-450 subtiles from the waypoint. The camp position varies with the seed,
     # so the nearest box can exceed 500 subtiles after the town walk. Search 700 and walk home after.
+    # Select Teleport on the right slot before leaving camp so the bounded out-of-town unit-block
+    # escape can hop past a blocking pack without relying on a restored binding.
     r += [
+        "rogue.tp 100 SelectRight 54",
         "rogue.roof1 200 Roof 700",
         "rogue.roof1-shot 1500 Shot",
         "rogue.roof1-stand 1500 Report",
@@ -749,7 +752,7 @@ def analyze_log(log_text: str, route_text: str | None = None, registry: dict | N
                 fail("drop-no-server-ground-or-no-drop-clip", i, line)
         if detail.startswith("gate chest:"):
             exercised = "no container was pressed" not in detail
-            ok = "server operate response:" in detail
+            ok = detail.startswith("gate chest: server operate response:")
             checks["chest"].append({"scenario": sc, "ok": ok, "exercised": exercised, "line": i + 1})
             if exercised and not ok:
                 fail("chest-no-server-operate", i, line)

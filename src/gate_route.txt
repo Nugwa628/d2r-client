@@ -40,6 +40,7 @@ rogue.walk4 200 Walk 0 -9
 rogue.stand4 4500 Report
 rogue.stand4b 2500 Report
 rogue.panel-close 300 Panel 4
+rogue.tp 100 SelectRight 54
 rogue.roof1 200 Roof 700
 rogue.roof1-shot 1500 Shot
 rogue.roof1-stand 1500 Report

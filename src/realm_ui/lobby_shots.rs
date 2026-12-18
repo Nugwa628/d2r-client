@@ -451,6 +451,129 @@ fn tcpip_states(s: &mut Shots) -> Result<(), String> {
     Ok(())
 }
 
+/// RotW-unavailable states (1920x1080): the native creator with the edition dropdown open
+/// (Classic + Expansion only, Expansion selected, Warlock blocked) and the roster with a locked
+/// edition-3 RotW character hovered to show the locked state and `ROTW_UNAVAILABLE` tooltip.
+fn rotw_off_states(s: &mut Shots) -> Result<(), String> {
+    struct RestoreRotw(bool);
+    impl Drop for RestoreRotw {
+        fn drop(&mut self) {
+            crate::ruleset::set_rotw_available(self.0);
+        }
+    }
+    let _restore = RestoreRotw(crate::ruleset::rotw_available());
+    crate::ruleset::set_rotw_available(false);
+
+    let rows = vec![
+        (
+            CharacterRow {
+                name: "Fixturesorc".into(),
+                class: 1,
+                level: 81,
+                expansion: true,
+                title: Some("@FemaleSlayerPlayerTitle".into()),
+                ..Default::default()
+            },
+            2,
+        ),
+        (
+            CharacterRow {
+                name: "Ashveil".into(),
+                class: 7,
+                level: 42,
+                expansion: true,
+                ..Default::default()
+            },
+            1,
+        ),
+        (
+            CharacterRow {
+                name: "Fixtureold".into(),
+                class: 4,
+                level: 30,
+                expansion: false,
+                ..Default::default()
+            },
+            0,
+        ),
+    ];
+
+    // 1. Roster with a locked RotW (edition 3) character hovered to display ROTW_UNAVAILABLE.
+    if !s.skip("rotw-off-locked-roster") {
+        let mut f = Frontend::tcpip(false, tcpip_port());
+        f.apply_reply(super::Reply::Characters(rows.clone()));
+        f.busy = false;
+        f.offline_editions = vec![
+            Some(d2_save::d2r::game_version::EXPANSION),
+            Some(d2_save::d2r::game_version::WARLOCK),
+            Some(d2_save::d2r::game_version::CLASSIC),
+        ];
+        f.select.tcpip_convertible =
+            Frontend::compute_tcpip_convertible(&f.offline_rows, &f.offline_editions);
+        f.select.selected = Some(0);
+
+        let idle = Input { cursor: [-1., -1.], dt: 1. / 60., ..Default::default() };
+        let layouts = &s.layouts;
+        let mut hover_at = [-1., -1.];
+        let _ = s.overlay.custom(&idle, W, H, |ui| {
+            if let Some(li) = layouts.select.index("CharacterList") {
+                let row_h = layouts
+                    .select
+                    .index_in(li, "CharacterTemplate")
+                    .map_or(184., |i| layouts.select.nodes[i].size[1]);
+                let view = tree::rect(ui, &layouts.select.nodes[li], [0., 0.]);
+                hover_at = [view.x + view.w * 0.5, view.y + ui.px(row_h) * 1.5];
+            }
+            f.draw(ui, layouts, &[]);
+        });
+        s.shoot(
+            &mut f,
+            "rotw-off-locked-roster",
+            &[Input { cursor: hover_at, dt: 1. / 60., ..Default::default() }],
+        )?;
+    }
+
+    // 2. Native creator with the edition dropdown open (Classic and Expansion only, no RotW).
+    if !s.skip("rotw-off-creator-dropdown") {
+        let profile = d2_gs::d2r::Profile::new(
+            crate::ruleset::D2R_BUILD,
+            d2_gs::d2r::ALL_CAPABILITIES,
+        );
+        let mut f = Frontend::tcpip(false, tcpip_port());
+        f.warlock = super::warlock_dialog::State::bound(profile);
+        f.apply_reply(super::Reply::Characters(rows));
+        f.busy = false;
+        f.warlock_ready(1, Some(profile));
+        // Let `draw_warlock_entry` own `CreateCharacter` just as in `--d2r` TCP/IP mode.
+        f.select.tcpip_create = false;
+
+        let idle = Input { cursor: [-1., -1.], dt: 1. / 60., ..Default::default() };
+        let layouts = &s.layouts;
+        let mut create_btn = None;
+        let mut dropdown_rect = None;
+        let _ = s.overlay.custom(&idle, W, H, |ui| {
+            create_btn = layouts.select.get("CreateCharacter").map(|n| tree::rect(ui, n, [0., 0.]));
+            dropdown_rect = layouts.create.get("GameVersionDropdown").map(|n| tree::rect(ui, n, [0., 0.]));
+            f.draw(ui, layouts, &[]);
+        });
+        if let Some(btn) = create_btn {
+            let open_create = click([btn.x + btn.w * 0.5, btn.y + btn.h * 0.5]);
+            s.frames(&mut f, &open_create);
+        }
+        if !f.warlock.open() {
+            return Err("rotw-off-creator-dropdown: failed to open the native creator form".into());
+        }
+        let open_dd = dropdown_rect.map(|r| click([r.x + r.w * 0.5, r.y + r.h * 0.5]));
+        let inputs: Vec<Input> = open_dd.iter().flatten().cloned().collect();
+        s.shoot(&mut f, "rotw-off-creator-dropdown", &inputs)?;
+        if let Some(c) = &open_dd {
+            s.frames(&mut f, c);
+        }
+    }
+
+    Ok(())
+}
+
 fn tcpip_port() -> u16 {
     super::tcpip::DEFAULT_PORT
 }
@@ -658,6 +781,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     game_chat_states(&mut s)?; // lane lobby: captures 31 to 36
     login_states(&mut s)?; // lane lobby: the sign-in screen and character select after it
     tcpip_states(&mut s)?; // tcpip-ui: the TCP/IP character select and join panel
+    rotw_off_states(&mut s)?; // RotW-unavailable creator dropdown and locked roster states
     match stage {
         #[cfg(d2r_world_host)]
         Some(look) => stage_state(&mut s, look)?,

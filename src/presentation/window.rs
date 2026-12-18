@@ -3319,6 +3319,8 @@ struct NpcOutsidePress {
     right: bool,
     /// the Talk submenu or its subtitle is shown
     talk_open: bool,
+    /// a Talk subtitle is actively shown (outside left click returns to the Talk submenu instead of cancelling)
+    speaking: bool,
     /// a quest speech is drawn
     quest_drawn: bool,
     /// [`npc_right_outside_on`]
@@ -3326,10 +3328,11 @@ struct NpcOutsidePress {
 }
 
 /// Whether the press may dismiss the open NPC menu from outside its box (the caller checks the box, panels, HUD and
-/// modals). A left press keeps the rule for the root menu, Talk and subtitle. A right press dismisses only
-/// the primary popup: the Talk subtitle and quest speech keep their own click rules (UNRESOLVED for a right press).
+/// modals). An active Talk subtitle never cancels the interaction from outside: its left click returns to the Talk
+/// submenu. A left press dismisses the root menu and the Talk submenu. A right press dismisses only the primary popup:
+/// the Talk submenu, Talk subtitle and quest speech keep their own click rules (UNRESOLVED for a right press).
 fn npc_outside_press_dismisses(p: NpcOutsidePress) -> bool {
-    p.left || (p.right_on && p.right && !p.talk_open && !p.quest_drawn)
+    !p.speaking && (p.left || (p.right_on && p.right && !p.talk_open && !p.quest_drawn))
 }
 
 #[cfg(test)]
@@ -3342,12 +3345,14 @@ mod npc_outside_press_tests {
         assert!(npc_outside_press_dismisses(right), "primary popup: an outside right press dismisses");
         assert!(!npc_outside_press_dismisses(NpcOutsidePress { talk_open: true, ..right }), "Talk keeps its rule");
         assert!(!npc_outside_press_dismisses(NpcOutsidePress { quest_drawn: true, ..right }), "quest speech too");
+        assert!(!npc_outside_press_dismisses(NpcOutsidePress { speaking: true, ..right }), "Talk subtitle keeps its rule");
         assert!(!npc_outside_press_dismisses(NpcOutsidePress { right_on: false, ..right }), "off switch");
         assert!(!npc_outside_press_dismisses(NpcOutsidePress { right_on: true, ..Default::default() }), "no press");
-        // The left press keeps the rule in every NPC window.
+        // The left press dismisses the root menu and Talk submenu, but never cancels an active Talk subtitle.
         for (talk_open, quest_drawn) in [(false, false), (true, false), (false, true), (true, true)] {
             let left = NpcOutsidePress { left: true, talk_open, quest_drawn, ..Default::default() };
             assert!(npc_outside_press_dismisses(left));
+            assert!(!npc_outside_press_dismisses(NpcOutsidePress { speaking: true, ..left }));
         }
     }
 }
@@ -4262,6 +4267,7 @@ impl App {
                 g.set_others(o.players(start, std::time::Instant::now())); // Other player units
             }
             let unit_states = ui.snapshot.wire.as_ref().map_or(&[][..], |w| w.unit_states.as_slice());
+            g.set_legacy_unit_states(unit_states);
             d2r_render::shapeshift::set_player_states(unit_states); // The players' state sets (wire state_cues) for the form draw
             d2r_render::classfx::holy_shield::set_confirmed_players(
                 unit_states
@@ -7811,8 +7817,23 @@ impl App {
             ui.object_scroll.close();
         }
         let quest_click_eaten = quest_click_eaten || object_scroll_click_eaten;
-        // Clicking outside the root NPC menu, talk submenu, or subtitle window
-        // closes the NPC interaction AND lets the same ground click pass straight through to walk!
+        // A free left click outside an active Talk subtitle ends the line (returns to the Talk submenu)
+        // and consumes the click so the hero stays put and the NPC interaction stays open.
+        let talk_speech_click_eaten = !quest_click_eaten
+            && ui.npc_menu.is_speaking(ui.snapshot.npc_menu.as_deref())
+            && window_focused
+            && world_pressed(&input, [w as f32, h as f32])
+            && !out.consumed
+            && !over_panel
+            && !over_hud
+            && !gold_was_open
+            && !notice_modal;
+        if talk_speech_click_eaten {
+            ui.npc_menu.dismiss_talk_speech(ui.snapshot.npc_menu.as_deref());
+        }
+        let quest_click_eaten = quest_click_eaten || talk_speech_click_eaten;
+        // Clicking outside the root NPC menu or Talk submenu closes the NPC interaction AND lets
+        // the same ground click pass straight through to walk!
         let npc_dismissed_outside = npc_click_outside_on()
             && !quest_click_eaten
             && ui.npc_menu.is_open()
@@ -7821,6 +7842,7 @@ impl App {
                 left: world_pressed_in(&input, ui_viewport),
                 right: secondary_pressed && ui_viewport.contains(input.cursor),
                 talk_open: ui.npc_menu.is_talk_open(ui.snapshot.npc_menu.as_deref()),
+                speaking: ui.npc_menu.is_speaking(ui.snapshot.npc_menu.as_deref()),
                 quest_drawn: ui.drawn_quest.is_some(),
                 right_on: npc_right_outside_on(),
             })

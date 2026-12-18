@@ -72,8 +72,8 @@ READER = "casc-reader-rs"
 # or registry texts. When dependencies change, review each program's rows
 # against its lock and the combined licence blocks against their union.
 CLIENT_DEPENDENCIES = {
-    "crates/d2r-client.exe.txt": "5551556215b644781f576409126acea1c13ff854e237a97a9b9b476fad608f41",
-    "crates/d2r-realm.exe.txt": "fa918b2783e98feb2b1f5436ac58f79997a36fe6643cc1bc62bce3677c57746d",
+    "crates/d2r-client.exe.txt": "ad69d4459db1b43d1e1370966a74718e1b78d9ab8c1361ef86ac5241e130b0ef",
+    "crates/d2r-realm.exe.txt": "8c6140960bcece4bc58dc89c111c17382cedef83589c0fc2500170c649bb17b8",
     "crates/dxbc-shader-translator.exe.txt": "c067402d84cb7fc9d24baf455324e90f433c50fedb8c0ac65ee130adcf9b3894",
     "crate-licences.txt": "a3644fe6e1bad26e5ea8b2a4410aeedb72385ae58e2d0db4090eaf0aff12ceff",
 }
@@ -98,8 +98,8 @@ SERVER_NOTICES = {
     "notices/d2-server/NOTICE.md": "3e91f97b4ab299aef142240d8eabcdafad727b42daf22e08dfac09d18e5ea9e4",
     "notices/d2-proto/NOTICE.md": "6cd79cd289b2347b374aebae55046228133ab519cf40cb4d25cd9cd7ac69cd3b",
     "notices/casc-reader-rs/NOTICE.md": "1d71464e2db2f82225aca92cbc32824a596e195564d3c816894d046b56527409",
-    "crates.txt": "7901e13cc9dce18a607de51f5d23f56bb297e29d5fd74446fb261190cac82582",
-    "crate-licences.txt": "ce0f6c55253d263de8f7cb7fd151da3563f568c0c034990d0a8d589372f8b3fe",
+    "crates.txt": "bf4d17d9e2b0ed9783f8fb1f734719ed3d4e05e4ed6c74b80eb14fe9b060095b",
+    "crate-licences.txt": "80c88825af6ac321e361a6c0cd25ac40c91ff91634cb6f8caa6d2d226121da32",
 }
 
 

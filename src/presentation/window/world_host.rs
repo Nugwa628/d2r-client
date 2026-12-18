@@ -1935,8 +1935,15 @@ impl Gfx {
     /// The local player's worn items (`play::movement::others::worn_of`; drawing only).
     pub(super) fn set_local_worn(&mut self, worn: Option<Vec<(String, String)>>) {
         if let WorldSlot::Open(world) = &mut self.world {
-            world.legacy.set_local_worn(worn.as_deref());
+            world.legacy.set_local_worn(worn.clone());
             world.host.set_local_worn(worn);
+        }
+    }
+    /// Live confirmed `states.txt` state IDs for all known units (`WireView::unit_states`),
+    /// forwarded to classic 2D Legacy mode for auras, curses, shrines, and body/weapon tints.
+    pub(super) fn set_legacy_unit_states(&mut self, states: &[((u8, u32), Vec<u8>)]) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.legacy.sync_unit_states(states);
         }
     }
     /// The drawn players' worn colour inputs (`crate::worn_colour`; drawing only). The
@@ -2058,6 +2065,7 @@ impl Gfx {
                         skill_id,
                         [f32::from(h.position.x), f32::from(h.position.y)],
                         c.target_subtile,
+                        1,
                     );
                 }
             }
@@ -2260,12 +2268,14 @@ impl Gfx {
             };
             let camera_subtile = [focus[0] * 0.5, focus[1] * 0.5];
             let level_id = current_level.or_else(|| world.open.level.parse::<u16>().ok());
+            let difficulty = super::legacy::parse_difficulty_index(&world.open.difficulty);
             if let Some(bounds) = world.legacy.render_frame(
                 device,
                 queue,
                 swap,
                 legacy_opts,
                 world.identity,
+                difficulty,
                 level_id,
                 camera_subtile,
                 hero,
@@ -2280,6 +2290,12 @@ impl Gfx {
                 if world.unit_overlay_lease.is_some() {
                     world.unit_overlay_slots.commit_legacy(&overlay_commands);
                 }
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("d2r-legacy-dump-encoder"),
+                });
+                frame_dump::record(device, &mut enc, swap);
+                queue.submit(Some(enc.finish()));
+                frame_dump::finish();
                 note_legacy_frame_presented(&mut world.legacy_gate, was_legacy, || {
                     if let Some((scene, _)) = world.host.bestiary_scene() {
                         scene.pause_for_legacy_2d();
@@ -2291,6 +2307,7 @@ impl Gfx {
                 {
                     scene.pause_for_legacy_2d();
                 }
+                d2r_render::map_particles::castspawn::terrain(focus, true);
                 world.ready |= !crate::ui::spawn_waiting();
                 return Some(WorldDraw {
                     copied_scene: None,

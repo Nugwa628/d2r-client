@@ -283,12 +283,12 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
                 name.draw(ui, area, &style, true, style.color, &[]);
             }
             "GameVersionDropdown" => {
-                let mut index = usize::from(view.edition.saturating_sub(1)).min(2);
-                let items = [
-                    labels.edition_labels[0].to_owned(),
-                    labels.edition_labels[1].to_owned(),
-                    labels.edition_labels[2].to_owned(),
-                ];
+                // The list holds only editions that can be created now; entry i is edition i + 1.
+                let items: Vec<String> = (game_version::CLASSIC..=game_version::WARLOCK)
+                    .filter(|&edition| max_class_for_edition(edition).is_some())
+                    .map(|edition| labels.edition_labels[usize::from(edition - 1)].to_owned())
+                    .collect();
+                let mut index = usize::from(view.edition.saturating_sub(1)).min(items.len().saturating_sub(1));
                 if tree::dropdown(ui, SCOPE, node, at, &mut index, &items, true) {
                     let next = (index as u8) + 1;
                     if next != view.edition {

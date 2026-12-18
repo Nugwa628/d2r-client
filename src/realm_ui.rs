@@ -152,7 +152,11 @@ pub struct Frontend {
     pub screen: Screen,
     pub status: String,
     pub rows: Vec<(CharacterRow, u8)>,
+    /// Per-character native 3.4 edition (`1` Classic, `2` Expansion, `3` RotW) parallel to `rows` (empty on legacy realms).
+    pub(super) online_editions: Vec<Option<u8>>,
     offline_rows: Vec<CharacterRow>,
+    /// Native v105 edition (`1` Classic, `2` Expansion, `3` Reign of the Warlock) parallel to `offline_rows`.
+    pub(super) offline_editions: Vec<Option<u8>>,
     /// Only the connected client's read-only Offline tab. TCP/IP receives local looks from its worker.
     nearby_looks: Vec<worker::Look>,
     pub chosen: Option<usize>,
@@ -225,7 +229,9 @@ impl Default for Frontend {
             screen: Screen::Connecting,
             status: "@strConnecting".into(),
             rows: Vec::new(),
+            online_editions: Vec::new(),
             offline_rows: Vec::new(),
+            offline_editions: Vec::new(),
             nearby_looks: Vec::new(),
             chosen: None,
             select: CharacterSelect::default(),
@@ -302,20 +308,179 @@ impl Frontend {
             // When no token is active (e.g. blocked by a duplicate save), keep Create clickable so
             // clicking it triggers a refresh that surfaces the exact blocker to the user.
             self.select.tcpip_create = self.warlock.is_bound() && !self.warlock.has_token();
-            let convertible = offline_roster::nearby_convertible_editions();
-            self.select.tcpip_convertible = self
+            let editions = offline_roster::nearby_native_editions();
+            self.offline_editions = self
                 .offline_rows
                 .iter()
-                .map(|row| {
-                    convertible.get(&row.name.to_lowercase()).is_some_and(|&ed| {
-                        (ed == d2_save::d2r::game_version::CLASSIC && !row.expansion)
-                            || (ed == d2_save::d2r::game_version::EXPANSION && row.expansion)
-                    })
-                })
+                .map(|row| editions.get(&row.name.to_lowercase()).copied())
                 .collect();
+            self.select.tcpip_convertible = Self::compute_tcpip_convertible(&self.offline_rows, &self.offline_editions);
         } else {
             self.select.tcpip_create = true;
+            self.offline_editions.clear();
             self.select.tcpip_convertible.clear();
+        }
+    }
+
+    /// Classic (edition 1) converts to Expansion; Expansion (edition 2) converts to RotW only while RotW is available.
+    pub(super) fn compute_tcpip_convertible(rows: &[CharacterRow], editions: &[Option<u8>]) -> Vec<bool> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, row)| {
+                editions.get(i).copied().flatten().is_some_and(|ed| {
+                    (ed == d2_save::d2r::game_version::CLASSIC && !row.expansion)
+                        || (ed == d2_save::d2r::game_version::EXPANSION
+                            && row.expansion
+                            && crate::ruleset::edition_available(d2_save::d2r::game_version::WARLOCK))
+                })
+            })
+            .collect()
+    }
+
+    /// True when character row `index` on the active roster tab belongs to Reign of the Warlock
+    /// and is locked because `ROTW_DLC` is unavailable.
+    pub(super) fn is_row_rotw_locked(&self, index: usize) -> bool {
+        if crate::ruleset::rotw_available() {
+            return false;
+        }
+        match self.select.roster() {
+            RosterTab::Offline => {
+                let row = self.offline_rows.get(index);
+                let edition = self.offline_editions.get(index).copied().flatten();
+                edition == Some(d2_save::d2r::game_version::WARLOCK)
+                    || row.is_some_and(|r| r.class == 7)
+            }
+            RosterTab::Online => {
+                let row = self.rows.get(index).map(|(r, _)| r);
+                let edition = self.online_editions.get(index).copied().flatten();
+                edition == Some(d2_save::d2r::game_version::WARLOCK)
+                    || row.is_some_and(|r| r.class == 7)
+            }
+        }
+    }
+
+    /// First character row index on the active roster tab that is not RotW-locked.
+    pub(super) fn first_unlocked_row(&self, count: usize) -> Option<usize> {
+        (0..count).find(|&i| !self.is_row_rotw_locked(i))
+    }
+
+    fn refuse_rotw(&mut self) {
+        self.notice = Some(Modal::message(crate::ruleset::ROTW_UNAVAILABLE));
+    }
+
+    /// Draw a clear locked visual state over any RotW-locked rows in `CharacterList` and show a
+    /// hover tooltip with [`crate::ruleset::ROTW_UNAVAILABLE`] when the pointer hovers over one.
+    fn draw_locked_rotw_overlay(
+        &self,
+        ui: &mut Ui<'_>,
+        l: &Layouts,
+        locked: &[bool],
+    ) {
+        use d2r_ui::draw::Rect;
+        use d2r_ui::frontend::{tree, wrapped_text};
+        use d2r_ui::text::{HAlign, VAlign};
+
+        if !locked.iter().any(|&v| v) {
+            return;
+        }
+        let Some(li) = l.select.index("CharacterList") else {
+            return;
+        };
+        let row_h = l
+            .select
+            .index_in(li, "CharacterTemplate")
+            .map_or(184., |i| l.select.nodes[i].size[1]);
+        let view = tree::rect(ui, &l.select.nodes[li], [0., 0.]);
+        let scroll = ui
+            .st
+            .scroll
+            .get(&d2r_ui::ui::id(&["frontend/select/scroll"]))
+            .copied()
+            .unwrap_or(0.);
+
+        let Some(mut badge_style) = l.select.get("Name").map(|n| n.style("style")) else {
+            return;
+        };
+        badge_style.size = (badge_style.size * 0.58).max(16.);
+        badge_style.color = [0.98, 0.78, 0.62, 1.0];
+        badge_style.h = HAlign::Center;
+        badge_style.v = VAlign::Center;
+
+        let badge_text = "LOCKED";
+        let badge_w = ui.text_width(badge_text, &badge_style) + ui.px(28.);
+        let badge_h = ui.px(44.);
+        let border = ui.px(2.).max(1.);
+        let mut hovered_rect: Option<Rect> = None;
+
+        ui.push_clip(view);
+        for (r, &is_locked) in locked.iter().enumerate() {
+            if !is_locked {
+                continue;
+            }
+            let dy = row_h * r as f32 - scroll / ui.scale;
+            if (dy + row_h) * ui.scale < 0. || dy * ui.scale > view.h {
+                continue;
+            }
+            let row_rect = Rect::new(view.x, view.y + dy * ui.scale, view.w, ui.px(row_h));
+            ui.fill(row_rect, [0.04, 0.03, 0.03, 0.65]);
+            let border_color = [0.62, 0.28, 0.22, 0.9];
+            ui.fill(Rect::new(row_rect.x, row_rect.y, row_rect.w, border), border_color);
+            ui.fill(Rect::new(row_rect.x, row_rect.bottom() - border, row_rect.w, border), border_color);
+            ui.fill(Rect::new(row_rect.x, row_rect.y, border, row_rect.h), border_color);
+            ui.fill(Rect::new(row_rect.right() - border, row_rect.y, border, row_rect.h), border_color);
+
+            let pill = Rect::new(
+                row_rect.right() - badge_w - ui.px(22.),
+                row_rect.bottom() - badge_h - ui.px(18.),
+                badge_w,
+                badge_h,
+            );
+            ui.fill(pill, [0.22, 0.07, 0.06, 0.94]);
+            ui.fill(Rect::new(pill.x, pill.y, pill.w, border), [0.85, 0.42, 0.32, 0.95]);
+            ui.fill(Rect::new(pill.x, pill.bottom() - border, pill.w, border), [0.85, 0.42, 0.32, 0.95]);
+            ui.fill(Rect::new(pill.x, pill.y, border, pill.h), [0.85, 0.42, 0.32, 0.95]);
+            ui.fill(Rect::new(pill.right() - border, pill.y, border, pill.h), [0.85, 0.42, 0.32, 0.95]);
+            ui.text(badge_text, &badge_style, pill);
+
+            if !ui.pointer_blocked() && row_rect.contains(ui.input.cursor) {
+                hovered_rect = Some(row_rect);
+            }
+        }
+        ui.pop_clip();
+
+        // If every row is locked and selection was forced onto a locked row, dim Play/Host/Join.
+        if self.select.selected.is_some_and(|i| locked.get(i) == Some(&true)) {
+            for button in ["QuickPlayButton", "SecondaryContextButton"] {
+                if let Some(node) = l.menu.get(button) {
+                    let r = tree::rect(ui, node, [0., 0.]);
+                    ui.fill(r, [0.03, 0.03, 0.03, 0.55]);
+                }
+            }
+        }
+
+        if let Some(row_rect) = hovered_rect {
+            let mut tip_style = badge_style;
+            tip_style.size = (tip_style.size * 1.05).max(17.);
+            tip_style.color = [0.97, 0.91, 0.80, 1.0];
+            tip_style.h = HAlign::Left;
+            tip_style.v = VAlign::Top;
+
+            let pad = ui.px(20.);
+            let tip_w = ui.px(560.).min(view.x - ui.px(32.)).max(ui.px(260.));
+            let inner_w = (tip_w - pad * 2.).max(ui.px(120.));
+            let text_h = ui.px(130.);
+            let tip_h = text_h + pad * 2.;
+            let tip_x = (view.x - tip_w - ui.px(18.)).max(ui.px(16.));
+            let tip_y = row_rect.y.clamp(ui.px(16.), (ui.h - tip_h - ui.px(16.)).max(ui.px(16.)));
+            let tip = Rect::new(tip_x, tip_y, tip_w, tip_h);
+            ui.fill(tip, [0.04, 0.04, 0.05, 0.95]);
+            let frame_color = [0.76, 0.56, 0.30, 0.95];
+            ui.fill(Rect::new(tip.x, tip.y, tip.w, border), frame_color);
+            ui.fill(Rect::new(tip.x, tip.bottom() - border, tip.w, border), frame_color);
+            ui.fill(Rect::new(tip.x, tip.y, border, tip.h), frame_color);
+            ui.fill(Rect::new(tip.right() - border, tip.y, border, tip.h), frame_color);
+            let inner = Rect::new(tip.x + pad, tip.y + pad, inner_w, text_h);
+            wrapped_text(ui, crate::ruleset::ROTW_UNAVAILABLE, &tip_style, inner);
         }
     }
 
@@ -394,7 +559,8 @@ impl Frontend {
             Reply::WarlockRefreshed { generation, next, result } => self.warlock_refreshed(generation, next, result),
             Reply::WarlockReady { generation, profile } => self.warlock_ready(generation, profile),
             Reply::WarlockCreated { generation, result } => self.warlock_created(generation, result),
-            Reply::Looks(_) | Reply::Characters(_) if self.warlock.waiting() => {}
+            Reply::Looks(_) | Reply::OnlineEditions(_) | Reply::Characters(_) if self.warlock.waiting() => {}
+            Reply::OnlineEditions(editions) => self.online_editions = editions,
             Reply::RealmTerrorZones(rows) => self.receive_realm_zones(rows),
             Reply::Characters(rows) => {
                 self.clear_realm_zones();
@@ -572,9 +738,10 @@ impl Frontend {
     fn finish_worker_batch(&mut self) -> Option<CommittedReturn> {
         let returned = self.return_fence.take_acknowledgement()?;
         let zones = self.realm_zones.after_return.take();
-        let committed = returned.commit(|looks, rows| {
+        let committed = returned.commit_with_editions(|looks, online_editions, rows| {
             self.apply_reply(Reply::Looks(looks));
             if let Some(rows) = rows {
+                self.online_editions = online_editions;
                 // A named return can refresh and reorder CHARLIST2. The worker has
                 // already verified the logged-on hero by name and class.
                 if self.screen == Screen::Lobby {
@@ -700,6 +867,10 @@ impl Frontend {
         match e {
             // Join opens the TCP/IP join panel; the toggle and the cog are the window's
             SelectEvent::Join(i) if tcpip && self.private_play.is_none() && !self.busy && self.tcpip_join.is_none() => {
+                if self.is_row_rotw_locked(i) {
+                    self.refuse_rotw();
+                    return;
+                }
                 if let Some((row, _)) = self.rows.get(i).filter(|(row, _)| !(row.hardcore && row.dead)) {
                     self.select.selected = Some(i);
                     self.tcpip_join = Some((JoinPanel::new(&self.tcpip_address), row.name.clone()));
@@ -712,13 +883,22 @@ impl Frontend {
                     if tab == RosterTab::Offline {
                         let saves = offline_roster::nearby_saves();
                         self.nearby_looks = worker::local_looks(&saves);
+                        self.offline_editions = saves.iter().map(|save| save.native_edition).collect();
                         self.offline_rows = saves.into_iter().map(|save| save.row).collect();
                     }
                     self.select.set_roster(tab);
                 }
             }
-            SelectEvent::Select(_) => {}
+            SelectEvent::Select(i) => {
+                if self.is_row_rotw_locked(i) {
+                    self.refuse_rotw();
+                }
+            }
             SelectEvent::Play(i) | SelectEvent::EnterPlay(i) if self.private_play.is_none() && !self.busy => {
+                if self.is_row_rotw_locked(i) {
+                    self.refuse_rotw();
+                    return;
+                }
                 if let Some((row, max_diff)) = self.rows.get(i).filter(|(row, _)| !(row.hardcore && row.dead)).cloned() {
                     if self.block_unconfirmed_creation() { return; }
                     self.select.selected = Some(i);
@@ -735,6 +915,10 @@ impl Frontend {
                 }
             }
             SelectEvent::Lobby(i) if self.private_play.is_none() && !self.busy => {
+                if self.is_row_rotw_locked(i) {
+                    self.refuse_rotw();
+                    return;
+                }
                 if let Some(name) = self.name(i) {
                     self.chosen = Some(i);
                     self.send(Cmd::ChooseCharacter(name));
@@ -760,6 +944,18 @@ impl Frontend {
             }
             SelectEvent::Delete(_) => {}
             SelectEvent::Convert(i) if !self.busy && self.private_play.is_none() && !self.warlock.waiting() => {
+                if self.is_row_rotw_locked(i)
+                    || (!crate::ruleset::rotw_available()
+                        && ((tcpip
+                            && crate::ruleset::d2r()
+                            && self.offline_rows.get(i).is_some_and(|r| r.expansion))
+                            || (!tcpip
+                                && crate::ruleset::native_realm()
+                                && self.rows.get(i).is_some_and(|(r, _)| r.expansion))))
+                {
+                    self.refuse_rotw();
+                    return;
+                }
                 if let Some(name) = self.name(i) {
                     if tcpip {
                         self.invalidate_warlock();
@@ -798,6 +994,11 @@ impl Frontend {
         match e {
             CreateEvent::Back => self.screen = Screen::Select,
             CreateEvent::Create(mut c) => {
+                if !crate::ruleset::rotw_available() && c.class == 7 {
+                    self.create.class = None;
+                    self.refuse_rotw();
+                    return;
+                }
                 if self.select.tcpip.is_some() {
                     c.ladder = false;
                 }
@@ -871,22 +1072,82 @@ impl Frontend {
         ui.with_pointer_blocked(covered, |ui| match self.screen {
             Screen::Connecting | Screen::Closed => {}
             Screen::Select => {
-                let rows = match self.select.roster() {
+                let rows: Vec<CharacterRow> = match self.select.roster() {
                     RosterTab::Online => self.rows.iter().map(|(row, _)| row.clone()).collect(),
                     RosterTab::Offline => self.offline_rows.clone(),
                 };
+                let locked: Vec<bool> = (0..rows.len()).map(|i| self.is_row_rotw_locked(i)).collect();
+                let prev_unlocked = self
+                    .select
+                    .selected
+                    .filter(|&i| !locked.get(i).copied().unwrap_or(false));
+                if self.select.selected.is_none_or(|i| locked.get(i) == Some(&true)) {
+                    if let Some(first) = self.first_unlocked_row(rows.len()) {
+                        self.select.selected = Some(first);
+                    }
+                }
                 let modal = self.select.modal_open();
-                if let Some(e) = self.select.draw(ui, l, &rows, busy, screen_keys) {
-                    self.on_select(e);
-                } else if !modal {
-                    self.draw_warlock_entry(ui, l);
+                let ev = self.select.draw(ui, l, &rows, busy, screen_keys);
+                if !modal {
+                    self.draw_locked_rotw_overlay(ui, l, &locked);
+                }
+                // Keep locked RotW rows non-selectable by mouse click or keyboard navigation.
+                if let Some(SelectEvent::Select(i)) = ev
+                    && locked.get(i) == Some(&true)
+                {
+                    let nav_down = screen_keys.contains(&TextKey::Down) || screen_keys.contains(&TextKey::Home);
+                    let nav_up = screen_keys.contains(&TextKey::Up) || screen_keys.contains(&TextKey::End);
+                    if nav_down {
+                        self.select.selected = (i + 1..rows.len())
+                            .find(|&k| !locked[k])
+                            .or(prev_unlocked)
+                            .or_else(|| self.first_unlocked_row(rows.len()));
+                    } else if nav_up {
+                        self.select.selected = (0..i)
+                            .rev()
+                            .find(|&k| !locked[k])
+                            .or(prev_unlocked)
+                            .or_else(|| self.first_unlocked_row(rows.len()));
+                    } else {
+                        self.select.selected = prev_unlocked.or_else(|| self.first_unlocked_row(rows.len()));
+                        self.refuse_rotw();
+                    }
+                } else {
+                    if self.select.selected.is_some_and(|i| locked.get(i) == Some(&true))
+                        && let Some(fallback) = prev_unlocked.or_else(|| self.first_unlocked_row(rows.len()))
+                    {
+                        self.select.selected = Some(fallback);
+                    }
+                    if let Some(e) = ev {
+                        self.on_select(e);
+                    } else if !modal {
+                        self.draw_warlock_entry(ui, l);
+                    }
                 }
             }
             Screen::Create if self.warlock.open() => {
                 self.draw_warlock_form(ui, l, screen_keys);
             }
             Screen::Create => {
-                if let Some(e) = self.create.draw(ui, l, busy, screen_keys) {
+                let rotw = crate::ruleset::rotw_available();
+                if !rotw && self.create.class == Some(7) {
+                    self.create.class = None;
+                }
+                let prev_class = self.create.class;
+                let prev_sounds = ui.sounds.len();
+                let ev = self.create.draw(ui, l, busy, screen_keys);
+                if !rotw {
+                    if self.create.class == Some(7) {
+                        self.create.class = prev_class;
+                        ui.sounds.truncate(prev_sounds);
+                        self.create.validation_error = Some(crate::ruleset::ROTW_UNAVAILABLE.to_owned());
+                    }
+                    if let Some(warlock) = l.create.get("Warlock") {
+                        let r = d2r_ui::frontend::tree::rect(ui, warlock, [0., 0.]);
+                        ui.fill(r, [0.04, 0.03, 0.03, 0.55]);
+                    }
+                }
+                if let Some(e) = ev {
                     self.on_create(e);
                 }
             }
@@ -2985,6 +3246,7 @@ fn describe_reply(r: &Reply) -> String {
         Reply::RealmTerrorZones(rows) => format!("RealmTerrorZones ({} rows)", rows.len()),
         Reply::Characters(rows) => format!("Characters ({} rows)", rows.len()),
         Reply::Looks(l) => format!("Looks ({})", l.len()),
+        Reply::OnlineEditions(e) => format!("OnlineEditions ({})", e.len()),
         Reply::Games(g) => format!("Games ({} rows: {:?})", g.len(), g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()),
         Reply::Joined(g) => format!("Joined {:?}", g.destination),
         Reply::GameReturned(returned) => format!("GameReturned {:?}", returned.key().1),
@@ -3941,5 +4203,139 @@ mod tests {
             embedded.contains("app.record_game_completed()"),
             "embedded gameplay completion must mark played_game for client exit",
         );
+    }
+
+    #[test]
+    fn rotw_off_locks_edition_three_roster_rows_hides_upgrade_and_blocks_realm_warlock() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+
+        let make_tcpip = || {
+            let mut f = Frontend::tcpip(false, tcpip::DEFAULT_PORT);
+            let rows = vec![
+                (CharacterRow { name: "ExpHero".into(), class: 1, level: 81, expansion: true, ..Default::default() }, 2),
+                (CharacterRow { name: "RotwHero".into(), class: 7, level: 42, expansion: true, ..Default::default() }, 1),
+                (CharacterRow { name: "RotwSorc".into(), class: 1, level: 55, expansion: true, ..Default::default() }, 1),
+                (CharacterRow { name: "ClassicHero".into(), class: 4, level: 30, expansion: false, ..Default::default() }, 0),
+            ];
+            f.apply_reply(Reply::Characters(rows));
+            f.busy = false;
+            f.offline_editions = vec![Some(EXPANSION), Some(WARLOCK), Some(WARLOCK), Some(CLASSIC)];
+            f
+        };
+
+        // With RotW OFF: edition-3 rows (both Warlock and non-Warlock classes) are locked;
+        // Classic and Expansion stay unlocked; Expansion upgrade to RotW is hidden.
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        let mut f = make_tcpip();
+        assert!(!f.is_row_rotw_locked(0));
+        assert!(f.is_row_rotw_locked(1));
+        assert!(f.is_row_rotw_locked(2));
+        assert!(!f.is_row_rotw_locked(3));
+        assert_eq!(f.first_unlocked_row(4), Some(0));
+
+        // Convert buttons: Classic -> Expansion stays enabled; Expansion -> RotW is hidden.
+        let conv_off = Frontend::compute_tcpip_convertible(&f.offline_rows, &f.offline_editions);
+        assert_eq!(conv_off, vec![false, false, false, true]);
+
+        // Clicking, playing, joining, or converting a locked RotW row refuses with ROTW_UNAVAILABLE.
+        for ev in [
+            SelectEvent::Select(1),
+            SelectEvent::Play(1),
+            SelectEvent::EnterPlay(2),
+            SelectEvent::Join(1),
+            SelectEvent::Convert(1),
+        ] {
+            f.notice = None;
+            f.outbox.clear();
+            f.private_play = None;
+            f.tcpip_join = None;
+            f.on_select(ev);
+            assert!(f.notice.is_some(), "locked RotW action must surface ROTW_UNAVAILABLE");
+            assert!(f.outbox.is_empty(), "locked RotW action must emit no commands");
+            assert!(f.private_play.is_none() && f.tcpip_join.is_none());
+        }
+
+        // Classic & Expansion rows remain playable and joinable.
+        f.notice = None;
+        f.on_select(SelectEvent::Join(0));
+        assert!(f.tcpip_join.is_some());
+
+        // Realm online roster: with RotW off, only edition-3 rows (bit 0x2000 or class 7) are locked;
+        // Classic (1) and Expansion (2) rows remain selectable and playable.
+        let mut online = Frontend::default();
+        online.apply_reply(Reply::OnlineEditions(vec![Some(CLASSIC), Some(EXPANSION), Some(WARLOCK), Some(WARLOCK)]));
+        online.apply_reply(Reply::Characters(vec![
+            (CharacterRow { name: "RealmClassic".into(), class: 4, level: 25, expansion: false, ..Default::default() }, 0),
+            (CharacterRow { name: "RealmExp".into(), class: 1, level: 80, expansion: true, ..Default::default() }, 2),
+            (CharacterRow { name: "RealmRotwSorc".into(), class: 1, level: 70, expansion: true, ..Default::default() }, 2),
+            (CharacterRow { name: "RealmWarlock".into(), class: 7, level: 60, expansion: true, ..Default::default() }, 1),
+        ]));
+        online.busy = false;
+        assert!(!online.is_row_rotw_locked(0));
+        assert!(!online.is_row_rotw_locked(1));
+        assert!(online.is_row_rotw_locked(2));
+        assert!(online.is_row_rotw_locked(3));
+        assert_eq!(online.first_unlocked_row(4), Some(0));
+
+        // Clicking or launching a locked native-realm edition-3 row refuses with ROTW_UNAVAILABLE.
+        for ev in [SelectEvent::Select(2), SelectEvent::Play(2), SelectEvent::Lobby(3), SelectEvent::Convert(2)] {
+            online.notice = None;
+            online.outbox.clear();
+            online.private_play = None;
+            online.on_select(ev);
+            assert!(online.notice.is_some(), "locked online RotW action must surface ROTW_UNAVAILABLE");
+            assert!(online.outbox.is_empty());
+        }
+        // Selecting/lobby-entering an Expansion row on the native realm works with RotW off.
+        online.notice = None;
+        online.on_select(SelectEvent::Lobby(1));
+        assert!(online.notice.is_none());
+        assert!(matches!(online.outbox.as_slice(), [Cmd::ChooseCharacter(n)] if n == "RealmExp"));
+
+        // Realm creator refuses Warlock (class 7) when RotW is off, but permits Expansion/Classic classes.
+        let mut realm = Frontend::default();
+        realm.screen = Screen::Create;
+        realm.busy = false;
+        realm.on_create(CreateEvent::Create(NewCharacter {
+            name: "Ashveil".into(),
+            class: 7,
+            hardcore: false,
+            ladder: false,
+            expansion: true,
+        }));
+        assert!(realm.notice.is_some());
+        assert!(realm.outbox.is_empty());
+
+        realm.notice = None;
+        realm.on_create(CreateEvent::Create(NewCharacter {
+            name: "SorcHero".into(),
+            class: 1,
+            hardcore: false,
+            ladder: false,
+            expansion: true,
+        }));
+        assert!(realm.notice.is_none());
+        assert!(matches!(realm.outbox.as_slice(), [Cmd::CreateCharacter(c)] if c.class == 1));
+
+        // With RotW ON: no row is locked, Expansion -> RotW convert is offered, and Warlock creation succeeds.
+        crate::ruleset::override_rotw_for_thread(Some(true));
+        let f_on = make_tcpip();
+        assert!((0..4).all(|i| !f_on.is_row_rotw_locked(i)));
+        let conv_on = Frontend::compute_tcpip_convertible(&f_on.offline_rows, &f_on.offline_editions);
+        assert_eq!(conv_on, vec![true, false, false, true]);
+
+        let mut realm_on = Frontend::default();
+        realm_on.screen = Screen::Create;
+        realm_on.busy = false;
+        realm_on.on_create(CreateEvent::Create(NewCharacter {
+            name: "Ashveil".into(),
+            class: 7,
+            hardcore: false,
+            ladder: false,
+            expansion: true,
+        }));
+        assert!(realm_on.notice.is_none());
+        assert!(matches!(realm_on.outbox.as_slice(), [Cmd::CreateCharacter(c)] if c.class == 7));
+        crate::ruleset::override_rotw_for_thread(None);
     }
 }

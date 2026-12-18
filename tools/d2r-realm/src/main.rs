@@ -16,6 +16,7 @@
 //! d2r-realm checkrevision --archive NAME --formula TEXT --file PATH [--file PATH ...]
 //! d2r-realm versioncheck --server HOST   (SID_AUTH_INFO and SID_AUTH_CHECK only; no logon, account or CD key)
 //! d2r-realm gaps   [--realmd HOST] [--pvpgn HOST:PORT] [--no-realmd] [--no-pvpgn] [--report FILE]   (gaps.rs)
+//! d2r-realm ephemeral-cert --cert PATH --key PATH [--name HOST]   (tls_cert.rs)
 //! ```
 //!
 //! `probe` runs every BNCS, MCP and BNFTP case against a realm with a fresh disposable
@@ -32,6 +33,7 @@ mod gaps; // The BNCS/MCP matrix gaps, realmd and PvPGN in one launch
 mod launch;
 mod runlog;
 mod sha256;
+mod tls_cert;
 
 use std::collections::BTreeSet;
 use std::io::{self, BufRead};
@@ -71,8 +73,9 @@ fn main() -> ExitCode {
         Some("versioncheck") => versioncheck(&args[1..]),
         Some("classic") => classic::run(&args[1..]),
         Some("gaps") => gaps::run(&args[1..]),
+        Some("ephemeral-cert") => tls_cert::run(&args[1..]),
         _ => {
-            eprintln!("usage: d2r-realm probe|launch|chat|chars|checkrevision|versioncheck|classic|gaps [options]   (see the source header for the options)");
+            eprintln!("usage: d2r-realm probe|launch|chat|chars|checkrevision|versioncheck|classic|gaps|ephemeral-cert [options]   (see the source header for the options)");
             return ExitCode::from(2);
         }
     };

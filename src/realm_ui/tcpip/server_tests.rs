@@ -257,7 +257,7 @@ fn quiet(_: Waiting) {}
 #[test]
 fn the_command_line_and_the_game_name() {
     use crate::mods::ServerModArgs;
-    let config = ServerConfig { exe: "d2-server.exe".into(), data: "d2r".into(), data_dir: "C:/Games/D2R".into(), ready_timeout: Duration::from_secs(1) };
+    let config = ServerConfig { exe: "d2-server.exe".into(), data: "d2r".into(), data_dir: "C:/Games/D2R".into(), ready_timeout: Duration::from_secs(1), realm_proof_tls: HostProofTls::Disabled };
     assert_eq!(server_args(&config, crate::ruleset::d2r(), false, &ServerModArgs::None).unwrap().join(" "), "serve-control --data-dir C:/Games/D2R --data d2r");
     assert_eq!(game_name("A very long hero name"), "Averylongherona");
     assert_eq!(game_name(""), "TCPIP");
@@ -268,7 +268,7 @@ fn the_command_line_and_the_game_name() {
 #[test]
 fn a_missing_game_data_folder_asks_for_d2r_game_or_the_flag() {
     use crate::mods::ServerModArgs;
-    let config = ServerConfig { exe: "d2-server".into(), data: "d2r".into(), data_dir: PathBuf::new(), ready_timeout: Duration::from_secs(1) };
+    let config = ServerConfig { exe: "d2-server".into(), data: "d2r".into(), data_dir: PathBuf::new(), ready_timeout: Duration::from_secs(1), realm_proof_tls: HostProofTls::Disabled };
     let err = server_args(&config, crate::ruleset::d2r(), false, &ServerModArgs::None).unwrap_err();
     assert!(err.contains("D2R_GAME") && err.contains("--server-data-dir"), "{err}");
     let named = ServerConfig { data_dir: "/games/d2r".into(), ..config };
@@ -283,6 +283,7 @@ fn d2r_host_switch_is_explicit_and_independent_of_the_data_source() {
         data: "d2r".into(),
         data_dir: "C:/Game Data".into(),
         ready_timeout: Duration::from_secs(1),
+        realm_proof_tls: HostProofTls::Disabled,
     };
     let none = ServerModArgs::None;
     let classic = ["serve-control", "--data-dir", "C:/Game Data", "--data", "d2r"];
@@ -305,6 +306,46 @@ fn d2r_host_switch_is_explicit_and_independent_of_the_data_source() {
 }
 
 #[test]
+fn realm_proof_tls_passes_ephemeral_cert_and_key_and_fails_closed_on_error() {
+    use crate::mods::ServerModArgs;
+    let root = std::env::temp_dir().join(format!("d2r-server-args-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let files = Arc::new(crate::realm_proof::EphemeralHostCertFiles::generate_in(&root).unwrap());
+    let cert_str = files.cert_path().display().to_string();
+    let key_str = files.key_path().display().to_string();
+
+    let config = ServerConfig {
+        exe: "d2-server.exe".into(),
+        data: "d2r".into(),
+        data_dir: "C:/Game Data".into(),
+        ready_timeout: Duration::from_secs(1),
+        realm_proof_tls: HostProofTls::Ready(Arc::clone(&files)),
+    };
+    assert_eq!(
+        server_args(&config, true, false, &ServerModArgs::None).unwrap(),
+        [
+            "serve-control",
+            "--data-dir",
+            "C:/Game Data",
+            "--data",
+            "d2r",
+            "--d2r",
+            "--realm-proof-cert",
+            cert_str.as_str(),
+            "--realm-proof-key",
+            key_str.as_str(),
+        ]
+    );
+    let failed = ServerConfig {
+        realm_proof_tls: HostProofTls::Failed("disk full".into()),
+        ..config
+    };
+    assert!(server_args(&failed, true, false, &ServerModArgs::None).is_err());
+    drop(files);
+    let _ = std::fs::remove_dir(&root);
+}
+
+#[test]
 fn mod_flags_forward_to_embedded_server_only_when_configured() {
     use crate::mods::ServerModArgs;
     let config = ServerConfig {
@@ -312,6 +353,7 @@ fn mod_flags_forward_to_embedded_server_only_when_configured() {
         data: "d2r".into(),
         data_dir: "C:/Game Data".into(),
         ready_timeout: Duration::from_secs(1),
+        realm_proof_tls: HostProofTls::Disabled,
     };
     assert_eq!(
         server_args(&config, false, false, &ServerModArgs::None).unwrap(),
