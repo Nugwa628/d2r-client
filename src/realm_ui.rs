@@ -2523,7 +2523,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::ModifiersChanged(m) => {
                 self.shift = m.state().shift_key();
                 if self.overlay.screen == OverlayScreen::Options {
-                    self.overlay.options.capture_shift_held(self.shift);
+                    self.overlay.options.capture_modifiers_held(self.shift, m.state().control_key());
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {

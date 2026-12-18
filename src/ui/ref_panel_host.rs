@@ -1047,9 +1047,53 @@ mod tests {
         host.wait_ready(WAIT);
         assert!(!host.captures_keyboard());
         host.toggle_by_id("a");
-        assert!(host.active_panel_mut().unwrap().key(&d2r_ui::search_list::Key::Char('e')));
+        let panel = host.active_panel_mut().unwrap();
+        assert!(!panel.key(&d2r_ui::search_list::Key::Char('e')), "unfocused plain chars pass through");
+        assert!(!host.captures_keyboard());
+        let layout = d2r_ui::ref_panel::RefPanelLayout::new([1920., 1080.], d2r_ui::mod_panel::PanelScale::Hd);
+        let click = d2r_ui::ui::Input { cursor: layout.search.center(), pressed: true, down: true, ..Default::default() };
+        host.active_panel_mut().unwrap().pointer(&layout, &click, 0., &|s| s.chars().count() as f32 * 6.);
         assert!(host.captures_keyboard());
+        assert!(host.active_panel_mut().unwrap().key(&d2r_ui::search_list::Key::Char('e')));
+        assert_eq!(host.active_panel().unwrap().query(), "e");
         host.toggle_by_id("a");
         assert!(!host.captures_keyboard());
+    }
+
+    #[test]
+    fn toggle_auto_selects_welcome_and_preserves_query_across_escape() {
+        let dir = TempDir::new();
+        dir.write(
+            "guide.tsv",
+            "V\t1\nC\tpages\tPages\nC\titems\tItems\nE\titems\tBlade\tweapon\tblade\nL\twhite\tSharp\nE\tpages\tWelcome\tintro\twelcome\nL\tgold\tStart here\nE\titems\tJavelin\tweapon\tjavelin\nL\twhite\tThrown\n",
+        );
+        let mut host = RefPanelHost::new();
+        host.register_mod("m", &dir.0, &[decl("guide", "guide.tsv", Some("J"))]);
+        host.wait_ready(WAIT);
+
+        assert_eq!(host.toggle_by_key("J"), Toggle::Opened);
+        let panel = host.active_panel().unwrap();
+        assert_eq!(panel.selected_entry(), Some(1), "opening auto-selects Welcome");
+        assert!(!host.captures_keyboard());
+
+        // Unfocused J does not type into search and closes via toggle_by_key.
+        assert!(!host.active_panel_mut().unwrap().key(&d2r_ui::search_list::Key::Char('j')));
+        assert_eq!(host.toggle_by_key("J"), Toggle::Closed);
+        assert!(!host.any_open());
+
+        // Reopen, focus search box, type 'j' without closing, then Escape preserves query.
+        assert_eq!(host.toggle_by_key("J"), Toggle::Opened);
+        let layout = d2r_ui::ref_panel::RefPanelLayout::new([1920., 1080.], d2r_ui::mod_panel::PanelScale::Hd);
+        let click = d2r_ui::ui::Input { cursor: layout.search.center(), pressed: true, down: true, ..Default::default() };
+        host.active_panel_mut().unwrap().pointer(&layout, &click, 0., &|s| s.chars().count() as f32 * 6.);
+        assert!(host.captures_keyboard());
+        assert!(host.active_panel_mut().unwrap().key(&d2r_ui::search_list::Key::Char('j')));
+        assert!(host.any_open());
+        assert_eq!(host.active_panel().unwrap().query(), "j");
+
+        assert!(host.active_panel_mut().unwrap().key(&d2r_ui::search_list::Key::Escape));
+        assert!(!host.any_open());
+        assert_eq!(host.toggle_by_key("J"), Toggle::Opened);
+        assert_eq!(host.active_panel().unwrap().query(), "j", "query is preserved on reopen");
     }
 }

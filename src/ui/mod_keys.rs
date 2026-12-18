@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use d2_mod::data_patch::KeybindDecl;
 use d2_mod::hooks::{HookRegistry, InputAction, InputActionPayload};
-use d2r_ui::bindings::{Input, ModBindings, ModKeybindSpec, VK_SHIFTS};
+use d2r_ui::bindings::{Input, ModBindings, ModKeybindSpec, VK_CTRLS, VK_SHIFTS};
 use d2r_ui::options::Options;
 
 /// The result of registering one mod's keybind declarations.
@@ -34,7 +34,26 @@ pub fn specs_from_decls(mod_id: &str, decls: &[KeybindDecl]) -> (Vec<ModKeybindS
                 key
             }
         };
-        specs.push(ModKeybindSpec { mod_id: mod_id.to_owned(), action_id: d.id.clone(), label: d.label.clone(), default_key });
+        let default_secondary = match d.secondary_default.as_deref() {
+            None => None,
+            Some(name) => {
+                let key = Input::from_key_name(name);
+                if key.is_none() {
+                    warnings.push(format!(
+                        "{mod_id}: keybind {:?} has the unknown secondary default key {name:?}, its secondary slot starts unbound",
+                        d.id
+                    ));
+                }
+                key
+            }
+        };
+        specs.push(ModKeybindSpec {
+            mod_id: mod_id.to_owned(),
+            action_id: d.id.clone(),
+            label: d.label.clone(),
+            default_key,
+            default_secondary,
+        });
     }
     (specs, warnings)
 }
@@ -92,14 +111,28 @@ impl ModKeys {
         consumed
     }
 
-    // A Shift chord is released with its key or with Shift, whichever goes up first.
+    // A Shift or Ctrl chord is released with its key or with its modifier, whichever goes up first.
     fn release(&mut self, hooks: &HookRegistry, input: Input) -> bool {
         let mut keys = vec![input];
         match input {
-            Input::Key(vk) if VK_SHIFTS.contains(&vk) => {
+            Input::Key(vk) | Input::ShiftKey(vk) | Input::CtrlKey(vk) if VK_SHIFTS.contains(&vk) => {
                 keys.extend(self.held.keys().copied().filter(|k| matches!(k, Input::ShiftKey(_))));
             }
-            Input::Key(vk) => keys.push(Input::ShiftKey(vk)),
+            Input::Key(vk) | Input::ShiftKey(vk) | Input::CtrlKey(vk) if VK_CTRLS.contains(&vk) => {
+                keys.extend(self.held.keys().copied().filter(|k| matches!(k, Input::CtrlKey(_))));
+            }
+            Input::Key(vk) => {
+                keys.push(Input::ShiftKey(vk));
+                keys.push(Input::CtrlKey(vk));
+            }
+            Input::ShiftKey(vk) => {
+                keys.push(Input::Key(vk));
+                keys.push(Input::CtrlKey(vk));
+            }
+            Input::CtrlKey(vk) => {
+                keys.push(Input::Key(vk));
+                keys.push(Input::ShiftKey(vk));
+            }
             _ => {}
         }
         let mut consumed = false;
@@ -147,7 +180,21 @@ mod tests {
     type Seen = Arc<Mutex<Vec<(Option<String>, String, bool)>>>;
 
     fn decl(id: &str, default: Option<&str>) -> KeybindDecl {
-        KeybindDecl { id: id.into(), label: format!("{id} label"), default: default.map(Into::into) }
+        KeybindDecl {
+            id: id.into(),
+            label: format!("{id} label"),
+            default: default.map(Into::into),
+            secondary_default: None,
+        }
+    }
+
+    fn decl_pair(id: &str, default: Option<&str>, secondary_default: Option<&str>) -> KeybindDecl {
+        KeybindDecl {
+            id: id.into(),
+            label: format!("{id} label"),
+            default: default.map(Into::into),
+            secondary_default: secondary_default.map(Into::into),
+        }
     }
 
     fn registered() -> Options {
@@ -318,5 +365,64 @@ mod tests {
         assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x47), true));
         let ids: Vec<Option<String>> = seen.lock().unwrap().iter().map(|s| s.0.clone()).collect();
         assert_eq!(ids, vec![Some("a.mod".to_owned()), Some("b.mod".to_owned())]);
+    }
+
+    #[test]
+    fn mod_keys_ctrl_chord_and_secondary_default_both_fire_and_release_cleanly() {
+        let mut o = Options::in_memory();
+        let report = register_mod_keybinds(
+            &mut o,
+            "sample.mod",
+            &[decl_pair("panel", Some("Ctrl+F12"), Some("F12")), decl_pair("bad_sec", Some("F6"), Some("Hyper"))],
+        );
+        assert_eq!(report.registered, 2);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("Hyper"));
+        assert_eq!(o.mod_bindings().get(0, 0), Some(Input::CtrlKey(0x7B)));
+        assert_eq!(o.mod_bindings().get(0, 1), Some(Input::Key(0x7B)));
+        assert_eq!(o.mod_bindings().get(1, 0), Some(Input::Key(0x75)));
+        assert_eq!(o.mod_bindings().get(1, 1), None);
+
+        let hooks = HookRegistry::new();
+        let seen = recorder(&hooks, &["panel"]);
+        let mut keys = ModKeys::default();
+
+        // Ctrl+F12 pressed, F12 released first (with Ctrl still down as CtrlKey, then as plain Key).
+        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::CtrlKey(0x7B), true));
+        assert!(keys.is_held("sample.mod", "panel"));
+        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::CtrlKey(0x7B), false));
+        assert!(!keys.is_held("sample.mod", "panel"));
+
+        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::CtrlKey(0x7B), true));
+        assert!(keys.is_held("sample.mod", "panel"));
+        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x7B), false));
+        assert!(!keys.is_held("sample.mod", "panel"));
+
+        // Ctrl+F12 pressed, Ctrl released first.
+        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::CtrlKey(0x7B), true));
+        assert!(keys.is_held("sample.mod", "panel"));
+        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(VK_CTRLS[0]), false));
+        assert!(!keys.is_held("sample.mod", "panel"));
+
+        // Secondary slot F12 fires the same action.
+        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x7B), true));
+        assert!(keys.is_held("sample.mod", "panel"));
+        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x7B), false));
+        assert!(!keys.is_held("sample.mod", "panel"));
+
+        let events: Vec<(String, bool)> = seen.lock().unwrap().iter().map(|s| (s.1.clone(), s.2)).collect();
+        assert_eq!(
+            events,
+            vec![
+                ("panel".to_owned(), true),
+                ("panel".to_owned(), false),
+                ("panel".to_owned(), true),
+                ("panel".to_owned(), false),
+                ("panel".to_owned(), true),
+                ("panel".to_owned(), false),
+                ("panel".to_owned(), true),
+                ("panel".to_owned(), false),
+            ]
+        );
     }
 }

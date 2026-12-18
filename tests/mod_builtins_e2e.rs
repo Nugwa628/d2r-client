@@ -703,7 +703,9 @@ I\tB\tbas\t2\t2\t3\tTest Base\n\
 K\tbas\t3\tel,eld,tir\tTest Word\n\
 L\t1\t0\t0\t255\tTest Town\n\
 L\t2\t0\t0\t255\tTest Field\n\
-L\t3\t0\t1\t255\tHidden Quest Area\n";
+L\t3\t0\t1\t255\tHidden Quest Area\n\
+L\t4\t0\t2\t255\tSecret Meadow\n\
+U\t3\t2\t1\tHidden Arena\n";
 
 fn dev_rig(tag: &str, server_policy: SessionPolicy, catalog: bool) -> (Rig, DevMenu, PanelHost, Probe) {
     let panels = PanelHost::new();
@@ -723,8 +725,17 @@ fn panel_event(panels: &PanelHost, rig: &Rig, kind: PanelEventKind) {
     assert!(panels.dispatch_event(&rig.hooks, PanelEvent { panel_id: dev_menu::PANEL_ID.to_owned(), kind }), "the dev menu consumes its own panel events");
 }
 
-fn rows(panels: &PanelHost) -> usize {
-    panels.with_panel(dev_menu::PANEL_ID, |view| view.row_count(dev_menu::LIST_ID)).expect("the panel is open")
+fn rows(panels: &PanelHost, list_id: &str) -> usize {
+    panels.with_panel(dev_menu::PANEL_ID, |view| view.row_count(list_id)).expect("the panel is open")
+}
+
+fn row_texts(panels: &PanelHost, list_id: &str) -> Vec<String> {
+    panels
+        .with_panel(dev_menu::PANEL_ID, |view| {
+            let n = view.row_count(list_id) as u32;
+            view.rows(list_id, 0..n).map(|r| r.text.clone()).collect()
+        })
+        .expect("the panel is open")
 }
 
 #[test]
@@ -734,34 +745,90 @@ fn dev_menu_catalog_panel_spawn_and_travel_are_encoded_and_sent_for_the_host() {
     assert!(menu.is_available() && !menu.is_open());
     menu.open().unwrap();
     assert!(panels.is_open(dev_menu::PANEL_ID) && panels.owner_of(dev_menu::PANEL_ID).as_deref() == Some(dev_menu::MOD_ID));
-    assert_eq!(rows(&panels), 3, "the package catalog lists three items");
+    assert_eq!(rows(&panels, dev_menu::ITEMS_LIST_ID), 4, "All shows three items plus one runeword kit");
 
-    panel_event(&panels, &rig, PanelEventKind::SearchChange { node_id: dev_menu::LIST_ID.to_owned(), text: "charm".to_owned() });
-    assert_eq!(rows(&panels), 1);
-    panel_event(&panels, &rig, PanelEventKind::ListSelect { node_id: dev_menu::LIST_ID.to_owned(), index: 0 });
+    panel_event(&panels, &rig, PanelEventKind::SearchChange { node_id: dev_menu::ITEMS_LIST_ID.to_owned(), text: "charm".to_owned() });
+    assert_eq!(rows(&panels, dev_menu::ITEMS_LIST_ID), 1);
+    panel_event(&panels, &rig, PanelEventKind::ListSelect { node_id: dev_menu::ITEMS_LIST_ID.to_owned(), index: 0 });
     panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::RUN_ID.to_owned() });
     assert_eq!(rig.pump(), 1);
     assert_eq!(rig.received_for(dev_menu::MOD_ID)[0], dev_wire::encode_request(dev_wire::Request::Spawn { kind: 0, index: 1 }));
 
+    panel_event(&panels, &rig, PanelEventKind::SearchChange { node_id: dev_menu::ITEMS_LIST_ID.to_owned(), text: String::new() });
+    panel_event(&panels, &rig, PanelEventKind::TabSelect { node_id: dev_menu::CATEGORIES_ID.to_owned(), index: 6 });
+    assert_eq!(row_texts(&panels, dev_menu::ITEMS_LIST_ID), ["[Kit] Test Word: Test Base + 3 runes, socket in order"]);
+    panel_event(&panels, &rig, PanelEventKind::ListSelect { node_id: dev_menu::ITEMS_LIST_ID.to_owned(), index: 0 });
+    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::RUN_ID.to_owned() });
+    rig.pump();
+
     panel_event(&panels, &rig, PanelEventKind::TabSelect { node_id: dev_menu::TABS_ID.to_owned(), index: 1 });
-    assert_eq!(rows(&panels), 1, "one runeword kit");
-    panel_event(&panels, &rig, PanelEventKind::ListSelect { node_id: dev_menu::LIST_ID.to_owned(), index: 0 });
+    let travel = row_texts(&panels, dev_menu::TRAVEL_LIST_ID);
+    assert_eq!(travel[0], dev_menu::TRAVEL_UBERS_HEADING);
+    assert_eq!(travel[1], "Hidden Arena (Test Field portal)");
+    assert_eq!(travel[2], dev_menu::TRAVEL_AREAS_HEADING);
+    assert_eq!(travel[4], "Test Field (Act 1)");
+    assert_eq!(travel[5], "Hidden Quest Area (Act 1) [map only, the fight needs its normal summon]");
+    assert_eq!(travel[6], "Secret Meadow (Act 1) [portal area]");
+
+    // Heading click is not selectable; uber row sends OP_TRAVEL_UBER; area row sends OP_TRAVEL.
+    panel_event(&panels, &rig, PanelEventKind::ListSelect { node_id: dev_menu::TRAVEL_LIST_ID.to_owned(), index: 0 });
+    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::RUN_ID.to_owned() });
+    assert_eq!(rig.pump(), 0);
+
+    panel_event(&panels, &rig, PanelEventKind::ListSelect { node_id: dev_menu::TRAVEL_LIST_ID.to_owned(), index: 1 });
     panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::RUN_ID.to_owned() });
     rig.pump();
 
+    panel_event(&panels, &rig, PanelEventKind::ListSelect { node_id: dev_menu::TRAVEL_LIST_ID.to_owned(), index: 4 });
+    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::RUN_ID.to_owned() });
+    rig.pump();
+
+    // Character tab: invalid input stays local; valid input sends OP_SET_LEVEL.
     panel_event(&panels, &rig, PanelEventKind::TabSelect { node_id: dev_menu::TABS_ID.to_owned(), index: 2 });
-    assert_eq!(rows(&panels), 2, "the quest-only level stays out of the travel list");
-    panel_event(&panels, &rig, PanelEventKind::ListSelect { node_id: dev_menu::LIST_ID.to_owned(), index: 1 });
-    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::RUN_ID.to_owned() });
+    panel_event(&panels, &rig, PanelEventKind::TextChange { node_id: dev_menu::LEVEL_INPUT_ID.to_owned(), text: "999".to_owned() });
+    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::RAISE_ID.to_owned() });
+    assert_eq!(rig.pump(), 0);
+    panel_event(&panels, &rig, PanelEventKind::TextChange { node_id: dev_menu::LEVEL_INPUT_ID.to_owned(), text: "45".to_owned() });
+    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::RAISE_ID.to_owned() });
     rig.pump();
 
-    assert_eq!(*probe.dev.lock().unwrap(), vec![dev_wire::Request::Spawn { kind: 0, index: 1 }, dev_wire::Request::Spawn { kind: 1, index: 0 }, dev_wire::Request::Travel { level: 2 }]);
+    // Unlocks tab: sends OP_UNLOCK_WAYPOINTS.
+    panel_event(&panels, &rig, PanelEventKind::TabSelect { node_id: dev_menu::TABS_ID.to_owned(), index: 3 });
+    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::UNLOCK_ID.to_owned() });
+    rig.pump();
+
+    // Quests tab: 2-step arm -> confirm sends OP_COMPLETE_QUESTS.
+    panel_event(&panels, &rig, PanelEventKind::TabSelect { node_id: dev_menu::TABS_ID.to_owned(), index: 4 });
+    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::QUESTS_ARM_ID.to_owned() });
+    assert_eq!(rig.pump(), 0, "arming does not send");
+    panel_event(&panels, &rig, PanelEventKind::ButtonClick { node_id: dev_menu::QUESTS_CONFIRM_ID.to_owned() });
+    rig.pump();
+
+    assert_eq!(
+        *probe.dev.lock().unwrap(),
+        vec![
+            dev_wire::Request::Spawn { kind: 0, index: 1 },
+            dev_wire::Request::Spawn { kind: 1, index: 0 },
+            dev_wire::Request::TravelUber { index: 0 },
+            dev_wire::Request::Travel { level: 2 },
+            dev_wire::Request::SetLevel { target: 45 },
+            dev_wire::Request::UnlockWaypoints,
+            dev_wire::Request::CompleteQuests,
+        ]
+    );
     let frames = rig.received_for(dev_menu::MOD_ID);
-    assert_eq!(frames[2], dev_wire::encode_request(dev_wire::Request::Travel { level: 2 }));
-    assert_eq!(frames[2][0], dev_wire::OP_TRAVEL);
+    assert_eq!(frames[2], dev_wire::encode_request(dev_wire::Request::TravelUber { index: 0 }));
+    assert_eq!(frames[2][0], dev_wire::OP_TRAVEL_UBER);
+    assert_eq!(frames[3], dev_wire::encode_request(dev_wire::Request::Travel { level: 2 }));
+    assert_eq!(frames[3][0], dev_wire::OP_TRAVEL);
+    assert_eq!(frames[4], dev_wire::encode_request(dev_wire::Request::SetLevel { target: 45 }));
+    assert_eq!(frames[5], dev_wire::encode_request(dev_wire::Request::UnlockWaypoints));
+    assert_eq!(frames[6], dev_wire::encode_request(dev_wire::Request::CompleteQuests));
     let log = menu.messages();
     assert!(log.iter().any(|entry| entry.severity == Severity::Ok && entry.text == "Travel: done on the host"), "{log:?}");
     assert!(log.iter().any(|entry| entry.severity == Severity::Ok && entry.text == "Spawn: done on the host"), "{log:?}");
+    assert!(log.iter().any(|entry| entry.severity == Severity::Ok && entry.text == "Unlock waypoints: done on the host"), "{log:?}");
+    assert!(log.iter().any(|entry| entry.severity == Severity::Ok && entry.text == "Complete quests: done on the host"), "{log:?}");
 
     assert!(menu.close().unwrap() && !menu.is_open());
     assert!(toggle_key(&rig, dev_menu::MOD_ID, dev_menu::TOGGLE_ACTION, true) && menu.is_open(), "the hotkey opens the menu and is consumed");

@@ -364,9 +364,15 @@ struct Retained {
     belt_refill: Option<BeltRefillPlugin>,
     vendor_refresh: Option<VendorRefreshHandle>,
     dev_menu: Option<DevMenu>,
+    dev_menu_config: Option<d2_mod::ModConfig>,
 }
 
-static RETAINED: Mutex<Retained> = Mutex::new(Retained { belt_refill: None, vendor_refresh: None, dev_menu: None });
+static RETAINED: Mutex<Retained> = Mutex::new(Retained {
+    belt_refill: None,
+    vendor_refresh: None,
+    dev_menu: None,
+    dev_menu_config: None,
+});
 
 fn retain(f: impl FnOnce(&mut Retained)) {
     f(&mut RETAINED.lock().unwrap_or_else(|e| e.into_inner()));
@@ -426,7 +432,15 @@ pub fn register_client_builtins(manager: &mut ModManager) {
     builtins.register(combat_telemetry::MOD_ID, || Box::new(CombatTelemetryPlugin::with_handle(telemetry_handle())));
     builtins.register(dev_menu::MOD_ID, || {
         let plugin = DevMenuPlugin::new(panel_host());
-        retain(|r| r.dev_menu = Some(plugin.menu()));
+        let menu = plugin.menu();
+        let pending_config = {
+            let mut retained = RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+            retained.dev_menu = Some(menu.clone());
+            retained.dev_menu_config.clone()
+        };
+        if let Some(cfg) = pending_config {
+            menu.set_config(Some(cfg));
+        }
         Box::new(plugin)
     });
 }
@@ -753,6 +767,7 @@ fn install_declared_assets(manager: &ModManager) {
     }
     register_reference_panels(&enabled);
     sync_stash_send_rules(&enabled);
+    sync_dev_menu_config(&enabled);
     let declared = directory_manifests(manager, false)
         .into_iter()
         .filter(|(manifest, _)| !manifest.keybinds.is_empty())
@@ -784,6 +799,40 @@ fn sync_stash_send_rules(enabled: &[(ModManifest, PathBuf)]) {
         }
     }
     stash_send_handle().set_rules(pages, codes);
+}
+
+fn extract_dev_menu_config(enabled: &[(ModManifest, PathBuf)]) -> Option<d2_mod::ModConfig> {
+    let has_ubers = |cfg: &d2_mod::ModConfig| {
+        !d2_mod::net::builtin_wire::dev_menu::parse_uber_levels_config(cfg).is_empty()
+    };
+    let mut from_dev_menu: Option<d2_mod::ModConfig> = None;
+    let mut from_other: Option<d2_mod::ModConfig> = None;
+    for (manifest, _) in enabled {
+        let is_dev_menu = manifest.builtin_plugin.as_deref() == Some(dev_menu::MOD_ID)
+            || manifest.id == dev_menu::MOD_ID;
+        if is_dev_menu {
+            if has_ubers(&manifest.config) {
+                from_dev_menu = Some(manifest.config.clone());
+            } else if from_dev_menu.is_none() && !manifest.config.is_empty() {
+                from_dev_menu = Some(manifest.config.clone());
+            }
+        } else if manifest.config.get("dev-menu.uber_levels").is_some() && has_ubers(&manifest.config) {
+            from_other = Some(manifest.config.clone());
+        }
+    }
+    from_dev_menu.filter(has_ubers).or(from_other)
+}
+
+fn sync_dev_menu_config(enabled: &[(ModManifest, PathBuf)]) {
+    let cfg = extract_dev_menu_config(enabled);
+    let menu = {
+        let mut retained = RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+        retained.dev_menu_config = cfg.clone();
+        retained.dev_menu.clone()
+    };
+    if let Some(menu) = menu {
+        menu.set_config(cfg);
+    }
 }
 
 #[derive(Default)]
@@ -3102,8 +3151,11 @@ value = "25"
         set_hud_camera(None);
     }
 
+    static RETAINED_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn client_builtins_register_every_feature_package_name() {
+        let _guard = RETAINED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut manager = ModManager::new(Arc::new(HookRegistry::new()));
         register_client_builtins(&mut manager);
         let names = [
@@ -3123,6 +3175,98 @@ value = "25"
         }
         assert!(builtins.contains(ragdoll_physics::MOD_ID));
         assert!(builtins.create("not-a-package").is_err());
+    }
+
+    #[test]
+    fn sync_dev_menu_config_applies_uber_levels_before_and_after_enable() {
+        let _guard = RETAINED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let catalog_text = "#devmenu\t4\tfixture\t-1\n\
+            I\tU\thax\t7\t0\t0\tTest Axe\n\
+            L\t55\t1\t0\t255\tTomb Level 1\n\
+            L\t59\t1\t0\t255\tHidden Grove\n\
+            U\t59\t55\t0\tCatalog Grove\n";
+        let manifest_with_ubers = ModManifest::parse_toml(
+            r#"
+            id = 'pack-dev-menu'
+            name = 'Dev Menu'
+            builtin_plugin = 'dev-menu'
+            [[config.dev-menu.uber_levels]]
+            name = 'Configured Sanctum'
+            level_id = 59
+            entry_level_id = 55
+            portal = true
+            map_only = true
+            "#,
+        )
+        .unwrap();
+        let manifest_no_ubers = ModManifest::parse_toml(
+            "id = 'pack-dev-menu'\nname = 'Dev Menu'\nbuiltin_plugin = 'dev-menu'\n",
+        )
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("mods_dev_menu_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data/devmenu")).unwrap();
+        std::fs::write(dir.join(d2_mod::net::builtin_wire::dev_menu::CATALOG_PATH), catalog_text).unwrap();
+
+        let travel_rows = |menu: &DevMenu| -> Vec<String> {
+            menu.set_session_policy(d2_mod::SessionPolicy::SinglePlayer);
+            menu.open().unwrap();
+            menu.handle_event(&d2_mod::ui_abi::PanelEvent {
+                panel_id: dev_menu::PANEL_ID.to_owned(),
+                kind: d2_mod::ui_abi::PanelEventKind::TabSelect { node_id: dev_menu::TABS_ID.to_owned(), index: 1 },
+            });
+            let rows = menu
+                .panels()
+                .with_panel(dev_menu::PANEL_ID, |v| {
+                    let n = v.row_count(dev_menu::TRAVEL_LIST_ID) as u32;
+                    v.rows(dev_menu::TRAVEL_LIST_ID, 0..n).map(|r| r.text.clone()).collect()
+                })
+                .unwrap_or_default();
+            let _ = menu.close();
+            rows
+        };
+
+        // Case 1: config synced before plugin creation and on_enable.
+        retain(|r| {
+            r.dev_menu = None;
+            r.dev_menu_config = None;
+        });
+        sync_dev_menu_config(&[(manifest_with_ubers.clone(), dir.clone())]);
+        let hooks = Arc::new(HookRegistry::new());
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        register_client_builtins(&mut manager);
+        let mut plugin = manager.builtins_mut().create(dev_menu::MOD_ID).unwrap();
+        let mut ctx = d2_mod::ModContext::new(
+            PluginId::from("pack-dev-menu"),
+            hooks,
+            None,
+            Arc::new(d2_mod::plugin::StderrLogger),
+            Some(dir.clone()),
+        );
+        plugin.on_enable(&mut ctx).unwrap();
+        let menu = client_builtin_handles().dev_menu.expect("enabled dev menu");
+        let rows = travel_rows(&menu);
+        assert_eq!(rows[0], dev_menu::TRAVEL_UBERS_HEADING);
+        assert_eq!(rows[1], "Configured Sanctum (Tomb Level 1 portal)");
+        assert!(rows.iter().any(|r| r == "Hidden Grove (Act 2) [map only, the fight needs its normal summon]"));
+
+        // Case 2: clearing uber_levels falls back to catalog.tsv ubers, then re-applying after on_enable overrides again.
+        sync_dev_menu_config(&[(manifest_no_ubers, dir.clone())]);
+        let fallback_rows = travel_rows(&menu);
+        assert_eq!(fallback_rows[1], "Catalog Grove (Tomb Level 1)");
+        assert!(fallback_rows.iter().any(|r| r == "Hidden Grove (Act 2)"));
+
+        sync_dev_menu_config(&[(manifest_with_ubers, dir.clone())]);
+        let updated_rows = travel_rows(&menu);
+        assert_eq!(updated_rows[1], "Configured Sanctum (Tomb Level 1 portal)");
+
+        plugin.on_disable(&mut ctx).unwrap();
+        retain(|r| {
+            r.dev_menu = None;
+            r.dev_menu_config = None;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

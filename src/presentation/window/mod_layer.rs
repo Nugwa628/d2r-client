@@ -99,7 +99,7 @@ mod tests {
     use d2_mod::data_patch::KeybindDecl;
 
     fn decl(action: &str) -> KeybindDecl {
-        KeybindDecl { id: action.to_owned(), label: action.to_owned(), default: Some("F9".to_owned()) }
+        KeybindDecl { id: action.to_owned(), label: action.to_owned(), default: Some("F9".to_owned()), secondary_default: None }
     }
 
     fn set(mod_id: &str, enabled: bool) -> ModKeybindSet {

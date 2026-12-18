@@ -203,7 +203,8 @@ fn check_unique_ids(node: &PanelNode, seen: &mut Vec<String>) -> PanelResult<()>
         PanelNode::TabBar { id, .. }
         | PanelNode::List { id, .. }
         | PanelNode::TextBlock { id, .. }
-        | PanelNode::Button { id, .. } => (id, &[]),
+        | PanelNode::Button { id, .. }
+        | PanelNode::TextInput { id, .. } => (id, &[]),
     };
     if seen.contains(id) {
         return Err(PanelError::DuplicateNodeId(id.clone()));
@@ -1036,5 +1037,67 @@ mod tests {
         open(&hooks, "wasm-mod", "wire").unwrap();
         assert_eq!(host.owner_of("wire").as_deref(), Some("wasm-mod"));
         assert_eq!(host.all_open_panels(), ["shared", "wire"]);
+    }
+
+    #[test]
+    fn text_input_unique_id_validation_and_text_change_round_trip() {
+        let (hooks, host) = setup();
+        open(&hooks, PLUGIN, "form").unwrap();
+
+        let dup = SetPanelTree {
+            panel_id: "form".into(),
+            root: PanelNode::Window {
+                id: "w".into(),
+                title: "Form".into(),
+                w: 360.0,
+                h: 220.0,
+                children: vec![
+                    PanelNode::TextInput { id: "dup".into(), value: "10".into(), placeholder: "Number".into() },
+                    PanelNode::Button { id: "dup".into(), label: "Apply".into(), enabled: true },
+                ],
+            },
+        };
+        assert_eq!(host.set_tree(PLUGIN, dup), Err(PanelError::DuplicateNodeId("dup".into())));
+
+        let valid = SetPanelTree {
+            panel_id: "form".into(),
+            root: PanelNode::Window {
+                id: "w".into(),
+                title: "Form".into(),
+                w: 360.0,
+                h: 220.0,
+                children: vec![
+                    PanelNode::TextInput { id: "lvl".into(), value: "50".into(), placeholder: "1-99".into() },
+                    PanelNode::Button { id: "apply".into(), label: "Apply".into(), enabled: true },
+                ],
+            },
+        };
+        assert_eq!(call(&hooks, PLUGIN, SVC_UI_PANEL_SET_TREE, &valid.encode().unwrap()).unwrap(), ACK);
+        host.with_panel("form", |v| assert_eq!(v.tree(), Some(&valid.root))).unwrap();
+
+        let change = PanelEvent {
+            panel_id: "form".into(),
+            kind: PanelEventKind::TextChange { node_id: "lvl".into(), text: "99".into() },
+        };
+        let encoded = change.encode().unwrap();
+        let decoded = PanelEvent::decode(&encoded).unwrap();
+        assert_eq!(decoded, change);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        hooks.register::<UiPanelEvent, _>(PLUGIN, Phase::Replace, 0, move |payload: &mut UiPanelEventPayload| {
+            sink.lock().unwrap().push(payload.event.clone());
+            HookFlow::Cancel
+        });
+        assert!(host.dispatch_event(&hooks, decoded.clone()));
+        assert_eq!(*seen.lock().unwrap(), vec![decoded]);
+
+        host.open(PLUGIN, "native-form").unwrap();
+        let native_change = PanelEvent {
+            panel_id: "native-form".into(),
+            kind: PanelEventKind::TextChange { node_id: "lvl".into(), text: "75".into() },
+        };
+        assert!(host.dispatch_event(&hooks, native_change.clone()));
+        assert_eq!(host.drain_events(PLUGIN), vec![native_change]);
     }
 }

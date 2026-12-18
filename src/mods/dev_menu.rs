@@ -1,7 +1,4 @@
-//! Client side of the `dev-menu` feature package (the developer menu): a searchable catalog panel whose actions travel as `0xEC` requests.
-//!
-//! The server stays authoritative: every request is re-checked there, and a refusal (`NOT_HOST` and the others) comes back as a
-//! reply that this module formats into a bounded message log. The host-seat gate here only hides the menu and stops requests early.
+//! Client side of the `dev-menu` feature package: a 5-tab developer panel whose actions travel as `0xEC` requests.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -11,80 +8,86 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use d2_mod::hooks::{InputAction, InputActionPayload};
 use d2_mod::net::builtin_wire::dev_menu::{
     code_string, decode_reply, encode_request, parse_catalog, Catalog, Category, Reply, Request, CATALOG_PATH,
-    MAX_CATALOG_BYTES, MAX_LEVEL, OP_SET_LEVEL, OP_SET_STAT, OP_SPAWN, OP_TRAVEL, STATUS_DENIED, STATUS_NOT_HOST,
-    STATUS_OK, STATUS_REFUSED,
+    MAX_CATALOG_BYTES, OP_COMPLETE_QUESTS, OP_SET_LEVEL, OP_SET_STAT, OP_SPAWN, OP_TRAVEL, OP_TRAVEL_UBER,
+    OP_UNLOCK_WAYPOINTS, STATUS_DENIED, STATUS_NOT_HOST, STATUS_OK, STATUS_REFUSED,
 };
 use d2_mod::plugin::CAP_PANEL;
 use d2_mod::ui_abi::{PanelEvent, PanelEventKind, PanelNode, PanelRow, SetPanelTree, MAX_TEXT_BYTES};
 use d2_mod::{
-    HookFlow, LogLevel, ModContext, ModNetSender, ModNetTarget, ModPlugin, ModResult, Phase, PluginMetadata,
-    SessionPolicy,
+    HookFlow, LogLevel, ModConfig, ModContext, ModNetSender, ModNetTarget, ModPlugin, ModResult, Phase,
+    PluginMetadata, SessionPolicy,
 };
 
 use super::package::PackageId;
 use crate::ui::mod_panel_bridge::{PanelError, PanelHost};
 
-/// Built-in plugin name shared with the server side of the same package.
 pub const MOD_ID: &str = "dev-menu";
-/// The `input.action` id of the key that opens and closes the menu (the `[[keybinds]]` id of the package manifest).
 pub const TOGGLE_ACTION: &str = "dev-menu";
-/// Panel id of the catalog window.
 pub const PANEL_ID: &str = "dev-menu.panel";
-/// Node ids of the panel tree.
 pub const WINDOW_ID: &str = "dev-menu.window";
 pub const TABS_ID: &str = "dev-menu.tabs";
-pub const LIST_ID: &str = "dev-menu.list";
+pub const CATEGORIES_ID: &str = "dev-menu.categories";
+pub const ITEMS_LIST_ID: &str = "dev-menu.items.list";
+pub const TRAVEL_LIST_ID: &str = "dev-menu.travel.list";
+pub const HELP_ID: &str = "dev-menu.help";
+pub const LEVEL_INPUT_ID: &str = "dev-menu.level_input";
+pub const RAISE_ID: &str = "dev-menu.raise";
+pub const UNLOCK_ID: &str = "dev-menu.unlock";
+pub const QUESTS_ARM_ID: &str = "dev-menu.quests_arm";
+pub const QUESTS_ROW_ID: &str = "dev-menu.quests_row";
+pub const QUESTS_CONFIRM_ID: &str = "dev-menu.quests_confirm";
+pub const QUESTS_CANCEL_ID: &str = "dev-menu.quests_cancel";
+pub const QUESTS_WARN_ID: &str = "dev-menu.quests_warn";
 pub const STATUS_ID: &str = "dev-menu.status";
 pub const ACTIONS_ID: &str = "dev-menu.actions";
 pub const RUN_ID: &str = "dev-menu.run";
 pub const CLOSE_ID: &str = "dev-menu.close";
-/// The message log keeps this many entries, dropping the oldest.
 pub const MAX_LOG_ENTRIES: usize = 64;
 
-/// `OP_SPAWN` kind byte of a catalog item.
-const SPAWN_KIND_ITEM: u8 = 0;
-/// `OP_SPAWN` kind byte of a runeword kit.
-const SPAWN_KIND_KIT: u8 = 1;
+pub const WINDOW_W: f32 = 1794.0;
+pub const WINDOW_H: f32 = 1504.0;
+pub const ROW_HEIGHT: f32 = 64.0;
 
-const WINDOW_W: f32 = 1200.0;
-const WINDOW_H: f32 = 1100.0;
-const ROW_HEIGHT: f32 = 44.0;
+pub const TRAVEL_UBERS_HEADING: &str = "-- Uber levels: to the area in brackets --";
+pub const TRAVEL_AREAS_HEADING: &str = "-- Areas --";
+
+const SPAWN_KIND_ITEM: u8 = 0;
+const SPAWN_KIND_KIT: u8 = 1;
+const READY_STATUS: &str = "Pick an entry, then press the button.";
 
 const COLOR_TEXT: u32 = 0xE6E6E6FF;
 const COLOR_OK: u32 = 0x7FD97FFF;
 const COLOR_BAD: u32 = 0xFF7F7FFF;
+const COLOR_HEADING: u32 = 0xD8C99BFF;
 const COLOR_UNIQUE: u32 = 0xC8B070FF;
 const COLOR_SET: u32 = 0x4CD64CFF;
 const COLOR_CHARM: u32 = 0x9FB6FFFF;
 const COLOR_QUEST: u32 = 0xFFB24CFF;
 const COLOR_RUNEWORD: u32 = 0xD8C99BFF;
 
-/// Generic stat presets of the `Stats` tab: label, stat id, value (gold, stash gold, stat points, skill points).
-const STAT_PRESETS: [(&str, u16, i32); 4] = [
-    ("Set gold to 1000000", 14, 1_000_000),
-    ("Set stash gold to 2500000", 15, 2_500_000),
-    ("Set unspent stat points to 100", 4, 100),
-    ("Set unspent skill points to 20", 5, 20),
-];
-
-/// Whether this seat may see and use the menu: only a player-owned session (single player, or the host of a LAN game).
-///
-/// A LAN joiner and every realm or dedicated server connection is [`SessionPolicy::ServerManaged`].
+/// Whether this seat may see and use the menu (single player or LAN host only).
 pub const fn is_host_seat(policy: SessionPolicy) -> bool {
     policy.is_player_owned()
 }
 
-/// A tab of the panel.
+/// Top-level tab of the developer menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Items,
-    Runewords,
-    Levels,
-    Stats,
+    Travel,
+    Character,
+    Unlocks,
+    Quests,
 }
 
 impl Section {
-    pub const ALL: [Section; 4] = [Self::Items, Self::Runewords, Self::Levels, Self::Stats];
+    pub const ALL: [Section; 5] = [
+        Self::Items,
+        Self::Travel,
+        Self::Character,
+        Self::Unlocks,
+        Self::Quests,
+    ];
 
     fn index(self) -> usize {
         self as usize
@@ -93,31 +96,85 @@ impl Section {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Items => "Items",
-            Self::Runewords => "Runewords",
-            Self::Levels => "Levels",
-            Self::Stats => "Stats",
+            Self::Travel => "Travel",
+            Self::Character => "Character",
+            Self::Unlocks => "Unlocks",
+            Self::Quests => "Quests",
         }
     }
 
-    const fn run_label(self) -> &'static str {
+    pub const fn list_id(self) -> Option<&'static str> {
         match self {
-            Self::Items | Self::Runewords => "Spawn",
-            Self::Levels => "Travel",
-            Self::Stats => "Apply",
+            Self::Items => Some(ITEMS_LIST_ID),
+            Self::Travel => Some(TRAVEL_LIST_ID),
+            Self::Character | Self::Unlocks | Self::Quests => None,
         }
     }
+}
+
+/// Category sub-tab of the `Items` tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemFilter {
+    All,
+    Uniques,
+    Sets,
+    Charms,
+    QuestMisc,
+    Bases,
+    Runewords,
+}
+
+impl ItemFilter {
+    pub const ALL: [ItemFilter; 7] = [
+        Self::All,
+        Self::Uniques,
+        Self::Sets,
+        Self::Charms,
+        Self::QuestMisc,
+        Self::Bases,
+        Self::Runewords,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Uniques => "Uniques",
+            Self::Sets => "Sets",
+            Self::Charms => "Charms",
+            Self::QuestMisc => "Quest / misc",
+            Self::Bases => "Bases",
+            Self::Runewords => "Runewords",
+        }
+    }
+
+    const fn from_category(cat: Category) -> Self {
+        match cat {
+            Category::Unique => Self::Uniques,
+            Category::Set => Self::Sets,
+            Category::Charm => Self::Charms,
+            Category::Quest => Self::QuestMisc,
+            Category::Base => Self::Bases,
+        }
+    }
+}
+
+/// Selectable travel target in the `Travel` tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TravelRow {
+    Uber(usize),
+    Area(u16),
 }
 
 /// How serious a message-log entry is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
-    /// Local progress, such as a request that was sent.
     Info,
-    /// The server carried the request out.
     Ok,
-    /// The server (or the host-seat gate) refused: not the host, denied, refused.
     Refused,
-    /// A failure: bad target, malformed frame, no channel and the like.
     Error,
 }
 
@@ -141,15 +198,10 @@ pub struct LogEntry {
 /// Why a menu action did not happen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevMenuError {
-    /// The session is not a player-owned one, so this seat is not the host.
     NotHost,
-    /// No mod network sender is bound yet.
     NoSender,
-    /// The session assigned this mod no `0xEC` channel (the server does not run the package).
     NoChannel,
-    /// The network sender refused the frame.
     Send(String),
-    /// The panel host refused an operation.
     Panel(PanelError),
 }
 
@@ -173,7 +225,7 @@ impl From<PanelError> for DevMenuError {
     }
 }
 
-/// Reads and parses `data/devmenu/catalog.tsv` of the package directory; a failure is a catalog with `ok == false`.
+/// Reads and parses `data/devmenu/catalog.tsv` of the package directory; a failure yields `ok == false`.
 pub fn read_catalog(mod_dir: &Path) -> Catalog {
     let path = mod_dir.join(CATALOG_PATH);
     match std::fs::metadata(&path) {
@@ -190,9 +242,11 @@ pub fn read_catalog(mod_dir: &Path) -> Catalog {
 fn op_label(op: u8) -> String {
     match op {
         OP_SPAWN => "Spawn".to_owned(),
-        OP_TRAVEL => "Travel".to_owned(),
+        OP_TRAVEL | OP_TRAVEL_UBER => "Travel".to_owned(),
         OP_SET_LEVEL => "Set level".to_owned(),
         OP_SET_STAT => "Set stat".to_owned(),
+        OP_UNLOCK_WAYPOINTS => "Unlock waypoints".to_owned(),
+        OP_COMPLETE_QUESTS => "Complete quests".to_owned(),
         other => format!("Request 0x{other:02x}"),
     }
 }
@@ -245,120 +299,160 @@ fn clip(text: &str, max: usize) -> String {
     text[..end].to_owned()
 }
 
+const fn category_rgba(cat: Category) -> u32 {
+    match cat {
+        Category::Unique => COLOR_UNIQUE,
+        Category::Set => COLOR_SET,
+        Category::Charm => COLOR_CHARM,
+        Category::Quest => COLOR_QUEST,
+        Category::Base => COLOR_TEXT,
+    }
+}
+
+fn kit_base_name(catalog: &Catalog, code: u32) -> String {
+    if let Some(item) = catalog.items.iter().find(|it| it.cat == Category::Base && it.code == code) {
+        return item.name.clone();
+    }
+    let fallback = code_string(code);
+    if fallback.is_empty() { "base".to_owned() } else { fallback }
+}
+
 #[derive(Clone, Debug)]
-struct Entry {
+struct ItemEntry {
+    filter: ItemFilter,
     text: String,
     haystack: String,
     rgba: u32,
-    request: Request,
+    kind: u8,
+    index: u16,
 }
 
-impl Entry {
-    fn new(text: String, rgba: u32, request: Request) -> Self {
-        let text = clip(&text, MAX_TEXT_BYTES);
-        Self { haystack: text.to_lowercase(), text, rgba, request }
+#[derive(Clone, Debug)]
+struct TravelEntry {
+    text: String,
+    haystack: String,
+    rgba: u32,
+    target: TravelRow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowAction {
+    Spawn { kind: u8, index: u16 },
+    Travel(TravelRow),
+}
+
+impl RowAction {
+    fn request(self) -> Option<Request> {
+        match self {
+            Self::Spawn { kind, index } => Some(Request::Spawn { kind, index }),
+            Self::Travel(TravelRow::Uber(index)) => u16::try_from(index).ok().map(|index| Request::TravelUber { index }),
+            Self::Travel(TravelRow::Area(level)) => Some(Request::Travel { level }),
+        }
     }
 }
 
-const fn category_label(cat: Category) -> (&'static str, u32) {
-    match cat {
-        Category::Unique => ("Unique", COLOR_UNIQUE),
-        Category::Set => ("Set", COLOR_SET),
-        Category::Charm => ("Charm", COLOR_CHARM),
-        Category::Quest => ("Quest", COLOR_QUEST),
-        Category::Base => ("Base", COLOR_TEXT),
+#[derive(Clone, Debug)]
+struct VisibleRow {
+    text: String,
+    rgba: u32,
+    action: Option<RowAction>,
+}
+
+fn build_items(catalog: &Catalog) -> Vec<ItemEntry> {
+    let mut out = Vec::with_capacity(catalog.items.len() + catalog.kits.len());
+    for (i, item) in catalog.items.iter().enumerate() {
+        let Ok(index) = u16::try_from(i) else { continue };
+        let raw = if item.tag.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{} ({})", item.name, item.tag)
+        };
+        let text = clip(&raw, MAX_TEXT_BYTES);
+        out.push(ItemEntry {
+            filter: ItemFilter::from_category(item.cat),
+            haystack: text.to_lowercase(),
+            text,
+            rgba: category_rgba(item.cat),
+            kind: SPAWN_KIND_ITEM,
+            index,
+        });
     }
+    for (i, kit) in catalog.kits.iter().enumerate() {
+        let Ok(index) = u16::try_from(i) else { continue };
+        let base_name = kit_base_name(catalog, kit.base);
+        let raw = format!("[Kit] {}: {base_name} + {} runes, socket in order", kit.name, kit.runes.len());
+        out.push(ItemEntry {
+            filter: ItemFilter::Runewords,
+            haystack: kit.name.to_lowercase(),
+            text: clip(&raw, MAX_TEXT_BYTES),
+            rgba: COLOR_RUNEWORD,
+            kind: SPAWN_KIND_KIT,
+            index,
+        });
+    }
+    out
 }
 
-fn build_sections(catalog: &Catalog) -> [Vec<Entry>; 4] {
-    let items = catalog
-        .items
+fn build_travel(catalog: &Catalog) -> (Vec<TravelEntry>, Vec<TravelEntry>) {
+    let ubers = catalog
+        .ubers
         .iter()
         .enumerate()
-        .filter_map(|(i, item)| {
-            let index = u16::try_from(i).ok()?;
-            let (label, rgba) = category_label(item.cat);
-            let mut text = format!("{} ({label}, {}", item.name, code_string(item.code));
-            if item.sockets > 0 {
-                text.push_str(&format!(", {} sockets", item.sockets));
-            }
-            if !item.tag.is_empty() {
-                text.push_str(&format!(", {}", item.tag));
-            }
-            text.push(')');
-            Some(Entry::new(text, rgba, Request::Spawn { kind: SPAWN_KIND_ITEM, index }))
+        .filter_map(|(i, uber)| {
+            u16::try_from(i).ok()?;
+            let entry_name = catalog
+                .find_level(uber.entry)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| format!("level {}", uber.entry));
+            let suffix = if uber.how == 1 { " portal" } else { "" };
+            let raw = format!("{} ({entry_name}{suffix})", uber.name);
+            Some(TravelEntry {
+                text: clip(&raw, MAX_TEXT_BYTES),
+                haystack: format!("uber {} {entry_name}", uber.name).to_lowercase(),
+                rgba: COLOR_QUEST,
+                target: TravelRow::Uber(i),
+            })
         })
         .collect();
-    let kits = catalog
-        .kits
-        .iter()
-        .enumerate()
-        .filter_map(|(i, kit)| {
-            let index = u16::try_from(i).ok()?;
-            let runes: Vec<String> = kit.runes.iter().map(|&r| code_string(r)).collect();
-            let text = format!(
-                "{} ({} base, {} sockets: {})",
-                kit.name,
-                code_string(kit.base),
-                kit.sockets,
-                runes.join(" ")
-            );
-            Some(Entry::new(text, COLOR_RUNEWORD, Request::Spawn { kind: SPAWN_KIND_KIT, index }))
-        })
-        .collect();
-    [items, kits, build_levels(catalog), build_stats(catalog)]
-}
-
-fn build_levels(catalog: &Catalog) -> Vec<Entry> {
-    let is_uber = |id: i32| catalog.ubers.iter().any(|u| u.id == id);
-    let mut out: Vec<Entry> = catalog
+    let areas = catalog
         .levels
         .iter()
-        .filter(|l| l.note != 1 && !is_uber(l.id))
-        .filter_map(|l| {
-            let level = u16::try_from(l.id).ok()?;
-            Some(Entry::new(format!("{} (act {}, id {})", l.name, l.act + 1, l.id), COLOR_TEXT, Request::Travel { level }))
+        .filter_map(|level| {
+            let level_id = u16::try_from(level.id).ok()?;
+            let note = match level.note {
+                1 => " [map only, the fight needs its normal summon]",
+                2 => " [portal area]",
+                _ => "",
+            };
+            let raw = format!("{} (Act {}){note}", level.name, level.act + 1);
+            Some(TravelEntry {
+                text: clip(&raw, MAX_TEXT_BYTES),
+                haystack: format!("{} (act {})", level.name, level.act + 1).to_lowercase(),
+                rgba: COLOR_TEXT,
+                target: TravelRow::Area(level_id),
+            })
         })
         .collect();
-    out.extend(catalog.ubers.iter().filter_map(|u| {
-        let level = u16::try_from(u.id).ok()?;
-        let entry = catalog.find_level(u.entry)?;
-        let door = if u.how == 1 { "red portal" } else { "entrance" };
-        Some(Entry::new(
-            format!("{} (arrive in {}, {door} there, id {})", u.name, entry.name, u.id),
-            COLOR_QUEST,
-            Request::Travel { level },
-        ))
-    }));
-    out
-}
-
-fn build_stats(catalog: &Catalog) -> Vec<Entry> {
-    let has_threshold = |target: usize| catalog.thresholds.iter().any(|t| t[target - 1] >= 0);
-    let mut out: Vec<Entry> = (2..=MAX_LEVEL)
-        .filter(|&target| has_threshold(target))
-        .filter_map(|target| {
-            let target = u8::try_from(target).ok()?;
-            Some(Entry::new(format!("Raise character level to {target}"), COLOR_TEXT, Request::SetLevel { target }))
-        })
-        .collect();
-    out.extend(
-        STAT_PRESETS
-            .iter()
-            .map(|&(label, stat, value)| Entry::new(format!("{label} (stat {stat})"), COLOR_TEXT, Request::SetStat { stat, value })),
-    );
-    out
+    (ubers, areas)
 }
 
 struct State {
     policy: SessionPolicy,
     catalog_dir: Option<PathBuf>,
+    raw_catalog: Option<Catalog>,
+    uber_config: Option<ModConfig>,
+    catalog: Catalog,
     catalog_error: Option<String>,
-    sections: [Vec<Entry>; 4],
+    items: Vec<ItemEntry>,
+    travel_ubers: Vec<TravelEntry>,
+    travel_areas: Vec<TravelEntry>,
     section: Section,
+    item_filter: ItemFilter,
     search: String,
-    visible: Vec<usize>,
-    selected: Option<usize>,
+    level_input: String,
+    quest_armed: bool,
+    visible: Vec<VisibleRow>,
+    selected: Option<(RowAction, String)>,
     log: VecDeque<LogEntry>,
     status: String,
     status_rgba: u32,
@@ -370,10 +464,18 @@ impl State {
         Self {
             policy: SessionPolicy::default(),
             catalog_dir: None,
+            raw_catalog: None,
+            uber_config: None,
+            catalog: Catalog::default(),
             catalog_error: Some("no catalog loaded".to_owned()),
-            sections: Default::default(),
+            items: Vec::new(),
+            travel_ubers: Vec::new(),
+            travel_areas: Vec::new(),
             section: Section::Items,
+            item_filter: ItemFilter::All,
             search: String::new(),
+            level_input: String::new(),
+            quest_armed: false,
             visible: Vec::new(),
             selected: None,
             log: VecDeque::new(),
@@ -383,20 +485,106 @@ impl State {
         }
     }
 
-    fn entries(&self) -> &[Entry] {
-        &self.sections[self.section.index()]
+    fn rebuild_catalog(&mut self, update_status: bool) {
+        let Some(raw) = self.raw_catalog.clone() else { return };
+        if raw.ok {
+            let mut effective = raw;
+            if let Some(cfg) = &self.uber_config {
+                effective.apply_uber_config(cfg);
+            }
+            self.items = build_items(&effective);
+            let (ubers, areas) = build_travel(&effective);
+            self.travel_ubers = ubers;
+            self.travel_areas = areas;
+            self.catalog = effective;
+            self.catalog_error = None;
+            if update_status {
+                self.set_status(READY_STATUS, COLOR_TEXT);
+            }
+        } else {
+            self.items.clear();
+            self.travel_ubers.clear();
+            self.travel_areas.clear();
+            self.catalog = Catalog::default();
+            self.catalog_error = Some(raw.error.clone());
+            if update_status {
+                self.note(Severity::Error, format!("dev menu catalog unavailable: {}", raw.error));
+            }
+        }
+        self.recompute_visible();
     }
 
     fn recompute_visible(&mut self) {
         let terms: Vec<String> = self.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
-        self.visible = self
-            .entries()
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| terms.iter().all(|t| e.haystack.contains(t.as_str())))
-            .map(|(i, _)| i)
-            .collect();
+        let matches = |haystack: &str| terms.iter().all(|t| haystack.contains(t.as_str()));
+        self.visible.clear();
+        match self.section {
+            Section::Items => {
+                for entry in &self.items {
+                    if (self.item_filter == ItemFilter::All || entry.filter == self.item_filter) && matches(&entry.haystack) {
+                        self.visible.push(VisibleRow {
+                            text: entry.text.clone(),
+                            rgba: entry.rgba,
+                            action: Some(RowAction::Spawn { kind: entry.kind, index: entry.index }),
+                        });
+                    }
+                }
+            }
+            Section::Travel => {
+                let mut added_ubers = false;
+                for entry in &self.travel_ubers {
+                    if matches(&entry.haystack) {
+                        if !added_ubers {
+                            self.visible.push(VisibleRow {
+                                text: TRAVEL_UBERS_HEADING.to_owned(),
+                                rgba: COLOR_HEADING,
+                                action: None,
+                            });
+                            added_ubers = true;
+                        }
+                        self.visible.push(VisibleRow {
+                            text: entry.text.clone(),
+                            rgba: entry.rgba,
+                            action: Some(RowAction::Travel(entry.target)),
+                        });
+                    }
+                }
+                let mut added_areas_heading = false;
+                for entry in &self.travel_areas {
+                    if matches(&entry.haystack) {
+                        if added_ubers && !added_areas_heading {
+                            self.visible.push(VisibleRow {
+                                text: TRAVEL_AREAS_HEADING.to_owned(),
+                                rgba: COLOR_HEADING,
+                                action: None,
+                            });
+                            added_areas_heading = true;
+                        }
+                        self.visible.push(VisibleRow {
+                            text: entry.text.clone(),
+                            rgba: entry.rgba,
+                            action: Some(RowAction::Travel(entry.target)),
+                        });
+                    }
+                }
+            }
+            Section::Character | Section::Unlocks | Section::Quests => {}
+        }
         self.selected = None;
+    }
+
+    fn clear_stale_selection_status(&mut self) {
+        if self.catalog_error.is_none() && self.status.starts_with("Selected: ") {
+            self.set_status(READY_STATUS, COLOR_TEXT);
+        }
+    }
+
+    fn reset_transient(&mut self) {
+        self.quest_armed = false;
+        self.search.clear();
+        self.selected = None;
+        self.recompute_visible();
+        self.clear_stale_selection_status();
     }
 
     fn set_status(&mut self, text: &str, rgba: u32) {
@@ -412,12 +600,119 @@ impl State {
         self.log.push_back(LogEntry { severity, text });
     }
 
-    fn selected_entry(&self) -> Option<&Entry> {
-        self.selected.and_then(|i| self.entries().get(i))
-    }
-
     fn tree(&self) -> SetPanelTree {
-        let runnable = self.selected.is_some() && self.catalog_error.is_none();
+        let ready = self.catalog_error.is_none();
+        let max_level = self.catalog.max_level();
+        let mut children = vec![PanelNode::TabBar {
+            id: TABS_ID.to_owned(),
+            tabs: Section::ALL.iter().map(|s| s.title().to_owned()).collect(),
+            selected: self.section.index() as u16,
+        }];
+        let mut action_buttons = Vec::new();
+        match self.section {
+            Section::Items => {
+                children.push(PanelNode::TabBar {
+                    id: CATEGORIES_ID.to_owned(),
+                    tabs: ItemFilter::ALL.iter().map(|f| f.title().to_owned()).collect(),
+                    selected: self.item_filter.index() as u16,
+                });
+                children.push(PanelNode::List {
+                    id: ITEMS_LIST_ID.to_owned(),
+                    virtual_count: self.visible.len() as u32,
+                    search: true,
+                    row_height: ROW_HEIGHT,
+                });
+                action_buttons.push(PanelNode::Button {
+                    id: RUN_ID.to_owned(),
+                    label: "Spawn".to_owned(),
+                    enabled: ready && self.selected.is_some(),
+                });
+            }
+            Section::Travel => {
+                children.push(PanelNode::List {
+                    id: TRAVEL_LIST_ID.to_owned(),
+                    virtual_count: self.visible.len() as u32,
+                    search: true,
+                    row_height: ROW_HEIGHT,
+                });
+                action_buttons.push(PanelNode::Button {
+                    id: RUN_ID.to_owned(),
+                    label: "Travel".to_owned(),
+                    enabled: ready && self.selected.is_some(),
+                });
+            }
+            Section::Character => {
+                children.push(PanelNode::TextBlock {
+                    id: HELP_ID.to_owned(),
+                    text: format!("Raise character level (1-{max_level}). Only raises; grants normal stat and skill points."),
+                    rgba: COLOR_TEXT,
+                });
+                children.push(PanelNode::TextInput {
+                    id: LEVEL_INPUT_ID.to_owned(),
+                    value: self.level_input.clone(),
+                    placeholder: format!("Target level (1-{max_level})"),
+                });
+                children.push(PanelNode::Button {
+                    id: RAISE_ID.to_owned(),
+                    label: "Raise to level".to_owned(),
+                    enabled: ready,
+                });
+            }
+            Section::Unlocks => {
+                children.push(PanelNode::TextBlock {
+                    id: HELP_ID.to_owned(),
+                    text: "Unlock all waypoints across Normal, Nightmare, and Hell and open all Act tabs.".to_owned(),
+                    rgba: COLOR_TEXT,
+                });
+                children.push(PanelNode::Button {
+                    id: UNLOCK_ID.to_owned(),
+                    label: "Unlock all waypoints".to_owned(),
+                    enabled: ready,
+                });
+            }
+            Section::Quests => {
+                if self.quest_armed {
+                    children.push(PanelNode::Row {
+                        id: QUESTS_ROW_ID.to_owned(),
+                        children: vec![
+                            PanelNode::Button {
+                                id: QUESTS_CONFIRM_ID.to_owned(),
+                                label: "Confirm: complete quests".to_owned(),
+                                enabled: ready,
+                            },
+                            PanelNode::Button {
+                                id: QUESTS_CANCEL_ID.to_owned(),
+                                label: "Cancel".to_owned(),
+                                enabled: true,
+                            },
+                        ],
+                    });
+                    children.push(PanelNode::TextBlock {
+                        id: QUESTS_WARN_ID.to_owned(),
+                        text: "Sure? Completes quests on this difficulty. Rewards are not guaranteed.".to_owned(),
+                        rgba: COLOR_BAD,
+                    });
+                } else {
+                    children.push(PanelNode::Button {
+                        id: QUESTS_ARM_ID.to_owned(),
+                        label: "Advanced: complete quests".to_owned(),
+                        enabled: ready,
+                    });
+                    children.push(PanelNode::TextBlock {
+                        id: QUESTS_WARN_ID.to_owned(),
+                        text: "Completes quests on the current difficulty (rewards not guaranteed).".to_owned(),
+                        rgba: COLOR_QUEST,
+                    });
+                }
+            }
+        }
+        children.push(PanelNode::TextBlock {
+            id: STATUS_ID.to_owned(),
+            text: self.status.clone(),
+            rgba: self.status_rgba,
+        });
+        action_buttons.push(PanelNode::Button { id: CLOSE_ID.to_owned(), label: "Close".to_owned(), enabled: true });
+        children.push(PanelNode::Row { id: ACTIONS_ID.to_owned(), children: action_buttons });
         SetPanelTree {
             panel_id: PANEL_ID.to_owned(),
             root: PanelNode::Window {
@@ -425,41 +720,16 @@ impl State {
                 title: "Developer menu".to_owned(),
                 w: WINDOW_W,
                 h: WINDOW_H,
-                children: vec![
-                    PanelNode::TabBar {
-                        id: TABS_ID.to_owned(),
-                        tabs: Section::ALL.iter().map(|s| s.title().to_owned()).collect(),
-                        selected: self.section.index() as u16,
-                    },
-                    PanelNode::List {
-                        id: LIST_ID.to_owned(),
-                        virtual_count: self.visible.len() as u32,
-                        search: true,
-                        row_height: ROW_HEIGHT,
-                    },
-                    PanelNode::TextBlock { id: STATUS_ID.to_owned(), text: self.status.clone(), rgba: self.status_rgba },
-                    PanelNode::Row {
-                        id: ACTIONS_ID.to_owned(),
-                        children: vec![
-                            PanelNode::Button {
-                                id: RUN_ID.to_owned(),
-                                label: self.section.run_label().to_owned(),
-                                enabled: runnable,
-                            },
-                            PanelNode::Button { id: CLOSE_ID.to_owned(), label: "Close".to_owned(), enabled: true },
-                        ],
-                    },
-                ],
+                children,
             },
         }
     }
 
     fn rows(&self) -> Vec<PanelRow> {
-        let entries = self.entries();
         self.visible
             .iter()
             .enumerate()
-            .map(|(i, &e)| PanelRow { index: i as u32, text: entries[e].text.clone(), sprite: None, rgba: entries[e].rgba })
+            .map(|(i, row)| PanelRow { index: i as u32, text: row.text.clone(), sprite: None, rgba: row.rgba })
             .collect()
     }
 }
@@ -500,12 +770,10 @@ impl DevMenu {
         &self.shared.panels
     }
 
-    /// The id the panel is owned under: the package's manifest id once enabled.
     fn owner(&self) -> String {
         self.shared.package.get(MOD_ID)
     }
 
-    /// Whether the package is enabled under its manifest id.
     pub fn is_enabled(&self) -> bool {
         self.shared.package.is_bound()
     }
@@ -514,20 +782,24 @@ impl DevMenu {
         self.state().policy
     }
 
-    /// Whether this seat may see and open the menu (see [`is_host_seat`]).
     pub fn is_available(&self) -> bool {
         is_host_seat(self.session_policy())
     }
 
-    /// Sets who owns the session; the open panel closes when this seat stops being the host.
+    /// Sets who owns the session; closes the panel and disarms quest confirm when leaving the host seat.
     pub fn set_session_policy(&self, policy: SessionPolicy) {
-        self.state().policy = policy;
+        {
+            let mut s = self.state();
+            s.policy = policy;
+            if !is_host_seat(policy) {
+                s.reset_transient();
+            }
+        }
         if !is_host_seat(policy) {
             let _ = self.shared.panels.close(&self.owner(), PANEL_ID);
         }
     }
 
-    /// Binds the network sender the requests leave through (the `ModContext` one, or the host's).
     pub fn bind_sender(&self, sender: Arc<dyn ModNetSender>) {
         self.state().sender = Some(sender);
     }
@@ -536,7 +808,6 @@ impl DevMenu {
         self.shared.panels.is_open(PANEL_ID)
     }
 
-    /// The message log, oldest first.
     pub fn messages(&self) -> Vec<LogEntry> {
         self.state().log.iter().cloned().collect()
     }
@@ -549,26 +820,35 @@ impl DevMenu {
         self.state().log.clear();
     }
 
+    /// Stores `[config.dev-menu]` settings and reapplies `uber_levels` onto any loaded catalog.
+    pub fn set_config(&self, config: Option<ModConfig>) {
+        let should_refresh = {
+            let mut s = self.state();
+            s.uber_config = config;
+            if s.raw_catalog.is_some() {
+                s.rebuild_catalog(false);
+                true
+            } else {
+                false
+            }
+        };
+        if should_refresh {
+            self.refresh(Refresh::TreeAndRows);
+        }
+    }
+
     /// Reads the catalog of the package directory and rebuilds the sections.
     pub fn load_catalog(&self, mod_dir: &Path) {
         self.state().catalog_dir = Some(mod_dir.to_owned());
         self.set_catalog(&read_catalog(mod_dir));
     }
 
-    /// Installs a parsed catalog; a failed one leaves the sections empty and the reason in the status line.
+    /// Installs a parsed catalog; reapplies any stored config override and reports failures in the status line.
     pub fn set_catalog(&self, catalog: &Catalog) {
         {
             let mut s = self.state();
-            if catalog.ok {
-                s.sections = build_sections(catalog);
-                s.catalog_error = None;
-                s.set_status("Pick an entry, then press the button.", COLOR_TEXT);
-            } else {
-                s.sections = Default::default();
-                s.catalog_error = Some(catalog.error.clone());
-                s.note(Severity::Error, format!("dev menu catalog unavailable: {}", catalog.error));
-            }
-            s.recompute_visible();
+            s.raw_catalog = Some(catalog.clone());
+            s.rebuild_catalog(true);
         }
         self.refresh(Refresh::TreeAndRows);
     }
@@ -579,10 +859,11 @@ impl DevMenu {
         }
         let (tree, rows) = {
             let s = self.state();
-            (s.tree(), (what == Refresh::TreeAndRows).then(|| s.rows()))
+            let rows = (what == Refresh::TreeAndRows).then(|| s.section.list_id().map(|id| (id, s.rows()))).flatten();
+            (s.tree(), rows)
         };
         let result = self.shared.panels.set_tree(&self.owner(), tree).and_then(|()| match rows {
-            Some(rows) => self.shared.panels.replace_list(&self.owner(), PANEL_ID, LIST_ID, rows),
+            Some((list_id, rows)) => self.shared.panels.replace_list(&self.owner(), PANEL_ID, list_id, rows),
             None => Ok(()),
         });
         if let Err(e) = result {
@@ -617,14 +898,14 @@ impl DevMenu {
         }
         self.shared.panels.open(&self.owner(), PANEL_ID)?;
         let (tree, rows) = {
-            let s = self.state();
-            (s.tree(), s.rows())
+            let mut s = self.state();
+            s.reset_transient();
+            (s.tree(), s.section.list_id().map(|id| (id, s.rows())))
         };
-        let shown = self
-            .shared
-            .panels
-            .set_tree(&self.owner(), tree)
-            .and_then(|()| self.shared.panels.replace_list(&self.owner(), PANEL_ID, LIST_ID, rows));
+        let shown = self.shared.panels.set_tree(&self.owner(), tree).and_then(|()| match rows {
+            Some((list_id, rows)) => self.shared.panels.replace_list(&self.owner(), PANEL_ID, list_id, rows),
+            None => Ok(()),
+        });
         if let Err(e) = shown {
             let _ = self.shared.panels.close(&self.owner(), PANEL_ID);
             return Err(e.into());
@@ -633,10 +914,10 @@ impl DevMenu {
     }
 
     pub fn close(&self) -> Result<bool, DevMenuError> {
+        self.state().reset_transient();
         Ok(self.shared.panels.close(&self.owner(), PANEL_ID)?)
     }
 
-    /// Closes the panel when open, otherwise opens it (subject to the host-seat gate).
     pub fn toggle(&self) -> Result<(), DevMenuError> {
         if !self.is_open() {
             return self.open();
@@ -648,9 +929,7 @@ impl DevMenu {
         closed
     }
 
-    /// The `input.action` handler: the toggle key of this mod, pressed, opens or closes the panel and is consumed.
-    ///
-    /// A seat that is not the host leaves the action unconsumed.
+    /// Opens or closes the panel on the toggle key press; unconsumed off the host seat.
     pub fn on_input_action(&self, payload: &mut InputActionPayload) {
         if !self.shared.package.matches(MOD_ID, payload.mod_id.as_deref()) || payload.action != TOGGLE_ACTION || !payload.pressed {
             return;
@@ -697,9 +976,11 @@ impl DevMenu {
             return false;
         }
         if event.kind == PanelEventKind::Close {
+            self.state().reset_transient();
             return true;
         }
         if !self.is_available() {
+            self.state().reset_transient();
             let _ = self.shared.panels.close(&self.owner(), PANEL_ID);
             return true;
         }
@@ -709,21 +990,43 @@ impl DevMenu {
                 let mut s = self.state();
                 s.section = section;
                 s.search.clear();
+                s.quest_armed = false;
                 s.recompute_visible();
+                s.clear_stale_selection_status();
                 Refresh::TreeAndRows
             }
-            PanelEventKind::SearchChange { node_id, text } if node_id == LIST_ID => {
+            PanelEventKind::TabSelect { node_id, index } if node_id == CATEGORIES_ID => {
+                let Some(&filter) = ItemFilter::ALL.get(usize::from(*index)) else { return true };
                 let mut s = self.state();
+                s.item_filter = filter;
+                s.recompute_visible();
+                s.clear_stale_selection_status();
+                Refresh::TreeAndRows
+            }
+            PanelEventKind::SearchChange { node_id, text } => {
+                let mut s = self.state();
+                if s.section.list_id() != Some(node_id.as_str()) {
+                    return true;
+                }
                 s.search = text.clone();
                 s.recompute_visible();
+                s.clear_stale_selection_status();
                 Refresh::TreeAndRows
             }
-            PanelEventKind::ListSelect { node_id, index } if node_id == LIST_ID => {
+            PanelEventKind::TextChange { node_id, text } if node_id == LEVEL_INPUT_ID => {
+                self.state().level_input = clip(text, MAX_TEXT_BYTES);
+                Refresh::Tree
+            }
+            PanelEventKind::ListSelect { node_id, index } => {
                 let mut s = self.state();
-                s.selected = s.visible.get(*index as usize).copied();
-                let text = s.selected_entry().map(|e| format!("Selected: {}", e.text));
-                if let Some(text) = text {
-                    s.set_status(&text, COLOR_TEXT);
+                if s.section.list_id() != Some(node_id.as_str()) {
+                    return true;
+                }
+                let picked = s.visible.get(*index as usize).and_then(|row| row.action.map(|a| (a, row.text.clone())));
+                s.selected = picked;
+                match s.selected.clone() {
+                    Some((_, text)) => s.set_status(&format!("Selected: {text}"), COLOR_TEXT),
+                    None => s.clear_stale_selection_status(),
                 }
                 Refresh::Tree
             }
@@ -731,7 +1034,31 @@ impl DevMenu {
                 self.run_selected();
                 Refresh::Tree
             }
+            PanelEventKind::ButtonClick { node_id } if node_id == RAISE_ID => {
+                self.run_raise_level();
+                Refresh::Tree
+            }
+            PanelEventKind::ButtonClick { node_id } if node_id == UNLOCK_ID => {
+                self.run_unlock_waypoints();
+                Refresh::Tree
+            }
+            PanelEventKind::ButtonClick { node_id } if node_id == QUESTS_ARM_ID => {
+                let mut s = self.state();
+                if s.catalog_error.is_none() {
+                    s.quest_armed = true;
+                }
+                Refresh::Tree
+            }
+            PanelEventKind::ButtonClick { node_id } if node_id == QUESTS_CONFIRM_ID => {
+                self.run_complete_quests();
+                Refresh::Tree
+            }
+            PanelEventKind::ButtonClick { node_id } if node_id == QUESTS_CANCEL_ID => {
+                self.state().quest_armed = false;
+                Refresh::Tree
+            }
             PanelEventKind::ButtonClick { node_id } if node_id == CLOSE_ID => {
+                self.state().reset_transient();
                 let _ = self.shared.panels.close(&self.owner(), PANEL_ID);
                 Refresh::Nothing
             }
@@ -742,10 +1069,61 @@ impl DevMenu {
     }
 
     fn run_selected(&self) {
-        let picked = self.state().selected_entry().map(|e| (e.request, e.text.clone()));
-        let Some((request, text)) = picked else { return };
+        let picked = {
+            let s = self.state();
+            if s.catalog_error.is_some() {
+                return;
+            }
+            s.selected.clone()
+        };
+        let Some((action, text)) = picked else { return };
+        let Some(request) = action.request() else { return };
         if self.send(request).is_ok() {
             self.state().note(Severity::Info, format!("Sent: {text}"));
+        }
+    }
+
+    fn run_raise_level(&self) {
+        let parsed = {
+            let mut s = self.state();
+            if s.catalog_error.is_some() {
+                return;
+            }
+            let max_level = s.catalog.max_level();
+            match s.level_input.trim().parse::<u8>() {
+                Ok(target) if target >= 1 && target <= max_level => Some(target),
+                _ => {
+                    s.note(Severity::Error, format!("Enter a level from 1 to {max_level}."));
+                    None
+                }
+            }
+        };
+        let Some(target) = parsed else { return };
+        if self.send(Request::SetLevel { target }).is_ok() {
+            self.state().note(Severity::Info, format!("Sent: Raise to level {target}"));
+        }
+    }
+
+    fn run_unlock_waypoints(&self) {
+        if self.state().catalog_error.is_some() {
+            return;
+        }
+        if self.send(Request::UnlockWaypoints).is_ok() {
+            self.state().note(Severity::Info, "Sent: Unlock all waypoints".to_owned());
+        }
+    }
+
+    fn run_complete_quests(&self) {
+        let armed = {
+            let mut s = self.state();
+            if s.catalog_error.is_some() || !s.quest_armed {
+                return;
+            }
+            s.quest_armed = false;
+            true
+        };
+        if armed && self.send(Request::CompleteQuests).is_ok() {
+            self.state().note(Severity::Info, "Sent: Complete quests".to_owned());
         }
     }
 }
@@ -760,7 +1138,6 @@ impl DevMenuPlugin {
         Self { menu: DevMenu::new(panels) }
     }
 
-    /// The shared menu handle, for the host to set the session policy and read the message log.
     pub fn menu(&self) -> DevMenu {
         self.menu.clone()
     }
@@ -771,7 +1148,7 @@ impl ModPlugin for DevMenuPlugin {
         let mut meta = PluginMetadata::new(MOD_ID, "Dev Menu", "0.1.0");
         meta.required = false;
         meta.capabilities = CAP_PANEL;
-        meta.description = "Spawn items, travel and raise levels or stats in games the player owns.".to_owned();
+        meta.description = "Spawn items, travel, raise levels, unlock waypoints, and complete quests in games the player owns.".to_owned();
         meta
     }
 
@@ -801,7 +1178,11 @@ impl ModPlugin for DevMenuPlugin {
 
     fn on_disable(&mut self, _ctx: &mut ModContext) -> ModResult<()> {
         self.menu.panels().clear_plugin(&self.menu.owner());
-        self.menu.state().sender = None;
+        {
+            let mut s = self.menu.state();
+            s.sender = None;
+            s.reset_transient();
+        }
         self.menu.shared.package.unbind();
         Ok(())
     }
@@ -819,10 +1200,10 @@ impl ModPlugin for DevMenuPlugin {
 mod tests {
     use super::*;
     use d2_mod::net::builtin_wire::dev_menu::{
-        decode_request, encode_reply, make_code, STATUS_BAD_TARGET, STATUS_UNSUPPORTED,
+        decode_request, encode_reply, make_code, MAX_LEVEL, STATUS_BAD_TARGET, STATUS_UNSUPPORTED,
     };
     use d2_mod::plugin::StderrLogger;
-    use d2_mod::{HookRegistry, PluginId};
+    use d2_mod::{HookRegistry, ModManifest, PluginId};
 
     const CHANNEL: u16 = 7;
 
@@ -840,12 +1221,13 @@ mod tests {
             "I\tQ\tbox\t0\t-1\t0\tHoradric Cube",
             "I\tB\tswd\t0\t-1\t2\tShort Sword",
             "K\tcrs\t2\tr01,r02\tSample Word",
-            "I\tU\tjew\t7\t1803\t0\tSample Jewel A",
-            "I\tU\tjew\t7\t1804\t0\tSample Jewel B",
-            "I\tU\tjew\t7\t1960\t0\tSample Jewel C",
+            "I\tU\tjew\t7\t1803\t0\tSkill Stone: Frost Bolt (Sorceress)",
+            "I\tU\tjew\t7\t1804\t0\tSkill Stone: Whirlwind (Barbarian)",
+            "I\tB\tcrs\t0\t-1\t3\tCrystal Sword",
             "I\tB\tlrg\t0\t-1\t4\tLarge Shield",
             "I\tU\tswd\t7\t12\t2\tGull",
             "L\t1\t0\t0\t0\tRogue Encampment",
+            "L\t39\t0\t2\t255\tSecret Meadow",
             "L\t59\t1\t0\t255\tHidden Grove",
             "L\t125\t4\t1\t255\tSunless Isle",
             "L\t55\t1\t0\t255\tTomb Level 1",
@@ -898,42 +1280,69 @@ mod tests {
         PanelEvent { panel_id: PANEL_ID.to_owned(), kind }
     }
 
-    fn pick(menu: &DevMenu, section: Section, search: &str) {
+    fn select_tab(menu: &DevMenu, section: Section) {
         assert!(menu.handle_event(&event(PanelEventKind::TabSelect { node_id: TABS_ID.into(), index: section.index() as u16 })));
-        assert!(menu.handle_event(&event(PanelEventKind::SearchChange { node_id: LIST_ID.into(), text: search.into() })));
-        assert!(menu.handle_event(&event(PanelEventKind::ListSelect { node_id: LIST_ID.into(), index: 0 })));
     }
 
-    fn run(menu: &DevMenu) {
-        assert!(menu.handle_event(&event(PanelEventKind::ButtonClick { node_id: RUN_ID.into() })));
+    fn select_category(menu: &DevMenu, filter: ItemFilter) {
+        assert!(menu.handle_event(&event(PanelEventKind::TabSelect { node_id: CATEGORIES_ID.into(), index: filter.index() as u16 })));
+    }
+
+    fn click(menu: &DevMenu, node_id: &str) {
+        assert!(menu.handle_event(&event(PanelEventKind::ButtonClick { node_id: node_id.into() })));
+    }
+
+    fn active_list_id(menu: &DevMenu) -> &'static str {
+        menu.state().section.list_id().expect("active tab has a list")
     }
 
     fn rows_of(menu: &DevMenu) -> Vec<String> {
+        let list_id = active_list_id(menu);
         menu.panels()
             .with_panel(PANEL_ID, |v| {
-                let n = v.row_count(LIST_ID) as u32;
-                v.rows(LIST_ID, 0..n).map(|r| r.text.clone()).collect()
+                let n = v.row_count(list_id) as u32;
+                v.rows(list_id, 0..n).map(|r| r.text.clone()).collect()
             })
             .unwrap_or_default()
     }
 
-    fn search_rows(menu: &DevMenu, section: Section, search: &str) -> Vec<String> {
-        menu.handle_event(&event(PanelEventKind::TabSelect { node_id: TABS_ID.into(), index: section.index() as u16 }));
-        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: LIST_ID.into(), text: search.into() }));
-        rows_of(menu)
+    fn tree_of(menu: &DevMenu) -> PanelNode {
+        menu.panels().with_panel(PANEL_ID, |v| v.tree().cloned()).flatten().expect("panel tree")
+    }
+
+    fn find_node<'a>(node: &'a PanelNode, target: &str) -> Option<&'a PanelNode> {
+        let id = match node {
+            PanelNode::Window { id, .. }
+            | PanelNode::TabBar { id, .. }
+            | PanelNode::List { id, .. }
+            | PanelNode::TextBlock { id, .. }
+            | PanelNode::Button { id, .. }
+            | PanelNode::Row { id, .. }
+            | PanelNode::TextInput { id, .. } => id.as_str(),
+        };
+        if id == target {
+            return Some(node);
+        }
+        match node {
+            PanelNode::Window { children, .. } | PanelNode::Row { children, .. } => {
+                children.iter().find_map(|c| find_node(c, target))
+            }
+            _ => None,
+        }
     }
 
     fn status_text(menu: &DevMenu) -> String {
-        menu.panels()
-            .with_panel(PANEL_ID, |v| match v.tree() {
-                Some(PanelNode::Window { children, .. }) => children.iter().find_map(|c| match c {
-                    PanelNode::TextBlock { text, .. } => Some(text.clone()),
-                    _ => None,
-                }),
-                _ => None,
-            })
-            .flatten()
-            .unwrap_or_default()
+        match find_node(&tree_of(menu), STATUS_ID) {
+            Some(PanelNode::TextBlock { text, .. }) => text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn button_enabled(menu: &DevMenu, id: &str) -> Option<bool> {
+        match find_node(&tree_of(menu), id) {
+            Some(PanelNode::Button { enabled, .. }) => Some(*enabled),
+            _ => None,
+        }
     }
 
     #[test]
@@ -942,86 +1351,366 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_becomes_a_searchable_panel_over_all_sections() {
+    fn five_tabs_and_window_sizing_match_spec() {
         let (menu, _) = menu_with(SessionPolicy::SinglePlayer);
         menu.open().unwrap();
-        assert!(menu.is_open());
-        let tree = menu.panels().with_panel(PANEL_ID, |v| v.tree().cloned()).flatten().unwrap();
-        let PanelNode::Window { children, .. } = tree else { panic!("window root") };
-        assert!(matches!(&children[0], PanelNode::TabBar { tabs, selected: 0, .. } if tabs == &["Items", "Runewords", "Levels", "Stats"]));
-        assert!(matches!(&children[1], PanelNode::List { search: true, virtual_count: 10, .. }));
-
-        let items = rows_of(&menu);
-        assert_eq!(items.len(), 10);
-        assert_eq!(items[0], "Amulet of the Viper (Unique, vip)");
-        assert_eq!(items[1], "Sample Charm (Charm, a56, retired row)");
-        assert_eq!(items[2], "Sample Set Shield (Set, lrg, 4 sockets)");
-        assert_eq!(search_rows(&menu, Section::Runewords, ""), ["Sample Word (crs base, 2 sockets: r01 r02)"]);
-        let levels = search_rows(&menu, Section::Levels, "");
-        assert_eq!(levels.len(), 7, "{levels:?}");
-        assert!(levels.iter().all(|l| !l.starts_with("Sunless Isle (act")), "gated level hidden: {levels:?}");
-        assert_eq!(search_rows(&menu, Section::Stats, "").len(), 119 + STAT_PRESETS.len());
+        let tree = tree_of(&menu);
+        let PanelNode::Window { w, h, children, .. } = &tree else { panic!("window root") };
+        assert_eq!((*w, *h), (1794.0, 1504.0));
+        assert!(matches!(
+            &children[0],
+            PanelNode::TabBar { id, tabs, selected: 0 }
+                if id == TABS_ID && tabs == &["Items", "Travel", "Character", "Unlocks", "Quests"]
+        ));
+        assert!(matches!(
+            &children[1],
+            PanelNode::TabBar { id, tabs, selected: 0 }
+                if id == CATEGORIES_ID
+                    && tabs == &["All", "Uniques", "Sets", "Charms", "Quest / misc", "Bases", "Runewords"]
+        ));
+        assert!(matches!(
+            &children[2],
+            PanelNode::List { id, search: true, row_height, virtual_count: 11 }
+                if id == ITEMS_LIST_ID && (*row_height - 64.0).abs() < f32::EPSILON
+        ));
+        select_tab(&menu, Section::Travel);
+        assert!(matches!(
+            find_node(&tree_of(&menu), TRAVEL_LIST_ID),
+            Some(PanelNode::List { id, search: true, row_height, .. })
+                if id == TRAVEL_LIST_ID && (*row_height - 64.0).abs() < f32::EPSILON
+        ));
+        assert!(find_node(&tree_of(&menu), ITEMS_LIST_ID).is_none());
+        assert_ne!(ITEMS_LIST_ID, TRAVEL_LIST_ID);
     }
 
     #[test]
-    fn search_filters_every_section() {
-        let (menu, _) = menu_with(SessionPolicy::SinglePlayer);
-        menu.open().unwrap();
-        assert_eq!(search_rows(&menu, Section::Items, "viper"), ["Amulet of the Viper (Unique, vip)"]);
-        assert_eq!(search_rows(&menu, Section::Items, "JEWEL").len(), 3);
-        assert_eq!(search_rows(&menu, Section::Items, "unique").len(), 5);
-        assert_eq!(search_rows(&menu, Section::Items, "shield set").len(), 1);
-        assert!(search_rows(&menu, Section::Items, "nothing like this").is_empty());
-        assert_eq!(search_rows(&menu, Section::Runewords, "r02").len(), 1);
-        assert!(search_rows(&menu, Section::Runewords, "viper").is_empty());
-        assert_eq!(
-            search_rows(&menu, Section::Levels, "frigid"),
-            ["Frigid Highlands (act 5, id 111)", "Sunless Isle (arrive in Frigid Highlands, red portal there, id 125)"]
-        );
-        assert_eq!(search_rows(&menu, Section::Levels, "sunless").len(), 2, "both uber rows");
-        assert_eq!(search_rows(&menu, Section::Stats, "level 50"), ["Raise character level to 50"]);
-        assert_eq!(search_rows(&menu, Section::Stats, "gold").len(), 2);
-        assert_eq!(search_rows(&menu, Section::Stats, "").len(), 119 + STAT_PRESETS.len(), "clearing the search restores the list");
-    }
-
-    #[test]
-    fn every_request_opcode_sends_its_golden_bytes() {
+    fn items_seven_category_filters_per_skill_search_and_spawn_opcodes() {
         let (menu, recorder) = menu_with(SessionPolicy::SinglePlayer);
         menu.open().unwrap();
-        let cases: [(Section, &str, Request, &[u8]); 7] = [
-            (Section::Items, "large shield", Request::Spawn { kind: 0, index: 8 }, &[0x01, 0, 8, 0]),
-            (Section::Runewords, "sample word", Request::Spawn { kind: 1, index: 0 }, &[0x01, 1, 0, 0]),
-            (Section::Levels, "frigid", Request::Travel { level: 111 }, &[0x02, 111, 0]),
-            (Section::Levels, "sunless isle", Request::Travel { level: 116 }, &[0x02, 116, 0]),
-            (Section::Stats, "level 50", Request::SetLevel { target: 50 }, &[0x03, 50]),
-            (Section::Stats, "stash gold", Request::SetStat { stat: 15, value: 2_500_000 }, &[0x04, 15, 0, 0xA0, 0x25, 0x26, 0]),
-            (Section::Stats, "set gold", Request::SetStat { stat: 14, value: 1_000_000 }, &[0x04, 14, 0, 0x40, 0x42, 0x0F, 0]),
-        ];
-        for (section, search, request, bytes) in cases {
-            pick(&menu, section, search);
-            run(&menu);
-            let frame = recorder.frames().pop().unwrap();
-            assert_eq!(frame, bytes, "{search}");
-            assert_eq!(frame, encode_request(request));
-            assert_eq!(decode_request(&frame), Ok(request));
+
+        let all = rows_of(&menu);
+        assert_eq!(all.len(), 11);
+        assert_eq!(all[0], "Amulet of the Viper");
+        assert_eq!(all[1], "Sample Charm (retired row)");
+        assert_eq!(all.last().unwrap(), "[Kit] Sample Word: Crystal Sword + 2 runes, socket in order");
+
+        select_category(&menu, ItemFilter::Uniques);
+        assert_eq!(
+            rows_of(&menu),
+            [
+                "Amulet of the Viper",
+                "Skill Stone: Frost Bolt (Sorceress)",
+                "Skill Stone: Whirlwind (Barbarian)",
+                "Gull",
+            ]
+        );
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: ITEMS_LIST_ID.into(), text: "frost sorceress".into() }));
+        assert_eq!(rows_of(&menu), ["Skill Stone: Frost Bolt (Sorceress)"]);
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: ITEMS_LIST_ID.into(), index: 0 }));
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(true));
+        assert_eq!(status_text(&menu), "Selected: Skill Stone: Frost Bolt (Sorceress)");
+        click(&menu, RUN_ID);
+        assert_eq!(decode_request(recorder.frames().last().unwrap()), Ok(Request::Spawn { kind: 0, index: 5 }));
+
+        // Switching category preserves active search query while clearing selection and stale Selected status.
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: ITEMS_LIST_ID.into(), index: 0 }));
+        assert_eq!(status_text(&menu), "Selected: Skill Stone: Frost Bolt (Sorceress)");
+        select_category(&menu, ItemFilter::All);
+        assert_eq!(rows_of(&menu), ["Skill Stone: Frost Bolt (Sorceress)"]);
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(false));
+        assert_eq!(status_text(&menu), READY_STATUS);
+
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: ITEMS_LIST_ID.into(), text: String::new() }));
+        select_category(&menu, ItemFilter::Sets);
+        assert_eq!(rows_of(&menu), ["Sample Set Shield"]);
+        select_category(&menu, ItemFilter::Charms);
+        assert_eq!(rows_of(&menu), ["Sample Charm (retired row)"]);
+        select_category(&menu, ItemFilter::QuestMisc);
+        assert_eq!(rows_of(&menu), ["Horadric Cube"]);
+        select_category(&menu, ItemFilter::Bases);
+        assert_eq!(rows_of(&menu), ["Short Sword", "Crystal Sword", "Large Shield"]);
+        select_category(&menu, ItemFilter::Runewords);
+        assert_eq!(rows_of(&menu), ["[Kit] Sample Word: Crystal Sword + 2 runes, socket in order"]);
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: ITEMS_LIST_ID.into(), index: 0 }));
+        click(&menu, RUN_ID);
+        assert_eq!(decode_request(recorder.frames().last().unwrap()), Ok(Request::Spawn { kind: 1, index: 0 }));
+    }
+
+    #[test]
+    fn travel_lists_ubers_first_headings_unselectable_labels_and_opcodes() {
+        let (menu, recorder) = menu_with(SessionPolicy::SinglePlayer);
+        menu.open().unwrap();
+        select_tab(&menu, Section::Travel);
+
+        let all = rows_of(&menu);
+        assert_eq!(all[0], TRAVEL_UBERS_HEADING);
+        assert_eq!(all[1], "Hidden Grove (Tomb Level 1)");
+        assert_eq!(all[2], "Sunless Isle (Glacial Trail)");
+        assert_eq!(all[3], "Sunless Isle (Frigid Highlands portal)");
+        assert_eq!(all[4], TRAVEL_AREAS_HEADING);
+        assert_eq!(all[5], "Rogue Encampment (Act 1)");
+        assert_eq!(all[6], "Secret Meadow (Act 1) [portal area]");
+        assert_eq!(all[8], "Sunless Isle (Act 5) [map only, the fight needs its normal summon]");
+
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: TRAVEL_LIST_ID.into(), index: 0 }));
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(false));
+        click(&menu, RUN_ID);
+        assert!(recorder.frames().is_empty());
+
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: TRAVEL_LIST_ID.into(), index: 3 }));
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(true));
+        assert_eq!(status_text(&menu), "Selected: Sunless Isle (Frigid Highlands portal)");
+        click(&menu, RUN_ID);
+        assert_eq!(decode_request(recorder.frames().last().unwrap()), Ok(Request::TravelUber { index: 2 }));
+
+        // Selecting a valid target then clicking a heading clears both selection and stale Selected status.
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: TRAVEL_LIST_ID.into(), index: 3 }));
+        assert_eq!(status_text(&menu), "Selected: Sunless Isle (Frigid Highlands portal)");
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: TRAVEL_LIST_ID.into(), index: 4 }));
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(false), "clicking the Areas heading clears selection");
+        assert_eq!(status_text(&menu), READY_STATUS, "clicking a heading clears stale Selected status");
+
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: TRAVEL_LIST_ID.into(), text: "uber".into() }));
+        assert_eq!(
+            rows_of(&menu),
+            [
+                TRAVEL_UBERS_HEADING,
+                "Hidden Grove (Tomb Level 1)",
+                "Sunless Isle (Glacial Trail)",
+                "Sunless Isle (Frigid Highlands portal)",
+            ]
+        );
+
+        // When no uber matches, the redundant Areas heading is omitted.
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: TRAVEL_LIST_ID.into(), text: "rogue".into() }));
+        assert_eq!(rows_of(&menu), ["Rogue Encampment (Act 1)"]);
+
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: TRAVEL_LIST_ID.into(), text: "frigid".into() }));
+        assert_eq!(
+            rows_of(&menu),
+            [
+                TRAVEL_UBERS_HEADING,
+                "Sunless Isle (Frigid Highlands portal)",
+                TRAVEL_AREAS_HEADING,
+                "Frigid Highlands (Act 5)",
+            ]
+        );
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: TRAVEL_LIST_ID.into(), index: 3 }));
+        click(&menu, RUN_ID);
+        assert_eq!(decode_request(recorder.frames().last().unwrap()), Ok(Request::Travel { level: 111 }));
+    }
+
+    #[test]
+    fn close_and_reopen_clears_search_and_selection_and_distinct_list_ids_isolate_events() {
+        let (menu, recorder) = menu_with(SessionPolicy::SinglePlayer);
+        menu.open().unwrap();
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: ITEMS_LIST_ID.into(), text: "viper".into() }));
+        assert_eq!(rows_of(&menu), ["Amulet of the Viper"]);
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: ITEMS_LIST_ID.into(), index: 0 }));
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(true));
+        assert_eq!(status_text(&menu), "Selected: Amulet of the Viper");
+
+        // Close via API and reopen: search filter, selection, and Selected status are reset.
+        menu.close().unwrap();
+        menu.open().unwrap();
+        assert_eq!(rows_of(&menu).len(), 11);
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(false));
+        assert_eq!(status_text(&menu), READY_STATUS);
+
+        // Events tagged with the inactive tab's list id are ignored.
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: TRAVEL_LIST_ID.into(), text: "uber".into() }));
+        assert_eq!(rows_of(&menu).len(), 11);
+
+        // Close via PanelEventKind::Close and reopen on Travel tab: filter and selection are reset.
+        select_tab(&menu, Section::Travel);
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: TRAVEL_LIST_ID.into(), text: "rogue".into() }));
+        assert_eq!(rows_of(&menu), ["Rogue Encampment (Act 1)"]);
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: TRAVEL_LIST_ID.into(), index: 0 }));
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(true));
+        menu.handle_event(&event(PanelEventKind::Close));
+        menu.open().unwrap();
+        assert_eq!(rows_of(&menu)[0], TRAVEL_UBERS_HEADING);
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(false));
+        assert_eq!(status_text(&menu), READY_STATUS);
+        click(&menu, RUN_ID);
+        assert!(recorder.frames().is_empty());
+    }
+
+    #[test]
+    fn uber_config_override_works_before_and_after_catalog_load_and_falls_back() {
+        let cfg = ModManifest::parse_toml(
+            r#"
+            id = 'dev'
+            name = 'Dev'
+            [[config.dev-menu.uber_levels]]
+            name = 'Config Trial'
+            level_id = 59
+            entry_level_id = 55
+            portal = true
+            map_only = true
+            "#,
+        )
+        .unwrap()
+        .config;
+
+        // Config arrives before catalog load (before on_enable).
+        let before = DevMenu::new(PanelHost::new());
+        before.set_session_policy(SessionPolicy::SinglePlayer);
+        before.set_config(Some(cfg.clone()));
+        before.set_catalog(&parse_catalog(&sample()));
+        before.open().unwrap();
+        select_tab(&before, Section::Travel);
+        let rows = rows_of(&before);
+        assert_eq!(rows[0], TRAVEL_UBERS_HEADING);
+        assert_eq!(rows[1], "Config Trial (Tomb Level 1 portal)");
+        assert_eq!(rows[2], TRAVEL_AREAS_HEADING);
+        assert!(rows.iter().any(|r| r == "Hidden Grove (Act 2) [map only, the fight needs its normal summon]"), "{rows:?}");
+
+        // Config arrives after catalog load (after on_enable), then clears back to catalog fallback.
+        let (after, _) = menu_with(SessionPolicy::SinglePlayer);
+        after.open().unwrap();
+        select_tab(&after, Section::Travel);
+        assert_eq!(rows_of(&after)[1], "Hidden Grove (Tomb Level 1)");
+        after.set_config(Some(cfg));
+        assert_eq!(rows_of(&after)[1], "Config Trial (Tomb Level 1 portal)");
+        after.set_config(None);
+        assert_eq!(rows_of(&after)[1], "Hidden Grove (Tomb Level 1)");
+    }
+
+    #[test]
+    fn character_tab_text_input_validates_and_sends_set_level() {
+        let (menu, recorder) = menu_with(SessionPolicy::SinglePlayer);
+        menu.open().unwrap();
+        select_tab(&menu, Section::Character);
+
+        assert!(matches!(
+            find_node(&tree_of(&menu), HELP_ID),
+            Some(PanelNode::TextBlock { text, .. })
+                if text == "Raise character level (1-120). Only raises; grants normal stat and skill points."
+        ));
+        assert!(matches!(
+            find_node(&tree_of(&menu), LEVEL_INPUT_ID),
+            Some(PanelNode::TextInput { value, placeholder, .. })
+                if value.is_empty() && placeholder == "Target level (1-120)"
+        ));
+
+        for bad in ["", "   ", "0", "121", "999", "-5", "abc"] {
+            menu.handle_event(&event(PanelEventKind::TextChange { node_id: LEVEL_INPUT_ID.into(), text: bad.into() }));
+            click(&menu, RAISE_ID);
+            assert!(recorder.frames().is_empty(), "invalid input {bad:?} must not send");
+            assert_eq!(status_text(&menu), "Enter a level from 1 to 120.");
         }
-        let sent = recorder.sent.lock().unwrap();
-        assert_eq!(sent.len(), 7);
-        assert!(sent.iter().all(|(target, channel, _)| *target == ModNetTarget::Server && *channel == CHANNEL));
+
+        menu.handle_event(&event(PanelEventKind::TextChange { node_id: LEVEL_INPUT_ID.into(), text: " 50 ".into() }));
+        assert!(matches!(
+            find_node(&tree_of(&menu), LEVEL_INPUT_ID),
+            Some(PanelNode::TextInput { value, .. }) if value == " 50 "
+        ));
+        click(&menu, RAISE_ID);
+        assert_eq!(recorder.frames(), [encode_request(Request::SetLevel { target: 50 })]);
+
+        // Custom catalog max_level (e.g. 99-cap thresholds) updates bounds and placeholder.
+        let mut cap99 = parse_catalog(&sample());
+        cap99.thresholds = [[-1; MAX_LEVEL]; 8];
+        for lvl in 0..99 {
+            cap99.thresholds[0][lvl] = (lvl as i32) * 1000;
+        }
+        menu.set_catalog(&cap99);
+        assert!(matches!(
+            find_node(&tree_of(&menu), LEVEL_INPUT_ID),
+            Some(PanelNode::TextInput { placeholder, .. }) if placeholder == "Target level (1-99)"
+        ));
+        menu.handle_event(&event(PanelEventKind::TextChange { node_id: LEVEL_INPUT_ID.into(), text: "100".into() }));
+        click(&menu, RAISE_ID);
+        assert_eq!(recorder.frames().len(), 1);
+        assert_eq!(status_text(&menu), "Enter a level from 1 to 99.");
+    }
+
+    #[test]
+    fn unlocks_tab_sends_unlock_waypoints() {
+        let (menu, recorder) = menu_with(SessionPolicy::SinglePlayer);
+        menu.open().unwrap();
+        select_tab(&menu, Section::Unlocks);
+
+        assert!(matches!(
+            find_node(&tree_of(&menu), HELP_ID),
+            Some(PanelNode::TextBlock { text, .. })
+                if text == "Unlock all waypoints across Normal, Nightmare, and Hell and open all Act tabs."
+        ));
+        click(&menu, UNLOCK_ID);
+        assert_eq!(recorder.frames(), [vec![OP_UNLOCK_WAYPOINTS]]);
+    }
+
+    #[test]
+    fn quests_tab_requires_two_step_confirm_and_disarms_on_cancel_tab_switch_and_close() {
+        let (menu, recorder) = menu_with(SessionPolicy::SinglePlayer);
+        menu.open().unwrap();
+        select_tab(&menu, Section::Quests);
+
+        assert!(find_node(&tree_of(&menu), QUESTS_ARM_ID).is_some());
+        assert!(find_node(&tree_of(&menu), QUESTS_CONFIRM_ID).is_none());
+        assert!(matches!(
+            find_node(&tree_of(&menu), QUESTS_WARN_ID),
+            Some(PanelNode::TextBlock { text, .. })
+                if text == "Completes quests on the current difficulty (rewards not guaranteed)."
+        ));
+
+        // Arming does not send; cancel disarms.
+        click(&menu, QUESTS_ARM_ID);
+        assert!(recorder.frames().is_empty());
+        assert!(find_node(&tree_of(&menu), QUESTS_CONFIRM_ID).is_some());
+        assert!(find_node(&tree_of(&menu), QUESTS_CANCEL_ID).is_some());
+        assert!(matches!(
+            find_node(&tree_of(&menu), QUESTS_WARN_ID),
+            Some(PanelNode::TextBlock { text, .. })
+                if text == "Sure? Completes quests on this difficulty. Rewards are not guaranteed."
+        ));
+        click(&menu, QUESTS_CANCEL_ID);
+        assert!(find_node(&tree_of(&menu), QUESTS_ARM_ID).is_some());
+        assert!(recorder.frames().is_empty());
+
+        // Tab switch disarms.
+        click(&menu, QUESTS_ARM_ID);
+        select_tab(&menu, Section::Items);
+        select_tab(&menu, Section::Quests);
+        assert!(find_node(&tree_of(&menu), QUESTS_ARM_ID).is_some());
+
+        // Panel close (API, Close button, and PanelEventKind::Close) disarms.
+        click(&menu, QUESTS_ARM_ID);
+        menu.close().unwrap();
+        menu.open().unwrap();
+        assert!(find_node(&tree_of(&menu), QUESTS_ARM_ID).is_some());
+
+        click(&menu, QUESTS_ARM_ID);
+        click(&menu, CLOSE_ID);
+        menu.open().unwrap();
+        assert!(find_node(&tree_of(&menu), QUESTS_ARM_ID).is_some());
+
+        click(&menu, QUESTS_ARM_ID);
+        menu.handle_event(&event(PanelEventKind::Close));
+        menu.open().unwrap();
+        assert!(find_node(&tree_of(&menu), QUESTS_ARM_ID).is_some());
+
+        // Confirm sends OP_COMPLETE_QUESTS and disarms.
+        click(&menu, QUESTS_ARM_ID);
+        click(&menu, QUESTS_CONFIRM_ID);
+        assert_eq!(recorder.frames(), [vec![OP_COMPLETE_QUESTS]]);
+        assert!(find_node(&tree_of(&menu), QUESTS_ARM_ID).is_some());
     }
 
     #[test]
     fn running_needs_a_selection_and_logs_what_was_sent() {
         let (menu, recorder) = menu_with(SessionPolicy::LanHost);
         menu.open().unwrap();
-        run(&menu);
+        click(&menu, RUN_ID);
         assert!(recorder.frames().is_empty(), "nothing selected");
-        pick(&menu, Section::Items, "viper");
-        assert_eq!(status_text(&menu), "Selected: Amulet of the Viper (Unique, vip)");
-        run(&menu);
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: ITEMS_LIST_ID.into(), text: "viper".into() }));
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: ITEMS_LIST_ID.into(), index: 0 }));
+        assert_eq!(status_text(&menu), "Selected: Amulet of the Viper");
+        click(&menu, RUN_ID);
         assert_eq!(recorder.frames().len(), 1);
-        assert_eq!(menu.latest_message().unwrap(), LogEntry { severity: Severity::Info, text: "Sent: Amulet of the Viper (Unique, vip)".into() });
-        assert_eq!(status_text(&menu), "Sent: Amulet of the Viper (Unique, vip)");
+        assert_eq!(menu.latest_message().unwrap(), LogEntry { severity: Severity::Info, text: "Sent: Amulet of the Viper".into() });
+        assert_eq!(status_text(&menu), "Sent: Amulet of the Viper");
     }
 
     #[test]
@@ -1032,6 +1721,9 @@ mod tests {
         menu.on_reply_frame(&encode_reply(OP_SET_LEVEL, STATUS_OK, ""));
         menu.on_reply_frame(&encode_reply(OP_TRAVEL, STATUS_BAD_TARGET, "that entry is not valid any more"));
         menu.on_reply_frame(&encode_reply(OP_SET_STAT, STATUS_UNSUPPORTED, ""));
+        menu.on_reply_frame(&encode_reply(OP_UNLOCK_WAYPOINTS, STATUS_OK, "unlocked 39 waypoints"));
+        menu.on_reply_frame(&encode_reply(OP_COMPLETE_QUESTS, STATUS_OK, "completed quests"));
+        menu.on_reply_frame(&encode_reply(OP_TRAVEL_UBER, STATUS_OK, "arrived in Tomb Level 1"));
         menu.on_reply_frame(&encode_reply(OP_SPAWN, STATUS_DENIED, "not now"));
         menu.on_reply_frame(&[0x80, 1]);
         let log = menu.messages();
@@ -1043,6 +1735,9 @@ mod tests {
                 (Severity::Ok, "Set level: done"),
                 (Severity::Error, "Travel failed (bad target): that entry is not valid any more"),
                 (Severity::Error, "Set stat failed (unsupported)"),
+                (Severity::Ok, "Unlock waypoints: unlocked 39 waypoints"),
+                (Severity::Ok, "Complete quests: completed quests"),
+                (Severity::Ok, "Travel: arrived in Tomb Level 1"),
                 (Severity::Refused, "Spawn denied: not now"),
                 (Severity::Error, "malformed reply from the server"),
             ]
@@ -1107,10 +1802,11 @@ mod tests {
     fn losing_the_host_seat_closes_the_panel_and_blocks_events() {
         let (menu, recorder) = menu_with(SessionPolicy::LanHost);
         menu.open().unwrap();
-        pick(&menu, Section::Items, "viper");
+        menu.handle_event(&event(PanelEventKind::SearchChange { node_id: ITEMS_LIST_ID.into(), text: "viper".into() }));
+        menu.handle_event(&event(PanelEventKind::ListSelect { node_id: ITEMS_LIST_ID.into(), index: 0 }));
         menu.set_session_policy(SessionPolicy::ServerManaged);
         assert!(!menu.is_open());
-        run(&menu);
+        click(&menu, RUN_ID);
         assert!(recorder.frames().is_empty());
         menu.set_session_policy(SessionPolicy::LanHost);
         menu.open().unwrap();
@@ -1180,11 +1876,7 @@ mod tests {
         assert!(rows_of(&menu).is_empty());
         assert!(status_text(&menu).starts_with("dev menu catalog unavailable: cannot read catalog"), "{}", status_text(&menu));
         assert!(!read_catalog(&missing).ok);
-        let Some(PanelNode::Window { children, .. }) = menu.panels().with_panel(PANEL_ID, |v| v.tree().cloned()).flatten() else {
-            panic!("window root")
-        };
-        let PanelNode::Row { children: buttons, .. } = &children[3] else { panic!("actions row") };
-        assert!(matches!(&buttons[0], PanelNode::Button { enabled: false, .. }));
+        assert_eq!(button_enabled(&menu, RUN_ID), Some(false));
     }
 
     #[test]
@@ -1222,9 +1914,9 @@ mod tests {
         let report = hooks.dispatch::<InputAction>(&mut press);
         assert_eq!(report.invoked, 1);
         assert!(press.consumed && panels.is_open(PANEL_ID));
-        assert_eq!(rows_of(&menu).len(), 10);
+        assert_eq!(rows_of(&menu).len(), 11);
 
-        let select = event(PanelEventKind::ListSelect { node_id: LIST_ID.into(), index: 0 });
+        let select = event(PanelEventKind::ListSelect { node_id: ITEMS_LIST_ID.into(), index: 0 });
         assert!(panels.dispatch_event(&hooks, select));
         assert!(panels.dispatch_event(&hooks, event(PanelEventKind::ButtonClick { node_id: RUN_ID.into() })));
         assert_eq!(recorder.frames(), [vec![OP_SPAWN, 0, 0, 0]]);

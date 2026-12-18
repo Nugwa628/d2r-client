@@ -1354,26 +1354,9 @@ impl UiState {
     }
 
     /// A key for the open reference panel, or a manifest hotkey that opens or closes one; `hotkeys_free`: no text box owns the keyboard.
-    fn reference_panel_key(&mut self, vk: Option<u16>, key: Option<&d2r_ui::search_list::Key>, hotkeys_free: bool) -> bool {
-        use crate::ui::ref_panel_host::Toggle;
+    fn reference_panel_key(&mut self, vk: Option<u16>, key: Option<&d2r_ui::search_list::Key>, hotkeys_free: bool, repeat: bool) -> bool {
         let plain = !(self.ctrl || self.alt || self.shift);
-        crate::mods::with_reference_panels(|host| {
-            if host.any_open() {
-                if let Some(panel) = host.active_panel_mut() {
-                    if key.is_some_and(|key| panel.key(key)) {
-                        return true;
-                    }
-                } else if matches!(key, Some(d2r_ui::search_list::Key::Escape)) {
-                    host.close_all();
-                    return true;
-                }
-            }
-            if host.captures_keyboard() || !(hotkeys_free || host.any_open()) || !plain {
-                return false;
-            }
-            let Some(name) = vk.and_then(info_panels::vk_key_name) else { return false };
-            !matches!(host.toggle_by_key(&name), Toggle::Unknown)
-        })
+        crate::mods::with_reference_panels(|host| info_panels::drive_reference_panel(host, vk, key, plain, hotkeys_free, repeat))
     }
 
     /// A key for the stat book while the character panel shows it: tab stepping, page scrolling and the All Stats search.
@@ -1440,7 +1423,7 @@ impl UiState {
         if !crate::mods::has_active_mods() {
             return false;
         }
-        let input = if self.shift && !d2r_ui::bindings::VK_SHIFTS.contains(&vk) { KeyInput::ShiftKey(vk) } else { KeyInput::Key(vk) };
+        let input = mod_key_input(vk, self.ctrl, self.shift);
         self.mod_keys.on_input(d2_mod::global_hooks(), self.overlay.options.mod_bindings(), input, pressed)
     }
 
@@ -12197,9 +12180,12 @@ impl App {
         if let (WindowEvent::KeyboardInput { event: key, is_synthetic, .. }, Some(ui)) = (&event, self.ui.as_mut()) {
             if let Some(vk) = key_vk(key) {
                 let pressed = key.state == ElementState::Pressed;
-                // Bound mod keys: a release always reaches the mod that saw the press; a press waits for a free keyboard.
+                // Bound mod keys: releases always reach the mod; focused mod-panel inputs still allow Ctrl/Fn toggles.
+                let mod_input = mod_key_input(vk, ui.ctrl, ui.shift);
+                let mod_text = ui.mod_overlays.as_ref().is_some_and(|overlays| overlays.captures_keyboard());
                 mod_key_taken = if pressed {
-                    ui.overlay.screen == Screen::Closed && !text_input_owns_keys(ui) && ui.mod_key_event(vk, true)
+                    mod_key_press_allowed(ui.overlay.screen, non_mod_text_input_owns_keys(ui), mod_text, mod_input)
+                        && ui.mod_key_event(vk, true)
                 } else {
                     ui.mod_key_event(vk, false)
                 };
@@ -12454,10 +12440,10 @@ impl App {
                     ui.shift = m.state().shift_key();
                     ui.ctrl = m.state().control_key();
                     ui.alt = m.state().alt_key();
-                    // Notify Options Controls key capture when Shift is released so Shift-alone
+                    // Notify Options Controls key capture when Shift or Ctrl is released so bare-modifier
                     // bindings complete cleanly instead of staying stuck in capture mode.
                     if controls_capture_polish_on() && ui.overlay.screen == Screen::Options {
-                        ui.overlay.options.capture_shift_held(ui.shift);
+                        ui.overlay.options.capture_modifiers_held(ui.shift, ui.ctrl);
                     }
                     if ui.trace_presses && old != (ui.ctrl, ui.shift) {
                         ui.trace_input("window-modifiers", format_args!("before={old:?} ctrl={} shift={}", ui.ctrl, ui.shift));
@@ -12789,7 +12775,7 @@ impl App {
                 let routed = info_panels::route_info_key(
                     ui,
                     &modals,
-                    |ui| ui.reference_panel_key(key_vk(&event), panel_key.as_ref(), hotkeys_free),
+                    |ui| ui.reference_panel_key(key_vk(&event), panel_key.as_ref(), hotkeys_free, event.repeat),
                     |ui| panel_key.as_ref().is_some_and(|key| ui.stat_book_key(key)),
                 );
                 if matches!(routed, info_panels::InfoKeyRoute::ReferencePanel | info_panels::InfoKeyRoute::StatBook) {
@@ -12797,12 +12783,17 @@ impl App {
                     return;
                 }
                 // Open mod panels and their text boxes see the key before any game binding.
-                if let Some(overlays) = ui.mod_overlays.as_mut()
-                    && let Some(panel_key) = overlay_key(&event, ui.ctrl)
-                    && overlays.input(mod_overlays::OverlayInput::Key(&panel_key))
-                {
-                    self.redraw();
-                    return;
+                if let Some(overlays) = ui.mod_overlays.as_mut() {
+                    let captures = overlays.captures_keyboard();
+                    if let Some(panel_key) = overlay_key(&event, ui.ctrl)
+                        && overlays.input(mod_overlays::OverlayInput::Key(&panel_key))
+                    {
+                        self.redraw();
+                        return;
+                    }
+                    if captures {
+                        return;
+                    }
                 }
                 // The open drop gold dialog takes its keys first (the belt keys are digits too), before the bindings.
                 if ui.gold.is_open() || ui.trade.gold_open() { // + the trade gold dialog
@@ -13905,7 +13896,7 @@ mod info_panels {
 
     /// The window of the open reference panel (the panel's own layout at the HD scale).
     pub(super) fn ref_window(mode: d2r_ui::assets::UiMode, size: [u32; 2]) -> Rect {
-        RefPanelLayout::new_in_mode(mode, [size[0] as f32, size[1] as f32], PanelScale::Hd).window
+        RefPanelLayout::window_rect(mode, [size[0] as f32, size[1] as f32], PanelScale::Hd)
     }
 
     /// The live hero as the stat book reads it: the confirmed stat totals, then the base attributes the HUD holds.
@@ -14022,6 +14013,43 @@ mod info_panels {
         } else {
             InfoKeyRoute::Unhandled
         }
+    }
+
+    /// Drives the reference panel host for one key press (toggle hotkeys, focused search typing, Escape while ready or loading).
+    pub(super) fn drive_reference_panel(
+        host: &mut crate::ui::ref_panel_host::RefPanelHost,
+        vk: Option<u16>,
+        key: Option<&PanelKey>,
+        plain: bool,
+        hotkeys_free: bool,
+        repeat: bool,
+    ) -> bool {
+        use crate::ui::ref_panel_host::Toggle;
+        if host.any_open() {
+            let captures = host.captures_keyboard();
+            if !captures
+                && !repeat
+                && plain
+                && let Some(name) = vk.and_then(vk_key_name)
+                && !matches!(host.toggle_by_key(&name), Toggle::Unknown)
+            {
+                return true;
+            }
+            if let Some(panel) = host.active_panel_mut() {
+                if key.is_some_and(|key| panel.key(key)) {
+                    return true;
+                }
+            } else if matches!(key, Some(PanelKey::Escape)) {
+                host.close_all();
+                return true;
+            }
+            return captures;
+        }
+        if repeat || !hotkeys_free || !plain {
+            return false;
+        }
+        let Some(name) = vk.and_then(vk_key_name) else { return false };
+        !matches!(host.toggle_by_key(&name), Toggle::Unknown)
     }
 
     /// Opens or closes the stat book with the character panel, then offers it `key`.
@@ -14457,6 +14485,226 @@ mod info_panels {
             assert_eq!(tight.tab_strip.y, 4., "without room the strip covers the panel's top edge");
             assert_eq!(tight.tabs.len(), book.tabs().count() as usize);
         }
+
+        #[test]
+        fn wiki_j_toggle_welcome_search_and_escape_roundtrip() {
+            let dir = std::env::temp_dir().join(format!("d2r_client_info_wiki_j_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("guide.tsv"),
+                "V\t1\nC\tpages\tPages\nC\titems\tItems\nE\titems\tAxe\tweapon\taxe\nL\twhite\tSharp\nE\tpages\tWelcome\tintro\twelcome\nL\tgold\tStart here\nE\titems\tJavelin\tweapon\tjavelin\nL\twhite\tThrown\n",
+            )
+            .unwrap();
+            let decl = ReferencePanelDecl { id: "guide".into(), title: "Guide".into(), file: "guide.tsv".into(), key: Some("J".into()) };
+            let mut host = RefPanelHost::new();
+            assert!(host.register_mod("docs", &dir, &[decl]).is_empty());
+
+            // Escape closes a panel cleanly even while it is still Loading.
+            assert!(drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, true, false));
+            assert!(host.any_open());
+            assert!(drive_reference_panel(&mut host, Some(0x1B), Some(&PanelKey::Escape), true, false, false));
+            assert!(!host.any_open());
+
+            wait_ready(&mut host);
+
+            // Repeat J does not open a closed panel; fresh J opens and auto-selects "Welcome".
+            assert!(!drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, true, true));
+            assert!(!host.any_open());
+            assert!(drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, true, false));
+            assert!(host.any_open());
+            assert_eq!(host.active_panel().unwrap().selected_entry(), Some(1), "Welcome is auto-selected");
+            assert!(!host.captures_keyboard());
+
+            // Repeat J while open and unfocused must not flicker-close; fresh J closes it.
+            assert!(!drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, false, true));
+            assert!(host.any_open(), "repeat J must not close open panel");
+            assert!(drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, false, false));
+            assert!(!host.any_open());
+
+            // Reopen, focus the search box, and press J: types 'j' without closing; unrecognized keys are swallowed.
+            assert!(drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, true, false));
+            let layout = RefPanelLayout::new([1920., 1080.], PanelScale::Hd);
+            let click = d2r_ui::ui::Input { cursor: layout.search.center(), pressed: true, down: true, ..Default::default() };
+            host.active_panel_mut().unwrap().pointer(&layout, &click, 0., &|s| s.chars().count() as f32 * 6.);
+            assert!(host.captures_keyboard());
+            assert!(drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, false, false));
+            assert!(host.any_open(), "J while focused must not close the panel");
+            assert_eq!(host.active_panel().unwrap().query(), "j");
+            assert!(drive_reference_panel(&mut host, Some(0x09), None, true, false, false), "focused search swallows Tab");
+            assert!(drive_reference_panel(&mut host, Some(0x70), None, true, false, false), "focused search swallows F1");
+            assert!(drive_reference_panel(&mut host, Some(0x43), None, false, false, false), "focused search swallows Ctrl+C");
+            assert!(host.any_open());
+
+            // Escape closes while preserving query 'j' for the next reopen.
+            assert!(drive_reference_panel(&mut host, Some(0x1B), Some(&PanelKey::Escape), true, false, false));
+            assert!(!host.any_open());
+            assert!(drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, true, false));
+            assert_eq!(host.active_panel().unwrap().query(), "j");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn ref_window_matches_ref_panel_draw_in_hd_and_classic_modes() {
+            use d2r_ui::assets::{Assets, UiMode};
+            use d2r_ui::ref_panel::{RefPanelState, RefTable};
+            use d2r_ui::text::Fonts;
+            use d2r_ui::ui::{Input as UiInput, Ui, UiState as EngineUiState};
+            use std::collections::HashMap;
+            use std::sync::Arc;
+
+            let font = super::super::world_drop_tests::synthetic_test_box_font();
+            let assets = Assets::synthetic(Default::default(), vec![font], HashMap::new());
+            let mut fonts = Fonts::new(&assets).expect("synthetic font");
+            let table = Arc::new(
+                RefTable::parse("V\t1\nC\ta\tAlpha\nC\tb\tBeta\nE\ta\tWelcome\tintro\twelcome\nL\twhite\tHello\n").unwrap(),
+            );
+            let mut panel = RefPanelState::new("Guide", table);
+            panel.open();
+
+            let cases = [
+                (UiMode::Hd, [1920u32, 1080]),
+                (UiMode::classic(Rect::new(0., 0., 800., 600.), UiMode::CLASSIC_REF_SIZE), [800, 600]),
+                (UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]), [1066, 600]),
+                (UiMode::classic(Rect::new(0., 0., 1600., 900.), [1066., 600.]), [1600, 900]),
+            ];
+            for (mode, size) in cases {
+                let mut st = EngineUiState::default();
+                let inp = UiInput::default();
+                let mut ui = Ui::new(&assets, &mut fonts, &inp, &mut st, size[0], size[1]);
+                ui.set_mode(mode);
+                let frame = panel.draw(&mut ui);
+                assert_eq!(frame.window, Some(ref_window(mode, size)), "mismatch for {mode:?} @ {size:?}");
+            }
+        }
+
+        #[test]
+        fn dev_menu_hotkeys_close_open_mod_panel_while_input_is_focused() {
+            use super::super::{mod_key_input, mod_key_press_allowed, mod_overlays, Screen};
+            use crate::ui::mod_hud_bridge::HudHost;
+            use crate::ui::mod_keys::{register_mod_keybinds, ModKeys};
+            use crate::ui::mod_panel_bridge::PanelHost;
+            use d2_mod::data_patch::KeybindDecl;
+            use d2_mod::hooks::{HookFlow, HookRegistry, InputAction, InputActionPayload, Phase};
+            use d2_mod::ui_abi::{PanelNode, SetPanelTree};
+            use d2r_ui::assets::Assets;
+            use d2r_ui::bindings::{Input as KeyInput, VK_CTRLS};
+            use d2r_ui::mod_panel::{layout_tree, PanelScale};
+            use d2r_ui::options::Options;
+            use d2r_ui::text::Fonts;
+            use d2r_ui::ui::{Input as UiInput, Ui, UiState as EngineUiState};
+            use std::collections::HashMap;
+            use std::sync::Arc;
+            use std::time::Instant;
+
+            assert_eq!(mod_key_input(0x7B, true, false), KeyInput::CtrlKey(0x7B));
+            assert_eq!(mod_key_input(VK_CTRLS[0], true, false), KeyInput::Key(VK_CTRLS[0]));
+            assert_eq!(mod_key_input(0x7B, false, false), KeyInput::Key(0x7B));
+            assert_eq!(mod_key_input(0x4B, false, true), KeyInput::ShiftKey(0x4B));
+
+            assert!(mod_key_press_allowed(Screen::Closed, false, true, KeyInput::CtrlKey(0x7B)));
+            assert!(mod_key_press_allowed(Screen::Closed, false, true, KeyInput::Key(0x7B)));
+            assert!(!mod_key_press_allowed(Screen::Closed, false, true, KeyInput::Key(0x41)));
+            assert!(!mod_key_press_allowed(Screen::Closed, false, true, KeyInput::Key(0x35)));
+            assert!(!mod_key_press_allowed(Screen::Closed, false, true, KeyInput::Key(0x08)));
+            for editing_vk in [0x41u16, 0x43, 0x56, 0x58, 0x5A] {
+                assert!(!mod_key_press_allowed(Screen::Closed, false, true, KeyInput::CtrlKey(editing_vk)));
+            }
+            assert!(!mod_key_press_allowed(Screen::Closed, true, true, KeyInput::CtrlKey(0x7B)));
+            assert!(!mod_key_press_allowed(Screen::Pause, false, true, KeyInput::Key(0x7B)));
+
+            let mut options = Options::in_memory();
+            let report = register_mod_keybinds(
+                &mut options,
+                "tools.mod",
+                &[KeybindDecl {
+                    id: "toggle".into(),
+                    label: "Toggle Panel".into(),
+                    default: Some("Ctrl+F12".into()),
+                    secondary_default: Some("F12".into()),
+                }],
+            );
+            assert!(report.warnings.is_empty());
+
+            let hooks = Arc::new(HookRegistry::new());
+            let panels = PanelHost::new();
+            let hud: &'static HudHost = Box::leak(Box::new(HudHost::new(Arc::clone(&hooks))));
+            let mut overlays = mod_overlays::ModOverlays::with_hosts(Arc::clone(&hooks), panels.clone(), hud).with_enabled(true);
+            let root = PanelNode::Window {
+                id: "w".into(),
+                title: "Tools".into(),
+                w: 420.,
+                h: 300.,
+                children: vec![
+                    PanelNode::TextInput { id: "lvl".into(), value: "10".into(), placeholder: "1-99".into() },
+                    PanelNode::List { id: "list".into(), virtual_count: 2, search: true, row_height: 16. },
+                ],
+            };
+            let open_panel = |panels: &PanelHost| {
+                panels.open("tools.mod", "tools.panel").unwrap();
+                panels
+                    .set_tree("tools.mod", SetPanelTree { panel_id: "tools.panel".into(), root: root.clone() })
+                    .unwrap();
+            };
+
+            let toggle_panels = panels.clone();
+            hooks.register::<InputAction, _>("tools.mod", Phase::Before, 0, move |p: &mut InputActionPayload| {
+                if p.pressed && p.action == "toggle" {
+                    let _ = toggle_panels.close("tools.mod", "tools.panel");
+                    p.consumed = true;
+                }
+                HookFlow::Continue
+            });
+
+            let font = super::super::world_drop_tests::synthetic_test_box_font();
+            let assets = Assets::synthetic(Default::default(), vec![font], HashMap::new());
+            let mut fonts = Fonts::new(&assets).expect("synthetic font");
+            let mut ui_st = EngineUiState::default();
+            let layout = layout_tree(&root, [960., 1080.], PanelScale::Hd, &|s| s.chars().count() as f32 * 8.);
+            let input_rect = layout
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    d2r_ui::mod_panel::Placed::TextInput { id, rect, .. } if id == "lvl" => Some(*rect),
+                    _ => None,
+                })
+                .expect("TextInput rect");
+
+            open_panel(&panels);
+            let press = UiInput { cursor: input_rect.center(), pressed: true, down: true, ..Default::default() };
+            let project = |_: f32, _: f32| None;
+            let frame = mod_overlays::OverlayFrame {
+                panels: mod_overlays::PanelRects::default(),
+                vendor_npc: None,
+                area_id: 1,
+                now: Instant::now(),
+                project: &project,
+                reproject_units: false,
+                hovered_unit_id: None,
+                modal_open: false,
+            };
+            let mut ui = Ui::new(&assets, &mut fonts, &press, &mut ui_st, 960, 1080);
+            overlays.draw(&mut ui, &frame);
+            assert!(overlays.captures_keyboard(), "TextInput inside mod panel owns keyboard");
+
+            let mut mod_keys = ModKeys::default();
+            let ctrl_f12 = mod_key_input(0x7B, true, false);
+            assert!(mod_key_press_allowed(Screen::Closed, false, overlays.captures_keyboard(), ctrl_f12));
+            assert!(mod_keys.on_input(&hooks, options.mod_bindings(), ctrl_f12, true));
+            assert!(mod_keys.on_input(&hooks, options.mod_bindings(), ctrl_f12, false));
+            assert!(!panels.is_open("tools.panel"), "Ctrl+F12 closed open mod panel while TextInput was focused");
+
+            // Repeat with secondary F12 while TextInput is focused.
+            open_panel(&panels);
+            let mut ui = Ui::new(&assets, &mut fonts, &press, &mut ui_st, 960, 1080);
+            overlays.draw(&mut ui, &frame);
+            assert!(overlays.captures_keyboard());
+            let f12 = mod_key_input(0x7B, false, false);
+            assert!(mod_key_press_allowed(Screen::Closed, false, overlays.captures_keyboard(), f12));
+            assert!(mod_keys.on_input(&hooks, options.mod_bindings(), f12, true));
+            assert!(mod_keys.on_input(&hooks, options.mod_bindings(), f12, false));
+            assert!(!panels.is_open("tools.panel"), "F12 closed open mod panel while TextInput was focused");
+        }
     }
 }
 
@@ -14534,16 +14782,45 @@ fn gold_dialog_keys(key: Key<&str>) -> Option<Vec<GoldDropKey>> {
     })
 }
 
-fn text_input_owns_keys(ui: &UiState) -> bool {
+fn mod_key_input(vk: u16, ctrl: bool, shift: bool) -> KeyInput {
+    if ctrl && !d2r_ui::bindings::VK_CTRLS.contains(&vk) {
+        KeyInput::CtrlKey(vk)
+    } else if shift && !d2r_ui::bindings::VK_SHIFTS.contains(&vk) {
+        KeyInput::ShiftKey(vk)
+    } else {
+        KeyInput::Key(vk)
+    }
+}
+
+fn mod_key_allowed_in_panel_input(input: KeyInput) -> bool {
+    match input {
+        KeyInput::Key(vk) | KeyInput::ShiftKey(vk) => (0x70..=0x87).contains(&vk),
+        KeyInput::CtrlKey(vk) => !matches!(vk, 0x41 | 0x43 | 0x56 | 0x58 | 0x5A),
+        _ => false,
+    }
+}
+
+fn mod_key_press_allowed(screen: Screen, non_mod_text: bool, mod_text: bool, input: KeyInput) -> bool {
+    if screen != Screen::Closed || non_mod_text {
+        return false;
+    }
+    !mod_text || mod_key_allowed_in_panel_input(input)
+}
+
+fn non_mod_text_input_owns_keys(ui: &UiState) -> bool {
     ui.chat_box.is_open()
         || (super::chat_window::chat_visible(ui.chat_box.is_open(), ui.trade_holds_panels())
             && ui.chat_window.wants_keys())
         || ui.gold.is_open()
         || ui.trade.gold_open()
         || (ui.overlay.screen == Screen::Bestiary && ui.overlay.bestiary.search_owns_keys())
-        || ui.mod_overlays.as_ref().is_some_and(|overlays| overlays.captures_keyboard())
         || (ui.char_panel.is_open() && ui.stat_book.captures_keyboard())
         || crate::mods::with_reference_panels(|host| host.any_open())
+}
+
+fn text_input_owns_keys(ui: &UiState) -> bool {
+    non_mod_text_input_owns_keys(ui)
+        || ui.mod_overlays.as_ref().is_some_and(|overlays| overlays.captures_keyboard())
 }
 
 /// Classifies a bag item label into a belt-stacking category (`None` = not belt-eligible).
@@ -16624,7 +16901,7 @@ mod world_drop_tests {
         assert_eq!(spec.button_text_key, "@Continue");
     }
 
-    fn synthetic_test_box_font() -> Vec<u8> {
+    pub(super) fn synthetic_test_box_font() -> Vec<u8> {
         let be16 = |v: &mut Vec<u8>, x: u16| v.extend(x.to_be_bytes());
         let be32 = |v: &mut Vec<u8>, x: u32| v.extend(x.to_be_bytes());
         let mut glyf = Vec::new();
