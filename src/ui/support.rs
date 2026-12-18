@@ -47,7 +47,7 @@ pub const OPTION_IDS: &[&str] = &[
     "video.sharpening", "video.gamma_hd",
     // Display pipeline extensions & Legacy Video Options
     "display.fullscreen_style", "display.resolution_scale", "display.background_framerate_cap",
-    "display.legacy_active", "display.legacy_resolution", "display.legacy_emulation",
+    "display.legacy_active", "display.legacy_resolution", "display.legacy_widescreen", "display.legacy_emulation",
     "display.legacy_blended_shadows", "display.legacy_lighting_quality", "display.legacy_gamma",
     "display.legacy_contrast",
     // Gameplay page
@@ -132,6 +132,7 @@ pub fn option(id: &str) -> Support {
         "display.resolution_scale" => NotYet("the client world host renders at the output extent"),
         "display.legacy_active"
         | "display.legacy_resolution"
+        | "display.legacy_widescreen"
         | "display.legacy_emulation"
         | "display.legacy_blended_shadows"
         | "display.legacy_lighting_quality"

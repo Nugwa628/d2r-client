@@ -251,6 +251,7 @@ pub struct Automap {
     party_slots: u32,
     pub visible: bool,
     pub layout: Layout,
+    pub view: super::View,
     /// Custom Opacity (0..100), used by the Everything mode (new profile 50).
     pub opacity: f32,
     /// The Automap Opacity option value (written by ui / env); applied in `update` through the
@@ -613,6 +614,7 @@ impl Automap {
             party_slots,
             visible,
             layout,
+            view: super::View::default(),
             opacity,
             fade,
             center_when_cleared,
@@ -643,6 +645,7 @@ impl Automap {
             party_slots: 0,
             visible: true,
             layout,
+            view: super::View::default(),
             opacity: new.custom_opacity as f32,
             fade: new.fade,
             center_when_cleared: new.center_when_cleared,
@@ -1052,18 +1055,32 @@ impl Automap {
         })
     }
 
-    /// Pure-CPU layout clip rect `[x, y, w, h]` and scale for `layout` at output `w x h`.
-    pub fn clip_rect(layout: Layout, w: f32, h: f32) -> ([f32; 4], f32) {
-        let ui = h / 2160.;
+    pub fn clip_rect_in_viewport(layout: Layout, viewport: [f32; 4]) -> ([f32; 4], f32) {
+        let [vx, vy, vw, vh] = viewport;
+        let ui = vh / 2160.;
         match layout {
-            Layout::Center => ([0., 0., w, h], ui),
-            Layout::Left => ([0., 96. * ui, w / 3., h / 3.], ui * 0.5),
-            Layout::Right => ([w * 2. / 3., 78. * ui, w / 3., h / 3.], ui * 0.5),
+            Layout::Center => ([vx, vy, vw, vh], ui),
+            Layout::Left => ([vx, vy + 96. * ui, vw / 3., vh / 3.], ui * 0.5),
+            Layout::Right => ([vx + vw * 2. / 3., vy + 78. * ui, vw / 3., vh / 3.], ui * 0.5),
         }
     }
 
-    fn clip(&self, w: f32, h: f32) -> ([f32; 4], f32) {
-        Self::clip_rect(self.layout, w, h)
+    /// Pure-CPU layout clip rect `[x, y, w, h]` and scale for `layout` at output `w x h`.
+    pub fn clip_rect(layout: Layout, w: f32, h: f32) -> ([f32; 4], f32) {
+        Self::clip_rect_in_viewport(layout, [0., 0., w, h])
+    }
+
+    pub fn view_projection(layout: Layout, view: super::View, pan: [i32; 2], w: f32, h: f32) -> ([f32; 4], f32, [f32; 2]) {
+        let vp = view.viewport.unwrap_or([0., 0., w, h]);
+        let (clip, scale) = Self::clip_rect_in_viewport(layout, vp);
+        let panel_shift_x = if layout == Layout::Center { view.classic_panel_shift_x } else { 0.0 };
+        let shift = [pan[0] as f32 * 4. * scale - panel_shift_x, pan[1] as f32 * 4. * scale];
+        (clip, scale, shift)
+    }
+
+    fn projection(&self, w: f32, h: f32) -> ([f32; 4], f32, [f32; 2]) {
+        let s = self.options.shift();
+        Self::view_projection(self.layout, self.view, [s.x, s.y], w, h)
     }
 
     /// Active immutable `AutomapGrid` once the background build has completed.
@@ -1083,9 +1100,7 @@ impl Automap {
         {
             return None;
         }
-        let (clip, scale) = self.clip(w as f32, h as f32);
-        let s = self.options.shift();
-        let shift_px = [s.x as f32 * 4. * scale, s.y as f32 * 4. * scale];
+        let (clip, scale, shift_px) = self.projection(w as f32, h as f32);
         Some(super::super::automap_overlay_draw::AutomapTransform {
             clip,
             target: [w as f32, h as f32],
@@ -1117,9 +1132,7 @@ impl Automap {
             || !self.player.iter().chain(plan_hd.iter()).all(|v| v.is_finite()) {
             return None;
         }
-        let (clip, scale) = self.clip(w as f32, h as f32);
-        let s = self.options.shift();
-        let shift = [s.x as f32 * 4. * scale, s.y as f32 * 4. * scale];
+        let (clip, scale, shift) = self.projection(w as f32, h as f32);
         let d = [plan_hd[0] - self.player[0], plan_hd[1] - self.player[1]];
         let rel = [(d[0] - d[1]) * 3.2 * scale, (0.5 * d[0] + 0.5 * d[1]) * 3.2 * scale];
         let p = [clip[0] + clip[2] * 0.5 - shift[0] + rel[0], clip[1] + clip[3] * 0.5 - shift[1] + rel[1]];
@@ -1140,9 +1153,7 @@ impl Automap {
         {
             return None;
         }
-        let (clip, scale) = self.clip(w as f32, h as f32);
-        let s = self.options.shift();
-        let shift = [s.x as f32 * 4. * scale, s.y as f32 * 4. * scale];
+        let (clip, scale, shift) = self.projection(w as f32, h as f32);
         let dx = plan_hd[0] - self.player[0];
         let dy = plan_hd[1] - self.player[1];
         let px = clip[0] + clip[2] * 0.5 - shift[0] + (dx - dy) * (3.2 * scale);
@@ -1268,11 +1279,8 @@ impl Automap {
         }
         let marker = Inst { world: self.player, src: r.slots[&MARKER], quad: MARKER_QUAD };
         queue.write_buffer(&r.instances, n as u64 * stride, bytemuck::bytes_of(&marker));
-        let (clip, scale) = self.clip(w as f32, h as f32);
+        let (clip, scale, shift) = self.projection(w as f32, h as f32);
         let o = FadeOpacity::default();
-        // Shift: automap units x 4 px at 2160 (HYPOTHESIS), at this layout's scale.
-        let s = self.options.shift();
-        let shift = [s.x as f32 * 4. * scale, s.y as f32 * 4. * scale];
         #[rustfmt::skip]
         let u: [f32; 20] = [
             clip[0], clip[1], clip[2], clip[3],
@@ -1283,10 +1291,10 @@ impl Automap {
         ];
         queue.write_buffer(&r.uniform, 0, bytemuck::cast_slice(&u));
         // C++ LONG conversion truncates the clipped endpoints.
-        let x0 = (clip[0] as u32).min(w);
-        let y0 = (clip[1] as u32).min(h);
-        let x1 = ((clip[0] + clip[2]) as u32).min(w);
-        let y1 = ((clip[1] + clip[3]) as u32).min(h);
+        let x0 = (clip[0].max(0.) as u32).min(w);
+        let y0 = (clip[1].max(0.) as u32).min(h);
+        let x1 = ((clip[0] + clip[2]).max(0.) as u32).min(w);
+        let y1 = ((clip[1] + clip[3]).max(0.) as u32).min(h);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -1340,5 +1348,101 @@ impl Automap {
             out.extend_from_slice(&m[y * row as usize..y * row as usize + w as usize * 4]);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+    use d2r_ui::assets::UiMode;
+
+    #[test]
+    fn clip_rect_in_viewport_anchors_1066x600_and_ultrawide_pillarbox() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+
+        let (c_wide, s_wide) = Automap::clip_rect_in_viewport(Layout::Center, [0., 0., 1066., 600.]);
+        assert_eq!(c_wide, [0., 0., 1066., 600.]);
+        near(s_wide, 600. / 2160.);
+
+        let (l_wide, sl_wide) = Automap::clip_rect_in_viewport(Layout::Left, [0., 0., 1066., 600.]);
+        near(l_wide[0], 0.);
+        near(l_wide[1], 96. * (600. / 2160.));
+        near(l_wide[2], 1066. / 3.);
+        near(l_wide[3], 200.);
+        near(sl_wide, 0.5 * (600. / 2160.));
+
+        let (r_wide, sr_wide) = Automap::clip_rect_in_viewport(Layout::Right, [0., 0., 1066., 600.]);
+        near(r_wide[0], 1066. * 2. / 3.);
+        near(r_wide[0] + r_wide[2], 1066.);
+        near(r_wide[1], 78. * (600. / 2160.));
+        near(r_wide[3], 200.);
+        near(sr_wide, 0.5 * (600. / 2160.));
+
+        let uw_vp = [320., 0., 1920., 1080.];
+        let (c_uw, s_uw) = Automap::clip_rect_in_viewport(Layout::Center, uw_vp);
+        assert_eq!(c_uw, uw_vp);
+        near(s_uw, 0.5);
+
+        let (l_uw, _) = Automap::clip_rect_in_viewport(Layout::Left, uw_vp);
+        near(l_uw[0], 320.);
+        near(l_uw[1], 48.);
+        near(l_uw[2], 640.);
+        near(l_uw[3], 360.);
+
+        let (r_uw, _) = Automap::clip_rect_in_viewport(Layout::Right, uw_vp);
+        near(r_uw[0], 1600.);
+        near(r_uw[0] + r_uw[2], 2240.);
+        near(r_uw[1], 39.);
+        near(r_uw[2], 640.);
+        near(r_uw[3], 360.);
+    }
+
+    #[test]
+    fn classic_view_projection_shifts_center_by_stock_panel_offset_only() {
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 1e-3, "{a} vs {b}");
+
+        let mode_600 = UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]);
+        let left_v = super::super::View::for_ui_mode(mode_600, true, false);
+        let right_v = super::super::View::for_ui_mode(mode_600, false, true);
+        let both_v = super::super::View::for_ui_mode(mode_600, true, true);
+
+        let (clip_l, _, shift_l) = Automap::view_projection(Layout::Center, left_v, [0, 0], 1066., 600.);
+        assert_eq!(clip_l, [0., 0., 1066., 600.]);
+        near(shift_l[0], -200.0);
+        near(clip_l[0] + clip_l[2] * 0.5 - shift_l[0], 733.0);
+
+        let (clip_r, _, shift_r) = Automap::view_projection(Layout::Center, right_v, [0, 0], 1066., 600.);
+        near(shift_r[0], 200.0);
+        near(clip_r[0] + clip_r[2] * 0.5 - shift_r[0], 333.0);
+
+        let (_, _, shift_both) = Automap::view_projection(Layout::Center, both_v, [0, 0], 1066., 600.);
+        assert_eq!(shift_both, [0., 0.]);
+
+        let (_, _, shift_mini_l) = Automap::view_projection(Layout::Left, left_v, [0, 0], 1066., 600.);
+        let (_, _, shift_mini_r) = Automap::view_projection(Layout::Right, right_v, [0, 0], 1066., 600.);
+        assert_eq!(shift_mini_l, [0., 0.]);
+        assert_eq!(shift_mini_r, [0., 0.]);
+
+        let mode_uw = UiMode::classic(Rect::new(320., 0., 1920., 1080.), [1066., 600.]);
+        let uw_left = super::super::View::for_ui_mode(mode_uw, true, false);
+        let (clip_uw, scale_uw, shift_uw) = Automap::view_projection(Layout::Center, uw_left, [10, -5], 2560., 1080.);
+        assert_eq!(clip_uw, [320., 0., 1920., 1080.]);
+        near(shift_uw[0], 10. * 4. * scale_uw - 360.0);
+        near(shift_uw[1], -5. * 4. * scale_uw);
+
+        let mode_480 = UiMode::classic(Rect::new(0., 0., 853., 480.), [853., 480.]);
+        let (_, _, shift_480_l) = Automap::view_projection(Layout::Center, super::super::View::for_ui_mode(mode_480, true, false), [0, 0], 853., 480.);
+        let (_, _, shift_480_r) = Automap::view_projection(Layout::Center, super::super::View::for_ui_mode(mode_480, false, true), [0, 0], 853., 480.);
+        near(shift_480_l[0], -160.0);
+        near(shift_480_r[0], 160.0);
+
+        let mode_480_1080p = UiMode::classic(Rect::new(0., 0., 1920., 1080.), [853., 480.]);
+        let (_, _, shift_480_scaled) = Automap::view_projection(Layout::Center, super::super::View::for_ui_mode(mode_480_1080p, true, false), [0, 0], 1920., 1080.);
+        near(shift_480_scaled[0], -360.0);
+
+        let hd = super::super::View::for_ui_mode(UiMode::Hd, true, false);
+        let (clip_hd, _, shift_hd) = Automap::view_projection(Layout::Center, hd, [0, 0], 1920., 1080.);
+        assert_eq!(clip_hd, [0., 0., 1920., 1080.]);
+        assert_eq!(shift_hd, [0., 0.]);
     }
 }

@@ -139,6 +139,10 @@ impl Window {
         self.rec.release_gpu();
         self.device = 0;
     }
+
+    pub fn set_automap_view(&mut self, mode: d2r_ui::assets::UiMode, open_left: bool, open_right: bool) {
+        self.automap.set_ui_mode(mode, open_left, open_right);
+    }
 }
 
 /// Pass the connected hero's class to the effect stream and decide whether to keep the

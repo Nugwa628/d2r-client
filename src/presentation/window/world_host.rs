@@ -1721,6 +1721,20 @@ impl Gfx {
         world.legacy_active.then_some(&world.legacy)
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn set_legacy_aspect(&mut self, aspect: d2r_render::d2r_legacy::blit::LegacyAspectMode) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.legacy.set_aspect(aspect);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_legacy_aspect_override(&mut self) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.legacy.clear_aspect_override();
+        }
+    }
+
     pub(super) fn player_busy(&self) -> bool {
         matches!(&self.world, WorldSlot::Open(world) if world.host.player_busy())
     }
@@ -3075,8 +3089,18 @@ mod tests {
             world_ui_mode(true, Some(vp)),
             UiMode::classic(d2r_ui::draw::Rect::new(240.0, 0.0, 1440.0, 1080.0), [800.0, 600.0])
         );
+        let wide_vp = LegacyUiViewport {
+            rect: [0.6, 0.0, 1918.8, 1080.0],
+            ref_size: [1066.0, 600.0],
+            aspect: LegacyAspectMode::WidescreenFit,
+        };
+        assert_eq!(
+            world_ui_mode(true, Some(wide_vp)),
+            UiMode::classic(d2r_ui::draw::Rect::new(0.6, 0.0, 1918.8, 1080.0), [1066.0, 600.0])
+        );
         // Open world that fell back to 3D HD reports UiMode::Hd instead of None.
         assert_eq!(world_ui_mode(false, Some(vp)), UiMode::Hd);
+        assert_eq!(world_ui_mode(false, Some(wide_vp)), UiMode::Hd);
         assert_eq!(world_ui_mode(false, None), UiMode::Hd);
         assert_eq!(world_ui_mode(true, None), UiMode::Hd);
     }

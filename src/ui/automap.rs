@@ -137,6 +137,35 @@ pub const KEPT: usize = 8;
 /// next drawn automap frame. Only the `--test-drivers` move script sets it.
 pub static SCRIPT_TOGGLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct View {
+    pub viewport: Option<[f32; 4]>,
+    pub classic_panel_shift_x: f32,
+}
+
+impl View {
+    pub fn for_ui_mode(mode: d2r_ui::assets::UiMode, open_left: bool, open_right: bool) -> Self {
+        match mode {
+            d2r_ui::assets::UiMode::Hd => Self::default(),
+            d2r_ui::assets::UiMode::Classic { viewport, ref_size } => {
+                let scale = if ref_size[1] > 0.0 { viewport.h / ref_size[1] } else { 1.0 };
+                let base_px = if mode.is_classic_600p() { 200.0 } else { 160.0 };
+                let classic_panel_shift_x = if open_left == open_right {
+                    0.0
+                } else if open_left {
+                    base_px * scale
+                } else {
+                    -base_px * scale
+                };
+                Self {
+                    viewport: Some([viewport.x, viewport.y, viewport.w, viewport.h]),
+                    classic_panel_shift_x,
+                }
+            }
+        }
+    }
+}
+
 /// The window's automap state.
 #[derive(Default)]
 pub struct Automap {
@@ -159,6 +188,7 @@ pub struct Automap {
     wasm_bridge: super::automap_wasm_bridge::AutomapWasmBridge,
     /// a key before the map exists
     pending: Vec<MapKey>,
+    view: View,
     /// This frame's mark labels (output pixel of the unit point, layout scale), drawn by
     /// [`super::automap_labels`] after the automap pass.
     pub labels: Vec<Label>,
@@ -244,8 +274,21 @@ impl Automap {
             self.wasm_bridge.reset();
         }
         self.pending.clear();
+        self.view = View::default();
         self.labels.clear();
         self.clip = None;
+    }
+
+    pub fn set_view(&mut self, view: View) {
+        self.view = view;
+    }
+
+    pub fn set_ui_mode(&mut self, mode: d2r_ui::assets::UiMode, open_left: bool, open_right: bool) {
+        self.view = View::for_ui_mode(mode, open_left, open_right);
+    }
+
+    pub fn view(&self) -> View {
+        self.view
     }
 
     #[cfg(feature = "world")]
@@ -487,6 +530,7 @@ impl Automap {
                 .or(store_show_party)
                 .unwrap_or_else(|| self.show_party());
             let Some(l) = self.live.as_mut() else { return };
+            l.map.view = self.view;
             if SCRIPT_TOGGLE.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 l.map.key(am::VK_M, false);
             }
@@ -929,5 +973,33 @@ mod automap_tests {
             assert!((right[2] - 640.0).abs() < 1e-4 && (right[3] - 360.0).abs() < 1e-4);
             assert!((s_right - 0.25).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn automap_view_for_ui_mode_tracks_classic_viewport_and_panel_shift() {
+        use d2r_ui::assets::UiMode;
+        use d2r_ui::draw::Rect;
+
+        let mut map = Automap::default();
+        assert_eq!(map.view(), View::default());
+
+        let classic_600 = UiMode::classic(Rect::new(320., 0., 1920., 1080.), [1066., 600.]);
+        map.set_ui_mode(classic_600, true, false);
+        assert_eq!(map.view().viewport, Some([320., 0., 1920., 1080.]));
+        assert!((map.view().classic_panel_shift_x - 360.0).abs() < 1e-3);
+
+        map.set_ui_mode(classic_600, false, true);
+        assert!((map.view().classic_panel_shift_x + 360.0).abs() < 1e-3);
+
+        map.set_ui_mode(classic_600, true, true);
+        assert_eq!(map.view().classic_panel_shift_x, 0.0);
+
+        let classic_480 = UiMode::classic(Rect::new(0., 0., 853., 480.), [853., 480.]);
+        map.set_ui_mode(classic_480, true, false);
+        assert_eq!(map.view().viewport, Some([0., 0., 853., 480.]));
+        assert!((map.view().classic_panel_shift_x - 160.0).abs() < 1e-3);
+
+        map.set_ui_mode(UiMode::Hd, true, false);
+        assert_eq!(map.view(), View::default());
     }
 }

@@ -17,10 +17,91 @@ pub fn read_legacy_options(settings: &store::Shared) -> disp_opts::LegacyVideoOp
         .unwrap_or_default()
 }
 
-fn widescreen_aspect_from_env() -> bool {
-    matches!(
-        std::env::var("D2R_LEGACY_ASPECT").ok().as_deref(),
-        Some("widescreen" | "stretch" | "fit")
+#[cfg(feature = "world")]
+fn resolve_widescreen(opts: &disp_opts::LegacyVideoOptions) -> bool {
+    use d2r_render::d2r_legacy::blit::LegacyAspectMode;
+    LegacyAspectMode::resolve(opts.widescreen) == LegacyAspectMode::WidescreenFit
+}
+
+#[cfg(not(feature = "world"))]
+fn resolve_widescreen(opts: &disp_opts::LegacyVideoOptions) -> bool {
+    std::env::var(disp_opts::LEGACY_ASPECT_ENV)
+        .ok()
+        .as_deref()
+        .and_then(disp_opts::parse_legacy_aspect_env)
+        .unwrap_or(opts.widescreen)
+}
+
+#[cfg(feature = "world")]
+fn classic_geometry_for_options(
+    opts: &disp_opts::LegacyVideoOptions,
+    output: [u32; 2],
+    widescreen: bool,
+) -> ([f32; 4], [f32; 2]) {
+    use d2r_render::d2r_legacy::blit::{compute_present_rect, LegacyAspectMode};
+    use d2r_render::d2r_legacy::renderer::LegacyResolution;
+
+    let aspect = if widescreen {
+        LegacyAspectMode::WidescreenFit
+    } else {
+        LegacyAspectMode::Pillarbox4x3
+    };
+    let res = LegacyResolution::from_option_str(&opts.resolution);
+    let (src_w, src_h) = res.effective_size((output[0], output[1]), aspect);
+    let rect = compute_present_rect(src_w, src_h, output[0], output[1], aspect);
+    (rect, [src_w as f32, src_h as f32])
+}
+
+#[cfg(not(feature = "world"))]
+fn classic_geometry_for_options(
+    opts: &disp_opts::LegacyVideoOptions,
+    output: [u32; 2],
+    widescreen: bool,
+) -> ([f32; 4], [f32; 2]) {
+    let (base_w, base_h) = if opts.resolution == "640x480" {
+        (640u32, 480u32)
+    } else {
+        (800u32, 600u32)
+    };
+    let (dst_w, dst_h) = (output[0], output[1]);
+    let (src_w, src_h) = if !widescreen || dst_w == 0 || dst_h == 0 {
+        (base_w, base_h)
+    } else {
+        let max_w = (base_h * 16) / 9;
+        let dw = u64::from(dst_w);
+        let dh = u64::from(dst_h);
+        let width = if dw * 9 >= dh * 16 {
+            max_w
+        } else if dw * 3 <= dh * 4 {
+            base_w
+        } else {
+            ((u64::from(base_h) * dw) / dh) as u32
+        };
+        (width.clamp(base_w, max_w), base_h)
+    };
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return ([0.0; 4], [src_w as f32, src_h as f32]);
+    }
+    let src_aspect = (src_w as f32) / (src_h as f32);
+    let dst_aspect = (dst_w as f32) / (dst_h as f32);
+    let (uv_scale, uv_offset) = if (dst_aspect - src_aspect).abs() < 1e-4 {
+        ([1.0f32, 1.0], [0.0f32, 0.0])
+    } else if dst_aspect > src_aspect {
+        let scale_x = dst_aspect / src_aspect;
+        ([scale_x, 1.0], [0.5 * (1.0 - scale_x), 0.0])
+    } else {
+        let scale_y = src_aspect / dst_aspect;
+        ([1.0, scale_y], [0.0, 0.5 * (1.0 - scale_y)])
+    };
+    let dw = dst_w as f32;
+    let dh = dst_h as f32;
+    let x0 = (-uv_offset[0] / uv_scale[0]) * dw;
+    let x1 = ((1.0 - uv_offset[0]) / uv_scale[0]) * dw;
+    let y0 = (-uv_offset[1] / uv_scale[1]) * dh;
+    let y1 = ((1.0 - uv_offset[1]) / uv_scale[1]) * dh;
+    (
+        [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)],
+        [src_w as f32, src_h as f32],
     )
 }
 
@@ -32,64 +113,18 @@ fn classic_ui_mode_for_options_with_aspect(
     if !opts.active {
         return d2r_ui::assets::UiMode::Hd;
     }
-    let (base_w, base_h) = if opts.resolution == "640x480" {
-        (640u32, 480u32)
-    } else {
-        (800u32, 600u32)
-    };
-    let (dst_w, dst_h) = (output[0], output[1]);
-    let (src_w, src_h) = if !widescreen || dst_w == 0 || dst_h == 0 {
-        (base_w, base_h)
-    } else {
-        let dst_aspect = (dst_w as f32) / (dst_h as f32);
-        let even_w = ((base_h as f32 * dst_aspect * 0.5).round() as u32).saturating_mul(2);
-        (even_w.clamp(base_w, 1920), base_h)
-    };
-    let viewport = if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        d2r_ui::draw::Rect::new(0.0, 0.0, 0.0, 0.0)
-    } else {
-        let (uv_scale, uv_offset) = if widescreen {
-            ([1.0f32, 1.0], [0.0f32, 0.0])
-        } else {
-            let src_aspect = (src_w as f32) / (src_h as f32);
-            let dst_aspect = (dst_w as f32) / (dst_h as f32);
-            if (dst_aspect - src_aspect).abs() < 1e-4 {
-                ([1.0, 1.0], [0.0, 0.0])
-            } else if dst_aspect > src_aspect {
-                let scale_x = dst_aspect / src_aspect;
-                ([scale_x, 1.0], [0.5 * (1.0 - scale_x), 0.0])
-            } else {
-                let scale_y = src_aspect / dst_aspect;
-                ([1.0, scale_y], [0.0, 0.5 * (1.0 - scale_y)])
-            }
-        };
-        let dw = dst_w as f32;
-        let dh = dst_h as f32;
-        let x0 = (-uv_offset[0] / uv_scale[0]) * dw;
-        let x1 = ((1.0 - uv_offset[0]) / uv_scale[0]) * dw;
-        let y0 = (-uv_offset[1] / uv_scale[1]) * dh;
-        let y1 = ((1.0 - uv_offset[1]) / uv_scale[1]) * dh;
-        d2r_ui::draw::Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
-    };
-    let ref_size = if !widescreen || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        [src_w as f32, src_h as f32]
-    } else {
-        let src_aspect = (src_w as f32) / (src_h as f32);
-        let dst_aspect = (dst_w as f32) / (dst_h as f32);
-        if (src_aspect - dst_aspect).abs() <= 0.02 {
-            [src_w as f32, src_h as f32]
-        } else {
-            [((src_h as f32) * dst_aspect).max(src_w as f32), src_h as f32]
-        }
-    };
-    d2r_ui::assets::UiMode::classic(viewport, ref_size)
+    let (rect, ref_size) = classic_geometry_for_options(opts, output, widescreen);
+    d2r_ui::assets::UiMode::classic(
+        d2r_ui::draw::Rect::new(rect[0], rect[1], rect[2], rect[3]),
+        ref_size,
+    )
 }
 
 pub fn classic_ui_mode_for_options(
     opts: &disp_opts::LegacyVideoOptions,
     output: [u32; 2],
 ) -> d2r_ui::assets::UiMode {
-    classic_ui_mode_for_options_with_aspect(opts, output, widescreen_aspect_from_env())
+    classic_ui_mode_for_options_with_aspect(opts, output, resolve_widescreen(opts))
 }
 
 /// Toggles `display.legacy_active` cleanly via `d2r_options::display::toggle_legacy_mode`
@@ -178,6 +213,7 @@ mod live {
     use std::time::{Duration, Instant};
 
     use d2_gs::d2gs::Position;
+    use d2r_render::d2r_legacy::blit::LegacyAspectMode;
     use d2r_render::d2r_legacy::cof::{delta_to_dir64, Component};
     use d2r_render::equip::colour::{ColourItem, ColourTables};
     use d2r_render::locomotion::{HeroMotion, Locomotion};
@@ -269,6 +305,7 @@ mod live {
         cast_pose_until: Option<Instant>,
         last_output: Option<LegacyFrameOutput>,
         last_opts: Option<LegacyVideoOptions>,
+        aspect_override: Option<LegacyAspectMode>,
     }
 
     impl Default for LegacyClientBridge {
@@ -295,6 +332,7 @@ mod live {
                 cast_pose_until: None,
                 last_output: None,
                 last_opts: None,
+                aspect_override: None,
             }
         }
     }
@@ -527,6 +565,25 @@ mod live {
     impl LegacyClientBridge {
         pub fn is_failed(&self) -> bool {
             self.init_failed
+        }
+
+        pub fn set_aspect(&mut self, aspect: LegacyAspectMode) {
+            self.aspect_override = Some(aspect);
+            if let Some(view) = self.view.as_mut() {
+                view.set_aspect(aspect);
+            }
+        }
+
+        pub fn clear_aspect_override(&mut self) {
+            self.aspect_override = None;
+            if let Some(view) = self.view.as_mut() {
+                view.clear_aspect_override();
+            }
+        }
+
+        #[allow(dead_code)]
+        pub fn aspect_override(&self) -> Option<LegacyAspectMode> {
+            self.aspect_override
         }
 
         pub fn last_ui_viewport(&self) -> Option<LegacyUiViewport> {
@@ -870,7 +927,10 @@ mod live {
             }
             if self.view.is_none() {
                 match LegacyWorldView::open(opts) {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        if let Some(aspect) = self.aspect_override {
+                            v.set_aspect(aspect);
+                        }
                         self.view = Some(v);
                         self.last_opts = Some(opts.clone());
                         if self.colour_tables.is_none() {
@@ -1226,6 +1286,12 @@ mod tests {
         // Startup D2R_LEGACY_MODE=1 activates Legacy mode immediately.
         let env_store = test_store(&[("D2R_LEGACY_MODE", "1")]);
         assert!(read_legacy_options(&env_store).active);
+        assert!(read_legacy_options(&env_store).widescreen);
+
+        let env_4x3 = test_store(&[(disp_opts::LEGACY_ASPECT_ENV, "4:3")]);
+        assert!(!read_legacy_options(&env_4x3).widescreen);
+        let env_16x9 = test_store(&[(disp_opts::LEGACY_ASPECT_ENV, "16:9")]);
+        assert!(read_legacy_options(&env_16x9).widescreen);
     }
 
     #[test]
@@ -1233,6 +1299,7 @@ mod tests {
         let ids = [
             disp_opts::ids::LEGACY_ACTIVE,
             disp_opts::ids::LEGACY_RESOLUTION,
+            disp_opts::ids::LEGACY_WIDESCREEN,
             disp_opts::ids::LEGACY_EMULATION,
             disp_opts::ids::LEGACY_BLENDED_SHADOWS,
             disp_opts::ids::LEGACY_LIGHTING_QUALITY,
@@ -1270,6 +1337,7 @@ mod tests {
         use d2r_ui::assets::UiMode;
 
         let mut opts = disp_opts::LegacyVideoOptions::default();
+        assert!(opts.widescreen);
         opts.active = false;
         assert_eq!(classic_ui_mode_for_options(&opts, [1920, 1080]), UiMode::Hd);
         assert_eq!(
@@ -1277,11 +1345,83 @@ mod tests {
             UiMode::Hd
         );
 
+        let no_env_override = std::env::var(disp_opts::LEGACY_ASPECT_ENV)
+            .ok()
+            .as_deref()
+            .and_then(disp_opts::parse_legacy_aspect_env)
+            .is_none();
+
         opts.active = true;
         opts.resolution = "800x600".into();
+
+        // Default widescreen (true): 1066x600 at 1920x1080 without stretch.
+        let mode_1080 = classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], opts.widescreen);
+        if no_env_override {
+            assert_eq!(classic_ui_mode_for_options(&opts, [1920, 1080]), mode_1080);
+        }
+        let UiMode::Classic { viewport, ref_size } = mode_1080 else {
+            panic!("expected Classic mode for 800x600 widescreen at 1920x1080");
+        };
+        assert_eq!(ref_size, [1066.0, 600.0]);
+        assert!(viewport.x >= 0.0 && viewport.x <= 1.0);
+        assert!(viewport.y.abs() < 1e-2);
+        assert!((viewport.w / viewport.h - 1066.0 / 600.0).abs() < 1e-4);
+        assert!((viewport.h - 1080.0).abs() < 1e-2);
+
+        // 16:10 (1920x1200): 960x600 fills the viewport without stretch.
+        let mode_1200 = classic_ui_mode_for_options_with_aspect(&opts, [1920, 1200], opts.widescreen);
+        if no_env_override {
+            assert_eq!(classic_ui_mode_for_options(&opts, [1920, 1200]), mode_1200);
+        }
+        let UiMode::Classic { viewport, ref_size } = mode_1200 else {
+            panic!("expected Classic mode for 800x600 widescreen at 1920x1200");
+        };
+        assert_eq!([viewport.x, viewport.y, viewport.w, viewport.h], [0.0, 0.0, 1920.0, 1200.0]);
+        assert_eq!(ref_size, [960.0, 600.0]);
+
+        // Ultrawide (2560x1080): clamped to 1066x600 with centered black side bars.
+        let mode_uw = classic_ui_mode_for_options_with_aspect(&opts, [2560, 1080], opts.widescreen);
+        if no_env_override {
+            assert_eq!(classic_ui_mode_for_options(&opts, [2560, 1080]), mode_uw);
+        }
+        let UiMode::Classic { viewport, ref_size } = mode_uw else {
+            panic!("expected Classic mode for 800x600 widescreen at 2560x1080");
+        };
+        assert_eq!(ref_size, [1066.0, 600.0]);
+        assert!(viewport.x > 300.0);
+        assert!(viewport.y.abs() < 1e-2);
+        assert!((viewport.w / viewport.h - 1066.0 / 600.0).abs() < 1e-4);
+        assert!((viewport.h - 1080.0).abs() < 1e-2);
+
+        // 640x480 widescreen: 853x480 at 1920x1080, 768x480 at 1920x1200.
+        opts.resolution = "640x480".into();
+        let mode_480_1080 = classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], opts.widescreen);
+        if no_env_override {
+            assert_eq!(classic_ui_mode_for_options(&opts, [1920, 1080]), mode_480_1080);
+        }
+        let UiMode::Classic { viewport, ref_size } = mode_480_1080 else {
+            panic!("expected Classic mode for 640x480 widescreen at 1920x1080");
+        };
+        assert_eq!(ref_size, [853.0, 480.0]);
+        assert!((viewport.w / viewport.h - 853.0 / 480.0).abs() < 1e-4);
+        assert!((viewport.h - 1080.0).abs() < 1e-2);
+
         let UiMode::Classic { viewport, ref_size } =
-            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], false)
+            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1200], true)
         else {
+            panic!("expected Classic mode for 640x480 widescreen at 1920x1200");
+        };
+        assert_eq!([viewport.x, viewport.y, viewport.w, viewport.h], [0.0, 0.0, 1920.0, 1200.0]);
+        assert_eq!(ref_size, [768.0, 480.0]);
+
+        // widescreen == false: 800x600 and 640x480 pillarboxed at 1920x1080.
+        opts.widescreen = false;
+        opts.resolution = "800x600".into();
+        let mode_pillar = classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], opts.widescreen);
+        if no_env_override {
+            assert_eq!(classic_ui_mode_for_options(&opts, [1920, 1080]), mode_pillar);
+        }
+        let UiMode::Classic { viewport, ref_size } = mode_pillar else {
             panic!("expected Classic mode for 800x600 pillarbox");
         };
         assert!((viewport.x - 240.0).abs() < 1e-2);
@@ -1289,14 +1429,6 @@ mod tests {
         assert!((viewport.w - 1440.0).abs() < 1e-2);
         assert!((viewport.h - 1080.0).abs() < 1e-2);
         assert_eq!(ref_size, [800.0, 600.0]);
-
-        let UiMode::Classic { viewport, ref_size } =
-            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], true)
-        else {
-            panic!("expected Classic mode for 800x600 widescreen");
-        };
-        assert_eq!([viewport.x, viewport.y, viewport.w, viewport.h], [0.0, 0.0, 1920.0, 1080.0]);
-        assert_eq!(ref_size, [1066.0, 600.0]);
 
         opts.resolution = "640x480".into();
         let UiMode::Classic { viewport, ref_size } =
@@ -1307,14 +1439,6 @@ mod tests {
         assert!((viewport.x - 240.0).abs() < 1e-2);
         assert!((viewport.w - 1440.0).abs() < 1e-2);
         assert_eq!(ref_size, [640.0, 480.0]);
-
-        let UiMode::Classic { viewport, ref_size } =
-            classic_ui_mode_for_options_with_aspect(&opts, [1920, 1080], true)
-        else {
-            panic!("expected Classic mode for 640x480 widescreen");
-        };
-        assert_eq!([viewport.x, viewport.y, viewport.w, viewport.h], [0.0, 0.0, 1920.0, 1080.0]);
-        assert_eq!(ref_size, [854.0, 480.0]);
     }
 
     #[cfg(feature = "world")]
@@ -1329,40 +1453,66 @@ mod tests {
             ("640x480", LegacyResolution::Res640x480),
             ("800x600", LegacyResolution::Res800x600),
         ] {
-            for aspect in [LegacyAspectMode::Pillarbox4x3, LegacyAspectMode::WidescreenFit] {
-                let src = res.effective_size((1920, 1080), aspect);
-                let vp = LegacyViewport::new(src, (1920, 1080), aspect, (157.0, 82.0));
-                let ui_vp = LegacyUiViewport::from_viewport(&vp);
-                let mut opts = disp_opts::LegacyVideoOptions::default();
-                opts.active = true;
-                opts.resolution = res_str.into();
-                let mode = classic_ui_mode_for_options_with_aspect(
-                    &opts,
-                    [1920, 1080],
-                    aspect == LegacyAspectMode::WidescreenFit,
-                );
-                assert_eq!(
-                    mode,
-                    UiMode::classic(
-                        d2r_ui::draw::Rect::new(
-                            ui_vp.rect[0],
-                            ui_vp.rect[1],
-                            ui_vp.rect[2],
-                            ui_vp.rect[3],
-                        ),
-                        ui_vp.ref_size,
-                    )
-                );
-                for (wx, wy) in [(157.0, 82.0), (162.5, 79.25), (150.0, 88.0)] {
-                    let (sx, sy) = vp.world_to_screen(wx, wy);
-                    let (rwx, rwy) = vp.screen_to_world(sx, sy).expect("in-bounds world point");
-                    assert!(
-                        (rwx - wx).abs() < 1e-3 && (rwy - wy).abs() < 1e-3,
-                        "roundtrip mismatch src={src:?} aspect={aspect:?}: ({wx},{wy}) -> ({sx},{sy}) -> ({rwx},{rwy})"
+            for dst in [(1920, 1080), (1920, 1200), (2560, 1080), (1024, 768)] {
+                for aspect in [LegacyAspectMode::Pillarbox4x3, LegacyAspectMode::WidescreenFit] {
+                    let src = res.effective_size(dst, aspect);
+                    let vp = LegacyViewport::new(src, dst, aspect, (157.0, 82.0));
+                    let ui_vp = LegacyUiViewport::from_viewport(&vp);
+                    let mut opts = disp_opts::LegacyVideoOptions::default();
+                    opts.active = true;
+                    opts.resolution = res_str.into();
+                    opts.widescreen = aspect == LegacyAspectMode::WidescreenFit;
+                    let mode = classic_ui_mode_for_options_with_aspect(
+                        &opts,
+                        [dst.0, dst.1],
+                        aspect == LegacyAspectMode::WidescreenFit,
                     );
+                    assert_eq!(
+                        mode,
+                        UiMode::classic(
+                            d2r_ui::draw::Rect::new(
+                                ui_vp.rect[0],
+                                ui_vp.rect[1],
+                                ui_vp.rect[2],
+                                ui_vp.rect[3],
+                            ),
+                            ui_vp.ref_size,
+                        )
+                    );
+                    for (wx, wy) in [(157.0, 82.0), (162.5, 79.25), (150.0, 88.0)] {
+                        let (sx, sy) = vp.world_to_screen(wx, wy);
+                        let (rwx, rwy) = vp.screen_to_world(sx, sy).expect("in-bounds world point");
+                        assert!(
+                            (rwx - wx).abs() < 1e-3 && (rwy - wy).abs() < 1e-3,
+                            "roundtrip mismatch dst={dst:?} src={src:?} aspect={aspect:?}: ({wx},{wy}) -> ({sx},{sy}) -> ({rwx},{rwy})"
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn legacy_bridge_retains_aspect_override_and_detects_widescreen_toggle() {
+        use d2r_render::d2r_legacy::blit::LegacyAspectMode;
+
+        let mut bridge = LegacyClientBridge::default();
+        assert_eq!(bridge.aspect_override(), None);
+
+        bridge.set_aspect(LegacyAspectMode::Pillarbox4x3);
+        assert_eq!(bridge.aspect_override(), Some(LegacyAspectMode::Pillarbox4x3));
+
+        bridge.set_aspect(LegacyAspectMode::WidescreenFit);
+        assert_eq!(bridge.aspect_override(), Some(LegacyAspectMode::WidescreenFit));
+
+        bridge.clear_aspect_override();
+        assert_eq!(bridge.aspect_override(), None);
+
+        let wide = disp_opts::LegacyVideoOptions::default();
+        let mut pillar = wide.clone();
+        pillar.widescreen = false;
+        assert_ne!(wide, pillar);
     }
 
     #[cfg(feature = "world")]

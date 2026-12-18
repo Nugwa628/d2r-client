@@ -501,52 +501,95 @@ fn panel_cursor_shift_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_PANEL_CURSOR_SHIFT").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Pure helper for ZIP 46 retail panel mouse-shift parity: returns the physical-pixel X shift matching
-/// `panel_viewport_shift` moving from `prev` to `next` subtiles (`+h/3` when a left panel opens,
-/// `-h/3` when a right panel opens, exact inverse on close).
-fn panel_cursor_shift_delta(prev: [f32; 2], next: [f32; 2], frame: [f32; 2], window: [f32; 2]) -> f32 {
-    if prev == next || frame[0] <= 0.0 || frame[1] <= 0.0 || window[0] <= 0.0 {
+fn panel_shift_frame_x(mode: d2r_ui::assets::UiMode, shift: [f32; 2], frame: [f32; 2]) -> f32 {
+    if frame[0] <= 0.0 || frame[1] <= 0.0 {
         return 0.0;
     }
-    let scale = frame[1] / 600.0;
-    let delta_frame_x = ((prev[0] - next[0]) - (prev[1] - next[1])) * 16.0 * scale;
-    delta_frame_x * (window[0] / frame[0])
+    let scale = match mode {
+        d2r_ui::assets::UiMode::Hd => frame[1] / 600.0,
+        d2r_ui::assets::UiMode::Classic { viewport, ref_size } => {
+            if ref_size[1] > 0.0 { viewport.h / ref_size[1] } else { frame[1] / 600.0 }
+        }
+    };
+    (shift[1] - shift[0]) * 16.0 * scale
 }
 
-/// Retail horizontal viewport shift in subtiles for `(left_panel_open, right_panel_open)`:
-/// - left only: `[-6.25, +6.25]` subtiles (camera moves left -> world/hero shifts RIGHT by `+200` classic px = `+h/3`).
-/// - right only: `[+6.25, -6.25]` subtiles (camera moves right -> world/hero shifts LEFT by `-200` classic px = `-h/3`).
-/// - neither or both: `[0.0, 0.0]`.
-/// Divide [`panel_viewport_shift`] by the live zoom scale each frame. This keeps the hero at the same
-/// screen offset while zooming (-360 px at 1920 x 1080 with a right panel open).
-/// `D2R_PANEL_ZOOM_CENTRE=0`: the fixed world offset (the hero drifts away while zoomed).
-fn panel_focus_shift(left_open: bool, right_open: bool) -> [f32; 2] {
-    panel_focus_from_base(panel_viewport_shift(left_open, right_open))
+fn panel_cursor_shift_delta_between(
+    prev_mode: d2r_ui::assets::UiMode,
+    prev: [f32; 2],
+    next_mode: d2r_ui::assets::UiMode,
+    next: [f32; 2],
+    frame: [f32; 2],
+    window: [f32; 2],
+) -> f32 {
+    if (prev_mode == next_mode && prev == next) || frame[0] <= 0.0 || frame[1] <= 0.0 || window[0] <= 0.0 {
+        return 0.0;
+    }
+    let prev_x = panel_shift_frame_x(prev_mode, prev, frame);
+    let next_x = panel_shift_frame_x(next_mode, next, frame);
+    (next_x - prev_x) * (window[0] / frame[0])
 }
 
-/// [`panel_focus_shift`] from an unzoomed offset already taken this frame (`last_panel_shift`).
-fn panel_focus_from_base(base: [f32; 2]) -> [f32; 2] {
+#[cfg(test)]
+fn panel_cursor_shift_delta_in_mode(
+    mode: d2r_ui::assets::UiMode,
+    prev: [f32; 2],
+    next: [f32; 2],
+    frame: [f32; 2],
+    window: [f32; 2],
+) -> f32 {
+    panel_cursor_shift_delta_between(mode, prev, mode, next, frame, window)
+}
+
+#[cfg(test)]
+fn panel_cursor_shift_delta(prev: [f32; 2], next: [f32; 2], frame: [f32; 2], window: [f32; 2]) -> f32 {
+    panel_cursor_shift_delta_in_mode(d2r_ui::assets::UiMode::Hd, prev, next, frame, window)
+}
+
+fn panel_focus_shift_in_mode(mode: d2r_ui::assets::UiMode, left_open: bool, right_open: bool) -> [f32; 2] {
+    panel_focus_from_base_in_mode(mode, panel_viewport_shift_in_mode(mode, left_open, right_open))
+}
+
+/// [`panel_focus_shift_in_mode`] from an unzoomed offset already taken this frame (`last_panel_shift`).
+/// Classic 2D has a fixed isometric pixel scale (no HD camera zoom), so zoom division applies to HD only.
+fn panel_focus_from_base_in_mode(mode: d2r_ui::assets::UiMode, base: [f32; 2]) -> [f32; 2] {
+    if mode.is_classic() {
+        return base;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var("D2R_PANEL_ZOOM_CENTRE").map_or(true, |v| v.trim() != "0")) {
         return base;
     }
-    panel_focus_shift_at(base, crate::ui::live::camera_zoom_scale())
+    panel_focus_shift_in_mode_at(mode, base, crate::ui::live::camera_zoom_scale())
 }
 
-/// [`panel_focus_shift`] for an explicit zoom scale (tests).
-fn panel_focus_shift_at(base: [f32; 2], zoom: f32) -> [f32; 2] {
+/// [`panel_focus_shift_in_mode`] for an explicit zoom scale (tests).
+fn panel_focus_shift_in_mode_at(mode: d2r_ui::assets::UiMode, base: [f32; 2], zoom: f32) -> [f32; 2] {
+    if mode.is_classic() {
+        return base;
+    }
     let zoom = zoom.max(1.0);
     [base[0] / zoom, base[1] / zoom]
 }
 
-fn panel_viewport_shift(left_open: bool, right_open: bool) -> [f32; 2] {
+#[cfg(test)]
+fn panel_focus_shift_at(base: [f32; 2], zoom: f32) -> [f32; 2] {
+    panel_focus_shift_in_mode_at(d2r_ui::assets::UiMode::Hd, base, zoom)
+}
+
+fn panel_viewport_shift_in_mode(mode: d2r_ui::assets::UiMode, left_open: bool, right_open: bool) -> [f32; 2] {
     if !panel_viewport_shift_on() || left_open == right_open {
         [0.0, 0.0]
-    } else if left_open {
-        [-6.25, 6.25]
     } else {
-        [6.25, -6.25]
+        // 480p classic shifts +-160 px (+-5.0 subtiles); 600p classic and HD shift +-200 px (+-6.25 subtiles).
+        let subtiles = if mode.is_classic() && !mode.is_classic_600p() { 5.0 } else { 6.25 };
+        if left_open { [-subtiles, subtiles] } else { [subtiles, -subtiles] }
     }
+}
+
+#[cfg(test)]
+fn panel_viewport_shift(left_open: bool, right_open: bool) -> [f32; 2] {
+    panel_viewport_shift_in_mode(d2r_ui::assets::UiMode::Hd, left_open, right_open)
 }
 
 /// Include wire NPC service / quest / trade dialogs (`item_slot` Imbue/AddSockets/
@@ -726,6 +769,7 @@ fn ui_panel_sides(ui: &UiState) -> (bool, bool) {
         || ui.waypoint.is_open()
         || ui.cube.is_open()
         || ui.vendor.is_open()
+        || ui.inv_tabs.is_side_panel_open()
         || wire_left;
     let right = ui.panel.is_open() || tree_visible;
     (left, right)
@@ -1185,8 +1229,9 @@ struct UiState {
     /// Queued softcore `0x41` respawn when the player presses `Esc` or clicks `CONTINUE`
     /// while the death banner is already visible during `LifeState::Dying` (`D2R_DEATH_RECOVERY`).
     pending_resurrect: bool,
-    /// Previous frame's `panel_viewport_shift` in subtiles.
+    /// Previous frame's `panel_viewport_shift` in subtiles and the UI mode it was computed for.
     last_panel_shift: [f32; 2],
+    last_panel_shift_mode: d2r_ui::assets::UiMode,
     /// The last travelling hero motion sent to the world and when
     /// ([`held_run_bridge`]).
     #[cfg(feature = "world")]
@@ -1223,6 +1268,7 @@ struct UiState {
     last_frame_map: ([u32; 2], [u32; 2]),
     active_ui_mode: d2r_ui::assets::UiMode,
     world_legacy_ui_mode: Option<d2r_ui::assets::UiMode>,
+    world_legacy_ui_inputs: Option<([u32; 2], String, bool)>,
     classic_mini_menu_open: bool,
 }
 
@@ -1443,8 +1489,13 @@ impl UiState {
         if !opts.active {
             return d2r_ui::assets::UiMode::Hd;
         }
-        self.world_legacy_ui_mode
-            .unwrap_or_else(|| legacy::classic_ui_mode_for_options(&opts, output))
+        let cached_matches = self.world_legacy_ui_inputs.as_ref().is_none_or(|(out, res, wide)| {
+            *out == output && *res == opts.resolution && *wide == opts.widescreen
+        });
+        if cached_matches && let Some(mode) = self.world_legacy_ui_mode {
+            return mode;
+        }
+        legacy::classic_ui_mode_for_options(&opts, output)
     }
 
     fn sync_ui_mode(&mut self, config: &Config, mode: d2r_ui::assets::UiMode) {
@@ -3900,6 +3951,7 @@ impl App {
             item_slot_service_was_open: false,
             pending_resurrect: false,
             last_panel_shift: [0.0, 0.0],
+            last_panel_shift_mode: d2r_ui::assets::UiMode::Hd,
             nopickup: false,
             last_difficulty_scaling: None,
             last_server_difficulty_scaling: None,
@@ -3919,6 +3971,7 @@ impl App {
             last_frame_map: ([0, 0], [0, 0]),
             active_ui_mode: d2r_ui::assets::UiMode::Hd,
             world_legacy_ui_mode: None,
+            world_legacy_ui_inputs: None,
             classic_mini_menu_open: false,
         })
     }
@@ -4139,22 +4192,32 @@ impl App {
         trace::mark(trace::Mark::Acquired);
         ui.begin_input_frame(&self.config);
         let (w, h) = (g.config.width, g.config.height);
+        let frame_ui_mode = ui.effective_ui_mode([w, h]);
+        let (frame_open_left, frame_open_right) = ui_panel_sides(ui);
         // When opening/closing a side panel shifts the hero
         // horizontally across the viewport, shift the mouse cursor by the matching physical X delta so held-LMB
         // walking keeps its exact retail direction instead of veering toward the panel edge.
         {
-            let (open_left, open_right) = ui_panel_sides(ui);
-            let panel_shift = panel_viewport_shift(open_left, open_right);
+            let panel_shift = panel_viewport_shift_in_mode(frame_ui_mode, frame_open_left, frame_open_right);
             let prev_shift = ui.last_panel_shift;
+            let prev_mode = ui.last_panel_shift_mode;
             ui.last_panel_shift = panel_shift;
+            ui.last_panel_shift_mode = frame_ui_mode;
             if panel_cursor_shift_on()
-                && panel_shift != prev_shift
+                && (panel_shift != prev_shift || frame_ui_mode != prev_mode)
                 && ui.cursor[0] >= 0.0
                 && ui.cursor[1] >= 0.0
             {
                 let win_size = g.window.inner_size();
                 let window_px = [win_size.width as f32, win_size.height as f32];
-                let delta_x = panel_cursor_shift_delta(prev_shift, panel_shift, [w as f32, h as f32], window_px);
+                let delta_x = panel_cursor_shift_delta_between(
+                    prev_mode,
+                    prev_shift,
+                    frame_ui_mode,
+                    panel_shift,
+                    [w as f32, h as f32],
+                    window_px,
+                );
                 if delta_x.is_finite() && delta_x.abs() > 0.5 && window_px[0] > 1.0 {
                     ui.cursor[0] = (ui.cursor[0] + delta_x).clamp(0.0, window_px[0] - 1.0);
                     if focus::window_focused(&g.window) && !hand::active() {
@@ -4178,8 +4241,7 @@ impl App {
             // The predicted focus of this frame (`play::movement`), else the server position.
             // ZIP 44 (`D2R_PANEL_VIEWPORT_SHIFT`): shift the camera focus horizontally when one side panel is
             // open while keeping `predicted_hero` at the hero's unshifted subtile.
-            let (open_left, open_right) = ui_panel_sides(ui);
-            let panel_shift = panel_focus_shift(open_left, open_right);
+            let panel_shift = panel_focus_shift_in_mode(frame_ui_mode, frame_open_left, frame_open_right);
             let focus = move_focus
                 .or_else(|| ui.snapshot.world_pointer.as_ref().and_then(|p| p.player).map(|p| [f32::from(p.x), f32::from(p.y)]))
                 .map(|p| [p[0] + panel_shift[0], p[1] + panel_shift[1]])
@@ -4298,6 +4360,9 @@ impl App {
                 frame_cursor_px,
             );
             ui.world_legacy_ui_mode = if legacy_opts.active { g.legacy_ui_mode() } else { None };
+            ui.world_legacy_ui_inputs = ui
+                .world_legacy_ui_mode
+                .map(|_| ([w, h], legacy_opts.resolution.clone(), legacy_opts.widescreen));
             if let Some(feed) = &self.config.world_casts {
                 feed.publish_fitted(world.as_ref().and_then(|_| g.fitted_whirlwind()));
             }
@@ -4447,6 +4512,7 @@ impl App {
         }
         ui.ui.hud.on_device(g.device_epoch); // A HUD pass of the previous window device is made again
         ui.ui.on_device(g.device_epoch); // Loading movie, automap, recorder
+        ui.ui.set_automap_view(ui.active_ui_mode, ui.last_panel_shift[0] < 0.0, ui.last_panel_shift[0] > 0.0);
         crate::ui::hud_pass(&mut ui.ui, &ui.overlay, &ui.snapshot, &g.device, &g.queue, &mut encoder, &view, g.config.format, [w, h], world_drawn); // Beneath the UI, as in the viewer
         // NPC names and Stash label over the automap pass, beneath HUD/panels/loadscreen.
         let automap_label_quads = crate::ui::automap_labels::prepend(
@@ -4726,7 +4792,7 @@ impl App {
         let t_ov0 = ui_frame_trace_now();
         let mut picks = if let Some(pointer) = ui.snapshot.world_pointer.as_deref() {
             let (open_left, open_right) = ui_panel_sides(ui);
-            let panel_shift = panel_focus_shift(open_left, open_right);
+            let panel_shift = panel_focus_shift_in_mode(ui_mode, open_left, open_right);
             let pick_focus = move_focus
                 .or_else(|| pointer.player.map(|p| [f32::from(p.x), f32::from(p.y)]))
                 .map(|p| [p[0] + panel_shift[0], p[1] + panel_shift[1]]);
@@ -5633,7 +5699,7 @@ impl App {
         });
         let mut frame_cursor_mode = d2r_ui::hand_cursor::CursorMode::Hand;
         trace::mark(trace::Mark::UiCustomStart);
-        let label_panel_shift = panel_focus_from_base(ui.last_panel_shift);
+        let label_panel_shift = panel_focus_from_base_in_mode(ui_mode, ui.last_panel_shift);
         let corpse_skill_active = {
             let costs = crate::casts::active_skill_costs();
             crate::casts::targets_corpse(costs, ui.snapshot.hud.left_skill)
@@ -5691,11 +5757,7 @@ impl App {
                 trading,
                 message_log.is_expanded(),
             );
-            let border_catchers = if u.mode.is_classic() {
-                Default::default()
-            } else {
-                panel_borders.map(|b| b.draw(u, [open.left, open.right])).unwrap_or_default()
-            };
+            let border_catchers = panel_borders.map(|b| b.draw(u, [open.left, open.right])).unwrap_or_default();
             hud_events = d2r_ui::playtest_hud::draw_lower(u, &lower);
             d2r_ui::playtest_hud::draw_skill_binds(u, &binds);
             // The HUD consumed the button click, so the toggle does not close the panel in the same frame.
@@ -5823,6 +5885,9 @@ impl App {
             covered.extend(cube.bounds(u));
             covered.extend(vendor.bounds(u));
             covered.extend(vendor.notice_bounds());
+            if inv_tabs.is_side_panel_open() {
+                covered.extend(inv_tabs.side_panel_bounds_for_ui(u));
+            }
             let over_widget = over_picker || npc_menu.covers(u.input.cursor);
             let covered_belt: Vec<_> = covered.iter().copied().chain(party_frame).collect();
             let belt_occluded = belt_in.blocked || over_widget || covered_belt.iter().any(|r| r.contains(u.input.cursor));
@@ -6337,9 +6402,6 @@ impl App {
             }
             // Auxiliary extra-page side panel (left place, alongside the right-side Inventory panel).
             if inv_tabs.is_side_panel_open() {
-                if inv_tabs.side_panel_bounds_for_ui(u).is_some_and(|r| r.contains(u.input.cursor)) {
-                    over_panel = true;
-                }
                 let mut contents = extra_pages_contents(&extra_items, &extra_panel_items);
                 if let (Some(contents), Some(visuals)) = (contents.as_mut(), extra_visuals.as_ref()) {
                     *contents = contents.visuals(visuals);
@@ -18464,5 +18526,121 @@ mod classic_ui_mode_tests {
             classic_skill_sheet_for(&sheets, "data/hd/global/ui/spells/skillicon.sprite"),
             Some("SPELLS/Skillicon")
         );
+    }
+
+    #[test]
+    fn classic_1066x600_panel_borders_leave_center_gap_and_wings_open() {
+        let (mut ui, _) = test_ui_state();
+        let borders = ui.panel_borders.as_ref().expect("panel borders");
+        let mode_600 = UiMode::classic(Rect::new(0., 0., 1066., 600.), [1066., 600.]);
+        let mut catchers = [None, None];
+        let _ = ui.overlay.custom(&Input::default(), 1066, 600, |u| {
+            u.set_mode(mode_600);
+            catchers = borders.draw(u, [true, true]);
+        });
+        assert_eq!(
+            catchers,
+            [Some(Rect::new(0., 0., 400., 552.)), Some(Rect::new(666., 0., 400., 552.))]
+        );
+        let occ = occlusion::Occlusion {
+            covered: catchers.into_iter().flatten().collect(),
+            ..Default::default()
+        };
+        assert!(occ.over_panel([40., 200.]), "left border frame blocks world clicks");
+        assert!(occ.over_panel([1020., 200.]), "right border frame blocks world clicks");
+        for pt in [[401., 300.], [533., 300.], [665., 300.]] {
+            assert!(!occ.over_panel(pt), "266px center gap stays open at {pt:?}");
+        }
+        for wing in [[40., 570.], [1020., 570.]] {
+            assert!(!occ.over_panel(wing), "bottom wing stays open at {wing:?}");
+        }
+
+        let mode_480 = UiMode::classic(Rect::new(0., 0., 853., 480.), [853., 480.]);
+        let mut catchers_480 = [None, None];
+        let _ = ui.overlay.custom(&Input::default(), 853, 480, |u| {
+            u.set_mode(mode_480);
+            catchers_480 = borders.draw(u, [true, true]);
+        });
+        assert_eq!(catchers_480, [None, None]);
+    }
+
+    #[test]
+    fn ui_panel_sides_recognizes_inv_tabs_and_shifts_480p_vs_600p() {
+        let (mut ui, _) = test_ui_state();
+        assert_eq!(ui_panel_sides(&ui), (false, false));
+
+        ui.inv_tabs.set_pages(vec![ExtraPageLayout {
+            page: 5,
+            cols: 10,
+            rows: 4,
+            name: "Page A".into(),
+            charm_rects: Vec::new(),
+        }]);
+        assert!(ui.inv_tabs.select_page(5));
+        ui.inv_tabs.set_side_panel_open(true);
+        assert_eq!(ui_panel_sides(&ui), (true, false));
+
+        ui.panel.set_open(true);
+        assert_eq!(ui_panel_sides(&ui), (true, true));
+
+        ui.inv_tabs.set_side_panel_open(false);
+        assert_eq!(ui_panel_sides(&ui), (false, true));
+
+        let closed = [0.0, 0.0];
+        let mode_600_1080p = UiMode::classic(Rect::new(0., 0., 1920., 1080.), [1066., 600.]);
+        let left_600 = panel_viewport_shift_in_mode(mode_600_1080p, true, false);
+        let right_600 = panel_viewport_shift_in_mode(mode_600_1080p, false, true);
+        assert_eq!(left_600, [-6.25, 6.25]);
+        assert_eq!(right_600, [6.25, -6.25]);
+        assert_eq!(panel_viewport_shift_in_mode(mode_600_1080p, true, true), closed);
+        assert!((panel_cursor_shift_delta_in_mode(mode_600_1080p, closed, left_600, [1920., 1080.], [1920., 1080.]) - 360.0).abs() < 1e-3);
+        assert!((panel_cursor_shift_delta_in_mode(mode_600_1080p, closed, right_600, [1920., 1080.], [1920., 1080.]) + 360.0).abs() < 1e-3);
+
+        let mode_600_letterbox = UiMode::classic(Rect::new(0., 100., 1066., 600.), [1066., 600.]);
+        assert!((panel_cursor_shift_delta_in_mode(mode_600_letterbox, closed, left_600, [1066., 800.], [1066., 800.]) - 200.0).abs() < 1e-3);
+
+        let mode_480_1080p = UiMode::classic(Rect::new(0., 0., 1920., 1080.), [853., 480.]);
+        let left_480 = panel_viewport_shift_in_mode(mode_480_1080p, true, false);
+        let right_480 = panel_viewport_shift_in_mode(mode_480_1080p, false, true);
+        assert_eq!(left_480, [-5.0, 5.0]);
+        assert_eq!(right_480, [5.0, -5.0]);
+        assert!((panel_cursor_shift_delta_in_mode(mode_480_1080p, closed, left_480, [1920., 1080.], [1920., 1080.]) - 360.0).abs() < 1e-3);
+        assert!((panel_cursor_shift_delta_in_mode(mode_480_1080p, closed, right_480, [1920., 1080.], [1920., 1080.]) + 360.0).abs() < 1e-3);
+
+        let mode_480_native = UiMode::classic(Rect::new(0., 0., 640., 480.), [640., 480.]);
+        assert!((panel_cursor_shift_delta_in_mode(mode_480_native, closed, left_480, [640., 480.], [640., 480.]) - 160.0).abs() < 1e-3);
+
+        // Switching HD <-> Classic 480p or Classic 600p <-> 480p with a single side panel open keeps
+        // the hero at the exact same screen-X (+-360 px at 1080p) and emits zero spurious OS cursor warp.
+        assert!(panel_cursor_shift_delta_between(UiMode::Hd, left_600, mode_480_1080p, left_480, [1920., 1080.], [1920., 1080.]).abs() < 1e-3);
+        assert!(panel_cursor_shift_delta_between(mode_600_1080p, left_600, mode_480_1080p, left_480, [1920., 1080.], [1920., 1080.]).abs() < 1e-3);
+        assert!(panel_cursor_shift_delta_between(mode_480_1080p, right_480, mode_600_1080p, right_600, [1920., 1080.], [1920., 1080.]).abs() < 1e-3);
+
+        // Classic mode skips HD camera zoom division on panel focus shifts (while HD divides by zoom).
+        assert_eq!(panel_focus_shift_in_mode_at(mode_600_1080p, left_600, 2.25), left_600);
+        assert_eq!(panel_focus_shift_in_mode_at(mode_480_1080p, right_480, 2.25), right_480);
+        let hd_zoomed = panel_focus_shift_in_mode_at(UiMode::Hd, left_600, 2.25);
+        assert!((hd_zoomed[0] - left_600[0] / 2.25).abs() < 1e-4);
+
+        // Cached world_legacy_ui_mode invalidates immediately when legacy resolution, widescreen, or extent changes.
+        ui.overlay.options.store.write().unwrap().set(disp_opts::ids::LEGACY_ACTIVE, serde_json::Value::Bool(true));
+        ui.overlay.options.store.write().unwrap().set(disp_opts::ids::LEGACY_RESOLUTION, serde_json::Value::String("800x600".into()));
+        ui.overlay.options.store.write().unwrap().set(disp_opts::ids::LEGACY_WIDESCREEN, serde_json::Value::Bool(true));
+        ui.world_legacy_ui_mode = Some(mode_600_1080p);
+        ui.world_legacy_ui_inputs = Some(([1920, 1080], "800x600".into(), true));
+        assert_eq!(ui.effective_ui_mode([1920, 1080]), mode_600_1080p);
+        ui.overlay.options.store.write().unwrap().set(disp_opts::ids::LEGACY_RESOLUTION, serde_json::Value::String("640x480".into()));
+        let predicted_480 = ui.effective_ui_mode([1920, 1080]);
+        assert!(!predicted_480.is_classic_600p(), "switching to 640x480 must not serve stale 600p mode: {predicted_480:?}");
+        ui.overlay.options.store.write().unwrap().set(disp_opts::ids::LEGACY_RESOLUTION, serde_json::Value::String("800x600".into()));
+        ui.overlay.options.store.write().unwrap().set(disp_opts::ids::LEGACY_WIDESCREEN, serde_json::Value::Bool(false));
+        let predicted_4x3 = ui.effective_ui_mode([1920, 1080]);
+        match predicted_4x3 {
+            UiMode::Classic { viewport, ref_size } => {
+                assert_eq!(ref_size, [800.0, 600.0]);
+                assert!((viewport.x - 240.0).abs() < 1e-2 && (viewport.w - 1440.0).abs() < 1e-2 && (viewport.h - 1080.0).abs() < 1e-2);
+            }
+            other => panic!("expected 4:3 classic mode, got {other:?}"),
+        }
     }
 }

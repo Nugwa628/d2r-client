@@ -324,5 +324,19 @@ mod tests {
             assert!(q.dst[0] >= corner[0] - 1e-4 && q.dst[0] + q.dst[2] <= corner[0] + corner[2] + 1e-4, "x clipped: {:?}", q.dst);
             assert!(q.dst[1] >= corner[1] - 1e-4 && q.dst[1] + q.dst[3] <= corner[1] + corner[3] + 1e-4, "y clipped: {:?}", q.dst);
         }
+
+        // Pillarboxed classic viewport clipping: labels near the viewport edge never bleed into ultrawide side bars.
+        let pillarbox = [320.0f32, 0.0, 1920.0, 1080.0];
+        let mut pb_list = DrawList::new();
+        let pb_labels = [
+            Label { text: LabelText::Npc("Charsi".into()), at: [324.0, 400.0], scale: 0.5 },
+            Label { text: LabelText::Stash, at: [2236.0, 400.0], scale: 0.5 },
+        ];
+        let pb_added = draw_into(&pb_labels, Some(pillarbox), &look, stash, &mut fonts, &mut pb_list);
+        assert!(pb_added > 0);
+        for q in &pb_list.quads {
+            assert!(q.dst[0] >= pillarbox[0] - 1e-4 && q.dst[0] + q.dst[2] <= pillarbox[0] + pillarbox[2] + 1e-4, "pillarbox x clipped: {:?}", q.dst);
+            assert!(q.dst[1] >= pillarbox[1] - 1e-4 && q.dst[1] + q.dst[3] <= pillarbox[1] + pillarbox[3] + 1e-4, "pillarbox y clipped: {:?}", q.dst);
+        }
     }
 }
