@@ -3,6 +3,8 @@
 //! that a new name is free. Keep all evidence private to this submission.
 
 use super::{CLASSIC_DIR, LocalCharacter, NATIVE_DIR, Roster, is_link};
+use d2_save::{FormatError, SaveFormat};
+use d2_tables::DataProfile;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -84,15 +86,29 @@ pub(in crate::realm_ui) struct Roots {
     history: Cell<Option<History>>,
 }
 
-/// The version of a save that belongs to another data profile (or an older format), else None.
-fn foreign_version(bytes: &[u8], data: d2_tables::DataProfile) -> Option<u32> {
-    use d2_save::{FormatError, SaveFormat};
-    let foreign = match SaveFormat::detect_for_profile(bytes, data) {
-        Ok(fmt) => fmt != SaveFormat::D2r(crate::ruleset::save_version_for(data)),
-        Err(FormatError::Extended | FormatError::RequiresImport { .. }) => true,
-        Err(_) => false,
-    };
-    foreign.then(|| u32::from_le_bytes(bytes[4..8].try_into().expect("a detected version")))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForeignSave {
+    Version(u32),
+    SharedStash,
+}
+
+/// Classify a save belonging to another version, data profile, or shared stash, else None.
+fn foreign_save(bytes: &[u8], data: DataProfile) -> Option<ForeignSave> {
+    match SaveFormat::detect_for_profile(bytes, data) {
+        Ok(fmt) if fmt != SaveFormat::D2r(crate::ruleset::save_version_for(data)) => {
+            Some(ForeignSave::Version(fmt.version()))
+        }
+        Err(
+            FormatError::Extended
+            | FormatError::OfflineExtended
+            | FormatError::RequiresImport { .. }
+            | FormatError::Version(_),
+        ) => Some(ForeignSave::Version(u32::from_le_bytes(
+            bytes[4..8].try_into().expect("a detected version"),
+        ))),
+        Err(FormatError::SharedStash) => Some(ForeignSave::SharedStash),
+        Ok(_) | Err(FormatError::Magic | FormatError::Short(_)) => None,
+    }
 }
 
 impl Roots {
@@ -223,13 +239,18 @@ impl Roots {
                 let path = root.path.join(leaf);
                 check_path(&path)?;
                 let bytes = read_image(&dir.join(leaf))?;
-                // Skip non-v105 saves (e.g. classic 1.14d v96 or older D2R v97..104) that the
-                // 3.4 roster ignores, so stray incompatible files never silently disable Create New.
-                if let Some(version) = foreign_version(&bytes, crate::native_profile::data_profile()) {
-                    eprintln!(
-                        "tcpip-ui: skipping non-3.4 save {} (version {version}) during 3.4 roster scan",
-                        path.display()
-                    );
+                // Skip valid-magic saves outside the active version so foreign saves or misnamed stashes never disable Create New.
+                if let Some(foreign) = foreign_save(&bytes, crate::native_profile::data_profile()) {
+                    match foreign {
+                        ForeignSave::Version(version) => eprintln!(
+                            "tcpip-ui: skipping non-3.4 save {} (version {version} / {version:#x}) during 3.4 roster scan",
+                            path.display()
+                        ),
+                        ForeignSave::SharedStash => eprintln!(
+                            "tcpip-ui: skipping shared stash {} during 3.4 roster scan",
+                            path.display()
+                        ),
+                    }
                     continue;
                 }
                 let c = LocalCharacter::native(path.clone(), &bytes).ok_or_else(|| {
@@ -1067,6 +1088,116 @@ mod tests {
         {
             std::os::unix::fs::symlink(&target, s.primary().join("dangling.d2s")).unwrap();
             assert!(s.nearby().unwrap().refresh().is_err());
+        }
+    }
+
+    fn foreign_header(version: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(16);
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes
+    }
+
+    fn shared_stash_header(save_version: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(16);
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&save_version.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn foreign_save_classifies_versions_shared_stash_and_malformed_headers_for_both_profiles() {
+        use d2_save::d2r::{EXTENDED_VERSION, OFFLINE_EXTENDED_VERSION};
+        let vanilla_ver = crate::ruleset::D2R_SAVE_VERSION;
+
+        for (profile, active, inactive) in [
+            (DataProfile::D2r34Vanilla, vanilla_ver, EXTENDED_VERSION),
+            (DataProfile::D2r34Extended, EXTENDED_VERSION, vanilla_ver),
+        ] {
+            assert_eq!(foreign_save(&foreign_header(active), profile), None);
+            assert_eq!(foreign_save(&foreign_header(inactive), profile), Some(ForeignSave::Version(inactive)));
+            assert_eq!(
+                foreign_save(&foreign_header(OFFLINE_EXTENDED_VERSION), profile),
+                Some(ForeignSave::Version(OFFLINE_EXTENDED_VERSION))
+            );
+            assert_eq!(foreign_save(&foreign_header(106), profile), Some(ForeignSave::Version(106)));
+            assert_eq!(foreign_save(&foreign_header(96), profile), Some(ForeignSave::Version(96)));
+            assert_eq!(foreign_save(&foreign_header(104), profile), Some(ForeignSave::Version(104)));
+            assert_eq!(foreign_save(&foreign_header(71), profile), Some(ForeignSave::Version(71)));
+            assert_eq!(
+                foreign_save(&shared_stash_header(vanilla_ver), profile),
+                Some(ForeignSave::SharedStash)
+            );
+            assert_eq!(
+                foreign_save(&shared_stash_header(EXTENDED_VERSION), profile),
+                Some(ForeignSave::SharedStash)
+            );
+            assert_eq!(foreign_save(b"not-a-save", profile), None);
+            assert_eq!(foreign_save(&MAGIC, profile), None);
+            assert_eq!(foreign_save(&[0x55, 0xaa, 0x55, 0xaa, 0x69, 0x00, 0x00], profile), None);
+            assert_eq!(foreign_save(&[], profile), None);
+        }
+        assert_eq!(foreign_save(&native(b"Hero", 7, WARLOCK), DataProfile::D2r34Vanilla), None);
+        assert_eq!(
+            foreign_save(&native(b"Hero", 7, WARLOCK), DataProfile::D2r34Extended),
+            Some(ForeignSave::Version(vanilla_ver))
+        );
+    }
+
+    #[test]
+    fn foreign_versions_and_misnamed_shared_stash_do_not_block_roster_scan() {
+        use d2_save::d2r::{EXTENDED_VERSION, OFFLINE_EXTENDED_VERSION};
+        let s = Scratch::new();
+        fs::create_dir(s.second()).unwrap();
+        let valid = s.primary().join("valid.d2s");
+        fs::write(&valid, native(b"Hero", 7, WARLOCK)).unwrap();
+        fs::write(s.primary().join("offline_ext.d2s"), foreign_header(OFFLINE_EXTENDED_VERSION)).unwrap();
+        fs::write(s.primary().join("extended.d2s"), foreign_header(EXTENDED_VERSION)).unwrap();
+        fs::write(s.primary().join("future.d2s"), foreign_header(106)).unwrap();
+        fs::write(s.primary().join("classic.d2s"), foreign_header(96)).unwrap();
+        fs::write(s.second().join("older_d2r.d2s"), foreign_header(104)).unwrap();
+        fs::write(
+            s.second().join("stash.d2s"),
+            shared_stash_header(crate::ruleset::D2R_SAVE_VERSION),
+        )
+        .unwrap();
+
+        let scan = s.nearby().unwrap();
+        let rows = scan.read().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].row.name, "Hero");
+        assert_eq!(rows[0].path, valid);
+
+        let expected = vec![("Hero".to_owned(), valid.clone())];
+        assert_eq!(scan.refresh().unwrap(), expected);
+        assert_eq!(scan.refresh().unwrap(), expected);
+
+        let created = s.primary().join("created.d2s");
+        fs::write(&created, native(b"Created", 7, WARLOCK)).unwrap();
+        assert_eq!(
+            scan.refresh().unwrap(),
+            vec![("Created".to_owned(), created), ("Hero".to_owned(), valid)]
+        );
+    }
+
+    #[test]
+    fn bad_magic_and_truncated_saves_still_abort_roster_scan() {
+        let s = Scratch::new();
+        fs::create_dir(s.second()).unwrap();
+        fs::write(s.primary().join("valid.d2s"), native(b"Hero", 7, WARLOCK)).unwrap();
+        let corrupt = s.second().join("corrupt.d2s");
+        for bad in [
+            b"not-a-save".as_slice(),
+            &MAGIC,
+            &[0x55, 0xaa, 0x55, 0xaa, 0x69, 0x00, 0x00],
+            b"",
+        ] {
+            fs::write(&corrupt, bad).unwrap();
+            assert!(s.nearby().unwrap().refresh().is_err());
+            assert!(s.nearby().unwrap().read().is_err());
         }
     }
 }
