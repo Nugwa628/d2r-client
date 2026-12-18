@@ -1362,10 +1362,15 @@ impl LiveItems {
             Some(ItemBase::Ear { class, level, name }) => (Some(name.clone()), Some(HoverEarOwner { class: *class, level: *level })),
             _ => (None, None),
         };
+        // An owned 0x9D packet with a unit owner is never vendor stock even when 0x2000 (IN_STORE) is set.
+        let owned_unit = packet.owner.is_some_and(|owner| !owner.is_none());
         let trade_grid =
             matches!(packet.item.location, Some(ItemLocation::Stored { page: Some(InvPage::Trade | InvPage::TradeOffer), .. }));
-        let personal_grid =
-            matches!(packet.item.location, Some(ItemLocation::Stored { page: Some(InvPage::Cube | InvPage::Inventory | InvPage::Stash), .. }));
+        let personal_grid = match packet.item.location {
+            Some(ItemLocation::Stored { page: Some(InvPage::Cube | InvPage::Inventory | InvPage::Stash | InvPage::Belt), .. }) => true,
+            Some(ItemLocation::Stored { page: Some(InvPage::Other(page)), .. }) => page == EXTRA_PAGE_IDS[1],
+            _ => false,
+        };
         // Newly created items carry 0x2000 (ITEMFLAG_NEW / IN_STORE) until save/reload; trade grid
         // placements are never vendor stock even when that bit is set.
         let own_container_put =
@@ -1378,12 +1383,12 @@ impl LiveItems {
                 | (ItemAction::RemoveFromBelt | ItemAction::SwapInBelt | ItemAction::SwapInContainer, Some(ItemMode::OnCursor)) => {
                     matches!(packet.item.location, Some(ItemLocation::Stored { page: None, .. }))
                 }
-                (ItemAction::SwapInContainer, Some(ItemMode::Stored)) => personal_grid,
+                (ItemAction::SwapInContainer | ItemAction::AddQuantity, Some(ItemMode::Stored)) => personal_grid,
                 _ => false,
             };
         let shop = packet.action == ItemAction::AddToShop
             || packet.action == ItemAction::RemoveFromShop
-            || (!own_container_put && !carried_move && flags.is_some_and(|f| f.has(ItemFlags::IN_STORE)));
+            || (!owned_unit && !own_container_put && !carried_move && flags.is_some_and(|f| f.has(ItemFlags::IN_STORE)));
         let place = place_of(packet, shop);
         let holder = match packet.owner {
             Some(owner) if owner.is_none() => Holder::Unknown,
@@ -6582,6 +6587,85 @@ Odd	odd	1	1	x
 
         let cursor = l.cursor_view().unwrap();
         assert_eq!(cursor.classic_art.as_deref(), Some("data/global/items/invhax.dc6"));
+    }
+
+    #[test]
+    fn owned_update_stats_with_in_store_flag_keeps_socketed_runeword_in_personal_grids() {
+        let mut l = live();
+        let initial_flags = F | ItemFlags::IN_STORE | ItemFlags::SOCKETED;
+        let runeword_flags = initial_flags | ItemFlags::RUNEWORD;
+        let filler_flags = F | ItemFlags::IN_STORE;
+        let cases = [
+            (InvPage::Inventory, Place::Bag { x: 2, y: 1 }, 301u32, 311u32, 2u8, 1u8),
+            (InvPage::Stash, Place::Stash { x: 1, y: 2 }, 302, 312, 1, 2),
+            (InvPage::Cube, Place::Cube { x: 0, y: 0 }, 303, 313, 0, 0),
+            (InvPage::Belt, Place::Extra { page: EXTRA_PAGE_IDS[0], x: 1, y: 1 }, 304, 314, 1, 1),
+        ];
+
+        for (page, expected_place, parent_id, filler_id, x, y) in cases {
+            l.apply(&world(
+                ItemAction::PutInContainer,
+                parent_id,
+                bits(initial_flags, ItemMode::Stored, stored(x, y, Some(page)), code(b"cap ")),
+            ));
+            l.apply(&owned(
+                ItemAction::UpdateStats,
+                parent_id,
+                (UNIT_PLAYER, ME),
+                bits(runeword_flags, ItemMode::Stored, stored(x, y, Some(page)), code(b"cap ")),
+            ));
+            l.apply(&owned(
+                ItemAction::ItemInSocket,
+                filler_id,
+                (UNIT_ITEM, parent_id),
+                bits(filler_flags, ItemMode::Socketed, stored(0, 0, None), code(b"hp1 ")),
+            ));
+
+            let parent = l.get(parent_id).expect("updated socketed parent tracked");
+            assert_eq!(parent.place, expected_place);
+            assert_eq!(parent.holder, Holder::Unit { unit_type: UNIT_PLAYER, unit_id: ME });
+            assert!(l.is_local(parent));
+            assert!(parent.flags.is_some_and(|f| f.has(ItemFlags::RUNEWORD)));
+
+            let filler = l.get(filler_id).expect("socket filler tracked");
+            assert_eq!(filler.place, Place::Socket { parent: parent_id });
+            assert_eq!(filler.holder, Holder::Parent(parent_id));
+            assert_eq!(l.socketed(parent_id).iter().map(|i| i.id).collect::<Vec<_>>(), [filler_id]);
+        }
+
+        let bag_view = l.view();
+        assert_eq!(bag_view.items.iter().map(|i| (i.id, i.location)).collect::<Vec<_>>(), [(301, Location::Bag { column: 2, row: 1 })]);
+        assert!(l.items().all(|item| !matches!(item.place, Place::Shop { .. })));
+    }
+
+    #[test]
+    fn add_quantity_with_in_store_flag_keeps_stackable_in_bag() {
+        let mut l = live();
+        let flags = F | ItemFlags::IN_STORE;
+        l.apply(&world(
+            ItemAction::PutInContainer,
+            401,
+            bits(flags, ItemMode::Stored, stored(3, 0, Some(InvPage::Inventory)), code(b"hp1 ")),
+        ));
+        l.apply(&world(
+            ItemAction::AddQuantity,
+            401,
+            bits(flags, ItemMode::Stored, stored(3, 0, Some(InvPage::Inventory)), code(b"hp1 ")),
+        ));
+
+        let item = l.get(401).expect("stackable item tracked");
+        assert_eq!(item.place, Place::Bag { x: 3, y: 0 });
+        assert_eq!(item.holder, Holder::Own);
+        assert!(l.is_local(item));
+        assert_eq!(l.view().items.iter().map(|i| (i.id, i.location)).collect::<Vec<_>>(), [(401, Location::Bag { column: 3, row: 0 })]);
+
+        l.apply(&world(
+            ItemAction::AddToShop,
+            402,
+            bits(flags, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), code(b"hp1 ")),
+        ));
+        let shop = l.get(402).expect("vendor stock tracked");
+        assert_eq!((shop.place, shop.holder), (Place::Shop { x: 0, y: 0 }, Holder::Vendor));
     }
 
 }
