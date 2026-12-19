@@ -92,9 +92,9 @@ pub struct MonsterClassView {
     pub npc: bool,
     /// Monstats `interact` (`MonsterEntry::interact`); false when unresolved.
     pub interact: bool,
-    /// Monstats `killable` (`MonsterEntry::killable`); false when unresolved.
+    /// Monstats `killable` (`MonsterEntry::killable`); true when unresolved.
     pub killable: bool,
-    /// Monstats2 `isSel` without `noSel` (`MonsterEntry::selectable`); false when unresolved.
+    /// Monstats2 `isSel` without `noSel` (`MonsterEntry::selectable`); true when unresolved or `monstats2.txt` is missing.
     pub selectable: bool,
     /// Why the name or the entity is missing (the catalog's UNRESOLVED text); `None` when both resolved.
     pub unresolved: Option<String>,
@@ -144,8 +144,8 @@ impl MonsterClassView {
                 entity_folder: None,
                 npc: false,
                 interact: false,
-                killable: false,
-                selectable: false,
+                killable: true,
+                selectable: true,
                 unresolved: Some("UNRESOLVED: no installed monster catalog".into()),
                 velocity: None,
                 size_x: None,
@@ -173,8 +173,8 @@ impl MonsterClassView {
                     entity_folder: None,
                     npc: false,
                     interact: false,
-                    killable: false,
-                    selectable: false,
+                    killable: true,
+                    selectable: true,
                     unresolved: Some(e.to_string()),
                     velocity: None,
                     size_x: None,
@@ -201,6 +201,7 @@ impl MonsterClassView {
             Ok(e) => (Some(e.path), Some(e.folder)),
             Err(_) => (None, None),
         };
+        let monstats2_missing = catalog.missing().iter().any(|(path, _)| path == d2r_assets::monster_catalog::MONSTATS2);
         Self {
             class,
             id: Some(entry.id.clone()),
@@ -212,7 +213,7 @@ impl MonsterClassView {
             npc: entry.npc,
             interact: entry.interact,
             killable: entry.killable,
-            selectable: entry.selectable,
+            selectable: entry.selectable || monstats2_missing,
             unresolved: (!problems.is_empty()).then(|| problems.join("; ")),
             velocity: entry.velocity,
             size_x: entry.size_x,
@@ -2544,5 +2545,56 @@ mod tests {
         r.apply_cast(ServerUnitId(IMP), target, IMP_TELEPORT);
         let tower = r.get(ServerUnitId(TOWER)).unwrap().spawn;
         assert_eq!(link(&r, IMP), Some((TOWER, tower)), "the cast target seats the attached imp");
+    }
+
+    #[test]
+    fn killable_and_selectable_fail_open_when_catalog_class_or_monstats2_is_missing() {
+        use d2r_assets::monster_catalog::{DEFAULT_LANGUAGE, MONSTATS, MONSTATS2, MonsterCatalog, MonsterFiles};
+
+        struct MemFiles(HashMap<&'static str, Vec<u8>>);
+        impl MonsterFiles for MemFiles {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.0.get(rel).cloned().ok_or_else(|| format!("{rel} missing"))
+            }
+            fn contains(&self, _rel: &str) -> bool {
+                false
+            }
+        }
+
+        let mut no_catalog = MonsterRegistry::new(None);
+        let unresolved = no_catalog.class(MonsterClassId(19));
+        assert_eq!((unresolved.killable, unresolved.selectable), (true, true));
+
+        let monstats = concat!(
+            "Id\t*hcIdx\tMonStatsEx\tenabled\tkillable\n",
+            "combat1\t0\tcombat1\t1\t1\n",
+            "dummy1\t1\tdummy1\t1\t0\n",
+        );
+        let monstats2 = "Id\tisSel\tnoSel\ncombat1\t1\t\ndummy1\t\t\n";
+
+        let without_ms2 = Arc::new(MonsterCatalog::load(
+            &MemFiles(HashMap::from([(MONSTATS, monstats.as_bytes().to_vec())])),
+            DEFAULT_LANGUAGE,
+        ));
+        let mut reg_no_ms2 = MonsterRegistry::new(Some(without_ms2));
+        let combat_no_ms2 = reg_no_ms2.class(MonsterClassId(0));
+        let dummy_no_ms2 = reg_no_ms2.class(MonsterClassId(1));
+        let unknown_class = reg_no_ms2.class(MonsterClassId(99));
+        assert_eq!((combat_no_ms2.killable, combat_no_ms2.selectable), (true, true));
+        assert_eq!((dummy_no_ms2.killable, dummy_no_ms2.selectable), (false, true));
+        assert_eq!((unknown_class.killable, unknown_class.selectable), (true, true));
+
+        let with_ms2 = Arc::new(MonsterCatalog::load(
+            &MemFiles(HashMap::from([
+                (MONSTATS, monstats.as_bytes().to_vec()),
+                (MONSTATS2, monstats2.as_bytes().to_vec()),
+            ])),
+            DEFAULT_LANGUAGE,
+        ));
+        let mut reg_with_ms2 = MonsterRegistry::new(Some(with_ms2));
+        let combat = reg_with_ms2.class(MonsterClassId(0));
+        let dummy = reg_with_ms2.class(MonsterClassId(1));
+        assert_eq!((combat.killable, combat.selectable), (true, true));
+        assert_eq!((dummy.killable, dummy.selectable), (false, false));
     }
 }

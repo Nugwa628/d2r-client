@@ -2426,7 +2426,7 @@ impl LiveItems {
                 entry.socket_total(*wire, *item_level).unwrap_or(*wire)
             }
             InstanceTail::Decoded { sockets_filled, .. } if *sockets_filled > 0 => *sockets_filled,
-            _ => u8::try_from(filler_codes.len()).ok()?,
+            _ => return None,
         };
         let recipe = catalog.match_runeword(entry, socket_total, &filler_codes)?;
         Some((recipe.display_name()?.to_owned(), entry.display_name.clone()))
@@ -6764,6 +6764,16 @@ Odd	odd	1	1	x
             bits(F | ItemFlags::COMPACT_SAVE, ItemMode::Socketed, stored(0, 0, None), code(b"r02 ")),
         ));
 
+        let mut undecoded = axe(520, ItemQuality::Normal, F | ItemFlags::SOCKETED | ItemFlags::RUNEWORD, normal(), 4);
+        undecoded.item.runeword = Some(0);
+        l.apply(&undecoded);
+        l.apply(&owned(
+            ItemAction::ItemInSocket,
+            521,
+            (UNIT_ITEM, 520),
+            bits(F | ItemFlags::COMPACT_SAVE, ItemMode::Socketed, stored(0, 0, None), code(b"r01 ")),
+        ));
+
         let v = l.view();
         let rw = v.items.iter().find(|i| i.id == 500).expect("matched runeword in bag");
         assert_eq!(rw.label, "Iron Word");
@@ -6773,6 +6783,10 @@ Odd	odd	1	1	x
         let bad = v.items.iter().find(|i| i.id == 510).expect("unmatched runeword in bag");
         assert_eq!(bad.label, "Hand Axe");
         assert_eq!(bad.hover.name, NameStatus::Unresolved);
+
+        let pending = v.items.iter().find(|i| i.id == 520).expect("undecoded-tail runeword in bag");
+        assert_eq!(pending.label, "Hand Axe");
+        assert_eq!(pending.hover.name, NameStatus::Unresolved);
     }
 
 }

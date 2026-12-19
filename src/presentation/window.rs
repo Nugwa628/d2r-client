@@ -1056,6 +1056,7 @@ struct UiState {
     char_panel: CharacterPanel,
     char_side_layout: Option<CharacterPanelLayout>,
     char_side_panel: StatBookSidePanel,
+    desired_tabs_placement: d2r_ui::stat_book::TabsPlacement,
     /// The stat book's tabs over the character panel; plain until a mod supplies a `statbook.txt`.
     stat_book: d2r_ui::stat_book::StatBookState,
     /// The mod generation the stat book and the reference panel host were last synced to.
@@ -1483,6 +1484,11 @@ impl UiState {
         legacy::classic_ui_mode_for_options(&opts, output)
     }
 
+    fn sync_stat_book_tabs_placement(&mut self) {
+        let effective = info_panels::effective_tabs_placement(self.desired_tabs_placement, self.char_side_layout.is_some());
+        self.stat_book.set_tabs_placement(effective);
+    }
+
     fn sync_ui_mode(&mut self, config: &Config, mode: d2r_ui::assets::UiMode) {
         let was_classic = self.active_ui_mode.is_classic();
         self.active_ui_mode = mode;
@@ -1493,6 +1499,7 @@ impl UiState {
         self.char_layout = CharacterPanelLayout::load_for(&self.overlay.assets, mode).ok();
         self.char_side_layout = CharacterPanelLayout::load_side_panel_for(&self.overlay.assets, mode).ok();
         self.char_side_panel.cancel_pointer();
+        self.sync_stat_book_tabs_placement();
         self.tree_layout = SkillTreeLayout::load_for(&self.overlay.assets, mode).ok();
         self.stash_layout = StashLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
         self.stash.ensure_expansion_tabs_loaded_for(&self.overlay.assets, mode);
@@ -1525,6 +1532,7 @@ impl UiState {
         self.layout = InventoryLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
         self.char_layout = CharacterPanelLayout::load_for(&self.overlay.assets, mode).ok();
         self.char_side_layout = CharacterPanelLayout::load_side_panel_for(&self.overlay.assets, mode).ok();
+        self.sync_stat_book_tabs_placement();
         self.target_layout = TargetLayout::load(&self.overlay.assets);
         self.adv_layout = AdvancedStatsLayout::load(&self.overlay.assets).ok();
         self.tree_layout = SkillTreeLayout::load_for(&self.overlay.assets, mode).ok();
@@ -3815,8 +3823,9 @@ impl App {
         let belt_labels = model::belt_labels(&keys, &|k| overlay.assets.strings.get(k).cloned());
         let menu_keys = model::menu_key_labels(&keys, &|k| overlay.assets.strings.get(k).cloned());
         let skill_keys = model::skill_key_labels(&keys, &|k| overlay.assets.strings.get(k).cloned());
+        let desired_tabs_placement = info_panels::tabs_placement_setting::load();
         let mut stat_book = d2r_ui::stat_book::StatBookState::plain();
-        stat_book.set_tabs_placement(info_panels::tabs_placement_setting::load());
+        stat_book.set_tabs_placement(info_panels::effective_tabs_placement(desired_tabs_placement, char_side_layout.is_some()));
         Ok(UiState {
             chronicle: Default::default(),
             #[cfg(d2r_world_host)]
@@ -3840,6 +3849,7 @@ impl App {
             char_panel: CharacterPanel::default(),
             char_side_layout,
             char_side_panel: StatBookSidePanel::default(),
+            desired_tabs_placement,
             stat_book,
             info_generation: None,
             stat_spend_press: stat_spend_press::StatSpendPress::default(),
@@ -5570,6 +5580,7 @@ impl App {
         let mut cards_drawn: Vec<item_hints::DrawnCard> = Vec::new();
         let (panel, layout, char_panel, char_layout) = (&mut ui.panel, ui.layout.as_ref(), &mut ui.char_panel, ui.char_layout.as_ref());
         let (char_side_panel, char_side_layout) = (&mut ui.char_side_panel, ui.char_side_layout.as_ref());
+        let desired_tabs_placement = &mut ui.desired_tabs_placement;
         let stat_book = &mut ui.stat_book;
         let (pinned_belt, target_layout, target_strings) = (ui.belt_panel, &ui.target_layout, &ui.target_strings);
         let gold_layout = match (gold_for, ui.bank_gold_layouts.as_ref()) {
@@ -5993,21 +6004,30 @@ impl App {
                 d2r_ui::ground_labels::paint(u, &look, &shown, &frame.placed, frame.selected.filter(|_| !pointer_moved_after_press), labels_under);
                 ground_target = ground_target_with_nopickup(frame.target, nopickup, show_all);
             }
-            let side_book_covered = inventory_catcher.is_some_and(|r| r.contains(u.input.cursor))
+            let side_book_covered = over_picker
+                || inventory_catcher.is_some_and(|r| r.contains(u.input.cursor))
                 || stash_layout.filter(|_| stash.is_open()).is_some_and(|l| StashPanel::bounds(u, l).contains(u.input.cursor))
                 || tree_layout.filter(|_| tree_visible).is_some_and(|l| SkillTreePanel::bounds(u, l).contains(u.input.cursor))
                 || (inv_tabs.is_side_panel_open()
-                    && inv_tabs.side_panel_bounds_for_ui(u).is_some_and(|r| r.contains(u.input.cursor)));
+                    && inv_tabs.side_panel_bounds_for_ui(u).is_some_and(|r| r.contains(u.input.cursor)))
+                || cube.bounds(u).is_some_and(|r| r.contains(u.input.cursor))
+                || vendor.bounds(u).is_some_and(|r| r.contains(u.input.cursor))
+                || npc_menu.covers(u.input.cursor)
+                || chat_window.covers(u, chat_box.is_open());
             if book_layout.is_some() != stat_book.is_open() {
                 if book_layout.is_some() { stat_book.open() } else { stat_book.close() }
             }
+            let mut book_click_consumed = false;
             if let Some(layout) = &book_layout {
                 let idle = Input { cursor: [-1., -1.], dt: u.input.dt, ..Default::default() };
                 let blocked = gold_was_open || notice_modal || (side_active && side_book_covered);
                 let input = if blocked { &idle } else { u.input };
                 let style = d2r_ui::text::Style::new(d2r_ui::mod_panel::PanelTheme::default().face, layout.line_h * 0.62 / u.scale.max(f32::EPSILON), [1.; 4]);
                 let outcome = stat_book.pointer(layout, input, u.st.time, &|s| u.text_width(s, &style));
+                book_click_consumed = outcome.tabs_toggle_clicked || outcome.advanced_clicked;
                 if outcome.tabs_toggle_clicked {
+                    char_panel.cancel_pointer();
+                    char_side_panel.cancel_pointer();
                     (side_active, book_layout) = info_panels::active_book_layout(
                         u,
                         char_panel.is_open(),
@@ -6019,6 +6039,7 @@ impl App {
             }
             for event in stat_book.take_events() {
                 if let d2r_ui::stat_book::StatBookEvent::TabsPlacementToggled { placement } = event {
+                    *desired_tabs_placement = placement;
                     info_panels::tabs_placement_setting::save_default(placement);
                 }
             }
@@ -6256,7 +6277,12 @@ impl App {
                 overlays.draw_hud_layer(u, &frame);
             }
             let book_tabs_hover = !side_active && book_layout.as_ref().is_some_and(|b| !b.themed && b.tab_strip.contains(u.input.cursor));
-            with_character_pointer(u, gold_was_open || notice_modal || book_tabs_hover, char_panel, adv, |u, char_panel, adv| {
+            with_character_pointer(
+                u,
+                gold_was_open || notice_modal || book_tabs_hover || book_click_consumed,
+                char_panel,
+                adv,
+                |u, char_panel, adv| {
                 // One pass for every view: a themed book keeps the panel chrome under each tab, sheet controls only on the sheet.
                 if !sheet_view && !themed {
                     char_panel.cancel_pointer();
@@ -6288,13 +6314,21 @@ impl App {
                     }
                 }
             });
-            if side_active
+            if !char_panel.is_open() {
+                char_side_panel.cancel_pointer();
+                stat_book.close();
+            } else if side_active
                 && let (Some(side_layout), Some(layout)) = (char_side_layout, &book_layout)
             {
                 let hero = info_panels::HeroStats { snapshot: &ui.snapshot, tables: &ui.tables, strings: &u.assets.strings };
-                with_side_book_pointer(u, gold_was_open || notice_modal || side_book_covered, char_side_panel, |u, side_panel| {
-                    side_panel.draw(u, side_layout, stat_book, layout, &hero);
-                });
+                with_side_book_pointer(
+                    u,
+                    gold_was_open || notice_modal || side_book_covered || book_click_consumed,
+                    char_side_panel,
+                    |u, side_panel| {
+                        side_panel.draw(u, side_layout, stat_book, layout, &hero);
+                    },
+                );
             } else {
                 char_side_panel.cancel_pointer();
                 if let Some(layout) = &book_layout {
@@ -14042,10 +14076,23 @@ mod info_panels {
     /// Fixed-point stats (itemstatcost `ValShift`) are shifted down by this many bits; every installed one uses 8.
     const VALUE_SHIFT: u32 = 8;
 
-    pub(super) fn top_book_layout(u: &Ui<'_>, char_layout: &CharacterPanelLayout, book: &StatBookState) -> StatBookLayout {
+    pub(super) fn effective_tabs_placement(desired: TabsPlacement, has_side_layout: bool) -> TabsPlacement {
+        if has_side_layout { desired } else { TabsPlacement::Top }
+    }
+
+    pub(super) fn top_book_layout(
+        u: &Ui<'_>,
+        char_layout: &CharacterPanelLayout,
+        book: &StatBookState,
+        allow_side_toggle: bool,
+    ) -> StatBookLayout {
         let line_h = (u.h * LINE_HEIGHT).round().max(1.);
-        CharacterPanel::stat_book_layout(u, char_layout, book, line_h)
-            .unwrap_or_else(|| book_layout(book, CharacterPanel::bounds(u, char_layout), u.h, None))
+        let mut layout = CharacterPanel::stat_book_layout(u, char_layout, book, line_h)
+            .unwrap_or_else(|| book_layout(book, CharacterPanel::bounds(u, char_layout), u.h, None));
+        if !allow_side_toggle {
+            layout.tabs_toggle = None;
+        }
+        layout
     }
 
     pub(super) fn active_book_layout(
@@ -14063,7 +14110,7 @@ mod info_panels {
         {
             return (true, Some(StatBookSidePanel::stat_book_layout(u, side, book)));
         }
-        (false, char_layout.map(|l| top_book_layout(u, l, book)))
+        (false, char_layout.map(|l| top_book_layout(u, l, book, side_layout.is_some())))
     }
 
     pub(super) fn route_advanced_stats_action(themed_book: bool, action: Option<PanelAction>, book: &mut StatBookState) -> bool {
@@ -14889,6 +14936,79 @@ mod info_panels {
             assert!(book.select_tab(0));
             assert!(!route_advanced_stats_action(false, Some(PanelAction::ToggleAdvancedStats), &mut book));
             assert_eq!(book.view(), BookView::Sheet);
+        }
+
+        #[test]
+        fn missing_side_layout_forces_top_placement_and_restores_side_when_available() {
+            use d2r_ui::assets::{Assets, UiMode};
+            use d2r_ui::text::Fonts;
+            use d2r_ui::ui::{Input as UiInput, Ui, UiState as EngineUiState};
+            use serde_json::json;
+            use std::collections::HashMap;
+
+            let font = super::super::world_drop_tests::synthetic_test_box_font();
+            let assets = Assets::synthetic(Default::default(), vec![font], HashMap::new());
+            let mut fonts = Fonts::new(&assets).expect("synthetic font");
+            let mut st = EngineUiState::default();
+            let inp = UiInput::default();
+            let ui = Ui::new(&assets, &mut fonts, &inp, &mut st, 1920, 1080);
+
+            let mut book = StatBookState::plain();
+            let count = book.tabs().count() as usize;
+            let mut top_tabs = Vec::new();
+            for i in 0..count {
+                top_tabs.push(json!({
+                    "type": "TextBoxWidget",
+                    "name": format!("SbTab{i}SelectedLabel"),
+                    "fields": {"rect": {"x": 80 + 100 * i as i32, "y": 100, "width": 90, "height": 50}, "text": format!("T{i}"), "visible": false}
+                }));
+            }
+            let top_tree = json!({
+                "type": "CharacterStatsPanel",
+                "name": "CharacterStatsPanel",
+                "fields": {"rect": {"x": 80, "y": -650, "width": 1160, "height": 1500}, "anchor": {"x": 0.0, "y": 0.5}},
+                "children": [
+                    {"type": "Widget", "name": "StatBookTabs", "fields": {"rect": {"x": 0, "y": 0}}, "children": top_tabs},
+                    {"type": "ImageWidget", "name": "SbPageBody", "fields": {"rect": {"x": 40, "y": 200, "width": 1080, "height": 1200}, "visible": false}},
+                    {"type": "ButtonWidget", "name": "SbTabsToggle", "fields": {"rect": {"x": 1040, "y": 210, "width": 60, "height": 60}, "visible": false}}
+                ]
+            });
+            let side_tabs: Vec<_> = (1..count)
+                .map(|i| json!({
+                    "type": "TextBoxWidget",
+                    "name": format!("SbTab{i}SelectedLabel"),
+                    "fields": {"rect": {"x": 40, "y": 120 + 80 * i as i32, "width": 120, "height": 60}, "text": format!("S{i}"), "visible": false}
+                }))
+                .collect();
+            let side_tree = json!({
+                "type": "Panel",
+                "name": "statbook/SbSidePanel",
+                "fields": {"rect": {"x": 1300, "y": -650, "width": 1200, "height": 1500}, "anchor": {"x": 0.0, "y": 0.5}},
+                "children": [
+                    {"type": "Widget", "name": "StatBookTabs", "fields": {"rect": {"x": 0, "y": 0}}, "children": side_tabs},
+                    {"type": "ButtonWidget", "name": "SbTabsToggle", "fields": {"rect": {"x": 1080, "y": 140, "width": 60, "height": 60}, "visible": true}}
+                ]
+            });
+            let profile = assets.profile_for(UiMode::Hd);
+            let top_char = CharacterPanelLayout::from_tree_for(&top_tree, profile, UiMode::Hd).unwrap();
+            let side_panel = CharacterPanelLayout::from_side_panel_tree_for(&side_tree, profile, UiMode::Hd).unwrap();
+
+            let desired = TabsPlacement::Side;
+            book.open();
+            book.set_tabs_placement(effective_tabs_placement(desired, false));
+            assert_eq!(book.tabs_placement(), TabsPlacement::Top);
+            assert!(book.select_tab(0));
+            assert_eq!(book.view(), BookView::Sheet);
+            let (side_active, top_without_side) = active_book_layout(&ui, true, Some(&top_char), None, &book);
+            assert!(!side_active);
+            assert_eq!(top_without_side.expect("top book layout").tabs_toggle, None);
+
+            book.set_tabs_placement(effective_tabs_placement(desired, true));
+            assert_eq!(book.tabs_placement(), TabsPlacement::Side);
+            assert_ne!(book.view(), BookView::Sheet);
+            let (side_active, side_layout) = active_book_layout(&ui, true, Some(&top_char), Some(&side_panel), &book);
+            assert!(side_active);
+            assert!(side_layout.expect("side book layout").tabs_toggle.is_some());
         }
 
         #[test]
@@ -19188,11 +19308,26 @@ mod classic_ui_mode_tests {
     #[test]
     fn hd_classic_g_switch_preserves_side_placement_and_active_tab() {
         use d2r_ui::stat_book::TabsPlacement;
+        use serde_json::json;
 
         let (mut ui, config) = test_ui_state();
+        let synthetic_side = |assets: &d2r_ui::assets::Assets, mode: UiMode| {
+            let tree = json!({
+                "type": "Panel",
+                "name": "statbook/SbSidePanel",
+                "fields": {"rect": {"x": 1300, "y": -650, "width": 1200, "height": 1500}, "anchor": {"x": 0.0, "y": 0.5}},
+                "children": [
+                    {"type": "ButtonWidget", "name": "SbTabsToggle", "fields": {"rect": {"x": 1080, "y": 140, "width": 60, "height": 60}, "visible": true}}
+                ]
+            });
+            CharacterPanelLayout::from_side_panel_tree_for(&tree, assets.profile_for(mode), mode).unwrap()
+        };
+
         ui.char_panel.set_open(true);
         ui.stat_book.open();
-        ui.stat_book.set_tabs_placement(TabsPlacement::Side);
+        ui.desired_tabs_placement = TabsPlacement::Side;
+        ui.char_side_layout = Some(synthetic_side(&ui.overlay.assets, UiMode::Hd));
+        ui.sync_stat_book_tabs_placement();
         assert!(ui.stat_book.select_tab(2));
         assert_eq!(ui.stat_book.tabs_placement(), TabsPlacement::Side);
         assert_eq!(ui.stat_book.tabs().current, 2);
@@ -19200,12 +19335,26 @@ mod classic_ui_mode_tests {
         let classic_800 = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
         ui.sync_ui_mode(&config, classic_800);
         assert!(ui.char_panel.is_open());
-        assert_eq!(ui.stat_book.tabs_placement(), TabsPlacement::Side);
+        assert_eq!(ui.desired_tabs_placement, TabsPlacement::Side);
+        assert_eq!(
+            ui.stat_book.tabs_placement(),
+            if ui.char_side_layout.is_some() { TabsPlacement::Side } else { TabsPlacement::Top }
+        );
         assert_eq!(ui.stat_book.tabs().current, 2);
+        if ui.char_side_layout.is_none() {
+            ui.char_side_layout = Some(synthetic_side(&ui.overlay.assets, classic_800));
+            ui.sync_stat_book_tabs_placement();
+            assert_eq!(ui.stat_book.tabs_placement(), TabsPlacement::Side);
+            assert_eq!(ui.stat_book.tabs().current, 2);
+        }
 
         ui.sync_ui_mode(&config, UiMode::Hd);
         assert!(ui.char_panel.is_open());
-        assert_eq!(ui.stat_book.tabs_placement(), TabsPlacement::Side);
+        assert_eq!(ui.desired_tabs_placement, TabsPlacement::Side);
+        assert_eq!(
+            ui.stat_book.tabs_placement(),
+            if ui.char_side_layout.is_some() { TabsPlacement::Side } else { TabsPlacement::Top }
+        );
         assert_eq!(ui.stat_book.tabs().current, 2);
     }
 
