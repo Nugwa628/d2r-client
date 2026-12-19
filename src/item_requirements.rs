@@ -623,22 +623,36 @@ fn skill_record<'a>(table: Result<&'a HashMap<u16, SkillRow>, &String>, skill: u
     }
 }
 
-/// `*ID` -> `lvl req` of a uniqueitems / setitems text. Rows without a `*ID` number (the `Expansion` separator and
-/// the heading rows, whose `lvl req` is empty) are left out; an empty cell is 0 (the game's table loader, as
-/// `resistance_items`); `None`: not a number.
+/// Maps each uniqueitems / setitems record id (`*ID`, or 0-based record index when blank) to `lvl req` (`Some(0)` if empty, `None` if non-numeric).
 fn parse_levels(text: &str) -> Result<HashMap<u16, Option<u32>>, String> {
     let mut lines = text.trim_start_matches('\u{feff}').lines();
     let header: Vec<&str> = lines.next().unwrap_or_default().split('\t').map(str::trim).collect();
     let col = |name: &str| header.iter().position(|h| *h == name).ok_or_else(|| format!("no `{name}` column"));
     let (id, level) = (col("*ID")?, col("lvl req")?);
-    Ok(lines
-        .filter_map(|line| {
-            let cells: Vec<&str> = line.split('\t').map(str::trim).collect();
-            let cell = |c: usize| cells.get(c).copied().unwrap_or("");
-            let row = cell(id).parse::<u16>().ok()?;
-            Some((row, if cell(level).is_empty() { Some(0) } else { cell(level).parse::<u32>().ok() }))
-        })
-        .collect())
+    let index_col = header.iter().position(|h| *h == "index");
+    let code_col = header.iter().position(|h| *h == "code" || *h == "item");
+    let mut out = HashMap::new();
+    let mut record = 0u32;
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cells: Vec<&str> = line.split('\t').map(str::trim).collect();
+        let cell = |c: usize| cells.get(c).copied().unwrap_or("");
+        if index_col.map_or_else(|| cell(0), cell) == "Expansion" {
+            continue;
+        }
+        let id_cell = cell(id);
+        let row = if id_cell.is_empty() { u16::try_from(record).ok() } else { id_cell.parse::<u16>().ok() };
+        record += 1;
+        if id_cell.is_empty() && code_col.is_some_and(|c| cell(c).is_empty()) {
+            continue;
+        }
+        let Some(row) = row else { continue };
+        let lvl = if cell(level).is_empty() { Some(0) } else { cell(level).parse::<u32>().ok() };
+        out.insert(row, lvl);
+    }
+    Ok(out)
 }
 
 /// A record's `lvl req`: a row outside the table names no record, so it adds nothing (module note).
@@ -2095,6 +2109,39 @@ mod tests {
         assert_eq!(record_level(Err(&"not read".to_owned()), 0), Err(Unknown::QualityTableUnknown));
         assert!(parse_levels("index\tlvl req\nA\t1\n").is_err(), "no *ID column");
         assert_eq!(QualityLevels::default().notes().len(), 10);
+    }
+
+    #[test]
+    fn parse_levels_resolves_blank_id_cells_in_unique_and_set_tables() {
+        let uniques = "\u{feff}index\t*ID\tversion\tlvl\tlvl req\tcode\n\
+                       The Gnasher\t\t0\t7\t5\thax\n\
+                       Expansion\t\t\t\t\t\n\
+                       Coldkill\t\t100\t44\t36\t9ha\n\
+                       Armor\t\t\t\t\t\n\
+                       Peasant Crown\t\t100\t36\t28\txap\n\
+                       Zero Req\t\t100\t1\t\thax\n\
+                       Bad Req\t\t100\t1\tx\thax\n";
+        let u_levels = parse_levels(uniques).unwrap();
+        assert_eq!(u_levels, HashMap::from([(0, Some(5)), (1, Some(36)), (3, Some(28)), (4, Some(0)), (5, None)]));
+        assert_eq!(record_level(Ok(&u_levels), 0), Ok(5));
+        assert_eq!(record_level(Ok(&u_levels), 1), Ok(36));
+        assert_eq!(record_level(Ok(&u_levels), 2), Ok(0));
+        assert_eq!(record_level(Ok(&u_levels), 3), Ok(28));
+        assert_eq!(record_level(Ok(&u_levels), 4), Ok(0));
+        assert_eq!(record_level(Ok(&u_levels), 5), Err(Unknown::CellNotNumber));
+
+        let sets = "\u{feff}index\t*ID\tset\titem\tlvl req\n\
+                    Civerb's Ward\t\tCiverb's Vestments\tlrg\t9\n\
+                    Expansion\t\t\t\t\n\
+                    Aldur's Rhythm\t\tAldur's Watchtower\t9mt\t42\n\
+                    Section Heading\t\t\t\t\n\
+                    Natalya's Mark\t\tNatalya's Odium\t7qr\t79\n";
+        let s_levels = parse_levels(sets).unwrap();
+        assert_eq!(s_levels, HashMap::from([(0, Some(9)), (1, Some(42)), (3, Some(79))]));
+        assert_eq!(record_level(Ok(&s_levels), 0), Ok(9));
+        assert_eq!(record_level(Ok(&s_levels), 1), Ok(42));
+        assert_eq!(record_level(Ok(&s_levels), 2), Ok(0));
+        assert_eq!(record_level(Ok(&s_levels), 3), Ok(79));
     }
 
     #[test]

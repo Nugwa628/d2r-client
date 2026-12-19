@@ -59,8 +59,17 @@ impl SetTables {
             }
             out.sets.push(ItemSet { name_key: name.to_owned(), members: Vec::new() });
         }
-        for [id, set, name, base] in columns(pieces, ["*ID", "set", "index", "item"])? {
-            let Ok(id) = id.parse::<u16>() else { continue };
+        let mut record = 0u32;
+        for [id_cell, set, name, base] in columns(pieces, ["*ID", "set", "index", "item"])? {
+            if name == "Expansion" || (id_cell.is_empty() && set.is_empty() && name.is_empty() && base.is_empty()) {
+                continue;
+            }
+            let id = if id_cell.is_empty() { u16::try_from(record).ok() } else { id_cell.parse::<u16>().ok() };
+            record += 1;
+            if id_cell.is_empty() && set.is_empty() && base.is_empty() {
+                continue;
+            }
+            let Some(id) = id else { continue };
             let Some(&group) = by_key.get(set) else { return Err(format!("setitems row {id}: unknown set {set}")) };
             let base = ItemCode::new(base).ok_or_else(|| format!("setitems row {id}: invalid base code"))?;
             if name.is_empty() || out.by_piece.insert(id, (group, base)).is_some() {
@@ -288,5 +297,29 @@ mod tests {
         assert_eq!(stash_roster.members.iter().map(|m| m.presence).collect::<Vec<_>>(), [Worn, Missing, Missing, Missing, Missing, Carried]);
         send(&mut world, GUARD, (0, ME), ItemAction::DropToGround, ItemMode::OnGround, d2_items::items::ItemLocation::Ground { x: 10, y: 20 }, F);
         assert_eq!(presence(&mut world, GAGE)[5], Missing);
+    }
+
+    #[test]
+    fn set_tables_parse_blank_id_cells_by_sequential_record_index() {
+        let pieces = "index\t*ID\tset\titem\n\
+            Sigon's Gage\t\tSigon's Complete Steel\thgl\n\
+            Expansion\t\t\t\n\
+            Sigon's Guard\t\tSigon's Complete Steel\ttow\n\
+            Section Heading\t\t\t\n\
+            Sigon's Visor\t\tSigon's Complete Steel\tghm\n";
+        let tables = SetTables::parse(SET_TEXT, pieces).unwrap();
+        assert_eq!(tables.sets.len(), 1);
+        assert_eq!(
+            tables.sets[0].members,
+            vec![
+                (0, "Sigon's Gage".to_owned()),
+                (1, "Sigon's Guard".to_owned()),
+                (3, "Sigon's Visor".to_owned()),
+            ]
+        );
+        assert_eq!(tables.by_piece.get(&0), Some(&(0, ItemCode::new("hgl").unwrap())));
+        assert_eq!(tables.by_piece.get(&1), Some(&(0, ItemCode::new("tow").unwrap())));
+        assert!(!tables.by_piece.contains_key(&2));
+        assert_eq!(tables.by_piece.get(&3), Some(&(0, ItemCode::new("ghm").unwrap())));
     }
 }
