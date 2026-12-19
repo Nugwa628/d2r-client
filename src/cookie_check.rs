@@ -299,7 +299,7 @@ pub(crate) fn apply_entitlements(entitlements: u32) -> bool {
 /// Resolves the cookie path, `MachineGuid`, and drive volume serial (explicit CLI overrides on any
 /// platform; automatic Windows registry + `GetVolumeInformationW` on Windows; required CLI flags on
 /// Linux/macOS), runs `vm.prepare_cookie`, wipes the file buffer, applies `ROTW_DLC` to
-/// [`crate::ruleset::set_rotw_available`], logs entitlement names (never the token, GUID, or
+/// [`crate::ruleset::set_rotw_available`], logs the verified entitlement mask (never the token, GUID, or
 /// serial), and stores [`bnet_crypt_vm::PreparedLogin`] for the whole run.
 pub(crate) fn require(
     explicit_cookie_path: Option<&Path>,
@@ -358,14 +358,10 @@ pub(crate) fn require(
 
     match prepared {
         Ok(ready) => {
-            let rotw = apply_entitlements(ready.entitlements());
-            let names = if ready.entitlement_names().is_empty() {
-                "none".to_owned()
-            } else {
-                ready.entitlement_names().join(", ")
-            };
+            let entitlements = ready.entitlements();
+            let rotw = apply_entitlements(entitlements);
             eprintln!(
-                "d2r-client: verified Battle.net login cookie at `{}`; entitlements: [{names}] (RotW: {}).",
+                "d2r-client: verified Battle.net login cookie at `{}`; entitlements: 0x{entitlements:x} (RotW: {}).",
                 path.display(),
                 if rotw { "enabled" } else { "unavailable" }
             );

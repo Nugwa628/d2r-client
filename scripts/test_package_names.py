@@ -96,8 +96,12 @@ play = pp.launcher_bytes(pp.PLAY_CMD)
 check("checked window", b'set "D2R_CLIENT_CHECKED_WINDOW=1"\r\n' in play, True)
 check("neutral launcher", play.count(b'"%~dp0d2r-realm.exe" launch '), 2)
 ids = pp.launcher_bytes(pp.IDS_CMD)
+check("ids.cmd queries 64-bit registry view", b"/v MachineGuid /reg:64" in ids, True)
 check("ids.cmd prints device flags", b"echo --machine-guid %guid% --volume-serial %serial:-=%\r\n" in ids, True)
 check("ids.cmd at repo root", pp.launcher_path(pp.IDS_CMD), pp.HERE.parent / "ids.cmd")
+ids_sh = pp.launcher_bytes(pp.IDS_SH)
+check("ids.sh prints device flags", b"--machine-guid %s --volume-serial %s" in ids_sh, True)
+check("ids.sh at repo root", pp.launcher_path(pp.IDS_SH), pp.HERE.parent / "ids.sh")
 presets = pp.realm_presets()
 check("preset allowlist", sorted(presets), [
     "LocalRealm.ps1", "Play-1.14d-Gateway.cmd", "Play-1.14d-MadWars-online.cmd", "Play-1.14d-TCPIP.cmd",

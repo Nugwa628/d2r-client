@@ -282,6 +282,12 @@ fn installed_names() -> Option<&'static HashMap<String, String>> {
     })
 }
 
+/// Pre-warms pet type and pet portrait name tables once game files are active.
+pub(crate) fn prewarm() {
+    let _ = PetTypes::installed();
+    let _ = installed_names();
+}
+
 fn strip_bom(b: &[u8]) -> &[u8] {
     b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b)
 }

@@ -130,8 +130,8 @@ pub fn case_line(case: &str, f: &CaseFacts) -> String {
 /// The installed waypoint destinations (levels.txt), read once.
 pub fn destinations() -> Option<&'static Destinations> {
     static D: std::sync::OnceLock<Option<Destinations>> = std::sync::OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
     D.get_or_init(|| {
-        let files = d2r_assets::gamefiles::active()?;
         Destinations::load(|p: &str| files.read(p).map_err(|e| format!("{p}: {e}")))
             .map_err(|e| eprintln!("travel: waypoint destinations not read: {e}"))
             .ok()
@@ -159,14 +159,55 @@ pub fn maze_stairs(lvlprest: &str) -> std::collections::BTreeMap<u16, bool> {
 /// [`maze_stairs`] of the installed lvlprest.txt, read once.
 pub fn maze_stair(def: u16) -> Option<bool> {
     static S: std::sync::OnceLock<std::collections::BTreeMap<u16, bool>> = std::sync::OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
     S.get_or_init(|| {
-        d2r_assets::gamefiles::active()
-            .and_then(|f| f.read("data/global/excel/lvlprest.txt").map_err(|e| eprintln!("travel: lvlprest.txt not read: {e}")).ok())
+        files
+            .read("data/global/excel/lvlprest.txt")
+            .map_err(|e| eprintln!("travel: lvlprest.txt not read: {e}"))
+            .ok()
             .map(|b| maze_stairs(&String::from_utf8_lossy(&b)))
             .unwrap_or_default()
     })
     .get(&def)
     .copied()
+}
+
+#[cfg(feature = "world")]
+struct ActiveTravelFiles<'a>(&'a d2r_assets::gamefiles::GameFiles);
+
+#[cfg(feature = "world")]
+impl d2r_assets::source::AssetSource for ActiveTravelFiles<'_> {
+    fn read(&mut self, path: &str) -> d2r_assets::Result<d2r_assets::source::AssetBytes> {
+        let bytes = self.0.read(path)?;
+        Ok(d2r_assets::source::AssetBytes::new(path, bytes))
+    }
+}
+
+#[cfg(feature = "world")]
+fn outdoor_tables() -> Option<&'static d2r_map::generation::outdoor_official::Tables> {
+    static TABLES: std::sync::OnceLock<Option<d2r_map::generation::outdoor_official::Tables>> = std::sync::OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
+    TABLES
+        .get_or_init(|| {
+            let mut src = ActiveTravelFiles(files);
+            d2r_map::generation::outdoor_official::Tables::load(&mut src)
+                .map_err(|e| eprintln!("travel: level tables not read: {e}"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Pre-warms waypoint destination, maze-stair, and warp-search tables once game files are active.
+pub(crate) fn prewarm() {
+    if d2r_assets::gamefiles::active().is_none() {
+        return;
+    }
+    let _ = destinations();
+    let _ = maze_stair(0);
+    #[cfg(feature = "world")]
+    {
+        let _ = outdoor_tables();
+    }
 }
 
 /// One `travel wpcheck` line: per act the panel's states of the menu (`k` known of `n`, the Current level, the
@@ -222,9 +263,8 @@ pub fn level_rect_at(levels: &[(String, [i64; 4])], tile: [i64; 2]) -> Option<[i
 #[cfg(feature = "world")]
 pub fn warps_toward(plan: &d2r_map::placement::MapPlan, levels: &[(String, [i64; 4])], level: u16, hero: (u16, u16), target: u16) -> Vec<(u16, u16)> {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
     type Key = (u32, [i32; 2], u16, u16);
-    static TABLES: OnceLock<Option<d2r_map::generation::outdoor_official::Tables>> = OnceLock::new();
     static FOUND: Mutex<Option<HashMap<Key, Vec<(u16, u16)>>>> = Mutex::new(None);
     let tile = [i64::from(hero.0) / 5 - i64::from(plan.origin_tiles[0]), i64::from(hero.1) / 5 - i64::from(plan.origin_tiles[1])];
     let rect = level_rect_at(levels, tile);
@@ -234,19 +274,9 @@ pub fn warps_toward(plan: &d2r_map::placement::MapPlan, levels: &[(String, [i64;
         Some(v) => v,
         None => {
             let files = d2r_assets::gamefiles::active();
-            struct Active<'a>(&'a d2r_assets::gamefiles::GameFiles);
-            impl d2r_assets::source::AssetSource for Active<'_> {
-                fn read(&mut self, path: &str) -> d2r_assets::Result<d2r_assets::source::AssetBytes> {
-                    let bytes = self.0.read(path)?;
-                    Ok(d2r_assets::source::AssetBytes::new(path, bytes))
-                }
-            }
-            let tables = TABLES.get_or_init(|| {
-                let mut src = Active(files?);
-                d2r_map::generation::outdoor_official::Tables::load(&mut src).map_err(|e| eprintln!("travel: level tables not read: {e}")).ok()
-            });
+            let tables = outdoor_tables();
             let v = match (files, tables) {
-                (Some(files), Some(tables)) => level_warps(plan, rect, tables, &mut Active(files), level, target),
+                (Some(files), Some(tables)) => level_warps(plan, rect, tables, &mut ActiveTravelFiles(files), level, target),
                 _ => Vec::new(),
             };
             if let Ok(mut g) = FOUND.lock() {

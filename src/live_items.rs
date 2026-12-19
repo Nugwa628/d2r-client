@@ -1375,15 +1375,41 @@ impl LiveItems {
         // placements are never vendor stock even when that bit is set.
         let own_container_put =
             packet.action == ItemAction::PutInContainer && (trade_grid || (cube_output_flag_on() && personal_grid));
-        // A newly created item can carry 0x2000 through belt and grid moves. The ownerless
-        // placement replies identify the receiving player's item even with that bit set.
+        // A newly created item can carry 0x2000 through belt, cursor, grid, equip and stat moves.
+        // The ownerless placement replies identify the receiving player's item even with that bit set.
         let carried_move = packet.opcode == d2_items::items::ITEM_WORLD
             && match (packet.action, packet.item.mode) {
-                (ItemAction::PutInBelt | ItemAction::SwapInBelt, Some(ItemMode::InBelt))
-                | (ItemAction::RemoveFromBelt | ItemAction::SwapInBelt | ItemAction::SwapInContainer, Some(ItemMode::OnCursor)) => {
-                    matches!(packet.item.location, Some(ItemLocation::Stored { page: None, .. }))
+                (ItemAction::PutInBelt | ItemAction::SwapInBelt, Some(ItemMode::InBelt)) => {
+                    matches!(packet.item.location, Some(ItemLocation::Stored { page: None | Some(InvPage::Belt), .. }))
                 }
-                (ItemAction::SwapInContainer | ItemAction::AddQuantity, Some(ItemMode::Stored)) => personal_grid,
+                (ItemAction::RemoveFromBelt | ItemAction::SwapInBelt, Some(ItemMode::OnCursor)) => {
+                    matches!(packet.item.location, Some(ItemLocation::Stored { page: None | Some(InvPage::Belt), .. }))
+                }
+                (
+                    ItemAction::ToCursor
+                    | ItemAction::GroundToCursor
+                    | ItemAction::RemoveFromContainer
+                    | ItemAction::SwapInContainer
+                    | ItemAction::Unequip
+                    | ItemAction::AutoUnequip
+                    | ItemAction::SwapBodyItem
+                    | ItemAction::IndirectlySwapBodyItem,
+                    Some(ItemMode::OnCursor),
+                ) => {
+                    matches!(packet.item.location, Some(ItemLocation::Stored { page: None, .. }))
+                        || personal_grid
+                }
+                (ItemAction::SwapInContainer, Some(ItemMode::Stored)) => personal_grid,
+                (
+                    ItemAction::Equip | ItemAction::SwapBodyItem | ItemAction::IndirectlySwapBodyItem | ItemAction::WeaponSwitch,
+                    Some(ItemMode::Equip),
+                ) => matches!(
+                    packet.item.location,
+                    Some(ItemLocation::Stored { body_loc, .. }) if (1..=12).contains(&body_loc.raw())
+                ),
+                (ItemAction::UpdateStats | ItemAction::AddQuantity, _) => {
+                    self.items.get(&id).is_some_and(|i| self.is_local(i))
+                }
                 _ => false,
             };
         let shop = packet.action == ItemAction::AddToShop
@@ -6862,6 +6888,90 @@ Odd	odd	1	1	x
         let pending = v.items.iter().find(|i| i.id == 520).expect("undecoded-tail runeword in bag");
         assert_eq!(pending.label, "Hand Axe");
         assert_eq!(pending.hover.name, NameStatus::Unresolved);
+    }
+
+    #[test]
+    fn ownerless_in_store_cursor_equip_belt_and_stat_updates_stay_local() {
+        let mut l = live();
+        let flags = ItemFlags::IDENTIFIED | ItemFlags::JUST_SAVED | ItemFlags::COMPACT_SAVE | ItemFlags::IN_STORE;
+        let potion = code(b"hp1 ");
+        let cap = code(b"cap ");
+
+        // PutInBelt / SwapInBelt carrying explicit InvPage::Belt keep bought potions local and rendered.
+        l.apply(&world(ItemAction::PutInBelt, 200, bits(flags, ItemMode::InBelt, stored(0, 0, Some(InvPage::Belt)), potion.clone())));
+        l.apply(&world(ItemAction::SwapInBelt, 201, bits(flags, ItemMode::InBelt, stored(1, 0, Some(InvPage::Belt)), potion.clone())));
+        assert_eq!(l.belt_view().items.iter().map(|i| (i.slot, i.id)).collect::<Vec<_>>(), [(0, 200), (1, 201)]);
+        for id in [200, 201] {
+            let item = l.get(id).unwrap();
+            assert_eq!(item.holder, Holder::Own);
+            assert!(l.is_local(item));
+        }
+
+        // ToCursor, GroundToCursor, and RemoveFromContainer -> OnCursor (with page None or personal grids).
+        for (id, action, page) in [
+            (202, ItemAction::ToCursor, None),
+            (203, ItemAction::GroundToCursor, None),
+            (204, ItemAction::RemoveFromContainer, None),
+            (205, ItemAction::RemoveFromContainer, Some(InvPage::Inventory)),
+            (206, ItemAction::RemoveFromContainer, Some(InvPage::Cube)),
+            (207, ItemAction::RemoveFromContainer, Some(InvPage::Stash)),
+        ] {
+            l.apply(&world(action, id, bits(flags, ItemMode::OnCursor, stored(0, 0, page), potion.clone())));
+            let item = l.get(id).unwrap();
+            assert_eq!((item.holder, item.place), (Holder::Own, Place::Cursor), "{action:?} page={page:?}");
+            assert!(l.is_local(item));
+            l.clear_cursor();
+        }
+
+        // Equip / SwapBodyItem / IndirectlySwapBodyItem / WeaponSwitch with valid body_loc (1..=12),
+        // plus Unequip / AutoUnequip / SwapBodyItem -> OnCursor.
+        for (id, action, loc) in [
+            (210, ItemAction::Equip, BodyLoc::Head),
+            (211, ItemAction::SwapBodyItem, BodyLoc::Torso),
+            (212, ItemAction::IndirectlySwapBodyItem, BodyLoc::RightArm),
+            (213, ItemAction::WeaponSwitch, BodyLoc::SwitchRightArm),
+        ] {
+            l.apply(&world(action, id, bits(flags, ItemMode::Equip, equip(loc), cap.clone())));
+            let item = l.get(id).unwrap();
+            assert_eq!((item.holder, item.place), (Holder::Own, Place::Equipped(loc.raw())), "{action:?}");
+            assert!(l.is_local(item));
+        }
+        for (id, action) in [
+            (210, ItemAction::Unequip),
+            (211, ItemAction::AutoUnequip),
+            (212, ItemAction::SwapBodyItem),
+            (213, ItemAction::IndirectlySwapBodyItem),
+        ] {
+            l.apply(&world(action, id, bits(flags, ItemMode::OnCursor, stored(0, 0, None), cap.clone())));
+            let item = l.get(id).unwrap();
+            assert_eq!((item.holder, item.place), (Holder::Own, Place::Cursor), "{action:?} -> cursor");
+            assert!(l.is_local(item));
+            l.clear_cursor();
+        }
+
+        // UpdateStats / AddQuantity preserve ownership for an existing local item, never for vendor/unknown items.
+        l.apply(&world(ItemAction::PutInContainer, 220, bits(flags, ItemMode::Stored, stored(2, 1, Some(InvPage::Inventory)), potion.clone())));
+        l.apply(&world(ItemAction::UpdateStats, 220, bits(flags, ItemMode::Stored, stored(2, 1, Some(InvPage::Inventory)), potion.clone())));
+        l.apply(&world(ItemAction::AddQuantity, 220, bits(flags, ItemMode::Stored, stored(2, 1, Some(InvPage::Inventory)), potion.clone())));
+        assert_eq!((l.get(220).unwrap().holder, l.get(220).unwrap().place), (Holder::Own, Place::Bag { x: 2, y: 1 }));
+
+        l.apply(&world(ItemAction::AddToShop, 221, bits(flags, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), potion.clone())));
+        l.apply(&world(ItemAction::UpdateStats, 221, bits(flags, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), potion.clone())));
+        assert_eq!((l.get(221).unwrap().holder, l.get(221).unwrap().place), (Holder::Vendor, Place::Shop { x: 0, y: 0 }));
+        l.apply(&world(ItemAction::UpdateStats, 222, bits(flags, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), potion.clone())));
+        assert_eq!((l.get(222).unwrap().holder, l.get(222).unwrap().place), (Holder::Vendor, Place::Shop { x: 0, y: 0 }));
+
+        // Negative guards: invalid body_loc, wrong cursor page, wrong belt page, and shop actions stay non-local.
+        l.apply(&world(ItemAction::Equip, 230, bits(flags, ItemMode::Equip, equip(BodyLoc::None), cap.clone())));
+        l.apply(&world(ItemAction::Equip, 231, bits(flags, ItemMode::Equip, equip(BodyLoc::Other(13)), cap.clone())));
+        l.apply(&world(ItemAction::RemoveFromContainer, 232, bits(flags, ItemMode::OnCursor, stored(0, 0, Some(InvPage::TradeOffer)), potion.clone())));
+        l.apply(&world(ItemAction::PutInBelt, 233, bits(flags, ItemMode::InBelt, stored(0, 0, Some(InvPage::Inventory)), potion.clone())));
+        l.apply(&world(ItemAction::SwapInBelt, 234, bits(flags, ItemMode::OnCursor, stored(0, 0, Some(InvPage::Cube)), potion.clone())));
+        for id in [230, 231, 232, 233, 234] {
+            let item = l.get(id).unwrap();
+            assert_eq!(item.holder, Holder::Vendor, "item {id} must not be claimed as Holder::Own");
+            assert!(!l.is_local(item), "item {id} must stay non-local");
+        }
     }
 
 }

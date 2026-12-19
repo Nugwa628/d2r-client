@@ -192,8 +192,13 @@ pub fn frame_sleep_duration(
 
 /// Event-loop redraw interval for `presentation_deadline`.
 ///
-/// Uses `ControlFlow::WaitUntil` pacing when unfocused so GPU usage drops to the background
-/// cap while network `Wake` events and `Focused(true)` still wake the loop immediately.
+/// Uses `ControlFlow::WaitUntil` pacing for occluded retries and unfocused background caps
+/// (slower than the display refresh when VSync is active) so GPU usage drops while network
+/// `Wake` events and `Focused(true)` still wake the loop immediately.
+///
+/// When focused and uncovered, returns `Duration::ZERO` even with VSync on so DXGI/wgpu FIFO
+/// VSync paces frames natively without fighting a drifting software `WaitUntil` timer; explicit
+/// foreground framerate caps are paced after present (`framecap::viewer::after_present`).
 pub fn redraw_period(
     refresh: Duration,
     vsync: bool,
@@ -209,15 +214,13 @@ pub fn redraw_period(
         if let Some(bg_period) = effective_fps_cap(foreground_cap, background_cap, false)
             .and_then(frame_period_for_cap)
         {
-            return if vsync { bg_period.max(refresh) } else { bg_period };
+            if !vsync || bg_period > refresh {
+                return bg_period;
+            }
         }
-        return if vsync { refresh } else { Duration::ZERO };
+        return Duration::ZERO;
     }
-    if vsync {
-        refresh
-    } else {
-        Duration::ZERO
-    }
+    Duration::ZERO
 }
 
 /// Reads `(vsync, foreground_cap, background_cap)` from the shared options store.
@@ -296,15 +299,30 @@ mod tests {
         assert_eq!(frame_sleep_duration(Duration::ZERO, Some(5), true), MAX_NETWORK_SAFE_SLEEP);
         assert_eq!(frame_sleep_duration(Duration::ZERO, Some(5), false), Duration::from_millis(200));
 
-        // Redraw period drops GPU work when unfocused while keeping focused VSync-off immediate.
+        // Redraw period: focused & uncovered returns ZERO even with VSync on so hardware FIFO VSync
+        // paces natively without a drifting software timer; unfocused & occluded still pace via WaitUntil.
+        let refresh_60 = Duration::from_nanos(16_666_666);
         let refresh_144 = Duration::from_micros(6_944);
+        assert_eq!(redraw_period(refresh_60, true, 0, 30, true, false), Duration::ZERO);
+        assert_eq!(redraw_period(refresh_144, true, 0, 30, true, false), Duration::ZERO);
         assert_eq!(redraw_period(refresh_144, false, 0, 30, true, false), Duration::ZERO);
-        assert_eq!(redraw_period(refresh_144, true, 0, 30, true, false), refresh_144);
+        assert_eq!(redraw_period(refresh_60, false, 60, 30, true, false), Duration::ZERO);
         assert_eq!(
             redraw_period(refresh_144, false, 0, 30, false, false),
             Duration::from_nanos(1_000_000_000 / 30)
         );
+        assert_eq!(
+            redraw_period(refresh_60, true, 0, 30, false, false),
+            Duration::from_nanos(1_000_000_000 / 30)
+        );
+        assert_eq!(
+            redraw_period(refresh_60, true, 0, 144, false, false),
+            Duration::ZERO,
+            "unfocused cap faster than refresh with VSync on lets hardware FIFO pace without drift"
+        );
+        assert_eq!(redraw_period(refresh_60, true, 0, 0, false, false), Duration::ZERO);
         assert_eq!(redraw_period(refresh_144, false, 0, 30, false, true), OCCLUDED_RETRY);
+        assert_eq!(redraw_period(refresh_60, true, 0, 30, true, true), OCCLUDED_RETRY);
     }
 
     #[test]

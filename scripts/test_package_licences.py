@@ -345,7 +345,7 @@ with tempfile.TemporaryDirectory() as d:
     presets = PP.realm_presets()
     check("realm presets", tuple(presets), PP.PRESET_NAMES)
     check("realm presets CRLF", all(b"\r\n" in v and not v.replace(b"\r\n", b"").count(b"\n") for v in presets.values()), True)
-    new |= presets | {"Play.cmd": PP.launcher_bytes("Play.cmd"), PP.IDS_CMD: PP.launcher_bytes(PP.IDS_CMD)}
+    new |= presets | {"Play.cmd": PP.launcher_bytes("Play.cmd"), PP.IDS_CMD: PP.launcher_bytes(PP.IDS_CMD), PP.IDS_SH: PP.launcher_bytes(PP.IDS_SH)}
     notices = f3 | {"licenses/DXC.txt": PP.PL.dxc_note().encode()}
     out = PP.package_entries(tz, new, notices)
     check("only fresh package files and pinned DXC bytes", dict(out) == new | notices | pinned, True)

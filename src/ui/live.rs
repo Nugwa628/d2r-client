@@ -21,9 +21,11 @@
 //!     applies at the next start ([`start_fullscreen`]);
 //!   - the VRAM Usage bar, while the options window is open (`vram_tracking`, the viewer's numbers: the process's local use
 //!     over the adapter's budget, HOST POLICY).
-//! - **Frame pacing** ([`pacing`], the window's redraw timer): with VSync on the client keeps its refresh-rate redraws;
-//!   with VSync off it redraws at once and the Framerate Cap paces (0 = uncapped). `D2R_CLIENT_FRAME_PACING=0`
-//!   still turns the timer off.
+//! - **Frame pacing** ([`pacing`], the window's redraw timer): when focused and uncovered, the client returns
+//!   `Duration::ZERO` both with VSync on (so hardware FIFO VSync paces at exact monitor VBlank without fighting a
+//!   drifting software timer) and with VSync off (where the Framerate Cap paces after present, 0 = uncapped).
+//!   Unfocused windows still pace to the configured background cap via `WaitUntil`. `D2R_CLIENT_FRAME_PACING=0`
+//!   still turns the refresh timer off.
 //!
 //! Off switch: [`LIVE_ENV`] (`D2R_CLIENT_LIVE_OPTIONS=0`): none of the above; the window presents with AutoVsync
 //! and paces to the refresh rate as before.
@@ -76,8 +78,8 @@ pub struct Live {
 }
 
 /// Store rows ([`Live::store_rows`]): Shadow Quality, VFX Lighting Quality, Sharpening, Brightness, Color Blind Mode,
-/// Color Blind Strength, Framerate Cap, Perspective, Camera Shake.
-const ROWS: usize = 9;
+/// Color Blind Strength, Framerate Cap, Perspective, Camera Shake, Resolution Scale.
+const ROWS: usize = 10;
 
 /// One store row: its store value, its owner's value, the owner's setter, and the store write for an owner change.
 #[cfg(feature = "world")]
@@ -194,6 +196,21 @@ fn rows() -> [Row; ROWS] {
             },
             live: || shake::option() as i64,
             set: |v| shake::set_option(v != 0),
+        },
+        Row {
+            label: "Resolution Scale",
+            env: "D2R_RENDER_SCALE",
+            read: |s| s.get_i64(store::display::ids::RESOLUTION_SCALE).clamp(
+                d2r_render::world_host::extent::RESOLUTION_SCALE_MIN as i64,
+                d2r_render::world_host::extent::RESOLUTION_SCALE_MAX as i64,
+            ),
+            write: |s, v| {
+                s.set(store::display::ids::RESOLUTION_SCALE, v.into());
+            },
+            live: || d2r_render::world_host::extent::resolution_scale_pct() as i64,
+            set: |v| {
+                d2r_render::world_host::extent::set_resolution_scale_pct(v as u32);
+            },
         },
     ]
 }
@@ -362,8 +379,9 @@ fn present_mode_overridden() -> bool {
     present_mode_env().is_some()
 }
 
-/// The window's redraw period (module note): `refresh` with VSync on (or this module off, or a build without the
-/// framerate pacer), else zero (the Framerate Cap paces after the present).
+/// The window's redraw period (module note): `Duration::ZERO` when focused and uncovered (hardware FIFO VSync
+/// paces natively when on; the Framerate Cap paces after present when set), or the configured background cap
+/// when unfocused.
 pub fn pacing(refresh: Duration, s: &store::Shared) -> Duration {
     pacing_for_focus(refresh, s, true)
 }
@@ -371,6 +389,9 @@ pub fn pacing(refresh: Duration, s: &store::Shared) -> Duration {
 /// Focus-aware window redraw period: drops unfocused visible windows to the configured
 /// background framerate cap (default 30 FPS) via `WaitUntil` so network `Wake` events still
 /// wake immediately while GPU work scales down cleanly.
+///
+/// When focused and uncovered, returns `Duration::ZERO` even with VSync active (`AutoVsync` /
+/// `Fifo`) so DXGI FIFO VSync paces frames natively without fighting a drifting software timer.
 pub fn pacing_for_focus(refresh: Duration, s: &store::Shared, focused: bool) -> Duration {
     if !focused && enabled() {
         let (vsync, fg_cap, bg_cap) = crate::display::pacing_settings(s);
@@ -378,17 +399,36 @@ pub fn pacing_for_focus(refresh: Duration, s: &store::Shared, focused: bool) -> 
     }
     if uncapped_redraw_on()
         && matches!(
-            present_mode_env(),
-            Some("immediate" | "mailbox" | "novsync")
+            present_mode_env().map(str::trim),
+            Some(m) if m.eq_ignore_ascii_case("immediate")
+                || m.eq_ignore_ascii_case("mailbox")
+                || m.eq_ignore_ascii_case("novsync")
         )
     {
         return Duration::ZERO;
     }
-    if !enabled() || !cfg!(feature = "world") || present_mode_overridden() {
+    if !enabled() {
         return refresh;
     }
-    let vsync = s.read().map_or(true, |s| s.get_bool(store::video::ids::VSYNC));
-    if vsync { refresh } else { Duration::ZERO }
+    if present_mode_overridden() {
+        return match present_mode_env().map(str::trim) {
+            Some(m)
+                if uncapped_redraw_on()
+                    && (m.eq_ignore_ascii_case("fifo") || m.eq_ignore_ascii_case("vsync")) =>
+            {
+                Duration::ZERO
+            }
+            _ => refresh,
+        };
+    }
+    let (vsync, fg_cap, bg_cap) = crate::display::pacing_settings(s);
+    if !uncapped_redraw_on() && vsync {
+        return refresh;
+    }
+    if !cfg!(feature = "world") && !vsync {
+        return refresh;
+    }
+    crate::display::redraw_period(refresh, vsync, fg_cap, bg_cap, focused, false)
 }
 
 /// After the window's present: the Framerate Cap's original pacer (`framecap::viewer::after_present`; off with
@@ -593,8 +633,43 @@ mod tests {
         shared.write().unwrap().set(store::display::ids::BACKGROUND_FRAMERATE_CAP, 0.into());
         assert_eq!(super::pacing_for_focus(refresh, &shared, false), Duration::ZERO);
 
-        // With VSync on and background cap 0, falls back to monitor refresh rate.
+        // Focused + VSync on yields Duration::ZERO at both 60 Hz and 144 Hz so hardware FIFO VSync
+        // paces frames natively without fighting a drifting WaitUntil timer.
+        let refresh_60 = Duration::from_nanos(16_666_666);
         shared.write().unwrap().set(store::video::ids::VSYNC, true.into());
-        assert_eq!(super::pacing_for_focus(refresh, &shared, false), refresh);
+        shared.write().unwrap().set(store::video::ids::FRAMERATE_CAP, 0.into());
+        shared.write().unwrap().set(store::display::ids::BACKGROUND_FRAMERATE_CAP, 30.into());
+        assert_eq!(super::pacing_for_focus(refresh_60, &shared, true), Duration::ZERO);
+        assert_eq!(super::pacing_for_focus(refresh, &shared, true), Duration::ZERO);
+        // Unfocused with VSync on and background cap 30 still paces down to 30 FPS via WaitUntil.
+        assert_eq!(
+            super::pacing_for_focus(refresh_60, &shared, false),
+            Duration::from_nanos(1_000_000_000 / 30)
+        );
+        // Unfocused with VSync on and background cap 0 lets hardware VSync pace natively (Duration::ZERO).
+        shared.write().unwrap().set(store::display::ids::BACKGROUND_FRAMERATE_CAP, 0.into());
+        assert_eq!(super::pacing_for_focus(refresh, &shared, false), Duration::ZERO);
+    }
+
+    #[test]
+    fn resolution_scale_option_syncs_live_and_persists_in_store() {
+        use super::{step, Step};
+
+        let id = store::display::ids::RESOLUTION_SCALE;
+        let mut options = store::Store::memory();
+        assert_eq!(options.get_i64(id), 100, "Resolution Scale defaults to 100%");
+
+        // Stored 75% applies when not overridden by D2R_RENDER_SCALE.
+        options.set(id, 75.into());
+        assert_eq!(step(None, 75, 100, false), Step::Set(75));
+        assert_eq!(step(None, 75, 100, true), Step::Keep, "env start wins until slider moves");
+
+        // Moving the slider updates live render scale; discard restores the snapshot.
+        let snap = options.snapshot();
+        assert_eq!(step(Some((75, 75)), 125, 75, false), Step::Set(125));
+        options.set(id, 125.into());
+        assert_eq!(options.get_i64(id), 125);
+        options.restore(&snap);
+        assert_eq!(options.get_i64(id), 75);
     }
 }

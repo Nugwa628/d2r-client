@@ -198,6 +198,11 @@ fn weapon_percent(rank: u16) -> Option<i64> {
     if rank == 0 { Some(0) } else { table.mastery_requirement(LEVITATE, rank).filter(|p| *p <= 0) }
 }
 
+/// Pre-warms the passive requirement-formula table once game files are active.
+pub(crate) fn prewarm() {
+    let _ = weapon_percent(0);
+}
+
 /// itemstatcost.txt `*ID`s of `strength` / `dexterity` (installed, STATIC 2026-11-27; no ValShift).
 const STAT_STRENGTH: u16 = 0;
 const STAT_DEXTERITY: u16 = 2;

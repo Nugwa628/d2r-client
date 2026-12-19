@@ -123,8 +123,9 @@ def release(root: Path, env: dict) -> str:
     try:
         play_bytes = package.launcher_bytes(package.PLAY_CMD)
         ids_bytes = package.launcher_bytes(package.IDS_CMD)
+        ids_sh_bytes = package.launcher_bytes(package.IDS_SH)
         presets = package.realm_presets()
-        for name, data in ({package.PLAY_CMD: play_bytes, package.IDS_CMD: ids_bytes} | presets).items():
+        for name, data in ({package.PLAY_CMD: play_bytes, package.IDS_CMD: ids_bytes, package.IDS_SH: ids_sh_bytes} | presets).items():
             require(package.gateway.regular(package.launcher_path(name, root / "d2r-client")) == data
                     and (runtime / name).read_bytes() == data, "Wrong launcher input")
             package.privacy.check_binary(name, data)
@@ -199,6 +200,7 @@ def release(root: Path, env: dict) -> str:
         "BUILD.json": build_json_bytes,
         package.PLAY_CMD: play_bytes,
         package.IDS_CMD: ids_bytes,
+        package.IDS_SH: ids_sh_bytes,
         **gateway_files,
         **presets,
         **dict(sorted(save_files.items())),
@@ -206,7 +208,7 @@ def release(root: Path, env: dict) -> str:
         **dict(sorted(all_licences.items())),
     }
     expected_entries = (
-        package.REPLACED | {package.PLAY_CMD, package.IDS_CMD, *package.PRESET_NAMES, *package.roster.archive_hashes()}
+        package.REPLACED | {package.PLAY_CMD, package.IDS_CMD, package.IDS_SH, *package.PRESET_NAMES, *package.roster.archive_hashes()}
         | dxc_pins.keys() | package.inventory.CLIENT_FILES | package.inventory.SERVER_FILES
     )
     require(entries.keys() == expected_entries

@@ -30,6 +30,7 @@ pub const EVT_LEAP_LANDING: u8 = 0x04;
 pub const EVT_UNIT_HIT: u8 = 0x05;
 pub const EVT_CONFIG_PATCH: u8 = 0x06;
 pub const EVT_CLEAR_SUSTAINED_VORTEX: u8 = 0x07;
+pub const EVT_CORPSES_SETTLED: u8 = 0x08;
 
 // Outbound binary command tags (`mod:physics.cmd` and `physics.events` return buffer)
 pub const CMD_SET_ENABLED: u8 = 0x01;
@@ -370,6 +371,23 @@ pub fn encode_clear_sustained_vortex_event(owner_unit: u32, skill_id: u32) -> Ve
     out.push(EVT_CLEAR_SUSTAINED_VORTEX);
     out.extend_from_slice(&owner_unit.to_le_bytes());
     out.extend_from_slice(&skill_id.to_le_bytes());
+    out
+}
+
+/// Encodes a single-event `EVT_CORPSES_SETTLED` binary batch carrying
+/// `(corpse_id, act_subtile_x, act_subtile_y)` triples for C2S `0x04 RequestCorpseTransport`.
+pub fn encode_corpses_settled_event(settled: &[(u32, f32, f32)]) -> Vec<u8> {
+    let n = settled.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(6 + n * 12);
+    out.push(PHYSICS_BIN_ABI_VERSION);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.push(EVT_CORPSES_SETTLED);
+    out.extend_from_slice(&(n as u16).to_le_bytes());
+    for &(corpse_id, ax, ay) in settled.iter().take(n) {
+        out.extend_from_slice(&corpse_id.to_le_bytes());
+        out.extend_from_slice(&ax.to_le_bytes());
+        out.extend_from_slice(&ay.to_le_bytes());
+    }
     out
 }
 
@@ -1050,6 +1068,9 @@ pub(crate) mod backend {
                     owner_unit,
                     skill_id,
                 } => encode_clear_sustained_vortex_event(*owner_unit, *skill_id),
+                PhysicsWorldEvent::CorpsesSettled { settled } => {
+                    encode_corpses_settled_event(settled)
+                }
                 PhysicsWorldEvent::FrameTick {
                     dt,
                     hero_pos,
@@ -1071,7 +1092,15 @@ pub(crate) mod backend {
                     )
                 }
             };
-            let _ = dispatch_events_and_apply(&hooks, encoded);
+            let mut pending = Some(encoded);
+            let _ = crate::mods::with_manager(|_| {
+                if let Some(batch) = pending.take() {
+                    let _ = dispatch_events_and_apply(&hooks, batch);
+                }
+            });
+            if let Some(batch) = pending.take() {
+                let _ = dispatch_events_and_apply(&hooks, batch);
+            }
         })));
     }
 
@@ -1396,4 +1425,25 @@ pub fn apply_commands_to_world(
 #[cfg(feature = "world")]
 pub fn clear_world_event_callback() {
     backend::clear_world_event_callback();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_corpses_settled_event_packs_exact_le_binary_layout() {
+        let bytes = encode_corpses_settled_event(&[(42, 5120.5, 4980.25), (99, 5140.0, 4990.75)]);
+        assert_eq!(bytes.len(), 6 + 2 * 12);
+        assert_eq!(bytes[0], PHYSICS_BIN_ABI_VERSION);
+        assert_eq!(u16::from_le_bytes([bytes[1], bytes[2]]), 1);
+        assert_eq!(bytes[3], EVT_CORPSES_SETTLED);
+        assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 2);
+        assert_eq!(u32::from_le_bytes(bytes[6..10].try_into().unwrap()), 42);
+        assert_eq!(f32::from_le_bytes(bytes[10..14].try_into().unwrap()), 5120.5);
+        assert_eq!(f32::from_le_bytes(bytes[14..18].try_into().unwrap()), 4980.25);
+        assert_eq!(u32::from_le_bytes(bytes[18..22].try_into().unwrap()), 99);
+        assert_eq!(f32::from_le_bytes(bytes[22..26].try_into().unwrap()), 5140.0);
+        assert_eq!(f32::from_le_bytes(bytes[26..30].try_into().unwrap()), 4990.75);
+    }
 }

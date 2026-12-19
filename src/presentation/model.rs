@@ -800,6 +800,7 @@ mod tests {
         world.apply(&WorldEvent::Attribute { id: stat::LEVEL, raw: 2 });
         packet(&mut world, &[0x1a, 25]);
         assert_eq!(bars(&world, closed), (None, None, None, None), "no absolute XP anchor or stamina values");
+        world.apply(&WorldEvent::LoadComplete);
         world.apply(&WorldEvent::Attribute { id: 11, raw: 100 << 8 });
         for (total, current, fraction) in [(500, 0, 0.), (750, 25, 0.25), (1000, 50, 0.5), (1250, 75, 0.75), (1500, 100, 1.)] {
             xp(&mut world, total);
@@ -833,7 +834,7 @@ mod tests {
         assert_eq!(zero_span.level_progress(), None, "equal thresholds do not give a denominator");
         xp(&mut world, u32::MAX);
         packet(&mut world, &[0x1a, 1]);
-        assert_eq!(world.hud.attributes.get(&u16::from(stat::EXPERIENCE)), None, "overflow cannot supply an XP total");
+        assert_eq!(world.hud.attributes.get(&u16::from(stat::EXPERIENCE)), Some(&u32::MAX), "overflow saturates without dropping stat 13");
     }
 
     #[test]

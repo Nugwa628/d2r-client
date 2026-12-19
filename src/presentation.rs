@@ -30,6 +30,9 @@ mod party_relations; // The Party screen's squelch / hostile requests
 pub mod trade_request; // The trade request dialogs of states 1 / 2 (npcdialogpanelhd.json)
 pub mod scroll; // The quest scroll window (scrollofinifusshd.json, 0x3E)
 pub mod imbue; // The item slot window (imbueitemspanelhd.json, the orifice 0x58 / 0x44)
+pub mod legacy_hud; // Classic 2D legacy HUD, globes, skill speedbar, belt, mini-panel and DC6 cursor bridge
+pub mod legacy_overlay; // Classic 2D legacy overlays, menus, NPC dialogs, tooltips, modals and coordinator
+pub mod legacy_panels; // Classic 2D legacy side panels bridge
 mod hud_dump; // The GPU dump test of the lane HUD pieces (WIRE_GPU_DUMP)
 pub mod terror_entry;
 #[cfg(feature = "world")]

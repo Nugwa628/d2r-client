@@ -233,19 +233,27 @@ fn open_host(open: WorldOpenOptions, _: Option<Prime>, _: crate::world_pointer::
     Err(format!("no engine world host on this platform (level {} seed {:#x})", open.level, open.seed))
 }
 
-/// The output extent the process's first open fixed (`WorldScene::process_extent`);
-/// a reopen asks for it, also after a window resize. `None` before the first open: the window size is asked.
-/// clientload measurement knob: `D2R_CLIENT_WORLD_EXTENT=WxH` opens the first world at that frame extent instead
-/// of the window's (DX12 scales the swap chain to the client area, H4), e.g. a 3840x2160 frame in a smaller window.
-/// Ignored after the first open (the process extent is fixed then).
-fn world_extent() -> Option<[u32; 2]> {
-    if process_extent().is_some() {
-        return None;
-    }
+/// Explicit `D2R_CLIENT_WORLD_EXTENT=WxH` override (benchmark/measurement knob).
+fn explicit_world_extent() -> Option<[u32; 2]> {
     let v = std::env::var("D2R_CLIENT_WORLD_EXTENT").ok()?;
     let (w, h) = v.split_once(['x', 'X'])?;
     let e = [w.trim().parse().ok()?, h.trim().parse().ok()?];
     (e[0] > 0 && e[1] > 0).then_some(e)
+}
+
+/// True when an explicit extent override or fixed-dt offline stage locks the swap chain to the packet extent.
+fn fixed_extent_override() -> bool {
+    explicit_world_extent().is_some() || crate::offline_stage::fixed_dt().is_some()
+}
+
+/// The output extent the process's first open fixed (`WorldScene::process_extent`);
+/// a reopen asks for it, also after a window resize. `None` before the first open: the window size is asked.
+#[cfg_attr(not(test), allow(dead_code))]
+fn world_extent() -> Option<[u32; 2]> {
+    if process_extent().is_some() {
+        return None;
+    }
+    explicit_world_extent()
 }
 
 #[cfg(d2r_world_host)]
@@ -827,6 +835,305 @@ fn note_legacy_frame_presented(gate: &mut Legacy2dGate, was_legacy: bool, pause_
     }
 }
 
+/// Deferred swapchain acquisition state carried through `Gfx::world_frame` so world CPU prep and
+/// scene command recording overlap with the previous frame's GPU presentation before acquiring the
+/// next swapchain image right at the present boundary.
+pub(super) struct DeferredAcquire {
+    pub(super) scoped: bool,
+    pub(super) frame: Option<(wgpu::SurfaceTexture, bool)>,
+    pub(super) failed: Option<(wgpu::CurrentSurfaceTexture, Option<String>)>,
+    pub(super) t_pre_acq: Option<std::time::Instant>,
+    pub(super) t_acq: Option<std::time::Instant>,
+}
+
+impl DeferredAcquire {
+    pub(super) fn new(scoped: bool) -> Self {
+        Self { scoped, frame: None, failed: None, t_pre_acq: None, t_acq: None }
+    }
+
+    pub(super) fn with_frame(frame: wgpu::SurfaceTexture, current: bool, t_pre_acq: Option<std::time::Instant>, t_acq: Option<std::time::Instant>) -> Self {
+        Self { scoped: false, frame: Some((frame, current)), failed: None, t_pre_acq, t_acq }
+    }
+
+    pub(super) fn acquire(&mut self, surface: &wgpu::Surface<'_>, device: &wgpu::Device) -> Option<&wgpu::Texture> {
+        if self.frame.is_none() && self.failed.is_none() {
+            self.t_pre_acq = super::ui_frame_trace_now();
+            let (acquired, err) = crate::surface::acquire_fast(surface, device, self.scoped);
+            self.t_acq = super::ui_frame_trace_now();
+            match acquired {
+                wgpu::CurrentSurfaceTexture::Success(t) => self.frame = Some((t, true)),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => self.frame = Some((t, false)),
+                other => self.failed = Some((other, err)),
+            }
+        }
+        self.frame.as_ref().map(|(t, _)| &t.texture)
+    }
+}
+
+/// Computes the centered aspect-preserving viewport `[x, y, width, height]` for presenting a
+/// `src`-sized 3D scene onto a `dst`-sized native swapchain without stretching.
+pub(super) fn aspect_fit_rect(src: [u32; 2], dst: [u32; 2]) -> [f32; 4] {
+    if src[0] == 0 || src[1] == 0 || dst[0] == 0 || dst[1] == 0 || src == dst {
+        return [0.0, 0.0, dst[0] as f32, dst[1] as f32];
+    }
+    let scale = (f64::from(dst[0]) / f64::from(src[0])).min(f64::from(dst[1]) / f64::from(src[1]));
+    let vw = (f64::from(src[0]) * scale).round().clamp(1.0, f64::from(dst[0])) as f32;
+    let vh = (f64::from(src[1]) * scale).round().clamp(1.0, f64::from(dst[1])) as f32;
+    let vx = ((dst[0] as f32 - vw) * 0.5).floor().max(0.0);
+    let vy = ((dst[1] as f32 - vh) * 0.5).floor().max(0.0);
+    [vx, vy, vw, vh]
+}
+
+fn map_scene_point_to_swap([x, y]: [f32; 2], src: [u32; 2], dst: [u32; 2]) -> [f32; 2] {
+    if src == dst || src[0] == 0 || src[1] == 0 {
+        return [x, y];
+    }
+    let [vx, vy, vw, vh] = aspect_fit_rect(src, dst);
+    [vx + x * (vw / src[0] as f32), vy + y * (vh / src[1] as f32)]
+}
+
+fn map_scene_rect_to_swap([x, y, w, h]: [f32; 4], src: [u32; 2], dst: [u32; 2]) -> [f32; 4] {
+    if src == dst || src[0] == 0 || src[1] == 0 {
+        return [x, y, w, h];
+    }
+    let [vx, vy, vw, vh] = aspect_fit_rect(src, dst);
+    let sx = vw / src[0] as f32;
+    let sy = vh / src[1] as f32;
+    [vx + x * sx, vy + y * sy, w * sx, h * sy]
+}
+
+fn map_swap_point_to_scene([x, y]: [f32; 2], src: [u32; 2], dst: [u32; 2]) -> Option<[f32; 2]> {
+    if src == dst {
+        return Some([x, y]);
+    }
+    if src[0] == 0 || src[1] == 0 || dst[0] == 0 || dst[1] == 0 {
+        return None;
+    }
+    let [vx, vy, vw, vh] = aspect_fit_rect(src, dst);
+    if vw <= 0.0 || vh <= 0.0 || x < vx || x > vx + vw || y < vy || y > vy + vh {
+        return None;
+    }
+    Some([(x - vx) * (src[0] as f32 / vw), (y - vy) * (src[1] as f32 / vh)])
+}
+
+const ASPECT_BLIT_WGSL: &str = r#"
+struct Params { scale: vec4<f32> }
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_sampler: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex fn vs(@builtin(vertex_index) id: u32) -> VsOut {
+    let uv = vec2<f32>(f32((id << 1u) & 2u), f32(id & 2u));
+    var out: VsOut;
+    out.pos = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+fn srgb_encode(v: f32) -> f32 {
+    let c = clamp(v * params.scale.x, 0.0, 1.0);
+    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+}
+
+@fragment fn fs_same(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(src_tex, src_sampler, in.uv);
+}
+
+@fragment fn fs_expose(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src_tex, src_sampler, in.uv);
+    return vec4<f32>(srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0);
+}
+"#;
+
+struct AspectBlitPass {
+    format: wgpu::TextureFormat,
+    entry: &'static str,
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    params: wgpu::Buffer,
+    written_pw: Option<i32>,
+    cached: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
+}
+
+impl AspectBlitPass {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, entry: &'static str) -> Self {
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aspect blit params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("aspect blit linear clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aspect blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aspect blit shader"),
+            source: wgpu::ShaderSource::Wgsl(ASPECT_BLIT_WGSL.into()),
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aspect blit"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("aspect blit"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { format, entry, pipeline, layout, sampler, params, written_pw: None, cached: None }
+    }
+
+    fn bind(&mut self, device: &wgpu::Device, read: &wgpu::Texture) -> (&wgpu::RenderPipeline, &wgpu::BindGroup) {
+        if self.cached.as_ref().is_none_or(|(src, _, _)| src != read) {
+            let view = read.create_view(&Default::default());
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("aspect blit"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            self.cached = Some((read.clone(), view, group));
+        }
+        (&self.pipeline, &self.cached.as_ref().expect("cached bind set above").2)
+    }
+}
+
+/// Presents a 16:9 3D scene texture into a differently-sized (e.g. 16:10 / 21:9 or mid-resize)
+/// native swapchain texture with exact aspect preservation and crisp linear filtering.
+#[derive(Default)]
+struct AspectBlitter {
+    passes: Vec<AspectBlitPass>,
+    staging: Option<wgpu::Texture>,
+}
+
+impl AspectBlitter {
+    fn present(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Texture,
+        swap: &wgpu::Texture,
+    ) -> Option<display_hdr::PresentRoute> {
+        let route = display_hdr::present_route(frame.format(), swap.format())?;
+        let entry = if route == display_hdr::PresentRoute::Expose { "fs_expose" } else { "fs_same" };
+        let format = swap.format();
+        let idx = match self.passes.iter().position(|p| p.format == format && p.entry == entry) {
+            Some(i) => i,
+            None => {
+                self.passes.push(AspectBlitPass::new(device, format, entry));
+                self.passes.len() - 1
+            }
+        };
+        let pass_state = &mut self.passes[idx];
+        if route == display_hdr::PresentRoute::Expose {
+            let pw = d2r_render::display_capture::paper_white();
+            if pass_state.written_pw != Some(pw) {
+                let k = 80.0f32 / pw.max(1) as f32;
+                let mut bytes = [0u8; 16];
+                bytes[..4].copy_from_slice(&k.to_le_bytes());
+                queue.write_buffer(&pass_state.params, 0, &bytes);
+                pass_state.written_pw = Some(pw);
+            }
+        }
+        let read = if frame.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+            frame
+        } else {
+            let size = frame.size();
+            if self.staging.as_ref().is_none_or(|t| t.size() != size || t.format() != frame.format()) {
+                self.staging = Some(device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("aspect blit staging"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: frame.format(),
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                }));
+            }
+            let staging = self.staging.as_ref().expect("staging created above");
+            encoder.copy_texture_to_texture(frame.as_image_copy(), staging.as_image_copy(), size);
+            staging
+        };
+        let (pipeline, bind) = pass_state.bind(device, read);
+        let [vx, vy, vw, vh] = aspect_fit_rect([frame.width(), frame.height()], [swap.width(), swap.height()]);
+        let swap_view = swap.create_view(&Default::default());
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("aspect-fit world present"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &swap_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
+        rpass.set_pipeline(pipeline);
+        rpass.set_bind_group(0, bind, &[]);
+        rpass.draw(0..3, 0..1);
+        Some(route)
+    }
+}
+
 /// An open engine world and its one-time logs.
 pub(super) struct WorldView {
     unit_overlay_lease: Option<crate::world_feed::UnitOverlayLease>,
@@ -837,17 +1144,21 @@ pub(super) struct WorldView {
     host: Box<dyn GroundWorldHost + Send>,
     /// The server object keys this host holds, for the in-order split of the session inbox and the frame's boxes.
     objects: ObjectSupply,
-    /// The open extent = the scene texture size = the swap-chain size.
+    /// The open 3D scene output extent (exact 16:9 packet extent).
     /// A committed live resize moves it (`live_resize`).
     extent: [u32; 2],
     /// The packet extent a settled window size asks the live resize for.
     live_want: Option<[u32; 2]>,
+    /// Settled physical window size tracked for native swapchain sizing on non-16:9 displays.
+    live_window: Option<[u32; 2]>,
     /// The present plan refused this surface (`display_hdr::PresentRefusal`, logged at the rebuild): no world
     /// frame is drawn or copied, the window shows the UI only and nothing in the world is picked.
     unshowable: bool,
     /// Records the frame into the swap image by the plan's route (copy, BGRA store order, or the
-    /// exposure of a linear frame on an SDR swap).
+    /// exposure of a linear frame on an SDR swap) when texture and swap extents match.
     frame_presentation: d2r_render::display_capture::FramePresenter,
+    /// Aspect-preserving linear blitter when the native swapchain has a different size/aspect than the 3D scene.
+    aspect_blitter: AspectBlitter,
     identity: WorldIdentity,
     /// The request this world was opened with (`level_change`).
     open: WorldOpenOptions,
@@ -1052,6 +1363,46 @@ fn first_open_extent(configured: Option<[u32; 2]>, stage: Option<[u32; 2]>, wind
         .or_else(|| super::packet_extent_at_most(window))
 }
 
+/// Resolves the output extent for a world open so the 3D scene tracks the live window size even when
+/// a realm stage or earlier open claimed `OUTPUT_EXTENT` at a startup size (such as `1600x900`).
+fn resolve_open_extent(
+    explicit: Option<[u32; 2]>,
+    stage: Option<[u32; 2]>,
+    window: [u32; 2],
+    established: Option<[u32; 2]>,
+    rebase: impl FnOnce([u32; 2]) -> bool,
+) -> Option<[u32; 2]> {
+    let wanted = first_open_extent(explicit, stage, window)?;
+    match established {
+        Some(prev) if prev != wanted => {
+            if rebase(wanted) {
+                Some(wanted)
+            } else {
+                Some(prev)
+            }
+        }
+        _ => Some(wanted),
+    }
+}
+
+/// Chooses the native swapchain size: tracks the physical window (clamped to `max_dim`) so 2D HUD/UI
+/// stays crisp on any aspect ratio, while keeping explicit overrides / fixed stages locked to `scene_extent`.
+fn swapchain_extent_for(window: [u32; 2], scene_extent: [u32; 2], max_dim: u32, fixed_override: bool) -> [u32; 2] {
+    if fixed_override || window[0] == 0 || window[1] == 0 || max_dim == 0 {
+        return scene_extent;
+    }
+    [window[0].min(max_dim), window[1].min(max_dim)]
+}
+
+/// Returns true when the live window diverged from the opened world or swapchain while `WorldSlot::Opening`
+/// was running, so `adopt_host` should immediately seed a reconciliation resize.
+fn adopt_resize_needed(opened_extent: [u32; 2], swap_extent: [u32; 2], live_window: [u32; 2], fixed_override: bool) -> bool {
+    if fixed_override || live_window[0] == 0 || live_window[1] == 0 {
+        return false;
+    }
+    super::packet_extent_at_most(live_window) != Some(opened_extent) || live_window != swap_extent
+}
+
 /// Reopening the world shows a loading frame, so it is off by default. Retail resizes live on Alt+Enter.
 /// The client resizes the swap chain and targets without a loading screen. Set this switch to `1` to reopen
 /// the world at the new extent after a lasting resize.
@@ -1088,36 +1439,75 @@ fn live_want_rule(
 /// Drives `WorldFrameHost::resize_output` once per frame (the viewer's WM1
 /// controller, `map-viewer/window_resize.rs`). The host prepares the targets on a worker, reconfigures this
 /// surface through the closure on a quiet queue and swaps them; a committed extent becomes the swap-chain config
-/// and the view's extent. A failed surface reconfiguration is restored at the old config and not retried.
-fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 2])>, now: std::time::Instant) {
+/// and the view's extent. Returns true when the surface was reconfigured.
+fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 2])>, now: std::time::Instant) -> bool {
     use d2r_render::world_frame::ResizeOutput as Out;
-    let super::Gfx { surface, config, world, window, .. } = g;
-    let WorldSlot::Open(v) = world else { return };
+    let super::Gfx { surface, config, world, window, device, .. } = g;
+    let WorldSlot::Open(v) = world else { return false };
     if v.unshowable {
-        return;
+        return false;
+    }
+    let fixed = fixed_extent_override();
+    let max_dim = device.limits().max_texture_dimension_2d;
+    if let Some((at, size)) = *seen
+        && now.saturating_duration_since(at) >= EXTENT_SETTLE
+    {
+        v.live_window = Some(size);
     }
     v.live_want = live_want_rule(seen, v.live_want, v.extent, now);
     let old = config.clone();
+    let mut configured_swap = [old.width, old.height];
+    let mut surface_reconfigured = false;
+    let target_window = v.live_window.unwrap_or_else(|| {
+        let s = window.inner_size();
+        [s.width, s.height]
+    });
     let out = v.host.resize_output(v.live_want, &mut |device, extent| {
+        let swap_ext = swapchain_extent_for(target_window, extent, max_dim, fixed);
         let mut next = old.clone();
-        (next.width, next.height) = (extent[0], extent[1]);
+        (next.width, next.height) = (swap_ext[0], swap_ext[1]);
         if crate::surface::configure(surface, device, &next) || crate::surface::configure(surface, device, &next) {
+            configured_swap = swap_ext;
+            surface_reconfigured = true;
             return Ok(());
         }
         crate::surface::configure(surface, device, &old);
-        Err(format!("the window surface was not configured at {extent:?}"))
+        Err(format!("the window surface was not configured at {swap_ext:?}"))
     });
     match out {
         Out::Committed(extent) => {
-            eprintln!("d2r-client world: live resize {:?} -> {extent:?} (window {:?})", v.extent, window.inner_size());
-            (config.width, config.height) = (extent[0], extent[1]);
+            eprintln!("d2r-client world: live resize {:?} -> {extent:?} (swap {configured_swap:?}, window {:?})", v.extent, window.inner_size());
+            (config.width, config.height) = (configured_swap[0], configured_swap[1]);
             v.extent = extent;
             v.open.extent = extent;
             v.live_want = None;
+            v.live_window = None;
+            surface_reconfigured
         }
-        Out::Pending => window.request_redraw(),
-        Out::Rejected(_) => v.live_want = None,
-        Out::Unsupported | Out::Idle => {}
+        Out::Pending => {
+            window.request_redraw();
+            false
+        }
+        Out::Rejected(_) => {
+            v.live_want = None;
+            v.live_window = None;
+            false
+        }
+        Out::Unsupported | Out::Idle => {
+            // Reconcile native swapchain size if the window aspect changed without changing the 16:9 packet extent.
+            if let Some(win) = v.live_window.take() {
+                let desired_swap = swapchain_extent_for(win, v.extent, max_dim, fixed);
+                if desired_swap != [config.width, config.height] && crate::surface::extent_valid(desired_swap[0], desired_swap[1]) {
+                    let mut next = config.clone();
+                    (next.width, next.height) = (desired_swap[0], desired_swap[1]);
+                    if crate::surface::configure(surface, device, &next) {
+                        (config.width, config.height) = (desired_swap[0], desired_swap[1]);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -1184,8 +1574,8 @@ impl App {
             self.extent_resize = None;
         }
         // The live resize of the open world's targets and swap chain (default on).
-        if live_resize_on() {
-            live_resize(g, &mut self.extent_resize, std::time::Instant::now());
+        if live_resize_on() && live_resize(g, &mut self.extent_resize, std::time::Instant::now()) {
+            self.surface_healthy = false;
         }
         // Alt+Enter to a 4K fullscreen (or any lasting resize) reopens the world at the
         // window's new packet extent, through the level change's close and open (loading frame).
@@ -1276,22 +1666,45 @@ impl App {
             g.window.request_redraw();
             return Ok(false);
         }
-        // A resize before the first open may leave a non-16:9 window. The engine and swap chain
-        // use the same exact packet extent; the existing frame cursor maps window pixels to it.
-        // clientload measurement knob: D2R_CLIENT_WORLD_EXTENT=WxH for the first open.
-        let configured_extent = if self.loading_actions.is_some() {
-            process_extent().or_else(world_extent)
-        } else {
-            world_extent().or_else(process_extent)
-        };
+        // Track the live window size on world open (never stay locked to a startup realm/lobby size such
+        // as 1600x900 when the window was resized before joining). Explicit D2R_CLIENT_WORLD_EXTENT and
+        // fixed-dt offline stages still take precedence.
         #[cfg(windows)]
         let stage = crate::offline_stage::fixed_dt().and_then(|_| super::initial_placement::native_dump_size());
         #[cfg(not(windows))]
         let stage = None;
-        let window = [g.config.width, g.config.height];
-        let Some(extent) = first_open_extent(configured_extent, stage, window) else {
+        let inner = g.window.inner_size();
+        let window = if inner.width > 0 && inner.height > 0 {
+            [inner.width, inner.height]
+        } else {
+            [g.config.width, g.config.height]
+        };
+        let Some(extent) = resolve_open_extent(
+            explicit_world_extent(),
+            stage,
+            window,
+            process_extent(),
+            |wanted| {
+                let rebased = d2r_render::world_host::extent::rebase_extent(wanted);
+                if rebased {
+                    eprintln!("d2r-client world: output extent rebased to {wanted:?} for live window {window:?}");
+                }
+                rebased
+            },
+        ) else {
             return Ok(false);
         };
+        // Seed initial Render Scale from the options store when no environment override is set,
+        // so the world opens directly at the user's configured scale.
+        if d2r_render::world_host::extent::env_resolution_scale().is_none()
+            && crate::ui::live::enabled()
+            && let Ok(s) = ui.overlay.options.store.read()
+        {
+            let pct = s.get_i64(d2r_ui::options::store::display::ids::RESOLUTION_SCALE);
+            if pct > 0 {
+                d2r_render::world_host::extent::set_resolution_scale_pct(pct as u32);
+            }
+        }
         let open = open_request(&identity, level, difficulty, extent);
         #[cfg(d2r_world_host)]
         let ticket = if let Some(lease) = self.game_lease.as_ref() {
@@ -1390,7 +1803,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, unshowable: false, frame_presentation: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
+        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(gfx) => {
                 let unshowable = matches!(&gfx.world, WorldSlot::Open(view) if view.unshowable);
@@ -1399,6 +1812,13 @@ impl App {
                     let fresh = lease.surface_key(gfx.window.id(), gfx.device_epoch).map_err(PresentationError)?;
                     self.surface_replacements.push((retired, fresh));
                 }
+                let cur = gfx.window.inner_size();
+                if adopt_resize_needed(extent, [gfx.config.width, gfx.config.height], [cur.width, cur.height], fixed_extent_override()) {
+                    let settled = std::time::Instant::now().checked_sub(EXTENT_SETTLE).unwrap_or_else(std::time::Instant::now);
+                    self.extent_resize = Some((settled, [cur.width, cur.height]));
+                    gfx.window.request_redraw();
+                }
+                self.surface_healthy = false;
                 self.gfx = Some(gfx);
                 if self.loading_actions.is_some() && unshowable {
                     return Err(PresentationError("the attached world cannot present to the realm window".into()));
@@ -1469,6 +1889,7 @@ impl App {
         }
         g.world = WorldSlot::Due(identity);
         g.window.request_redraw();
+        self.surface_healthy = false;
         self.gfx = Some(g);
         Ok(true)
     }
@@ -1744,6 +2165,10 @@ impl Gfx {
         matches!(&self.world, WorldSlot::Open(world) if world.host.player_busy())
     }
 
+    pub(super) fn has_open_world(&self) -> bool {
+        matches!(self.world, WorldSlot::Open(_))
+    }
+
     pub(super) fn attached_world_ready(&self) -> bool {
         matches!(
             &self.world,
@@ -1751,12 +2176,25 @@ impl Gfx {
         ) && !crate::ui::spawn_waiting()
     }
 
+    /// Returns the active classic 2D [`d2r_ui::legacy_assets::LegacyViewport`] from the last
+    /// presented Legacy 2D frame so Legacy 2D UI aligns 1:1 with the classic world blit rect.
+    pub(super) fn legacy_viewport(
+        &self,
+        extent: [u32; 2],
+    ) -> Option<d2r_ui::legacy_assets::LegacyViewport> {
+        match &self.world {
+            WorldSlot::Open(view) if view.legacy_active => view.legacy.active_viewport(extent),
+            _ => None,
+        }
+    }
+
     pub(super) fn ground_cast_target(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Position> {
         let WorldSlot::Open(world) = &self.world else { return None };
         if world.legacy_active {
             return world.legacy.screen_to_world_pos(pixel, extent);
         }
-        let [x, y] = world.host.ground_target(pixel, extent)?;
+        let scene_px = map_swap_point_to_scene(pixel, world.extent, extent)?;
+        let [x, y] = world.host.ground_target(scene_px, world.extent)?;
         Some(Position { x, y })
     }
 
@@ -1772,7 +2210,8 @@ impl Gfx {
                     .collect(),
             );
         }
-        Some(world.host.external_cursor_hits(pixel, extent)?
+        let scene_px = map_swap_point_to_scene(pixel, world.extent, extent)?;
+        Some(world.host.external_cursor_hits(scene_px, world.extent)?
             .into_iter().filter_map(super::super::world_view::actor_of_supplier).collect())
     }
 
@@ -1800,7 +2239,11 @@ impl Gfx {
             })?;
             return Some(Position { x, y });
         }
-        let [x, y] = super::ground_query::query(press, || world.host.walk_target(pixel, extent))?;
+        let Some(scene_px) = map_swap_point_to_scene(pixel, world.extent, extent) else {
+            if let Some(p) = press { p.skipped("outside-world-viewport"); }
+            return None;
+        };
+        let [x, y] = super::ground_query::query(press, || world.host.walk_target(scene_px, world.extent))?;
         Some(Position { x, y })
     }
 
@@ -1833,7 +2276,8 @@ impl Gfx {
         if world.legacy_active {
             return world.legacy.screen_to_world_pos(pixel, extent);
         }
-        let [x, y] = world.host.walk_plane_target(pixel, extent, [hero.x, hero.y])?;
+        let scene_px = map_swap_point_to_scene(pixel, world.extent, extent)?;
+        let [x, y] = world.host.walk_plane_target(scene_px, world.extent, [hero.x, hero.y])?;
         Some(Position { x, y })
     }
 
@@ -1896,11 +2340,19 @@ impl Gfx {
                 eprintln!("d2r-client world: the world frame cannot be shown on this surface: {refusal:?} (UI only)");
                 world.unshowable = true;
             }
+            let inner = window.inner_size();
+            let swap_ext = swapchain_extent_for(
+                [inner.width, inner.height],
+                plan.extent,
+                device.limits().max_texture_dimension_2d,
+                fixed_extent_override(),
+            );
             let mut config = surface
-                .get_default_config(&adapter, plan.extent[0], plan.extent[1])
+                .get_default_config(&adapter, swap_ext[0], swap_ext[1])
                 .ok_or_else(|| PresentationError("the window surface does not support the world adapter".into()))?;
             config.format = plan.choice.format;
             config.color_space = plan.choice.color_space;
+            config.desired_maximum_frame_latency = crate::surface::frame_latency(config.desired_maximum_frame_latency);
             if drawn.backend != wgpu::Backend::Dx12 {
                 window.set_resizable(false); // a Vulkan swap chain must match the window (viewer fixed_frame)
             }
@@ -2198,7 +2650,7 @@ impl Gfx {
         hero: Option<crate::connected_movement::ConfirmedHero>,
         ground_sample: Option<super::GroundSample>,
         predicted_hero: Option<[f32; 2]>,
-        swap: &wgpu::Texture,
+        acquire: &mut DeferredAcquire,
         units: Option<&CommandInbox>,
         ground: Option<&[crate::ground_pick::GroundItemView]>,
         #[cfg(d2r_world_host)] pillars: &[u64],
@@ -2209,7 +2661,7 @@ impl Gfx {
         current_level: Option<u16>,
         cursor_px: Option<[f32; 2]>,
     ) -> Option<WorldDraw> {
-        let Self { device, queue, world, .. } = self;
+        let Self { surface, device, queue, world, config, .. } = self;
         let WorldSlot::Open(world) = world else {
             return None;
         };
@@ -2261,6 +2713,11 @@ impl Gfx {
         let was_legacy = world.legacy_active;
         world.legacy_active = legacy_opts.active && !world.legacy.is_failed();
         if world.legacy_active {
+            // Keep the 3D `WorldScene` warm in memory and present the classic 2D software frame directly.
+            let Some(swap) = acquire.acquire(surface, device) else {
+                world.hide_frame_inputs();
+                return None;
+            };
             use d2r_render::world_frame::unit_overlay::StagedOverlays;
             let now = std::time::Instant::now();
             world
@@ -2300,12 +2757,14 @@ impl Gfx {
                 if world.unit_overlay_lease.is_some() {
                     world.unit_overlay_slots.commit_legacy(&overlay_commands);
                 }
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("d2r-legacy-dump-encoder"),
-                });
-                frame_dump::record(device, &mut enc, swap);
-                queue.submit(Some(enc.finish()));
-                frame_dump::finish();
+                if frame_dump::wants_world_dump() {
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("d2r-legacy-dump-encoder"),
+                    });
+                    frame_dump::record(device, &mut enc, swap);
+                    queue.submit(Some(enc.finish()));
+                    frame_dump::finish();
+                }
                 note_legacy_frame_presented(&mut world.legacy_gate, was_legacy, || {
                     if let Some((scene, _)) = world.host.bestiary_scene() {
                         scene.pause_for_legacy_2d();
@@ -2360,10 +2819,12 @@ impl Gfx {
         let ground_sample = ground_sample.filter(|sample| ordinary && hero.is_some_and(|h|
             h.world == world.identity && h.player == sample.player));
         world.publish_ground(ground_sample);
-        let (swap_format, swap_size) = (swap.format(), swap.size());
+        let swap_format = config.format;
+        let mut swap_size = wgpu::Extent3d { width: config.width, height: config.height, depth_or_array_layers: 1 };
         let (mut copied, mut refused) = (false, None);
         let mut copy_route = None;
         let frame_presentation = &mut world.frame_presentation;
+        let aspect_blitter = &mut world.aspect_blitter;
         let mut overlay_commands = Some(overlay_commands);
         let slots = &mut world.unit_overlay_slots;
         let mut overhead_roots = Vec::new();
@@ -2394,13 +2855,21 @@ impl Gfx {
         });
         let mut travel = None;
         let result = world.host.frame_with_warcry_recipients(&mut |device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture| {
-            // Same extent and a route for the formats, else nothing is recorded. The frame size
-            // stays the open extent, so the cursor mapping, hover and click contracts are unchanged.
-            if let Some(route) = frame_presentation.present(device, queue, encoder, texture, swap) {
-                copy_route = Some(route);
-                copied = true;
-            } else {
-                refused = Some((texture.format(), texture.size()));
+            // Deferred acquire: acquire the swapchain texture only after world CPU prep and scene recording
+            // have finished, right before copying/blitting the finished scene into the swap image.
+            if let Some(swap) = acquire.acquire(surface, device) {
+                swap_size = swap.size();
+                let route = if texture.size() == swap_size {
+                    frame_presentation.present(device, queue, encoder, texture, swap)
+                } else {
+                    aspect_blitter.present(device, queue, encoder, texture, swap)
+                };
+                if let Some(route) = route {
+                    copy_route = Some(route);
+                    copied = true;
+                } else {
+                    refused = Some((texture.format(), texture.size()));
+                }
             }
             frame_dump::record(device, encoder, texture); // Cast script frames
         }, overlays_active.then_some(&mut update), warcry, overlays_active.then_some(&mut travel));
@@ -2447,19 +2916,29 @@ impl Gfx {
             || (world.ready
                 && *WAYPOINT_JOIN.get_or_init(|| std::env::var("D2R_WAYPOINT_JOIN").map_or(true, |v| v.trim() != "0")));
         let trace = monster_admission::enabled();
-        let drawn_units = if bounds_ready || trace { world.host.external_bounds() } else { Vec::new() };
-        let name_anchors = if bounds_ready { world.host.external_name_anchors() } else { Vec::new() };
+        let swap_ext = [swap_size.width, swap_size.height];
+        let scene_ext = world.extent;
+        let map_rect = |r: [f32; 4]| map_scene_rect_to_swap(r, scene_ext, swap_ext);
+        let map_pt = |p: [f32; 2]| map_scene_point_to_swap(p, scene_ext, swap_ext);
+        let raw_units = if bounds_ready || trace { world.host.external_bounds() } else { Vec::new() };
+        let drawn_units: Vec<(u64, [f32; 4])> = raw_units.iter().map(|&(k, r)| (k, map_rect(r))).collect();
+        let name_anchors: Vec<(u64, [f32; 2])> = if bounds_ready {
+            world.host.external_name_anchors().into_iter().map(|(k, p)| (k, map_pt(p))).collect()
+        } else {
+            Vec::new()
+        };
         if trace {
-            monster_admission::image(frame.frame, [swap_size.width, swap_size.height], focus, resident, &drawn_units);
+            monster_admission::image(frame.frame, swap_ext, focus, resident, &drawn_units);
         }
         let body_frame = redraw.as_ref().filter(|_| resident).and_then(|r| {
             let stamp = world.host.body_frame_stamp()?;
             let native = diag::NativeFrame { ticket: stamp.ticket, frame: stamp.frame, extent: stamp.extent, vp: stamp.vp };
-            diag::CopiedFrame::admit(Some(native), frame, copied, resident, r, [swap_size.width, swap_size.height],
+            diag::CopiedFrame::admit(Some(native), frame, copied, resident, r, swap_ext,
                 &drawn_units, motion)
         });
         let bounds = bounds_ready.then(|| {
-            let objects = world.objects.drawn(world.host.object_bounds());
+            let raw_objects = world.objects.drawn(world.host.object_bounds());
+            let objects: Vec<(u64, [f32; 4])> = raw_objects.iter().map(|&(k, r)| (k, map_rect(r))).collect();
             let hidden_doors = if hidden_door_frame(frame.presented, resident, revealed,
                 crate::ui::spawn_waiting(), refused.is_some())
                 && snapshot_world == Some(world.identity) && source == &world.object_input && source.live()
@@ -2468,22 +2947,30 @@ impl Gfx {
                 let mut rows = world.objects.hidden_doors(world.host.hidden_door_bounds());
                 // The producer can advance or remove the object while this frame is being recorded.
                 rows.retain(|&(key, _, mode, _)| hidden_door_mode(mode, world.object_modes.get(&key).copied(), inputs.mode(key)));
-                rows
+                rows.into_iter().map(|(k, rec, m, r)| (k, rec, m, map_rect(r))).collect()
             } else {
                 Vec::new()
             };
-            let object_roots: Vec<(u64, [f32; 2])> = world.host.object_root_pixels().iter().copied()
-                .filter(|(key, _)| objects.iter().any(|(drawn, _)| drawn == key))
+            let raw_object_roots: Vec<(u64, [f32; 2])> = world.host.object_root_pixels().iter().copied()
+                .filter(|(key, _)| raw_objects.iter().any(|(drawn, _)| drawn == key))
                 .collect();
+            let object_roots: Vec<(u64, [f32; 2])> = raw_object_roots.iter().map(|&(k, p)| (k, map_pt(p))).collect();
             let stash_root = world.host.stash_root_pixels()
-                .filter(|(key, _)| objects.iter().any(|(drawn, _)| drawn == key));
-            let players = world.host.other_bounds();
-            let overhead_points = if frame.presented && source.live() && !overhead_roots.is_empty() {
-                super::overhead::frame_points(&overhead_roots, &drawn_units, &players, &object_roots, &world.host.view_projection(),
-                    [swap_size.width, swap_size.height])
+                .filter(|(key, _)| raw_objects.iter().any(|(drawn, _)| drawn == key))
+                .map(|(k, p)| (k, map_pt(p)));
+            let raw_players = world.host.other_bounds();
+            let players: Vec<(u32, [f32; 4])> = raw_players.iter().map(|&(k, r)| (k, map_rect(r))).collect();
+            let overhead_points: Vec<(usize, [f32; 2])> = if frame.presented && source.live() && !overhead_roots.is_empty() {
+                super::overhead::frame_points(&overhead_roots, &raw_units, &raw_players, &raw_object_roots, &world.host.view_projection(),
+                    scene_ext)
+                    .into_iter()
+                    .map(|(i, p)| (i, map_pt(p)))
+                    .collect()
             } else {
                 Vec::new()
             };
+            let items: Vec<(u64, [f32; 4])> = world.host.ground_item_bounds()
+                .into_iter().map(|(k, r)| (k, map_rect(r))).collect();
             FrameBounds {
                 waypoint_frame: (frame.presented && world.open.level == "109").then_some(frame.frame),
                 overhead_points,
@@ -2493,7 +2980,7 @@ impl Gfx {
                 hidden_doors,
                 object_roots,
                 stash_root,
-                items: world.host.ground_item_bounds(),
+                items,
                 item_flights: world.host.ground_item_flights(),
                 players, // The other player pick
             }
@@ -2671,6 +3158,69 @@ mod tests {
         assert_eq!(live_want_rule(&mut drag, Some([3840, 2160]), [1680, 945], ms(1500)), Some([2560, 1440]), "the latest size wins");
         let mut tiny = Some((t0, [10, 10]));
         assert_eq!(live_want_rule(&mut tiny, Some([3840, 2160]), [1680, 945], ms(600)), None, "no packet extent");
+    }
+
+    #[test]
+    fn open_extent_tracks_live_window_and_rebases_startup_size() {
+        // Lobby/realm stage claimed 1680x945, user maximized to 2560x1440 before entering game -> rebases to 2560x1440.
+        let mut rebased_to = None;
+        let resolved = resolve_open_extent(None, None, [2560, 1440], Some([1680, 945]), |w| {
+            rebased_to = Some(w);
+            true
+        });
+        assert_eq!(resolved, Some([2560, 1440]));
+        assert_eq!(rebased_to, Some([2560, 1440]));
+
+        // Non-16:9 monitor (2560x1600) selects exact 16:9 packet extent 2560x1440 while keeping native swapchain 2560x1600.
+        let non16x9 = resolve_open_extent(None, None, [2560, 1600], Some([1600, 900]), |_| true);
+        assert_eq!(non16x9, Some([2560, 1440]));
+        assert_eq!(swapchain_extent_for([2560, 1600], [2560, 1440], 8192, false), [2560, 1600]);
+        assert_eq!(swapchain_extent_for([2560, 1600], [2560, 1440], 8192, true), [2560, 1440]);
+
+        // Explicit D2R_CLIENT_WORLD_EXTENT wins over live window.
+        let explicit = resolve_open_extent(Some([3840, 2160]), None, [1600, 900], Some([1600, 900]), |_| true);
+        assert_eq!(explicit, Some([3840, 2160]));
+
+        // When rebasing is disabled (D2R_EXTENT_REBASE=0), established process extent is preserved.
+        let locked = resolve_open_extent(None, None, [2560, 1440], Some([1680, 945]), |_| false);
+        assert_eq!(locked, Some([1680, 945]));
+    }
+
+    #[test]
+    fn adopt_host_detects_resizes_queued_during_opening_and_aspect_mismatches() {
+        // Matching 16:9 open & swapchain needs no reconciliation.
+        assert!(!adopt_resize_needed([1920, 1080], [1920, 1080], [1920, 1080], false));
+        // Window resized to 4K while WorldSlot::Opening was running -> immediate reconciliation.
+        assert!(adopt_resize_needed([1600, 900], [1600, 900], [3840, 2160], false));
+        // Non-16:9 window resized to 2560x1600 while opened at 2560x1440 swap -> reconcile native swapchain.
+        assert!(adopt_resize_needed([2560, 1440], [2560, 1440], [2560, 1600], false));
+        // Already adopted at 2560x1440 scene + 2560x1600 native swap -> no mismatch.
+        assert!(!adopt_resize_needed([2560, 1440], [2560, 1600], [2560, 1600], false));
+        // Minimized 0x0 or fixed override suppresses resize.
+        assert!(!adopt_resize_needed([1600, 900], [1600, 900], [0, 0], false));
+        assert!(!adopt_resize_needed([1600, 900], [1600, 900], [3840, 2160], true));
+    }
+
+    #[test]
+    fn aspect_fit_mapping_preserves_aspect_and_pixel_aligned_picking() {
+        // 16:9 native -> exact identity.
+        assert_eq!(aspect_fit_rect([1920, 1080], [1920, 1080]), [0.0, 0.0, 1920.0, 1080.0]);
+        assert_eq!(map_scene_point_to_swap([500.0, 300.0], [1920, 1080], [1920, 1080]), [500.0, 300.0]);
+        assert_eq!(map_swap_point_to_scene([500.0, 300.0], [1920, 1080], [1920, 1080]), Some([500.0, 300.0]));
+
+        // 16:10 (2560x1600) letterboxes 2560x1440 cleanly with 80px bars top/bottom.
+        assert_eq!(aspect_fit_rect([2560, 1440], [2560, 1600]), [0.0, 80.0, 2560.0, 1440.0]);
+        let pt = map_scene_point_to_swap([1280.0, 720.0], [2560, 1440], [2560, 1600]);
+        assert_eq!(pt, [1280.0, 800.0]);
+        assert_eq!(map_swap_point_to_scene(pt, [2560, 1440], [2560, 1600]), Some([1280.0, 720.0]));
+        assert_eq!(map_swap_point_to_scene([1280.0, 10.0], [2560, 1440], [2560, 1600]), None);
+
+        // 21:9 (3440x1440) pillarboxes 2560x1440 cleanly with 440px bars left/right.
+        assert_eq!(aspect_fit_rect([2560, 1440], [3440, 1440]), [440.0, 0.0, 2560.0, 1440.0]);
+        let rect = map_scene_rect_to_swap([100.0, 200.0, 50.0, 80.0], [2560, 1440], [3440, 1440]);
+        assert_eq!(rect, [540.0, 200.0, 50.0, 80.0]);
+        assert_eq!(map_swap_point_to_scene([100.0, 720.0], [2560, 1440], [3440, 1440]), None);
+        assert_eq!(map_swap_point_to_scene([540.0, 200.0], [2560, 1440], [3440, 1440]), Some([100.0, 200.0]));
     }
 
     /// bug 2: a closed world's failure (live: `monster kind tyrael2` withheld on demand in Act IV)

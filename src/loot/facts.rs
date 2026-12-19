@@ -179,6 +179,11 @@ fn active() -> Option<&'static Tables> {
     Some(TABLES.get_or_init(|| crate::classic_tables::TableView::current().load_tooltip_tables(files, Tables::load)))
 }
 
+/// Pre-warms the loot-filter fact tables once game files are active.
+pub(crate) fn prewarm() {
+    let _ = active();
+}
+
 impl Tables {
     fn load(files: &dyn CatalogFiles) -> Self {
         Self::read(|path| files.read(path).ok().map(|bytes| Tsv::parse(&bytes)))

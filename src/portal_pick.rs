@@ -594,6 +594,32 @@ pub fn warp_vis_dest_on() -> bool {
 }
 
 /// Resolve DS1 warp wall direction (`b'l'` = 10, `b'r'` = 11) and exact `Vis[m]`
+#[cfg(feature = "world")]
+struct ActiveSource<'a>(&'a d2r_assets::gamefiles::GameFiles);
+
+#[cfg(feature = "world")]
+impl d2r_assets::source::AssetSource for ActiveSource<'_> {
+    fn read(&mut self, path: &str) -> d2r_assets::Result<d2r_assets::source::AssetBytes> {
+        let bytes = self.0.read(path)?;
+        Ok(d2r_assets::source::AssetBytes::new(path, bytes))
+    }
+}
+
+#[cfg(feature = "world")]
+fn outdoor_tables() -> Option<&'static d2r_map::generation::outdoor_official::Tables> {
+    static TABLES: std::sync::OnceLock<Option<d2r_map::generation::outdoor_official::Tables>> = std::sync::OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
+    TABLES.get_or_init(|| d2r_map::generation::outdoor_official::Tables::load(&mut ActiveSource(files)).ok()).as_ref()
+}
+
+/// Pre-warms the outdoor level tables used for portal/warp metadata once game files are active.
+pub(crate) fn prewarm() {
+    #[cfg(feature = "world")]
+    {
+        let _ = outdoor_tables();
+    }
+}
+
 /// destination level for a warp from the active `MapPlan`'s scanned DS1 cells (cached per level).
 ///
 /// `level`: the level of the warp's room. A joined plan (several levels of an act) keeps the `level` of its first
@@ -621,16 +647,8 @@ fn resolve_plan_warp_meta(class: u8, subtile: [f32; 2], level: Option<u16>) -> O
                 return Some(rows.clone());
             }
             let files = d2r_assets::gamefiles::active()?;
-            struct ActiveSource<'a>(&'a d2r_assets::gamefiles::GameFiles);
-            impl d2r_assets::source::AssetSource for ActiveSource<'_> {
-                fn read(&mut self, path: &str) -> d2r_assets::Result<d2r_assets::source::AssetBytes> {
-                    let bytes = self.0.read(path)?;
-                    Ok(d2r_assets::source::AssetBytes::new(path, bytes))
-                }
-            }
             let mut src = ActiveSource(files);
-            static TABLES: std::sync::OnceLock<Option<d2r_map::generation::outdoor_official::Tables>> = std::sync::OnceLock::new();
-            let tables = TABLES.get_or_init(|| d2r_map::generation::outdoor_official::Tables::load(&mut ActiveSource(files)).ok()).as_ref()?;
+            let tables = outdoor_tables()?;
             // A joined plan: the warp's own level, its pieces and its levels.txt `Vis` row (the scan reads the
             // destination from the plan's `vis` first, which is the first level's).
             let sub;

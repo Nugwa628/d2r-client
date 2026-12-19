@@ -52,6 +52,13 @@ fn art() -> Option<&'static [Art]> {
     ART.get()?.as_deref()
 }
 
+/// Starts decoding the HD hand cursor art off the main thread once game files are active.
+pub(crate) fn prewarm() {
+    if super::switch_on(ENV) && d2r_assets::gamefiles::active().is_some() {
+        let _ = art();
+    }
+}
+
 /// The size of a `frame_w` x `h` frame drawn `height` lines tall and its hotspot (the viewer's rounding).
 pub fn scaled(frame_w: u32, h: u32, hotspot: u32, height: i32) -> ([u32; 2], [u32; 2]) {
     let width = (height * frame_w as i32 + h as i32 / 2) / h as i32;
@@ -169,6 +176,9 @@ pub struct HandCursor {
     focused: bool,
     /// Active cursor visual mode (normal hand, carried item, repair, identify, sell, buy).
     mode: CursorMode,
+    /// True while authentic Classic Legacy 2D mode is active: hides the OS pointer while focused
+    /// so `d2r_ui::legacy_cursor::draw_legacy_cursor` renders the crisp nearest-filtered DC6 cursor.
+    legacy_mode: bool,
     /// The frame draws a held item or special cursor in place of the pointer.
     item_pointer: bool,
     /// The visibility last given to the window.
@@ -184,6 +194,7 @@ impl Default for HandCursor {
             animation: Animation::new(Instant::now()),
             focused: true,
             mode: CursorMode::Hand,
+            legacy_mode: false,
             item_pointer: false,
             visible: true,
             shown: None,
@@ -208,6 +219,26 @@ impl HandCursor {
     /// Source frame of this window's existing hand animation, before native sizing.
     pub(crate) fn hand_pose(&self, now: Instant) -> (usize, usize) {
         self.animation.pose(now)
+    }
+
+    /// Public hand animation pose `(clip, frame)` for classic legacy cursor rendering.
+    pub fn hand_pose_now(&self, now: Instant) -> (usize, usize) {
+        self.animation.pose(now)
+    }
+
+    /// Switches instantaneously between HD OS custom cursor mode (`legacy = false`)
+    /// and Classic Legacy 2D DC6 cursor mode (`legacy = true`).
+    pub fn set_legacy_mode(&mut self, legacy: bool) {
+        if self.legacy_mode != legacy {
+            self.legacy_mode = legacy;
+            // Force the next `update()` tick to re-apply the HD OS cursor cleanly when leaving legacy mode.
+            self.shown = None;
+        }
+    }
+
+    /// Returns `true` when Classic Legacy 2D cursor mode is active.
+    pub fn is_legacy_mode(&self) -> bool {
+        self.legacy_mode
     }
 
     /// One window event (window HOOK at the top of `window_event`), as the viewer's message handler reads its messages.
@@ -251,9 +282,16 @@ impl HandCursor {
         self.animation = Animation::new(now);
     }
 
-    /// Whether the window shows a pointer: hidden while focused and carrying an item.
+    /// Whether the window shows a native OS pointer: hidden while focused and either
+    /// carrying an item / special cursor or drawing the classic Legacy 2D DC6 cursor on the GPU.
     fn pointer_visible(&self) -> bool {
-        !self.focused || !self.item_pointer
+        if !self.focused {
+            return true;
+        }
+        if self.item_pointer {
+            return false;
+        }
+        !(self.legacy_mode && super::switch_on(ENV))
     }
 
     /// Once per event loop turn (window HOOK in `about_to_wait`): give the window the frame of `now`.
@@ -321,7 +359,7 @@ impl HandCursor {
 
     /// [`Self::capture`] from the clips `art` (the process-wide loaded art, or a test's own).
     fn capture_in(&self, art: &'static [Art], at: [f32; 2], size: [u32; 2]) -> Option<(&'static Sheet, u32, [i32; 4])> {
-        if self.item_pointer {
+        if self.item_pointer || self.legacy_mode {
             return None;
         }
         let (clip, frame, height) = self.shown?;
@@ -465,5 +503,32 @@ mod tests {
         assert_eq!(c.mode(), CursorMode::Hand);
         assert!(c.pointer_visible());
         assert_eq!(c.hand_pose(start + FRAME * 5), (0, 0), "teardown clears held press animation");
+    }
+
+    #[test]
+    fn legacy_cursor_mode_switches_os_pointer_visibility_and_preserves_hd_restore() {
+        let start = Instant::now();
+        let mut c = HandCursor::default();
+        assert!(!c.is_legacy_mode());
+        assert!(c.pointer_visible());
+
+        // Switching to Legacy mode hides the native OS cursor while focused (GPU draws classic DC6 cursor)
+        c.shown = Some((0, 3, 64));
+        c.set_legacy_mode(true);
+        assert!(c.is_legacy_mode());
+        assert_eq!(c.shown, None, "mode flip invalidates cached OS cursor handle");
+        assert!(!c.pointer_visible(), "focused legacy mode delegates cursor drawing to GPU DC6 pass");
+
+        // Unfocusing always restores the native OS pointer
+        c.observe(&WindowEvent::Focused(false), start);
+        assert!(c.pointer_visible());
+        c.observe(&WindowEvent::Focused(true), start + FRAME);
+        assert!(!c.pointer_visible());
+
+        // Switching back to HD mode immediately restores native pointer visibility
+        c.set_legacy_mode(false);
+        assert!(!c.is_legacy_mode());
+        assert!(c.pointer_visible());
+        assert_eq!(c.hand_pose_now(start + FRAME), c.hand_pose(start + FRAME));
     }
 }

@@ -83,6 +83,7 @@ pub const START_EXPORTS: &[&str] = &[
 /// The rows the world host applies while the client runs ([`super::live`]; d2r-render, feature `world`).
 pub const WORLD_LIVE: &[&str] = &[
     "video.vfx_lighting_quality", "video.shadow_quality", "video.sharpening", "video.gamma_hd", "video.framerate_cap", "video.perspective", "vram",
+    "display.resolution_scale",
     "gameplay.color_blind_mode", "gameplay.color_blind_strength", "gameplay.camera_shake",
 ];
 
@@ -129,7 +130,6 @@ pub fn option(id: &str) -> Support {
         "viewer.audio" | "viewer.audio_compressor" => Applies,
         id if WORLD_LIVE.contains(&id) || id == "video:vram" => live_row(true),
         "video.vsync" | "video.window_mode" | "display.fullscreen_style" | "display.background_framerate_cap" => live_row(false),
-        "display.resolution_scale" => NotYet("the client world host renders at the output extent"),
         "display.legacy_active"
         | "display.legacy_resolution"
         | "display.legacy_widescreen"
@@ -241,5 +241,21 @@ pub fn reason(s: Support) -> &'static str {
     match s {
         NotYet(r) | NotApplicable(r) => r,
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolution_scale_is_promoted_to_live_world_option() {
+        assert!(WORLD_LIVE.contains(&"display.resolution_scale"));
+        let expected = if cfg!(feature = "world") && super::super::live::enabled() {
+            Support::Applies
+        } else {
+            live_row(true)
+        };
+        assert_eq!(option("display.resolution_scale"), expected);
     }
 }

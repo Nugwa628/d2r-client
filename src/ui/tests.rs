@@ -324,12 +324,12 @@ fn live_rows_follow_the_viewer_rule() {
     assert_eq!(step(Some((3, 4)), 3, 4, false), Step::Keep);
     assert_eq!(live::present_mode(true), wgpu::PresentMode::AutoVsync);
     assert_eq!(live::present_mode(false), wgpu::PresentMode::AutoNoVsync);
-    // the redraw timer: VSync on keeps the refresh period
+    // the redraw timer: focused VSync on lets hardware FIFO pace natively (Duration::ZERO)
     let shared: store::Shared = std::sync::Arc::new(std::sync::RwLock::new(store_with(
         r#"{"format":"d2rvs-options","version":2,"options":{"video.vsync":true}}"#,
     )));
     let refresh = std::time::Duration::from_micros(6_944);
-    assert_eq!(live::pacing(refresh, &shared), refresh);
+    assert_eq!(live::pacing(refresh, &shared), std::time::Duration::ZERO);
     shared.write().unwrap().set(store::video::ids::VSYNC, false.into());
     let off = live::pacing(refresh, &shared);
     assert_eq!(off, if cfg!(feature = "world") { std::time::Duration::ZERO } else { refresh });

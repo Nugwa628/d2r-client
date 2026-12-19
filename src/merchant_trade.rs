@@ -878,15 +878,24 @@ fn repair_types(bytes: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
+fn refill_types() -> Option<&'static BTreeSet<String>> {
+    static TYPES: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
+    Some(TYPES.get_or_init(|| files.read(ITEMTYPES).map(|bytes| repair_types(&bytes)).unwrap_or_default()))
+}
+
+/// Pre-warms the vendor refillable item-type set once game files are active.
+pub(crate) fn prewarm() {
+    let _ = refill_types();
+}
+
 fn needs_refill(entry: &ItemEntry, quantity: u16) -> bool {
     if entry.stackable != Some(true) || entry.services.throwable != Some(true)
         || !entry.max_stack.is_some_and(|max| u32::from(quantity) < max.min(511))
     {
         return false;
     }
-    static TYPES: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
-    let Some(files) = d2r_assets::gamefiles::active() else { return false };
-    let types = TYPES.get_or_init(|| files.read(ITEMTYPES).map(|bytes| repair_types(&bytes)).unwrap_or_default());
+    let Some(types) = refill_types() else { return false };
     types.contains(&entry.type_code)
 }
 

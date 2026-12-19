@@ -112,13 +112,56 @@ fn recover_for(v: Option<&str>) -> bool {
 /// The acquire inside a Validation error scope (switch on), so a failed acquire is named here and does
 /// not reach the device's uncaptured-error handler (whose health mark is sticky for the world device).
 pub fn acquire_named(surface: &wgpu::Surface<'_>, device: &wgpu::Device) -> (wgpu::CurrentSurfaceTexture, Option<String>) {
-    if !recover_on() {
+    acquire_fast(surface, device, true)
+}
+
+/// Acquires the next swapchain texture, avoiding the per-frame `push_error_scope` +
+/// `pollster::block_on(scope.pop())` roundtrip on healthy steady-state frames when `scoped == false`.
+/// Transitions (first frame, resize, occlusion, focus change, or active surface recovery) pass
+/// `scoped == true` so any unconfigured-surface validation error is still captured and named.
+pub fn acquire_fast(
+    surface: &wgpu::Surface<'_>,
+    device: &wgpu::Device,
+    scoped: bool,
+) -> (wgpu::CurrentSurfaceTexture, Option<String>) {
+    if !scoped || !recover_on() {
         return (surface.get_current_texture(), None);
     }
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let texture = surface.get_current_texture();
     let error = pollster::block_on(scope.pop()).map(|e| e.to_string().replace('\n', " | "));
     (texture, error)
+}
+
+/// Returns whether the next acquire should wrap `get_current_texture` in a Validation error scope.
+/// Override via `D2R_ACQUIRE_SCOPE=always|1` (force every frame) or `D2R_ACQUIRE_SCOPE=never|0`.
+pub fn acquire_scope_needed(healthy: bool, recovering: bool) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = MODE.get_or_init(|| std::env::var("D2R_ACQUIRE_SCOPE").ok()).as_deref();
+    acquire_scope_for(recover_on(), healthy, recovering, env)
+}
+
+pub(crate) fn acquire_scope_for(recover: bool, healthy: bool, recovering: bool, env: Option<&str>) -> bool {
+    if !recover {
+        return false;
+    }
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "always" | "on" | "true") => true,
+        Some("0" | "never" | "off" | "false") => false,
+        _ => !healthy || recovering,
+    }
+}
+
+/// Optional swapchain frame latency override (`D2R_FRAME_LATENCY=1..=3`), falling back to `default`.
+pub fn frame_latency(default: u32) -> u32 {
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    frame_latency_for(ENV.get_or_init(|| std::env::var("D2R_FRAME_LATENCY").ok()).as_deref(), default)
+}
+
+pub(crate) fn frame_latency_for(env: Option<&str>, default: u32) -> u32 {
+    env.and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(default)
+        .clamp(1, 3)
 }
 
 /// One scoped configuration (no retry budget: the recovery loop below paces the tries, so a sleeping
@@ -197,6 +240,29 @@ mod loss_tests {
         assert!(super::recover_for(None));
         assert!(super::recover_for(Some("1")));
         assert!(!super::recover_for(Some(" 0")));
+    }
+
+    #[test]
+    fn acquire_scope_skips_healthy_steady_state_frames_and_guards_transitions() {
+        // Steady-state healthy frame skips validation scope roundtrip.
+        assert!(!super::acquire_scope_for(true, true, false, None));
+        // Unhealthy (startup/resize/focus/occlusion) or active recovery wraps in validation scope.
+        assert!(super::acquire_scope_for(true, false, false, None));
+        assert!(super::acquire_scope_for(true, true, true, None));
+        // Explicit overrides work as expected.
+        assert!(super::acquire_scope_for(true, true, false, Some("always")));
+        assert!(!super::acquire_scope_for(true, false, true, Some("never")));
+        assert!(!super::acquire_scope_for(false, false, true, None));
+    }
+
+    #[test]
+    fn frame_latency_clamps_override_within_valid_range() {
+        assert_eq!(super::frame_latency_for(None, 2), 2);
+        assert_eq!(super::frame_latency_for(Some("3"), 2), 3);
+        assert_eq!(super::frame_latency_for(Some("1"), 2), 1);
+        assert_eq!(super::frame_latency_for(Some("0"), 2), 1);
+        assert_eq!(super::frame_latency_for(Some("8"), 2), 3);
+        assert_eq!(super::frame_latency_for(Some("bad"), 2), 2);
     }
 
     #[test]

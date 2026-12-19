@@ -173,9 +173,9 @@ impl SkillModes {
 /// The installed table (None: no installed game files or an unreadable table; casts then enter SQ as before).
 pub fn installed() -> Option<&'static SkillModes> {
     static TABLE: OnceLock<Option<SkillModes>> = OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
     TABLE
         .get_or_init(|| {
-            let files = d2r_assets::gamefiles::active()?;
             let text = |rel: &str| files.read(rel).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{rel}: {e}"));
             let built = text("data/global/excel/monstats.txt")
                 .and_then(|m| text("data/global/excel/skills.txt").and_then(|s| SkillModes::parse(&m, &s)));
@@ -188,6 +188,12 @@ pub fn installed() -> Option<&'static SkillModes> {
             }
         })
         .as_ref()
+}
+
+/// Pre-warms monster and hireling skill-mode tables once game files are active.
+pub(crate) fn prewarm() {
+    let _ = installed_hireling_poses();
+    let _ = installed();
 }
 
 /// The ordinary monster mode from the installed tables, or SQ without them.

@@ -61,6 +61,10 @@ fn active_range_adders() -> Option<&'static HashMap<String, u8>> {
         .as_ref()
 }
 
+pub(super) fn prewarm() {
+    let _ = active_range_adders();
+}
+
 fn weapon_reach(items: &LiveItems, adders: &HashMap<String, u8>) -> Option<WeaponReach> {
     if !items.inventory_load_confirmed() {
         return None;

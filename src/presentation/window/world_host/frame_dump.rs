@@ -51,6 +51,13 @@ pub(in crate::presentation::window) fn finish_ui() {
     finish();
 }
 
+/// True when a non-`-ui` world frame dump is queued for the current frame.
+pub(super) fn wants_world_dump() -> bool {
+    DUMPS.with_borrow(|d| {
+        d.pending.is_none() && d.want.first().is_some_and(|p| !wants_ui(p))
+    })
+}
+
 /// In the present callback: copy `texture` if a dump is due.
 pub(super) fn record(device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
     // `-ui` dumps wait for the UI pass.

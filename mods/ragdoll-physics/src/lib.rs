@@ -18,8 +18,8 @@
 #![allow(dead_code)]
 
 use d2r_mod_sdk::{
-    BinWriter, HookPhase, ModApp, PacketVerdict, export_wasm_mod, host_register_hook, log_info,
-    log_warn,
+    BinWriter, HookPhase, ModApp, ModNetTarget, PacketVerdict, export_wasm_mod,
+    host_register_hook, log_info, log_warn, send_mod_message,
 };
 
 const ABI_VER: u8 = 1;
@@ -51,6 +51,7 @@ const EVT_LEAP_LANDING: u8 = 0x04;
 const EVT_UNIT_HIT: u8 = 0x05;
 const EVT_CONFIG_PATCH: u8 = 0x06;
 const EVT_CLEAR_SUSTAINED_VORTEX: u8 = 0x07;
+const EVT_CORPSES_SETTLED: u8 = 0x08;
 
 // Outbound binary command tags (`mod:physics.cmd` and `physics.events` return buffer)
 const CMD_SET_ENABLED: u8 = 0x01;
@@ -175,7 +176,7 @@ fn skill_physics_spec(skill_id: u32) -> Option<SkillSpec> {
         64 => Some(RadialBlast { radius: 8.0, strength: 13.5, upward_lift: 6.5, at_caster: false }),
 
         // Necromancer: Corpse Explosion, Bone Spear, Poison Nova, Bone Spirit
-        74 => Some(RadialBlast { radius: 16.0, strength: 34.0, upward_lift: 18.0, at_caster: false }),
+        74 => Some(RadialBlast { radius: 18.0, strength: 38.0, upward_lift: 20.0, at_caster: false }),
         84 => Some(DirectionalBlast { radius: 7.0, strength: 12.0, upward_lift: 4.5 }),
         92 => Some(RadialBlast { radius: 10.0, strength: 13.0, upward_lift: 5.5, at_caster: true }),
         93 => Some(RadialBlast { radius: 6.5, strength: 17.0, upward_lift: 9.0, at_caster: false }),
@@ -1687,6 +1688,28 @@ fn handle_physics_events_batch(input: &[u8]) -> Option<Vec<u8>> {
                     let owner_unit = r.read_u32()?;
                     let skill_id = r.read_u32()?;
                     st.handle_clear_sustained_vortex(owner_unit, skill_id);
+                }
+                EVT_CORPSES_SETTLED => {
+                    let settled_count = usize::from(r.read_u16()?);
+                    for _ in 0..settled_count {
+                        let corpse_id = r.read_u32()?;
+                        let act_subtile_x = r.read_f32()?;
+                        let act_subtile_y = r.read_f32()?;
+                        if corpse_id == 0
+                            || !act_subtile_x.is_finite()
+                            || !act_subtile_y.is_finite()
+                        {
+                            continue;
+                        }
+                        st.release_grab_entry(corpse_id);
+                        let mut payload = [0u8; 15];
+                        payload[0] = SUBOP_GRAB_RELEASE_OR_REQ_F32;
+                        payload[1..5].copy_from_slice(&corpse_id.to_le_bytes());
+                        payload[5..9].copy_from_slice(&act_subtile_x.to_le_bytes());
+                        payload[9..13].copy_from_slice(&act_subtile_y.to_le_bytes());
+                        payload[13..15].copy_from_slice(&0u16.to_le_bytes());
+                        let _ = send_mod_message(ModNetTarget::Server, &payload, 0);
+                    }
                 }
                 _ => return None,
             }

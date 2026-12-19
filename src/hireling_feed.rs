@@ -337,6 +337,12 @@ fn installed_tables() -> Option<&'static HirelingTables> {
         .as_ref()
 }
 
+/// Pre-warms the hireling name and skill tables once game files are active.
+pub(crate) fn prewarm() {
+    let _ = installed_names();
+    let _ = installed_tables();
+}
+
 /// The local player's hireling with every value the session confirms (module note); None: no hireling known.
 /// `expansion`: the game's Expansion flag as the server confirmed it at join (None: not confirmed).
 pub fn view(world: &ClientWorld, expansion: Option<bool>) -> Option<HirelingView> {

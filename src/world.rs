@@ -215,6 +215,8 @@ pub struct ClientWorld {
     /// The last 0x23 for each hand of the opposite set, scoped to this local assignment.
     inactive_hands: [Option<ConfirmedHand>; 2],
     hand_join_complete: bool,
+    /// Relative XP gains (`0x1A`/`0x1B`) buffered while stat 13 (`experience`) is not yet anchored.
+    pending_exp_gain: u32,
     pub monsters: crate::monsters::MonsterRegistry,
     pub items: crate::live_items::LiveItems,
     pub skills: d2_gs::skill_packets::LocalSkills,
@@ -281,20 +283,60 @@ mod tests {
             world.apply(&WorldEvent::PlayerAssigned { id: 9, class: 1, name: b"Sage".to_vec(), position: Position { x: 5646, y: 5524 } });
             world
         };
+        // Confirmed level 1 at 0 XP omits stat 13 on join and anchors immediately on gain.
         let mut fresh = assigned();
         fresh.apply(&WorldEvent::Attribute { id: 12, raw: 1 });
         fresh.apply(&WorldEvent::ExperienceGain(25));
-        assert_eq!(fresh.hud.attributes.get(&13), Some(&25), "ZIP 44: level 1 at 0 XP omits stat 13");
-        let mut unknown = assigned();
-        unknown.apply(&WorldEvent::ExperienceGain(25));
-        assert_eq!(unknown.hud.attributes.get(&13), Some(&25), "no level yet: the ZIP 44 rule");
+        assert_eq!(fresh.hud.attributes.get(&13), Some(&25));
+
+        // Level 1 hero: XP arriving before stat 12 buffers until level 1 is confirmed, then flushes cleanly.
+        let mut late_level_one = assigned();
+        late_level_one.apply(&WorldEvent::ExperienceGain(25));
+        assert_eq!(late_level_one.hud.attributes.get(&13), None, "unknown level must not anchor at 0");
+        late_level_one.apply(&WorldEvent::Attribute { id: 12, raw: 1 });
+        assert_eq!(late_level_one.hud.attributes.get(&13), Some(&25));
+        late_level_one.apply(&WorldEvent::ExperienceGain(15));
+        assert_eq!(late_level_one.hud.attributes.get(&13), Some(&40));
+
+        // High-level hero: XP arriving before stat 12 must not fabricate 0 + gain; flushes on join stat 13.
+        let mut high_level = assigned();
+        high_level.apply(&WorldEvent::ExperienceGain(25));
+        high_level.apply(&WorldEvent::ExperienceGain(35));
+        assert_eq!(high_level.hud.attributes.get(&13), None);
+        high_level.apply(&WorldEvent::Attribute { id: 12, raw: 50 });
+        assert_eq!(high_level.hud.attributes.get(&13), None);
+        high_level.apply(&WorldEvent::Attribute { id: 13, raw: 50_000_000 });
+        assert_eq!(high_level.hud.attributes.get(&13), Some(&50_000_060));
+        high_level.apply(&WorldEvent::ExperienceGain(40));
+        assert_eq!(high_level.hud.attributes.get(&13), Some(&50_000_100));
+
+        // Level >= 2 gaining XP before initial pre-LoadComplete stat 13 preserves buffered gains on anchor.
         let mut higher = assigned();
         higher.apply(&WorldEvent::Attribute { id: 12, raw: 2 });
         higher.apply(&WorldEvent::ExperienceGain(25));
-        assert_eq!(higher.hud.attributes.get(&13), None, "level 2 sends stat 13; a gain before it has no anchor");
+        assert_eq!(higher.hud.attributes.get(&13), None, "level 2 waits for stat 13 anchor");
         higher.apply(&WorldEvent::Attribute { id: 13, raw: 600 });
-        higher.apply(&WorldEvent::ExperienceGain(25));
         assert_eq!(higher.hud.attributes.get(&13), Some(&625));
+        higher.apply(&WorldEvent::ExperienceGain(25));
+        assert_eq!(higher.hud.attributes.get(&13), Some(&650));
+
+        // Post-LoadComplete 0x1C absolute total overrides cleanly and clears any buffered delta.
+        let mut post_load = assigned();
+        post_load.apply(&WorldEvent::Attribute { id: 12, raw: 2 });
+        post_load.apply(&WorldEvent::ExperienceGain(25));
+        post_load.apply(&WorldEvent::LoadComplete);
+        post_load.apply(&WorldEvent::Attribute { id: 13, raw: 500 });
+        assert_eq!(post_load.hud.attributes.get(&13), Some(&500));
+        assert_eq!(post_load.pending_exp_gain, 0);
+
+        // Saturation at u32::MAX preserves stat 13 rather than removing it.
+        let mut cap = assigned();
+        cap.apply(&WorldEvent::Attribute { id: 12, raw: 99 });
+        cap.apply(&WorldEvent::Attribute { id: 13, raw: u32::MAX - 10 });
+        cap.apply(&WorldEvent::ExperienceGain(25));
+        assert_eq!(cap.hud.attributes.get(&13), Some(&u32::MAX));
+        cap.apply(&WorldEvent::ExperienceGain(100));
+        assert_eq!(cap.hud.attributes.get(&13), Some(&u32::MAX));
     }
 
     #[test]
@@ -952,6 +994,7 @@ impl ClientWorld {
             sheet_hammer_hands: [false; 2],
             inactive_hands: [None; 2],
             hand_join_complete: false,
+            pending_exp_gain: 0,
             monsters: crate::monsters::MonsterRegistry::new(
                 d2r_assets::monster_catalog::MonsterCatalog::from_active("enUS").map(std::sync::Arc::new),
             ),
@@ -1049,10 +1092,30 @@ impl ClientWorld {
 
     /// One local stat update, from the classic or the wide frame. True when it set a hit-point, mana or stamina field.
     fn apply_attribute(&mut self, id: u16, raw: u32) -> bool {
+        let value = if id == 13 {
+            let pending = std::mem::take(&mut self.pending_exp_gain);
+            // Post-LoadComplete 0x1C is an absolute total; pre-LoadComplete join stat 13 adds buffered gains.
+            if self.hand_join_complete {
+                raw
+            } else {
+                raw.saturating_add(pending)
+            }
+        } else {
+            raw
+        };
         if let Ok(classic) = u8::try_from(id) {
-            self.skills.on_attribute(classic, raw);
+            self.skills.on_attribute(classic, value);
         }
-        self.hud.attributes.insert(id, raw);
+        self.hud.attributes.insert(id, value);
+        if id == 12
+            && exp_tracking_on()
+            && value <= 1
+            && !self.hud.attributes.contains_key(&13)
+            && self.pending_exp_gain > 0
+        {
+            let pending = std::mem::take(&mut self.pending_exp_gain);
+            self.hud.attributes.insert(13, pending);
+        }
         // These six hit-point, mana and stamina stats have eight fractional bits.
         let field = match id {
             6 => &mut self.hud.life,
@@ -1303,6 +1366,9 @@ impl ClientWorld {
                         self.hud.clear_hands();
                         self.inactive_hands = [None; 2];
                         self.hand_join_complete = false;
+                        if previous.is_some() {
+                            self.pending_exp_gain = 0;
+                        }
                     }
                     if self.player_id != Some(*id) {
                         self.sheet_hammer_hands = [false; 2];
@@ -1363,19 +1429,15 @@ impl ClientWorld {
                 self.apply_vitals(*life, *mana, *stamina, *position);
             }
             WorldEvent::ExperienceGain(gain) => {
-                // Only a level-1 character can be at 0 XP. A higher level starts above 0
-                // (experience.txt: level 2 at 500), so 1.14d always sends its stat 13 at the join; missing there
-                // means not received yet, and a relative gain has no anchor (`hud_bar_progress_tracks_local_updates_with_panels_open`).
-                let base = self.hud.attributes.get(&13).copied().or_else(|| {
-                    let level = self.hud.attributes.get(&12).copied();
-                    (exp_tracking_on() && level.map_or(self.player_id.is_some(), |level| level <= 1)).then_some(0)
-                });
-                if let Some(total) = base {
-                    if let Some(next) = total.checked_add(*gain) {
-                        self.hud.attributes.insert(13, next);
-                    } else {
-                        self.hud.attributes.remove(&13);
-                    }
+                // Only a confirmed level-1 character can start at 0 XP when 1.14d omits stat 13 on join.
+                // Higher-level characters or packets arriving before stat 12 buffer gains until anchored.
+                if let Some(&total) = self.hud.attributes.get(&13) {
+                    self.hud.attributes.insert(13, total.saturating_add(*gain));
+                } else if exp_tracking_on() && self.hud.attributes.get(&12).is_some_and(|&level| level <= 1) {
+                    let next = std::mem::take(&mut self.pending_exp_gain).saturating_add(*gain);
+                    self.hud.attributes.insert(13, next);
+                } else {
+                    self.pending_exp_gain = self.pending_exp_gain.saturating_add(*gain);
                 }
             }
             WorldEvent::Attribute { .. } | WorldEvent::WideAttribute { .. } => {

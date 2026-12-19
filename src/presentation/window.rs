@@ -1254,6 +1254,22 @@ struct UiState {
     fps_overlay: bool,
     /// Optional timestamped live `G` toggle schedule (`D2R_LEGACY_TOGGLE_AT`).
     legacy_schedule: legacy::LegacyToggleSchedule,
+    /// Unified Authentic Classic Legacy 2D UI coordinator (bottom HUD, side panels, overlays, cursor).
+    legacy_ui: super::legacy_overlay::LegacyUiCoordinator,
+    /// Last synchronized `display.legacy_active` state for 1-frame cursor/act/transient sync.
+    legacy_mode_active: bool,
+    /// Active classic 2D viewport from the last presented Legacy world frame (None before first frame).
+    legacy_viewport: Option<d2r_ui::legacy_assets::LegacyViewport>,
+    /// Active classic vendor tab index (`0..4`).
+    legacy_vendor_tab: usize,
+    /// Active classic stash tab index (`0..4`).
+    legacy_stash_tab: usize,
+    /// Pending keyboard navigation edges (`Up`/`Down`/`Enter`/`Escape`) for Classic Pause/Options.
+    legacy_menu_keys: LegacyMenuKeys,
+    /// Set when `SAVE AND EXIT GAME` is chosen from the Classic Pause Menu.
+    legacy_quit_requested: bool,
+    /// Monotonic animation epoch for Classic Legacy UI (`pentspin.dc6`, globe animations).
+    legacy_ui_epoch: Instant,
     /// Edge-trigger guard so `wire.session_end` disconnect cleanup runs once per disconnect.
     disconnect_cleaned: bool,
     /// Records the `ground_down_edge` of a `Shift+LMB` Stand-Still press so releasing `Shift`
@@ -1273,6 +1289,20 @@ struct UiState {
     world_legacy_ui_mode: Option<d2r_ui::assets::UiMode>,
     world_legacy_ui_inputs: Option<([u32; 2], String, bool)>,
     classic_mini_menu_open: bool,
+}
+
+// Opt-in switch for the standalone LegacyUiCoordinator path; default keeps UiMode::Classic with full mod panel support.
+fn legacy_ui_coordinator_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_LEGACY_UI_COORDINATOR").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LegacyMenuKeys {
+    up: bool,
+    down: bool,
+    enter: bool,
+    escape: bool,
 }
 
 #[path = "trade_window.rs"]
@@ -1430,6 +1460,28 @@ impl UiState {
         self.mod_keys.on_input(d2_mod::global_hooks(), self.overlay.options.mod_bindings(), input, pressed)
     }
 
+    fn sync_legacy_ui_mode(&mut self, active: bool) -> bool {
+        let act = self
+            .snapshot
+            .world_identity
+            .map_or(1, |w| w.act.saturating_add(1).clamp(1, 5));
+        let coord_active = active && legacy_ui_coordinator_on();
+        let changed = self.legacy_mode_active != coord_active;
+        if active || changed {
+            self.overlay.assets.set_legacy_act(act);
+        }
+        let cursor_legacy = coord_active && self.overlay.screen != Screen::Bestiary;
+        self.ui.cursor.set_legacy_mode(cursor_legacy);
+        if changed {
+            self.legacy_mode_active = coord_active;
+            if !coord_active {
+                self.legacy_ui.reset_transient();
+                self.legacy_menu_keys = LegacyMenuKeys::default();
+            }
+        }
+        changed
+    }
+
     /// Sync monster difficulty scaling between authoritative native S2C `0xE8` broadcasts,
     /// Options UI (`gameplay.difficulty_scaling_auto` + `gameplay.offline_difficulty_scaling`),
     /// and the connected play session.
@@ -1537,10 +1589,18 @@ impl UiState {
         self.adv_layout = AdvancedStatsLayout::load(&self.overlay.assets).ok();
         self.tree_layout = SkillTreeLayout::load_for(&self.overlay.assets, mode).ok();
         self.quest_layout = QuestLogLayout::load(&self.overlay.assets, config.mode.quest_log_variant()).ok();
-        if let Some(l) = &self.quest_layout {
-            let _ = self.overlay.assets.prefetch_sheets(&l.sheet_files()); // ui (ZIP 47d bug D)
-        }
         self.stash_layout = StashLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
+        let prefetch = collect_ui_prefetch_sheets(
+            &self.overlay.assets,
+            config.mode.waypoints_variant(),
+            self.layout.as_ref(),
+            self.char_layout.as_ref(),
+            self.tree_layout.as_ref(),
+            self.quest_layout.as_ref(),
+            self.stash_layout.as_ref(),
+        );
+        let refs: Vec<&str> = prefetch.iter().map(String::as_str).collect();
+        let _ = self.overlay.assets.prefetch_sheets(&refs);
         self.gold_layout = GoldDropLayout::load(&self.overlay.assets).ok();
         self.hireling.reload_layouts(&self.overlay.assets);
         self.ui.pets.reload_layout();
@@ -2675,6 +2735,12 @@ impl UiState {
         self.close_panels();
         self.vendor.cancel_repair();
         self.ui.cursor.reset(Instant::now());
+        self.legacy_ui.reset_transient();
+        self.legacy_menu_keys = LegacyMenuKeys::default();
+        self.legacy_quit_requested = false;
+        self.legacy_viewport = None;
+        self.legacy_vendor_tab = 0;
+        self.legacy_stash_tab = 0;
         self.waypoint.reset();
         self.ui.automap.reset_session();
         self.door_hover = Default::default();
@@ -2992,6 +3058,9 @@ struct App {
     frame_period: Duration,
     next_frame: Option<Instant>,
     occluded: bool,
+    /// True once a swapchain acquire succeeded after the last configure/resize/focus/occlusion transition;
+    /// skips per-frame Validation error-scope roundtrips on healthy steady-state frames.
+    surface_healthy: bool,
     surface_occluded: bool,
     /// The window surface is unavailable (named error, reconfiguration backoff; `surface`).
     surface_loss: Option<crate::surface::SurfaceLoss>,
@@ -3112,6 +3181,98 @@ fn frame_period(refresh_millihertz: Option<u32>) -> Duration {
     }
     let millihertz = refresh_millihertz.filter(|&hz| hz != 0).unwrap_or(60_000);
     Duration::from_nanos(1_000_000_000_000 / u64::from(millihertz))
+}
+
+/// Advances a paced frame deadline from `prev_deadline` when within one `period` of `now`,
+/// or rebases to `now + period` when more than one period behind (no catch-up burst).
+fn advance_frame_deadline(prev_deadline: Instant, now: Instant, period: Duration) -> Instant {
+    if period.is_zero() {
+        return now;
+    }
+    let stepped = prev_deadline + period;
+    if stepped > now {
+        stepped
+    } else {
+        now + period
+    }
+}
+
+/// Updates `next_frame` at the start of `RedrawRequested` without overwriting a future deadline
+/// already armed by `presentation_deadline` (avoiding double-writing dispatch latency into the
+/// frame interval). Clears `next_frame` when `period` is zero so hardware VSync or uncapped
+/// redraws run without a software timer.
+fn next_frame_after_redraw(current: Option<Instant>, now: Instant, period: Duration) -> Option<Instant> {
+    if period.is_zero() {
+        return None;
+    }
+    match current {
+        Some(deadline) if deadline > now => Some(deadline),
+        Some(deadline) => Some(advance_frame_deadline(deadline, now, period)),
+        None => Some(now + period),
+    }
+}
+
+/// Merges multiple ordered sprite-sheet name lists into one deduplicated prefetch list while
+/// preserving first-seen priority order (so lower HUD sprites decode before secondary panels)
+/// and discarding empty entries.
+fn merge_prefetch_sheet_lists<'a, I, S>(lists: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: IntoIterator<Item = &'a str>,
+{
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+    for list in lists {
+        for name in list {
+            if !name.is_empty() && seen.insert(name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Collects sprite sheet filenames for the lower HUD, popped belt, and core gameplay panels so
+/// one background prefetch worker decodes them ahead of first draw or first panel open.
+fn collect_ui_prefetch_sheets(
+    assets: &d2r_ui::assets::Assets,
+    waypoints_variant: d2r_ui::waypoints_panel::Variant,
+    inventory: Option<&InventoryLayout>,
+    character: Option<&CharacterPanelLayout>,
+    skill_tree: Option<&SkillTreeLayout>,
+    quest_log: Option<&QuestLogLayout>,
+    stash: Option<&StashLayout>,
+) -> Vec<String> {
+    let lower = d2r_ui::playtest_hud::Panel::sheet_files(assets);
+    let belt = d2r_ui::belt_panel::sheet_files(assets);
+    let inv = inventory.map(InventoryLayout::sheet_files).unwrap_or_default();
+    let chr = character.map(CharacterPanelLayout::sheet_files).unwrap_or_default();
+    let tree = skill_tree.map(SkillTreeLayout::sheet_files).unwrap_or_default();
+    let quest = quest_log.map(QuestLogLayout::sheet_files).unwrap_or_default();
+    let stash_sheets = stash.map(StashLayout::sheet_files).unwrap_or_default();
+    let waypoints = d2r_ui::waypoints_panel::sheet_files(assets, waypoints_variant);
+    let hireling = d2r_ui::hireling_panel::sheet_files(assets);
+    let party = d2r_ui::party_panel::sheet_files(assets);
+    let vendor = d2r_ui::vendor_panel::VendorLayout::installed_sheet_files(assets);
+    let cube = d2r_ui::horadric_cube_panel::CubeLayout::installed_sheet_files(assets);
+    let pause = d2r_ui::pause::sheet_files(assets);
+    let options = d2r_ui::options::sheet_files(assets);
+    let owned_lists: [&[String]; 9] = [
+        &lower, &belt, &waypoints, &hireling, &party, &vendor, &cube, &pause, &options,
+    ];
+    let borrowed_lists: [&[&str]; 5] = [&inv, &chr, &tree, &quest, &stash_sheets];
+    let mut all: Vec<Vec<&str>> = Vec::with_capacity(14);
+    // Priority order: Lower HUD and Belt first (visible on the first uncovered frame),
+    // followed by core side panels and menu panels.
+    all.push(owned_lists[0].iter().map(String::as_str).collect());
+    all.push(owned_lists[1].iter().map(String::as_str).collect());
+    for list in borrowed_lists {
+        all.push(list.to_vec());
+    }
+    for list in &owned_lists[2..] {
+        all.push(list.iter().map(String::as_str).collect());
+    }
+    merge_prefetch_sheet_lists(all)
 }
 
 #[cfg(all(windows, feature = "world"))]
@@ -3646,12 +3807,137 @@ fn frame_visible(window: &Window) -> bool {
 }
 
 
+fn deferred_acquire_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_DEFERRED_ACQUIRE").map_or(true, |v| v.trim() != "0"))
+}
+
+fn should_defer_acquire(world_open: bool, occluded: bool, recovering: bool, enabled: bool) -> bool {
+    enabled && world_open && !occluded && !recovering
+}
+
+fn handle_acquire_failure(
+    acquired: wgpu::CurrentSurfaceTexture,
+    acquire_error: Option<String>,
+    input_ready: bool,
+    g: &mut Gfx,
+    ui: &mut UiState,
+    config: &Config,
+    surface_healthy: &mut bool,
+    surface_occluded: &mut bool,
+    surface_loss: &mut Option<crate::surface::SurfaceLoss>,
+    next_frame: &mut Option<Instant>,
+) -> Result<(), PresentationError> {
+    *surface_healthy = false;
+    match acquired {
+        wgpu::CurrentSurfaceTexture::Timeout => {
+            #[cfg(feature = "world")]
+            {
+                g.pause_unit_overlays();
+                g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+            }
+            trace::skipped("acquire timeout");
+            if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::AcquireTimeout, input_ready, focus::window_focused(&g.window)); }
+            Ok(())
+        }
+        wgpu::CurrentSurfaceTexture::Occluded => {
+            ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Left, config.world_casts.as_ref());
+            ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Right, config.world_casts.as_ref());
+            ui.cancel_waypoint_pointer();
+            ui.cancel_left_ground_hold(config.world_casts.as_ref());
+            #[cfg(feature = "world")]
+            {
+                g.pause_unit_overlays();
+                g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+            }
+            trace::skipped("surface occluded");
+            if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::Occluded, input_ready, focus::window_focused(&g.window)); }
+            *surface_occluded = true;
+            *next_frame = Some(Instant::now() + OCCLUDED_RETRY);
+            #[cfg(feature = "world")]
+            d2r_render::world_limits::heartbeat_waiting();
+            Ok(())
+        }
+        wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+            ui.cancel_waypoint_pointer();
+            #[cfg(feature = "world")]
+            {
+                g.pause_unit_overlays();
+                g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+            }
+            trace::skipped("surface outdated / lost");
+            if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
+            if crate::surface::recover_on() {
+                // One paced try; a failure keeps the window waiting for its surface (below).
+                let now = Instant::now();
+                let loss = surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
+                if loss.due(now) {
+                    match crate::surface::configure_once(&g.surface, &g.device, &g.config) {
+                        Ok(()) => {
+                            g.window.request_redraw();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            if loss.first_time(&e) {
+                                eprintln!("d2r-client presentation pfcrash: surface outdated / lost; reconfiguration failed: {e} (retrying with backoff)");
+                            }
+                            loss.failed(now);
+                        }
+                    }
+                }
+                *surface_occluded = true;
+                *next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
+                #[cfg(feature = "world")]
+                d2r_render::world_limits::heartbeat_waiting();
+                return Ok(());
+            }
+            crate::surface::configure(&g.surface, &g.device, &g.config);
+            g.window.request_redraw();
+            Ok(())
+        }
+        wgpu::CurrentSurfaceTexture::Validation => {
+            #[cfg(feature = "world")]
+            g.pause_unit_overlays();
+            if !crate::surface::recover_on() {
+                return Err(PresentationError("surface texture validation error".into()));
+            }
+            // pfcrash keeps the game open if the surface cannot supply a texture after display sleep,
+            // a mode, scaling or input change, or a lost reconfiguration. Log the named wgpu error,
+            // retry surface configuration with backoff and skip frames until drawing resumes.
+            let now = Instant::now();
+            let loss = surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
+            let named = acquire_error.unwrap_or_else(|| "no error text (not captured by the acquire scope)".into());
+            if loss.first_time(&named) {
+                eprintln!("d2r-client presentation pfcrash: surface texture unavailable: {named} (after {} ms, {} reconfigurations; the window waits)",
+                    loss.elapsed(now).as_millis(), loss.tries());
+            }
+            trace::skipped("surface unavailable");
+            if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
+            if loss.due(now) {
+                if let Err(e) = crate::surface::configure_once(&g.surface, &g.device, &g.config) {
+                    if loss.first_time(&e) {
+                        eprintln!("d2r-client presentation pfcrash: reconfiguration failed: {e} (retrying with backoff)");
+                    }
+                }
+                // A configuration that held is confirmed by the next acquire; until then the backoff continues.
+                loss.failed(now);
+            }
+            *surface_occluded = true;
+            *next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
+            #[cfg(feature = "world")]
+            d2r_render::world_limits::heartbeat_waiting();
+            Ok(())
+        }
+        wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => Ok(()),
+    }
+}
+
 impl App {
     fn new(shared: Arc<Shared>, actions: ActionSender, config: Config) -> Self {
         move_input::set_world_shown(false); // Arm loading-screen audio gate on window start
         Self {
             shared, actions, config, gfx: None, ui: None, error: None,
-            frame_period: frame_period(None), next_frame: None, occluded: false, surface_occluded: false, surface_loss: None,
+            frame_period: frame_period(None), next_frame: None, occluded: false, surface_healthy: false, surface_occluded: false, surface_loss: None,
             present_trace: PresentTrace::enabled(), loading_actions: None,
             first_world_presented: false, last_world_uncovered: false, stop_intent: None,
             direct_exit: DirectExit::default(),
@@ -3791,15 +4077,25 @@ impl App {
         let quest_layout = QuestLogLayout::load(&overlay.assets, mode.quest_log_variant())
             .map_err(|e| eprintln!("d2r-client presentation: quest log layout not read: {e}"))
             .ok();
-        // ui (ZIP 47d bug D): decode the Quests panel's sprites off the window thread before its first open.
-        if let Some(l) = &quest_layout {
-            let _ = overlay.assets.prefetch_sheets(&l.sheet_files());
-        }
         // ui: the installed Horadric Cube layout (horadriccubelayouthd.json); unread = the cube stays closed.
         let cube = CubePresenter::load(&overlay.assets);
         let stash_layout = StashLayout::load(&overlay.assets, mode.inventory_variant())
             .map_err(|e| eprintln!("d2r-client presentation: stash layout not read: {e}"))
             .ok();
+        // Decode lower HUD, belt, and gameplay panel sprites on a background worker during join
+        // so first uncovered frames and first panel opens hit the in-memory sheet cache.
+        let prefetch = collect_ui_prefetch_sheets(
+            &overlay.assets,
+            mode.waypoints_variant(),
+            layout.as_ref(),
+            char_layout.as_ref(),
+            tree_layout.as_ref(),
+            quest_layout.as_ref(),
+            stash_layout.as_ref(),
+        );
+        let refs: Vec<&str> = prefetch.iter().map(String::as_str).collect();
+        let _ = overlay.assets.prefetch_sheets(&refs);
+        crate::play::spawn_bin_table_prewarm();
         let gold_layout = GoldDropLayout::load(&overlay.assets)
             .map_err(|e| eprintln!("d2r-client presentation: drop gold layout not read: {e}"))
             .ok();
@@ -3826,6 +4122,10 @@ impl App {
         let desired_tabs_placement = info_panels::tabs_placement_setting::load();
         let mut stat_book = d2r_ui::stat_book::StatBookState::plain();
         stat_book.set_tabs_placement(info_panels::effective_tabs_placement(desired_tabs_placement, char_side_layout.is_some()));
+        let initial_legacy_active = legacy::read_legacy_options(&overlay.options.store).active && legacy_ui_coordinator_on();
+        overlay.assets.set_legacy_act(1);
+        let mut ui_window = crate::ui::Window::default();
+        ui_window.cursor.set_legacy_mode(initial_legacy_active);
         Ok(UiState {
             chronicle: Default::default(),
             #[cfg(d2r_world_host)]
@@ -3933,7 +4233,7 @@ impl App {
             waypoint_witness: None,
             held_trace: Default::default(),
             sorc: Default::default(),
-            ui: Default::default(),
+            ui: ui_window,
             swap_cue: Default::default(),
             shift: false,
             ctrl: false,
@@ -3968,6 +4268,14 @@ impl App {
             globe_values_pinned: false,
             fps_overlay: false,
             legacy_schedule: legacy::LegacyToggleSchedule::from_env(),
+            legacy_ui: super::legacy_overlay::LegacyUiCoordinator::new(),
+            legacy_mode_active: initial_legacy_active,
+            legacy_viewport: None,
+            legacy_vendor_tab: 0,
+            legacy_stash_tab: 0,
+            legacy_menu_keys: LegacyMenuKeys::default(),
+            legacy_quit_requested: false,
+            legacy_ui_epoch: Instant::now(),
             disconnect_cleaned: false,
             shift_stand_left_edge: None,
             last_over_panel: false,
@@ -4083,121 +4391,63 @@ impl App {
         self.mod_lifecycle.on_frame_tick(Instant::now());
         let t_draw0 = ui_frame_trace_now();
         ui.ui.hud.timing.begin(Instant::now()); // The HUD's frame interval and CPU time
-        ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.surface, &g.device, &mut g.config); // VSync, Display Mode, VRAM bar
+        let reconfigured = ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.surface, &g.device, &mut g.config); // VSync, Display Mode, VRAM bar
+        if reconfigured {
+            self.surface_healthy = false;
+        }
         if !crate::surface::extent_valid(g.config.width, g.config.height) || !frame_visible(&g.window) {
             return Ok(());
         }
-        let t_pre_acq = ui_frame_trace_now();
-        let (acquired, acquire_error) = crate::surface::acquire_named(&g.surface, &g.device);
-        let (frame, _surface_current) = match acquired {
-            wgpu::CurrentSurfaceTexture::Success(t) => (t, true),
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, false),
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                #[cfg(feature = "world")]
-                {
-                    g.pause_unit_overlays();
-                    g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
+        let acquire_scoped = crate::surface::acquire_scope_needed(self.surface_healthy, self.surface_loss.is_some());
+        #[cfg(feature = "world")]
+        let mut deferred_acquire = if should_defer_acquire(
+            g.has_open_world(),
+            self.surface_occluded,
+            self.surface_loss.is_some(),
+            deferred_acquire_on(),
+        ) {
+            world_host::DeferredAcquire::new(acquire_scoped)
+        } else {
+            let t_pre = ui_frame_trace_now();
+            let (acquired, acquire_error) = crate::surface::acquire_fast(&g.surface, &g.device, acquire_scoped);
+            let t_post = ui_frame_trace_now();
+            match acquired {
+                wgpu::CurrentSurfaceTexture::Success(t) => world_host::DeferredAcquire::with_frame(t, true, t_pre, t_post),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => world_host::DeferredAcquire::with_frame(t, false, t_pre, t_post),
+                other => {
+                    return handle_acquire_failure(
+                        other, acquire_error, input_ready, g, ui, &self.config,
+                        &mut self.surface_healthy, &mut self.surface_occluded, &mut self.surface_loss, &mut self.next_frame,
+                    );
                 }
-                trace::skipped("acquire timeout");
-                if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::AcquireTimeout, input_ready, focus::window_focused(&g.window)); }
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Left, self.config.world_casts.as_ref());
-                ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Right, self.config.world_casts.as_ref());
-                ui.cancel_waypoint_pointer();
-                ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
-                #[cfg(feature = "world")]
-                {
-                    g.pause_unit_overlays();
-                    g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
-                }
-                trace::skipped("surface occluded");
-                if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::Occluded, input_ready, focus::window_focused(&g.window)); }
-                self.surface_occluded = true;
-                self.next_frame = Some(Instant::now() + OCCLUDED_RETRY);
-                #[cfg(feature = "world")]
-                d2r_render::world_limits::heartbeat_waiting();
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                ui.cancel_waypoint_pointer();
-                #[cfg(feature = "world")]
-                {
-                    g.pause_unit_overlays();
-                    g.area_sound(world_host::bestiary::area_sound_level(&ui.snapshot));
-                }
-                trace::skipped("surface outdated / lost");
-                if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
-                if crate::surface::recover_on() {
-                    // One paced try; a failure keeps the window waiting for its surface (below).
-                    let now = Instant::now();
-                    let loss = self.surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
-                    if loss.due(now) {
-                        match crate::surface::configure_once(&g.surface, &g.device, &g.config) {
-                            Ok(()) => {
-                                g.window.request_redraw();
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                if loss.first_time(&e) {
-                                    eprintln!("d2r-client presentation pfcrash: surface outdated / lost; reconfiguration failed: {e} (retrying with backoff)");
-                                }
-                                loss.failed(now);
-                            }
-                        }
-                    }
-                    self.surface_occluded = true;
-                    self.next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
-                    #[cfg(feature = "world")]
-                    d2r_render::world_limits::heartbeat_waiting();
-                    return Ok(());
-                }
-                crate::surface::configure(&g.surface, &g.device, &g.config);
-                g.window.request_redraw();
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                #[cfg(feature = "world")]
-                g.pause_unit_overlays();
-                if !crate::surface::recover_on() {
-                    return Err(PresentationError("surface texture validation error".into()));
-                }
-                // pfcrash keeps the game open if the surface cannot supply a texture after display sleep,
-                // a mode, scaling or input change, or a lost reconfiguration. Log the named wgpu error,
-                // retry surface configuration with backoff and skip frames until drawing resumes.
-                let now = Instant::now();
-                let loss = self.surface_loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
-                let named = acquire_error.unwrap_or_else(|| "no error text (not captured by the acquire scope)".into());
-                if loss.first_time(&named) {
-                    eprintln!("d2r-client presentation pfcrash: surface texture unavailable: {named} (after {} ms, {} reconfigurations; the window waits)",
-                        loss.elapsed(now).as_millis(), loss.tries());
-                }
-                trace::skipped("surface unavailable");
-                if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::SurfaceLost, input_ready, focus::window_focused(&g.window)); }
-                if loss.due(now) {
-                    if let Err(e) = crate::surface::configure_once(&g.surface, &g.device, &g.config) {
-                        if loss.first_time(&e) {
-                            eprintln!("d2r-client presentation pfcrash: reconfiguration failed: {e} (retrying with backoff)");
-                        }
-                    }
-                    // A configuration that held is confirmed by the next acquire; until then the backoff continues.
-                    loss.failed(now);
-                }
-                self.surface_occluded = true;
-                self.next_frame = Some(now + loss.wait(now).max(Duration::from_millis(16)));
-                #[cfg(feature = "world")]
-                d2r_render::world_limits::heartbeat_waiting();
-                return Ok(());
             }
         };
-        if let Some(loss) = self.surface_loss.take() {
-            eprintln!("d2r-client presentation pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
-                loss.elapsed(Instant::now()).as_millis(), loss.tries());
+        #[cfg(not(feature = "world"))]
+        let (frame, _surface_current, t_pre_acq, t_acq) = {
+            let t_pre = ui_frame_trace_now();
+            let (acquired, acquire_error) = crate::surface::acquire_fast(&g.surface, &g.device, acquire_scoped);
+            let t_post = ui_frame_trace_now();
+            match acquired {
+                wgpu::CurrentSurfaceTexture::Success(t) => (t, true, t_pre, t_post),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, false, t_pre, t_post),
+                other => {
+                    return handle_acquire_failure(
+                        other, acquire_error, input_ready, g, ui, &self.config,
+                        &mut self.surface_healthy, &mut self.surface_occluded, &mut self.surface_loss, &mut self.next_frame,
+                    );
+                }
+            }
+        };
+        #[cfg(not(feature = "world"))]
+        {
+            if let Some(loss) = self.surface_loss.take() {
+                eprintln!("d2r-client presentation pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
+                    loss.elapsed(Instant::now()).as_millis(), loss.tries());
+            }
+            self.surface_healthy = true;
+            self.surface_occluded = false;
+            trace::mark(trace::Mark::Acquired);
         }
-        self.surface_occluded = false;
-        let t_acq = ui_frame_trace_now();
-        trace::mark(trace::Mark::Acquired);
         ui.begin_input_frame(&self.config);
         let (w, h) = (g.config.width, g.config.height);
         let frame_ui_mode = ui.effective_ui_mode([w, h]);
@@ -4354,7 +4604,7 @@ impl App {
                 ui.snapshot.world_hero,
                 (input_ready && focus::window_focused(&g.window) && !self.shared.ended()).then(|| ui.ground_sample()).flatten(),
                 move_focus,
-                &frame.texture,
+                &mut deferred_acquire,
                 self.config.world_units.as_ref(),
                 ui.snapshot.ground_items.as_deref().map(Vec::as_slice),
                 #[cfg(d2r_world_host)]
@@ -4376,6 +4626,27 @@ impl App {
                 feed.publish_fitted(world.as_ref().and_then(|_| g.fitted_whirlwind()));
             }
             (world, motion_sample)
+        };
+        #[cfg(feature = "world")]
+        let (frame, _surface_current, t_pre_acq, t_acq) = {
+            if deferred_acquire.frame.is_none() && deferred_acquire.failed.is_none() {
+                let _ = deferred_acquire.acquire(&g.surface, &g.device);
+            }
+            if let Some((failed, acquire_error)) = deferred_acquire.failed.take() {
+                return handle_acquire_failure(
+                    failed, acquire_error, input_ready, g, ui, &self.config,
+                    &mut self.surface_healthy, &mut self.surface_occluded, &mut self.surface_loss, &mut self.next_frame,
+                );
+            }
+            let (frame, current) = deferred_acquire.frame.take().expect("swapchain frame acquired");
+            if let Some(loss) = self.surface_loss.take() {
+                eprintln!("d2r-client presentation pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
+                    loss.elapsed(Instant::now()).as_millis(), loss.tries());
+            }
+            self.surface_healthy = true;
+            self.surface_occluded = false;
+            trace::mark(trace::Mark::Acquired);
+            (frame, current, deferred_acquire.t_pre_acq, deferred_acquire.t_acq)
         };
         #[cfg(d2r_world_host)]
         let entry_world = world.as_ref().and_then(|frame| {
@@ -4464,6 +4735,10 @@ impl App {
             .map(|bounds| tight_player_boxes(&bounds.players, ui.snapshot.others.as_deref(), h as f32 / 2160.0))
             .unwrap_or_default();
         move_input::set_world_shown(world_drawn && world_revealed && !crate::ui::spawn_waiting());
+        #[cfg(feature = "world")]
+        {
+            ui.legacy_viewport = g.legacy_viewport([w, h]);
+        }
         let allow_overlay_redraw = self.last_world_uncovered
             || !pace_loadscreen_on()
             || self.next_frame.is_none_or(|d| Instant::now() >= d);
@@ -4994,6 +5269,15 @@ impl App {
         if let Some(live) = ui.bestiary_live.as_mut() {
             live.before(&mut ui.overlay, world_bounds.is_some()); // The unattended Bestiary run
         }
+        let legacy_opts = legacy::read_legacy_options(&ui.overlay.options.store);
+        let use_legacy_coordinator = legacy_opts.active && legacy_ui_coordinator_on();
+        let legacy_mode_changed = ui.sync_legacy_ui_mode(legacy_opts.active);
+        if legacy_mode_changed {
+            request_redraw();
+        }
+        let legacy_space = legacy::legacy_ui_space(ui.legacy_viewport, &legacy_opts, [w, h]);
+        let legacy_screen = ui.overlay.screen;
+        let raw_input = input.clone();
         let speech_options_input = (ui.overlay.screen != Screen::Closed).then(|| input.clone()); // The menu, Options and Bestiary screens
         let input = if speech_options_input.is_some() {
             Input { cursor: [-1., -1.], dt: input.dt, ..Default::default() }
@@ -5740,8 +6024,403 @@ impl App {
         #[cfg(not(feature = "world"))]
         let _ = level_title_dump;
         let t_model_end = ui_frame_trace_now();
-        let mut out = ui.overlay.custom(&input, w, h, |u| {
-            u.set_mode(ui_mode);
+        let mut legacy_res: Option<super::legacy_overlay::LegacyUiFrameResult> = None;
+        let mut out = if use_legacy_coordinator {
+            // Apply queued keyboard edits to the active gold dialog before building the classic frame.
+            if gold.is_open() {
+                for key in gold_keys.iter().copied() {
+                    match key {
+                        GoldDropKey::Digit(d) => gold.type_digit(d, gold_frame.max),
+                        GoldDropKey::Backspace => gold.backspace(),
+                        GoldDropKey::Clear => gold.clear_amount(),
+                        GoldDropKey::StepUp => gold.step(true, gold_frame.max),
+                        GoldDropKey::StepDown => gold.step(false, gold_frame.max),
+                        GoldDropKey::Max => gold.set_max(gold_frame.max),
+                        GoldDropKey::Enter => {
+                            gold_event = gold.confirm(gold_frame.max);
+                        }
+                        GoldDropKey::Escape => {
+                            gold.close();
+                            gold_event = Some(GoldDropEvent::Cancel);
+                        }
+                    }
+                }
+            }
+            let legacy_options_store = ui.overlay.options.store.clone();
+            let legacy_keys = std::mem::take(&mut ui.legacy_menu_keys);
+            let legacy_time_sec = now.saturating_duration_since(ui.legacy_ui_epoch).as_secs_f64();
+
+            // Resolve quest descriptions only while the classic Quest Log is open.
+            let selected_quest_entry = quest_log.is_open().then(|| quest_log.selected()).flatten();
+            let quest_short_desc = selected_quest_entry
+                .and_then(|q| quest_names.and_then(|n| n.name(&q)))
+                .unwrap_or("")
+                .to_owned();
+            let quest_long_desc = selected_quest_entry
+                .and_then(|q| {
+                    let names = quest_names?;
+                    quest_view.progress.as_ref()?.page(q.record)?.text(names, &ui.overlay.assets)
+                })
+                .unwrap_or_default();
+            let stash_page_label = if extended {
+                format!("Page {}", usize::from(stash.tabs.page()) + 1)
+            } else {
+                String::new()
+            };
+            let legacy_open_panels = super::legacy_panels::LegacyPanelOpenState {
+                character_open: char_panel.is_open(),
+                inventory_open: panel.is_open(),
+                skill_tree_open: tree.open && tables.skill_tree().is_some(),
+                quest_log_open: quest_log.is_open(),
+                waypoints_open: waypoint.is_open(),
+                stash_open: stash.is_open(),
+                cube_open: cube.is_open(),
+                vendor_open: vendor.is_open(),
+                trade_open: trading,
+                mercenary_open: hireling.is_open(),
+                party_open: party.is_open(),
+                skill_tree_tab: tree.tab.min(2),
+                quest_tab: quest_log.tab(),
+                selected_quest: selected_quest_entry.map(|q| q.log_index),
+                quest_short_desc,
+                quest_long_desc,
+                quest_speech_available: quest_offer.is_some(),
+                waypoint_tab: waypoint.tab(),
+                stash_tab: if extended {
+                    usize::from(stash.tabs.tab())
+                } else {
+                    ui.legacy_stash_tab
+                },
+                stash_page_label,
+                stash_show_page_nav: extended,
+                vendor_tab: ui.legacy_vendor_tab.min(3),
+                gold_modal_open: false,
+                gold_modal_title: String::new(),
+                gold_modal_amount: gold.amount().unwrap_or(0),
+                gold_modal_max: gold_frame.max,
+            };
+
+            // Resolve active Skill Speedbar choices & selection when open.
+            let mut lazy_legacy_choices = Vec::new();
+            let (legacy_skill_choices, legacy_skill_selected): (&[d2r_ui::playtest_hud::Choice<'_>], Option<(u16, Option<u32>)>) =
+                match picker.open {
+                    Some(Side::Left) => {
+                        let slice = match &left_choices {
+                            Some(c) => c.as_slice(),
+                            None => {
+                                lazy_legacy_choices = model::skill_choices(&ui.snapshot, tables, Side::Left, &ui.skill_keys);
+                                for c in &mut lazy_legacy_choices {
+                                    c.unusable = skill_red.unusable(c.id, c.source);
+                                }
+                                lazy_legacy_choices.as_slice()
+                            }
+                        };
+                        (slice, left_selected)
+                    }
+                    Some(Side::Right) => {
+                        let slice = match &right_choices {
+                            Some(c) => c.as_slice(),
+                            None => {
+                                lazy_legacy_choices = model::skill_choices(&ui.snapshot, tables, Side::Right, &ui.skill_keys);
+                                for c in &mut lazy_legacy_choices {
+                                    c.unusable = skill_red.unusable(c.id, c.source);
+                                }
+                                lazy_legacy_choices.as_slice()
+                            }
+                        };
+                        (slice, right_selected)
+                    }
+                    None => (&[], None),
+                };
+
+            // Top-right info lines (clock, game/area/difficulty, terror zone, FPS/ping).
+            let mut legacy_top_right_owned: Vec<String> = Vec::new();
+            if clock_shown {
+                let fmt = ui
+                    .overlay
+                    .assets
+                    .strings
+                    .get(d2r_ui::hud::CLOCK_FORMAT_KEY)
+                    .cloned()
+                    .unwrap_or_default();
+                let (hh, mm) = d2r_ui::hud::local_hm();
+                legacy_top_right_owned.push(d2r_ui::hud::format_time(&fmt, hh, mm));
+            }
+            legacy_top_right_owned.extend(automap_info_lines.iter().cloned());
+            #[cfg(feature = "world")]
+            legacy_top_right_owned.extend(terror_lines.iter().cloned());
+            if fps_overlay {
+                let mut line = format!("FPS: {:.0}", fps_now);
+                if let Some(ms) = ping_ms {
+                    line.push_str(&format!("  Ping: {ms}"));
+                }
+                legacy_top_right_owned.push(line);
+            }
+            let legacy_top_right_refs: Vec<&str> =
+                legacy_top_right_owned.iter().map(String::as_str).collect();
+
+            // Classic NPC dialog rows or scrolling NPC speech.
+            let mut legacy_npc_rows_owned: Option<Vec<super::legacy_overlay::LegacyNpcDialogItem>> = None;
+            let mut legacy_npc_speech_owned: Option<((u32, u32), Option<String>, String)> = None;
+            let mut legacy_npc_anchor: Option<[f32; 2]> = None;
+            if npc_menu.is_open()
+                && !gold_was_open
+                && !notice_modal
+                && speech_options_input.is_none()
+                && let Some(view) = npc_menu_view.as_deref()
+            {
+                if let Some(talk) = &view.talk
+                    && let Some(speech) = &talk.speech
+                    && let Some(text) = crate::item_sounds::npc_talk::shown_subtitle(speech.text.as_deref(), speech.mode)
+                {
+                    legacy_npc_speech_owned = Some(((view.opened, talk.changes), view.title.clone(), text.to_owned()));
+                } else {
+                    legacy_npc_rows_owned = Some(super::legacy_overlay::build_legacy_npc_dialog_rows(view));
+                    legacy_npc_anchor = super::npc_menu::npc_name_anchor(
+                        world_bounds.as_ref().map_or(&[][..], |frame| frame.name_anchors.as_slice()),
+                        view.npc,
+                    );
+                }
+            }
+            let legacy_npc_dialog = legacy_npc_rows_owned.as_deref().zip(npc_menu_view.as_deref()).map(|(rows, view)| {
+                super::legacy_overlay::LegacyNpcDialogInput {
+                    view,
+                    title: view.title.as_deref(),
+                    rows,
+                    anchor_screen: legacy_npc_anchor,
+                }
+            });
+            let legacy_npc_speech = legacy_npc_speech_owned.as_ref().map(|(key, speaker, text)| {
+                super::legacy_overlay::LegacyNpcSpeechInput {
+                    key: *key,
+                    speaker: speaker.as_deref(),
+                    text: text.as_str(),
+                }
+            });
+
+            // Classic You Died modal & Drop/Stash Gold modal.
+            let legacy_hardcore = ui.snapshot.party.as_deref().and_then(|p| p.hardcore).unwrap_or(false);
+            let legacy_died_lines = if death_banner_on() {
+                let localized = ui.overlay.assets.strings.get("StrYouDied").map(String::as_str);
+                death_banner_lines(ui.snapshot.movement, legacy_hardcore, localized)
+            } else {
+                None
+            };
+            let legacy_continue_label = ui
+                .overlay
+                .assets
+                .strings
+                .get("Continue")
+                .or_else(|| ui.overlay.assets.strings.get("continue"))
+                .cloned()
+                .unwrap_or_else(|| "CONTINUE".to_owned());
+            let legacy_you_died = legacy_died_lines.as_ref().map(|lines| {
+                d2r_ui::legacy_overlay::LegacyYouDiedFrame {
+                    title: lines.first().map_or("YOU HAVE DIED", String::as_str),
+                    subtitle: lines.get(1).map_or("PRESS ESC TO CONTINUE", String::as_str),
+                    button_label: (!legacy_hardcore).then_some(legacy_continue_label.as_str()),
+                }
+            });
+            let legacy_gold_title = match gold_for {
+                Some(GoldTransfer::Withdraw) => "Withdraw Gold",
+                Some(GoldTransfer::Deposit) => "Deposit Gold",
+                None => "Drop Gold",
+            };
+            let legacy_gold_amount_str = gold.amount().map_or_else(String::new, |a| a.to_string());
+            let legacy_drop_gold = gold.is_open().then(|| d2r_ui::legacy_overlay::LegacyDropGoldFrame {
+                title: legacy_gold_title,
+                amount_text: legacy_gold_amount_str.as_str(),
+                confirm_enabled: gold.can_confirm(gold_frame.max),
+            });
+
+            // Classic Pause items (include Bestiary when enabled, keeping Return to Game at default index 2).
+            const LEGACY_PAUSE_WITH_BESTIARY: [d2r_ui::legacy_overlay::LegacyPauseMenuItem<'static>; 4] = [
+                d2r_ui::legacy_overlay::LegacyPauseMenuItem {
+                    label: "OPTIONS",
+                    action: d2r_ui::legacy_overlay::LegacyPauseAction::Options,
+                    enabled: true,
+                },
+                d2r_ui::legacy_overlay::LegacyPauseMenuItem {
+                    label: "SAVE AND EXIT GAME",
+                    action: d2r_ui::legacy_overlay::LegacyPauseAction::SaveAndExit,
+                    enabled: true,
+                },
+                d2r_ui::legacy_overlay::LegacyPauseMenuItem {
+                    label: "RETURN TO GAME",
+                    action: d2r_ui::legacy_overlay::LegacyPauseAction::ReturnToGame,
+                    enabled: true,
+                },
+                d2r_ui::legacy_overlay::LegacyPauseMenuItem {
+                    label: "BESTIARY",
+                    action: d2r_ui::legacy_overlay::LegacyPauseAction::Bestiary,
+                    enabled: true,
+                },
+            ];
+            let legacy_pause_items = (crate::ui::switch_on(crate::ui::PAUSE_ENV)
+                && crate::ui::switch_on(crate::ui::BESTIARY_ENV))
+            .then_some(&LEGACY_PAUSE_WITH_BESTIARY[..]);
+
+            // World hover target & ground labels for classic overlays & world clicking.
+            let legacy_world_cursor = window_focused
+                .then(|| crate::world_pointer::window_cursor(input.cursor, [w as f32, h as f32], false))
+                .flatten()
+                .filter(|_| speech_options_input.is_none() && !world_modal(gold_was_open, notice_modal, npc_menu.is_open()));
+            let legacy_shown_ground_labels: Vec<d2r_ui::ground_labels::GroundLabel<crate::ground_pick::GroundKey>> =
+                if speech_options_input.is_some() || ground_labels.is_empty() {
+                    Vec::new()
+                } else if show_all {
+                    ground_labels.clone()
+                } else if let Some(c) = legacy_world_cursor {
+                    ground_labels
+                        .iter()
+                        .find(|l| l.bounds.contains(c))
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            if let Some(c) = legacy_world_cursor
+                && !ground.is_empty()
+                && let Some(hit) = ground.iter().find(|g| g.rect.contains(c)).map(|g| g.key)
+            {
+                ground_target = ground_target_with_nopickup(Some(hit), nopickup, show_all);
+            }
+            let legacy_pick_cursor = occlusion::title_cursor(legacy_world_cursor, ground_target.is_some());
+            if input.pressed {
+                ordinary_pick = picks.as_deref().and_then(|picks| {
+                    crate::world_pointer::ordinary_target_with_snapshot(world_pointer.as_deref(), picks, &town_npcs, legacy_pick_cursor)
+                });
+            }
+            let legacy_title_cursor = legacy_pick_cursor.filter(|_| !pointer_moved_after_press);
+            let native_caps = crate::ruleset::d2r().then(crate::ruleset::negotiated_caps);
+            let (legacy_hovered_key, mut legacy_hovered_monster) =
+                if native_caps.is_some() && let Some(pointer) = world_pointer.as_deref() {
+                    crate::monster_view::native_hover_target(
+                        pointer, picks.as_deref(), legacy_title_cursor, &[], corpse_skill_active,
+                    ).unzip()
+                } else {
+                    (None, crate::world_pointer::frame_target_with_corpse(
+                        world_pointer.as_deref(),
+                        picks.as_deref(),
+                        legacy_title_cursor,
+                        &[],
+                        published_target,
+                        corpse_skill_active,
+                    ))
+                };
+            let legacy_imm_line = legacy_hovered_monster.as_mut().and_then(|title| {
+                monster_hover_line(
+                    title, legacy_hovered_key, wire_view.as_deref(), native_caps, title_difficulty,
+                    &|k| ui.overlay.assets.strings.get(k).cloned(),
+                )
+            });
+
+            // Sync cursor mode before drawing the classic DC6 cursor inside `draw_frame`.
+            let carrying_any = held.as_ref().filter(|_| !slotted).is_some()
+                || panel.selected_item(&inventory).is_some()
+                || stash_inv.as_ref().is_some_and(|s| stash.carrying(s))
+                || cube.carrying(cube_view.as_deref());
+            let vendor_can_sell = vendor_view
+                .as_deref()
+                .is_some_and(|v| v.mode != d2r_ui::vendor_panel::VendorMode::Gamble);
+            frame_cursor_mode = crate::ui::cursor::resolve_cursor_mode(crate::ui::cursor::CursorContext {
+                modal_or_overlay: speech_options_input.is_some()
+                    || gold_was_open
+                    || notice_modal
+                    || npc_menu.is_open()
+                    || vendor.verifying(),
+                carrying_item: carrying_any,
+                vendor_repair: identify_ux_on() && vendor.repair_active(),
+                identify_cursor: identify_ux_on().then_some(ui_targeting_cursor).flatten(),
+                vendor_open: vendor.is_open(),
+                vendor_can_sell,
+                ctrl_held: vendor_input.ctrl,
+                vendor_hover_inventory: false,
+                vendor_hover_store: false,
+            });
+            ui.ui.cursor.set_mode(frame_cursor_mode);
+
+            let legacy_custom_input = if legacy_screen == Screen::Bestiary {
+                input.clone()
+            } else {
+                raw_input.clone()
+            };
+            let legacy_ui = &mut ui.legacy_ui;
+            let hand_cursor = &ui.ui.cursor;
+            let multiplayer = ui.snapshot.party.is_some() || ui.snapshot.others.is_some();
+
+            ui.overlay.custom(&legacy_custom_input, w, h, |u| {
+                if reset_panel_pointer {
+                    u.st.active = None;
+                    u.st.tip = None;
+                }
+                let legacy_durability_parts = if crate::live_items::broken_equip_on()
+                    && show_durability_warning(open.right)
+                    && let Some(iv) = inv_view
+                {
+                    let (med, high) = d2r_ui::hud::durability_thresholds(u);
+                    equipped_durability_parts(iv, tables, med, high)
+                } else {
+                    Vec::new()
+                };
+                let ctx = super::legacy_overlay::LegacyUiFrameContext {
+                    space: legacy_space,
+                    snapshot: &ui.snapshot,
+                    tables,
+                    lower: &lower,
+                    belt_state: &belt_state,
+                    belt_pinned: pinned_belt.open,
+                    skill_select: picker,
+                    skill_choices: legacy_skill_choices,
+                    skill_selected: legacy_skill_selected,
+                    durability_parts: &legacy_durability_parts,
+                    top_right_info: &legacy_top_right_refs,
+                    multiplayer,
+                    open_panels: &legacy_open_panels,
+                    screen: legacy_screen,
+                    options_store: Some(&legacy_options_store),
+                    pause_items: legacy_pause_items,
+                    hovered_monster: legacy_hovered_monster.as_ref(),
+                    monster_immunities_line: legacy_imm_line.as_deref(),
+                    npc_dialog: legacy_npc_dialog.as_ref(),
+                    npc_speech: legacy_npc_speech,
+                    ground_labels: &legacy_shown_ground_labels,
+                    tooltip_lines: &[],
+                    tooltip_anchor_screen: None,
+                    message_log_expanded: message_log.is_expanded(),
+                    you_died: legacy_you_died,
+                    drop_gold: legacy_drop_gold,
+                    cursor: hand_cursor,
+                    now,
+                    secondary_pressed,
+                    shift_held,
+                    ctrl_held: item_ctrl,
+                    key_up: legacy_keys.up,
+                    key_down: legacy_keys.down,
+                    key_enter: legacy_keys.enter,
+                    key_escape: legacy_keys.escape,
+                    time_sec: legacy_time_sec,
+                };
+                let res = legacy_ui.draw_frame(u, &ctx);
+                hud_events = res.hud_events;
+                belt_intent = res.belt_intent;
+                pick = res.pick;
+                over_hud = res.over_hud;
+                death_continue_clicked |= res.you_died_continue;
+                panel_rects_frame = res.covered.clone();
+                over_panel = panel_rects_frame.iter().any(|r| r.contains(u.input.cursor));
+                if chat_visible {
+                    chat_covers_frame = chat_window.covers(u, chat_box.is_open());
+                    chat_whisper = u.with_pointer_blocked(chat_pointer_blocked, |u| {
+                        chat_window.draw_open(u, chat_box.open_text(), &mut over_panel)
+                    });
+                }
+                legacy_res = Some(res);
+            })
+        } else {
+            ui.overlay.custom(&input, w, h, |u| {
+                u.set_mode(ui_mode);
             if reset_panel_pointer {
                 u.st.active = None;
                 u.st.tip = None;
@@ -7055,16 +7734,34 @@ impl App {
                 let base = u.list.quads.len();
                 drawn.quads = (drawn.quads.start + base)..(drawn.quads.end + base);
             }
-        });
+        })
+        };
         trace::mark(trace::Mark::UiCustomEnd);
         let t_custom_end = ui_frame_trace_now();
         ui.drawn_quest = drawn_quest;
         if let Some(t) = chat_whisper.take() { ui.chat_box.open_with(&t); } // The friends panel's Whisper
+        // Apply Legacy Skill Speedbar toggle/close and message-log toggle immediately.
+        if use_legacy_coordinator {
+            if weapon_set.is_some() {
+                if hud_events.left_skill {
+                    ui.picker.toggle(Side::Left);
+                }
+                if hud_events.right_skill {
+                    ui.picker.toggle(Side::Right);
+                }
+            }
+            if pick.selected.is_some() || pick.closed {
+                ui.picker.open = None;
+            }
+        }
         // clientitems (NET.client-wiring.c2s.27) +: while the server keeps an item targeting
         // (e.g. Identify Scroll/Tome 0x3F), a left press on another drawn item in Inventory, Stash or Horadric Cube is
         // its target; the panel forgets that press so its release neither lifts nor places the item. Right-click cancels.
         let identify_ux = identify_ux_on();
-        let identify_hovered = ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten()
+        let identify_hovered = legacy_res
+            .as_ref()
+            .and_then(|r| r.hovered_item.map(|h| h.item_id))
+            .or_else(|| ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten())
             .or_else(|| (identify_ux && !extended && ui.stash.is_open()).then(|| ui.stash.hovered_item()).flatten())
             .or_else(|| (identify_ux && ui.cube.is_open()).then(|| ui.cube.hovered_item()).flatten())
             .or_else(|| (identify_ux && ui.stash.is_open()).then(|| ui.stash.hovered_cube_item()).flatten());
@@ -7362,6 +8059,7 @@ impl App {
         }
         // Read before the panel events below borrow the whole window state (the world click path's carry check).
         let held_id = held.map(|item| item.id);
+        let held_size = held.and_then(|item| item.size);
         let carrying = held_id.is_some() || ui.panel.selected_item(&inventory).is_some() || stash_carrying || cube_carrying;
         // UI.inventory-cursor.hide-native-while-held: the drawn item or special buysell sprite is the pointer;
         // a release can change a panel's local carry during this frame.
@@ -7407,6 +8105,333 @@ impl App {
                 }
             });
         let mut sent = Vec::new();
+        // Route all Classic Legacy 2D UI interactive outputs into the existing client handlers.
+        if let Some(lres) = legacy_res.take() {
+            use d2r_ui::legacy_overlay::{LegacyOverlayHit, LegacyPauseAction};
+            use d2r_ui::legacy_panels::LegacyPanelKind;
+            use super::legacy_overlay::{LegacyNpcDialogAction, LegacyNpcHit, LegacyOptionsNav};
+            use super::legacy_panels::LegacyUiEvent;
+
+            let mut skip_close_stash = false;
+            let mut skip_close_cube = false;
+            let mut skip_close_vendor = false;
+            let mut skip_close_waypoint = false;
+            let mut skip_npc_cancel = false;
+            let mut skip_npc_talk_done = false;
+            let mut legacy_changed_ui = !lres.ui_events.is_empty()
+                || !lres.overlay_hits.is_empty()
+                || lres.ground_label_clicked.is_some();
+
+            if lres.toggle_message_log {
+                ui.message_log.toggle();
+                legacy_changed_ui = true;
+            }
+            if let Some(pause_action) = lres.pause_hit {
+                legacy_changed_ui = true;
+                match pause_action {
+                    LegacyPauseAction::Options => ui.overlay.open(Screen::Options),
+                    LegacyPauseAction::SaveAndExit => ui.legacy_quit_requested = true,
+                    LegacyPauseAction::ReturnToGame => ui.overlay.open(Screen::Closed),
+                    LegacyPauseAction::Bestiary => {
+                        ui.overlay.open(Screen::Bestiary);
+                        ui.sync_legacy_ui_mode(legacy_opts.active);
+                    }
+                    LegacyPauseAction::Mods
+                    | LegacyPauseAction::Chronicle
+                    | LegacyPauseAction::LootFilter
+                    | LegacyPauseAction::Custom(_) => {}
+                }
+            }
+            if let Some(nav) = lres.options_nav {
+                legacy_changed_ui = true;
+                match nav {
+                    LegacyOptionsNav::PreviousMenu => ui.overlay.open(Screen::Pause),
+                    LegacyOptionsNav::ReturnToGame => ui.overlay.open(Screen::Closed),
+                }
+            }
+            if let Some(hit) = lres.gold_modal_hit {
+                legacy_changed_ui = true;
+                match hit {
+                    LegacyOverlayHit::GoldModalSpinUp => ui.gold.step(true, gold_frame.max),
+                    LegacyOverlayHit::GoldModalSpinDown => ui.gold.step(false, gold_frame.max),
+                    LegacyOverlayHit::GoldModalConfirm => {
+                        gold_event = ui.gold.confirm(gold_frame.max);
+                    }
+                    LegacyOverlayHit::GoldModalCancel => {
+                        ui.gold.close();
+                        gold_event = Some(GoldDropEvent::Cancel);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(npc_hit) = lres.npc_hit {
+                legacy_changed_ui = true;
+                match npc_hit {
+                    LegacyNpcHit::Row {
+                        action: LegacyNpcDialogAction::Cancel,
+                        ..
+                    } => {
+                        ui.npc_menu.cancel(ui.snapshot.npc_menu.as_deref());
+                        skip_npc_cancel = true;
+                    }
+                    LegacyNpcHit::SpeechDismiss | LegacyNpcHit::SpeechFinished => {
+                        ui.npc_menu.dismiss_talk_speech(ui.snapshot.npc_menu.as_deref());
+                        skip_npc_talk_done = true;
+                    }
+                    LegacyNpcHit::Row { .. } => {}
+                }
+            }
+            for ev in lres.ui_events {
+                match ev {
+                    LegacyUiEvent::ClosePanel(kind) => match kind {
+                        LegacyPanelKind::Character => {
+                            ui.set_character_open(false);
+                            ui.adv.set_open(false);
+                        }
+                        LegacyPanelKind::Inventory => ui.set_inventory_open(false),
+                        LegacyPanelKind::SkillTree => ui.tree.open = false,
+                        LegacyPanelKind::QuestLog => ui.quest_log.set_open(false),
+                        LegacyPanelKind::Waypoints => {
+                            ui.waypoint.dismiss();
+                            skip_close_waypoint = true;
+                        }
+                        LegacyPanelKind::Stash => {
+                            ui.stash_closed();
+                            skip_close_stash = true;
+                        }
+                        LegacyPanelKind::Cube => {
+                            ui.cube.dismiss(ui.snapshot.cube.as_deref());
+                            skip_close_cube = true;
+                        }
+                        LegacyPanelKind::Vendor => {
+                            ui.vendor.dismiss(ui.snapshot.vendor.as_deref());
+                            skip_close_vendor = true;
+                        }
+                        LegacyPanelKind::Mercenary => ui.hireling.close(),
+                        LegacyPanelKind::Party => ui.party.close(),
+                        LegacyPanelKind::Trade => {}
+                    },
+                    LegacyUiEvent::OpenDropGoldModal => ui.open_gold(None),
+                    LegacyUiEvent::OpenStashDepositModal => ui.open_gold(Some(GoldTransfer::Deposit)),
+                    LegacyUiEvent::OpenStashGoldModal => ui.open_gold(Some(GoldTransfer::Withdraw)),
+                    LegacyUiEvent::OpenTradeGoldModal => {
+                        let _ = ui.trade.open_gold(ui.snapshot.wire.as_deref().and_then(|v| v.trade.as_ref()));
+                    }
+                    LegacyUiEvent::GoldModalConfirm(amount) => {
+                        ui.gold.close();
+                        if amount > 0 {
+                            gold_event = Some(GoldDropEvent::Confirm(amount));
+                        }
+                    }
+                    LegacyUiEvent::GoldModalCancel => {
+                        ui.gold.close();
+                        gold_event = Some(GoldDropEvent::Cancel);
+                    }
+                    LegacyUiEvent::SelectSkillTreeTab(tab) => {
+                        ui.tree.tab = tab.min(2);
+                    }
+                    LegacyUiEvent::SelectQuestTab(tab) => {
+                        ui.quest_log.set_tab(tab);
+                        if quest_open_act_on() && let Some(l) = ui.quest_layout.as_ref() {
+                            auto_select_quest(&mut ui.quest_log, l, ui.quest.progress().as_ref());
+                        }
+                    }
+                    LegacyUiEvent::SelectQuest(idx) => {
+                        if let Some(l) = ui.quest_layout.as_ref() {
+                            ui.quest_log.select(l, idx);
+                        }
+                    }
+                    LegacyUiEvent::PlayQuestSpeech => {
+                        if let Some(q) = ui.quest_log.selected() {
+                            match ui.quest_dialogue.offered(ui.quest.progress().as_ref(), Some(q)) {
+                                Some(_) if ui.quest_dialogue.is_playing() => ui.quest_dialogue.stop(),
+                                Some(key) => ui.quest_dialogue.play(q, key),
+                                None => {}
+                            }
+                        }
+                    }
+                    LegacyUiEvent::SelectWaypointTab(tab) => {
+                        ui.waypoint.set_tab(tab);
+                    }
+                    LegacyUiEvent::SelectStashTab(tab) => {
+                        ui.legacy_stash_tab = tab;
+                        if extended {
+                            let target_tab = if tab == 0 {
+                                d2r_ui::stash_tabs::PERSONAL
+                            } else {
+                                d2r_ui::stash_tabs::SHARED
+                            };
+                            ui.stash.tabs.select(target_tab);
+                        }
+                    }
+                    LegacyUiEvent::StashPageDelta(delta) => {
+                        if extended {
+                            let cur = i16::from(ui.stash.tabs.page());
+                            let next = (cur + i16::from(delta)).max(0) as u8;
+                            ui.stash.tabs.set_page(next);
+                        }
+                    }
+                    LegacyUiEvent::SelectVendorTab(tab) => {
+                        ui.legacy_vendor_tab = tab.min(3);
+                        let _ = ui.vendor.select_tab(ui.legacy_vendor_tab, ui.snapshot.vendor.as_deref());
+                    }
+                    LegacyUiEvent::VendorBuyMode | LegacyUiEvent::VendorSellMode => {
+                        let _ = ui.vendor.cancel_repair();
+                    }
+                    LegacyUiEvent::InventoryClick {
+                        location,
+                        item_id,
+                        secondary,
+                        shift,
+                        ctrl,
+                    } => {
+                        if !secondary
+                            && ui.snapshot.cursor_item.is_none()
+                            && let Some(id) = item_id
+                        {
+                            if let Some(used) = ui.snapshot.item_targeting.filter(|u| *u != id) {
+                                sent.push(Action::UseItemOnItem { target: id, used });
+                            } else if ctrl
+                                && ui.vendor.is_open()
+                                && let Some(v) = ui.snapshot.vendor.as_deref()
+                                && v.mode != super::VendorMode::Gamble
+                                && let Some(offer) = v.trade_offer.as_ref()
+                                && let Some((_, spawn)) = offer.items.iter().copied().find(|(iid, _)| *iid == id)
+                            {
+                                sent.push(Action::VendorSell {
+                                    actor: offer.actor,
+                                    opened: v.opened,
+                                    item_id: id,
+                                    spawn,
+                                    from: location,
+                                });
+                            } else if ctrl {
+                                if let Some(action) = ctrl_quick_move_action(
+                                    Some(id),
+                                    None,
+                                    None,
+                                    ui.snapshot.inventory.as_deref(),
+                                    ui.stash.is_open().then(|| ui.snapshot.stash.as_deref()).flatten(),
+                                    ui.cube.is_open().then(|| ui.snapshot.cube.as_deref()).flatten(),
+                                    !ui.stash.is_open() && !ui.cube.is_open() && !ui.vendor.is_open() && !ui.trade.ui_flag,
+                                ) {
+                                    sent.push(action);
+                                }
+                            } else if !shift {
+                                match location {
+                                    d2r_ui::inventory::Location::Bag { .. } => {
+                                        if let Some(birth) = bag_births.and_then(|bs| bs.iter().find(|b| b.id == id).copied()) {
+                                            sent.push(Action::PickBagItem(birth));
+                                        }
+                                    }
+                                    d2r_ui::inventory::Location::Equipment(body_loc) => {
+                                        sent.push(Action::PickEquipmentItem { item_id: id, body_loc });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    LegacyUiEvent::StashCellClick {
+                        item_id,
+                        secondary,
+                        ctrl,
+                        ..
+                    } => {
+                        if let Some(id) = item_id {
+                            if secondary {
+                                if crate::live_items::stash_cube_open()
+                                    && ui.snapshot.cursor_item.is_none()
+                                    && let Some(st) = ui.snapshot.stash.as_deref()
+                                    && st.items.iter().any(|i| {
+                                        i.id == id
+                                            && (i.label.to_ascii_lowercase().contains("cube")
+                                                || i.art.as_deref().is_some_and(|a| {
+                                                    let low = a.to_ascii_lowercase();
+                                                    low.contains("cube") || low.contains("box")
+                                                }))
+                                    })
+                                {
+                                    sent.push(Action::UseItem(id));
+                                }
+                            } else if ui.snapshot.cursor_item.is_none() {
+                                if ctrl {
+                                    if let Some(action) = ctrl_quick_move_action(
+                                        None,
+                                        Some(id),
+                                        None,
+                                        ui.snapshot.inventory.as_deref(),
+                                        ui.snapshot.stash.as_deref(),
+                                        None,
+                                        false,
+                                    ) {
+                                        sent.push(action);
+                                    }
+                                } else if let Some(click) = stash_clicks.as_deref().and_then(|cs| cs.iter().find(|c| c.id == id).copied()) {
+                                    sent.push(Action::PickStashItem(click));
+                                }
+                            }
+                        }
+                    }
+                    LegacyUiEvent::CubeCellClick {
+                        item_id,
+                        secondary,
+                        ..
+                    } => {
+                        if !secondary
+                            && ui.snapshot.cursor_item.is_none()
+                            && let Some(id) = item_id
+                            && let Some(action) = ctrl_quick_move_action(
+                                None,
+                                None,
+                                Some(id),
+                                ui.snapshot.inventory.as_deref(),
+                                None,
+                                ui.snapshot.cube.as_deref(),
+                                false,
+                            )
+                        {
+                            sent.push(action);
+                        }
+                    }
+                    LegacyUiEvent::TradeOfferClick { column, row, item_id } => {
+                        if let Some(cursor) = ui.snapshot.cursor_item.as_ref() {
+                            sent.push(Action::TradeItem(crate::trade_actions::TradeItemMove::PlaceCursor {
+                                item_id: cursor.id,
+                                column,
+                                row,
+                            }));
+                        } else if let Some(id) = item_id {
+                            sent.push(Action::TradeItem(crate::trade_actions::TradeItemMove::PickUp {
+                                item_id: id,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            // Re-sync legacy mode if Classic Options toggled Graphics Mode this frame.
+            let after_legacy_active = legacy::read_legacy_options(&ui.overlay.options.store).active;
+            if ui.sync_legacy_ui_mode(after_legacy_active) {
+                legacy_changed_ui = true;
+            }
+
+            for action in lres.actions {
+                let duplicate_close = (skip_close_stash && matches!(action, Action::CloseStash { .. }))
+                    || (skip_close_cube && matches!(action, Action::CloseCube { .. }))
+                    || (skip_close_vendor && matches!(action, Action::CloseVendor { .. }))
+                    || (skip_close_waypoint && matches!(action, Action::WaypointClose { .. }))
+                    || (skip_npc_cancel && matches!(action, Action::NpcMenuCancel { .. }))
+                    || (skip_npc_talk_done && matches!(action, Action::NpcTalkDone { .. }));
+                if !duplicate_close {
+                    sent.push(action);
+                }
+            }
+
+            let _ = (&lres.hovered_item, &lres.hovered_skill);
+            if legacy_changed_ui {
+                request_redraw();
+            }
+        }
         // When lifting a bag item while the stash, Horadric Cube or
         // trade window is open, send 0x19 immediately so the item is already on the server cursor by the time the
         // pointer reaches the destination grid.
@@ -7647,7 +8672,7 @@ impl App {
             && !ui.cube.is_open()
             && !ui.vendor.is_open()
             && !ui.trade.ui_flag
-            && held.is_none()
+            && held_id.is_none()
             && !bag_carrying_before_draw
             && let Some(hovered_id) = ui.panel.hovered_item()
             && let Some(item) = ui.snapshot.inventory.as_deref().and_then(|inv| {
@@ -7674,10 +8699,8 @@ impl App {
                 d2r_ui::inventory_tabs::SidePanelEvent::Cell(click) => {
                     let items = extra_items.clone().unwrap_or_else(|| extra_pages::PageItems::empty(click.page));
                     let local_carry = ui.panel.selected_item(&inventory);
-                    let carried_id = held.as_ref().map(|c| c.id).or(local_carry);
-                    let carried_size = held
-                        .as_ref()
-                        .and_then(|c| c.size)
+                    let carried_id = held_id.or(local_carry);
+                    let carried_size = held_size
                         .or_else(|| local_carry.and_then(|id| inventory.items.iter().find(|i| i.id == id).map(|i| i.size)));
                     let outcome = if let Some(cid) = carried_id {
                         if item_ctrl && carried_size.is_some() {
@@ -8948,44 +9971,52 @@ impl App {
             // Cancel sends nothing.
             _ => {}
         }
-        if !ui_mode.is_classic()
+        if !ui_mode.is_classic() && !use_legacy_coordinator
             && let Some(clock) = speech_options_input.is_none().then(|| crate::ui::live::clock(&mut ui.overlay, input.dt, w, h)).flatten()
         {
             out.list.quads.extend(clock.list.quads);
         }
         if let Some(mut input) = speech_options_input {
-            // The Bestiary preview takes its drag, coast and wheel zoom before the page.
-            if let Some(live) = ui.bestiary_live.as_mut() {
-                live.input(&mut ui.overlay, &mut ui.bestiary_pointer, &mut input); // the unattended run's pointer and keys
-            }
-            if ui.bestiary_pointer.route(&mut ui.overlay, &mut input, [w, h], now) || ui.bestiary_pointer.active() {
-                request_redraw();
-            }
-            let menu_quad_base = out.list.quads.len();
-            let menu = if ui.overlay.screen == Screen::Pause {
-                let view = chronicle::available(config.mode, ui.overlay.screen, &ui.snapshot);
-                let (menu, reward) = ui.chronicle.frame(
-                    &mut ui.overlay, &input, [w, h], view,
-                    #[cfg(d2r_world_host)]
-                    &mut ui.loot,
-                );
-                if let Some(action) = reward {
-                    let _ = actions.send(action);
+            if !use_legacy_coordinator || legacy_screen == Screen::Bestiary {
+                // The Bestiary preview takes its drag, coast and wheel zoom before the page.
+                if let Some(live) = ui.bestiary_live.as_mut() {
+                    live.input(&mut ui.overlay, &mut ui.bestiary_pointer, &mut input); // the unattended run's pointer and keys
                 }
-                menu
+                if ui.bestiary_pointer.route(&mut ui.overlay, &mut input, [w, h], now) || ui.bestiary_pointer.active() {
+                    request_redraw();
+                }
+                let menu_quad_base = out.list.quads.len();
+                let menu = if ui.overlay.screen == Screen::Pause {
+                    let view = chronicle::available(config.mode, ui.overlay.screen, &ui.snapshot);
+                    let (menu, reward) = ui.chronicle.frame(
+                        &mut ui.overlay, &input, [w, h], view,
+                        #[cfg(d2r_world_host)]
+                        &mut ui.loot,
+                    );
+                    if let Some(action) = reward {
+                        let _ = actions.send(action);
+                    }
+                    menu
+                } else {
+                    ui.overlay.frame(&input, w, h)
+                };
+                if controls_reload_on() {
+                    ui.follow_character_keys();
+                }
+                if std::env::var("D2R_BESTIARY_QUAD_OFFSET").map_or(true, |v| v.trim() != "0") {
+                    ui.overlay.bestiary.offset_quads_from(menu_quad_base);
+                }
+                out.list.quads.extend(menu.list.quads);
+                out.sounds.extend(menu.sounds);
+                if crate::ui::menu::after_frame(&mut ui.overlay) || ui.overlay.screen != Screen::Closed { // The menu stays open
+                    request_redraw();
+                }
             } else {
-                ui.overlay.frame(&input, w, h)
-            };
-            if controls_reload_on() {
-                ui.follow_character_keys();
-            }
-            if std::env::var("D2R_BESTIARY_QUAD_OFFSET").map_or(true, |v| v.trim() != "0") {
-                ui.overlay.bestiary.offset_quads_from(menu_quad_base);
-            }
-            out.list.quads.extend(menu.list.quads);
-            out.sounds.extend(menu.sounds);
-            if crate::ui::menu::after_frame(&mut ui.overlay) || ui.overlay.screen != Screen::Closed { // The menu stays open
-                request_redraw();
+                // Classic Legacy Pause/Options menus are drawn inside `legacy_ui.draw_frame`.
+                // Keep requesting frames while open so spinning pentagrams animate smoothly.
+                if crate::ui::menu::after_frame(&mut ui.overlay) || ui.overlay.screen != Screen::Closed {
+                    request_redraw();
+                }
             }
             // When Pause Menu (`RETURN TO GAME` / `Esc`) or Options closes back to
             // gameplay, discard any queued/held left or right mouse press so the closing click never leaks into a world move/cast.
@@ -9387,6 +10418,7 @@ impl Gfx {
             config.format = f;
         }
         config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.desired_maximum_frame_latency = crate::surface::frame_latency(config.desired_maximum_frame_latency);
         config.usage |= crate::ui::recorder::SURFACE_USAGE; // The recorder copies the swap image
         surface.configure(&device, &config);
         trace::step("Gfx::new surface configured", t0);
@@ -9460,14 +10492,20 @@ impl App {
             return None;
         }
         let now = Instant::now();
-        let mut deadline = self.next_frame.unwrap_or(now);
-        if now >= deadline {
-            let period = self.frame_pacing(); // VSync off redraws at once
-            deadline = now + period;
-            self.next_frame = Some(deadline);
-            g.window.request_redraw();
+        let deadline = self.next_frame.unwrap_or(now);
+        if now < deadline {
+            return Some(deadline);
         }
-        Some(deadline)
+        let period = self.frame_pacing();
+        if period.is_zero() {
+            self.next_frame = None;
+            g.window.request_redraw();
+            return Some(now);
+        }
+        let next = advance_frame_deadline(deadline, now, period);
+        self.next_frame = Some(next);
+        g.window.request_redraw();
+        Some(next)
     }
 
     /// One frame of the unattended mouse hand (`hand`): a cursor event and, on a change, a left
@@ -12370,11 +13408,14 @@ impl App {
                 if let Some(g) = self.gfx.as_mut() {
                     g.resize(size.width, size.height);
                     #[cfg(feature = "world")]
-                    if matches!(g.world, world_host::WorldSlot::Open(_)) && size.width > 0 && size.height > 0 {
+                    if matches!(g.world, world_host::WorldSlot::Open(_) | world_host::WorldSlot::Opening(_))
+                        && size.width > 0 && size.height > 0
+                    {
                         self.extent_resize = Some((Instant::now(), [size.width, size.height]));
                         g.window.request_redraw();
                     }
                 }
+                self.surface_healthy = false;
                 self.surface_occluded = false;
                 self.refresh_frame_period();
                 self.redraw();
@@ -12385,6 +13426,7 @@ impl App {
                     gfx.pause_unit_overlays();
                 }
                 self.occluded = occluded;
+                self.surface_healthy = false;
                 self.surface_occluded = false;
                 self.next_frame = None;
                 if let Some(ui) = self.ui.as_mut() {
@@ -12580,6 +13622,7 @@ impl App {
             }
             // A Shift or Ctrl released outside the window is not reported: no stuck hireling use or sell click.
             WindowEvent::Focused(false) => {
+                self.surface_healthy = false;
                 if let Some(ui) = self.ui.as_mut() {
                     if ui.trade_holds_panels() {
                         ui.reset_panel_pointer = true;
@@ -12631,6 +13674,7 @@ impl App {
                 // Occluded(false) and without CursorMoved when the pointer already rests over the window,
                 // leaving `occluded = true` or `ui.cursor = [-1, -1]` (breaking waypoint / world hover).
                 self.occluded = false;
+                self.surface_healthy = false;
                 self.surface_occluded = false;
                 self.next_frame = None;
                 let refreshed = self.gfx.as_ref().and_then(|g| os_client_cursor(&g.window));
@@ -12869,6 +13913,26 @@ impl App {
                     return;
                 }
                 if ui.overlay.screen != Screen::Closed {
+                    if ui.legacy_mode_active && matches!(ui.overlay.screen, Screen::Pause | Screen::Options) {
+                        match event.logical_key.as_ref() {
+                            Key::Named(NamedKey::ArrowUp) => {
+                                ui.legacy_menu_keys.up = true;
+                                self.redraw();
+                                return;
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                ui.legacy_menu_keys.down = true;
+                                self.redraw();
+                                return;
+                            }
+                            Key::Named(NamedKey::Enter) => {
+                                ui.legacy_menu_keys.enter = true;
+                                self.redraw();
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     if ui.overlay.screen == Screen::Pause
                         && !ui.down && !ui.sorc.right_down && ui.mouse_presses.is_empty()
                         && ui.chronicle.shortcut(
@@ -13172,7 +14236,8 @@ impl App {
                         ui.overlay.options.capturing(),
                         modal_open,
                     );
-                    if legacy::toggle_legacy_mode_live(&ui.overlay.options.store, allowed).is_some() {
+                    if let Some(active) = legacy::toggle_legacy_mode_live(&ui.overlay.options.store, allowed) {
+                        ui.sync_legacy_ui_mode(active);
                         self.redraw();
                         return;
                     }
@@ -13350,10 +14415,10 @@ impl App {
                 }
                 let now = Instant::now();
                 let period = if crate::ui::live::uncapped_redraw_on() { self.frame_pacing() } else { self.frame_period };
-                self.next_frame = Some(now + period);
+                self.next_frame = next_frame_after_redraw(self.next_frame, now, period);
                 if let Err(e) = self.draw() {
                     self.fail(e);
-                } else if self.ui.as_ref().is_some_and(|ui| crate::ui::menu::exit_requested(&ui.overlay)) {
+                } else if self.ui.as_ref().is_some_and(|ui| crate::ui::menu::exit_requested(&ui.overlay) || ui.legacy_quit_requested) {
                     println!("d2r-client: Save and Exit from the menu");
                     if disconnect_cleanup_on() && let Some(ui) = self.ui.as_mut() {
                         ui.reset_for_disconnect();
@@ -19159,6 +20224,103 @@ mod run_bridge_tests {
         assert_eq!(held_run_bridge(&mut st, stand, ms(416), false, true), stand, "released: the stop shows at once");
         held_run_bridge(&mut st, run, ms(500), true, true);
         assert_eq!(held_run_bridge(&mut st, stand, ms(710), true, true), stand, "beyond 200 ms");
+    }
+
+    #[test]
+    fn frame_deadline_advances_without_drift_or_double_overwrite() {
+        let t0 = Instant::now();
+        let period = Duration::from_millis(33);
+
+        // Waking slightly late within one period preserves cadence from prev_deadline (no drift).
+        let late_wake = t0 + Duration::from_millis(2);
+        assert_eq!(advance_frame_deadline(t0, late_wake, period), t0 + period);
+
+        // Stalling more than one period rebases to now + period (no catch-up burst).
+        let stall = t0 + Duration::from_millis(120);
+        assert_eq!(advance_frame_deadline(t0, stall, period), stall + period);
+
+        // Zero period (focused VSync-on / uncapped) never schedules a future WaitUntil sleep.
+        assert_eq!(advance_frame_deadline(t0, late_wake, Duration::ZERO), late_wake);
+        assert_eq!(next_frame_after_redraw(Some(t0 + period), late_wake, Duration::ZERO), None);
+
+        // RedrawRequested preserves an armed future deadline instead of adding dispatch latency.
+        let armed = t0 + period;
+        assert_eq!(next_frame_after_redraw(Some(armed), late_wake, period), Some(armed));
+
+        // RedrawRequested seeds a deadline when none was armed, and advances expired ones.
+        assert_eq!(next_frame_after_redraw(None, t0, period), Some(t0 + period));
+        assert_eq!(next_frame_after_redraw(Some(t0), late_wake, period), Some(t0 + period));
+    }
+
+    #[test]
+    fn merge_prefetch_sheet_lists_deduplicates_in_priority_order() {
+        let merged = merge_prefetch_sheet_lists([
+            vec!["HUD/Overlay", "", "HUD/Globe", "HUD/Overlay"],
+            vec!["HUD/Globe", "Panel/Inventory", "Panel/Close"],
+            vec!["Panel/Close", "Panel/Stash"],
+        ]);
+        assert_eq!(
+            merged,
+            vec!["HUD/Overlay", "HUD/Globe", "Panel/Inventory", "Panel/Close", "Panel/Stash"]
+        );
+    }
+
+    #[test]
+    fn deferred_acquire_activates_only_on_healthy_open_world_frames() {
+        assert!(should_defer_acquire(true, false, false, true));
+        assert!(!should_defer_acquire(false, false, false, true));
+        assert!(!should_defer_acquire(true, true, false, true));
+        assert!(!should_defer_acquire(true, false, true, true));
+        assert!(!should_defer_acquire(true, false, false, false));
+    }
+
+    #[test]
+    fn legacy_ui_coordinator_initializes_and_toggles_legacy_mode_and_cursor_cleanly() {
+        use d2r_ui::legacy_assets::{LegacyAspectMode, LegacyUiSpace, LegacyViewport};
+        use d2r_ui::options::store::{MemBackend, Store};
+        use std::sync::{Arc, RwLock};
+
+        let store = Arc::new(RwLock::new(Store::load(
+            Box::new(MemBackend::default()),
+            |_| None,
+        )));
+        let mut coord = super::super::legacy_overlay::LegacyUiCoordinator::new();
+        let mut cursor = crate::ui::cursor::HandCursor::default();
+        assert!(!cursor.is_legacy_mode());
+
+        // Start in HD mode, toggle live to Legacy mode, verify space & cursor sync.
+        let opts_hd = legacy::read_legacy_options(&store);
+        assert!(!opts_hd.active);
+
+        let toggled_on = legacy::toggle_legacy_mode_live(&store, true);
+        assert_eq!(toggled_on, Some(true));
+        let opts_legacy = legacy::read_legacy_options(&store);
+        assert!(opts_legacy.active);
+
+        cursor.set_legacy_mode(opts_legacy.active);
+        assert!(cursor.is_legacy_mode());
+
+        // Verify fallback and explicit LegacyViewport coordinate spaces for both aspect modes.
+        let fallback = legacy::legacy_ui_space(None, &opts_legacy, [1920, 1080]);
+        assert_eq!(fallback.src_size(), [800.0, 600.0]);
+        assert_eq!(fallback.dst_size(), [1920.0, 1080.0]);
+        for aspect in [LegacyAspectMode::Pillarbox4x3, LegacyAspectMode::WidescreenFit] {
+            let vp = LegacyViewport::new((800, 600), (1920, 1080), aspect, (0.0, 0.0));
+            let space: LegacyUiSpace = legacy::legacy_ui_space(Some(vp), &opts_legacy, [1920, 1080]);
+            let r = space.viewport_screen_rect();
+            assert!(r.w > 0.0 && r.h > 0.0);
+        }
+
+        // Toggle back to HD mode: transient legacy UI state resets and cursor restores without panic.
+        coord.hud.belt_hover_open = true;
+        coord.overlay.pause_focus = 0;
+        let toggled_off = legacy::toggle_legacy_mode_live(&store, true);
+        assert_eq!(toggled_off, Some(false));
+        coord.reset_transient();
+        cursor.set_legacy_mode(false);
+        assert!(!cursor.is_legacy_mode());
+        assert!(!coord.hud.belt_hover_open);
+        assert_eq!(coord.overlay.pause_focus, 2);
     }
 }
 

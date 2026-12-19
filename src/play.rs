@@ -1145,20 +1145,54 @@ fn swing_sound_gate_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_SWING_SOUND_GATE").map_or(true, |v| v.trim() != "0"))
 }
 
+#[cfg(feature = "world")]
+fn installed_mode_tables() -> Option<&'static d2r_render::attack::ModeTables> {
+    use d2r_assets::item_catalog::CatalogFiles;
+    use d2r_render::attack::ModeTables;
+    static MODES: std::sync::OnceLock<ModeTables> = std::sync::OnceLock::new();
+    if let Some(modes) = MODES.get() {
+        return Some(modes);
+    }
+    let files = d2r_assets::gamefiles::active()?;
+    let tables = ModeTables::read(|rel| CatalogFiles::read(files, rel)).ok()?;
+    Some(MODES.get_or_init(|| tables))
+}
+
+/// Pre-warms binary-only gameplay tables (`ModeTables`, melee/bash approach, travel) once
+/// game files are active. Safe and idempotent when called without active game files.
+pub(crate) fn prewarm_bin_tables() {
+    if d2r_assets::gamefiles::active().is_none()
+        || !std::env::var("D2R_TABLE_PREWARM").map_or(true, |v| v.trim() != "0")
+    {
+        return;
+    }
+    #[cfg(feature = "world")]
+    {
+        let _ = installed_mode_tables();
+    }
+    bash_approach::prewarm();
+    melee_approach::prewarm();
+    crate::travel::prewarm();
+}
+
+/// Spawns a one-shot background thread to warm binary-only gameplay tables during join.
+pub(crate) fn spawn_bin_table_prewarm() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if d2r_assets::gamefiles::active().is_none()
+        || !std::env::var("D2R_TABLE_PREWARM").map_or(true, |v| v.trim() != "0")
+    {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = crate::worker_stack::builder("bin-table-prewarm").spawn(prewarm_bin_tables);
+    });
+}
+
 /// The network side of one game session (runs on the network thread).
 #[cfg(feature = "world")]
 fn cast_cycle_ms(skill: u16, class: Option<u8>, family: &str, fcr: Option<u32>, ias: Option<i32>, exact_end_tick: bool) -> Option<u64> {
-    use d2r_assets::item_catalog::CatalogFiles;
-    use d2r_render::attack::ModeTables;
     let class = class?;
-    static MODES: std::sync::OnceLock<ModeTables> = std::sync::OnceLock::new();
-    let modes = if let Some(modes) = MODES.get() {
-        modes
-    } else {
-        let files = d2r_assets::gamefiles::active()?;
-        let tables = ModeTables::read(|rel| CatalogFiles::read(files, rel)).ok()?;
-        MODES.get_or_init(|| tables)
-    };
+    let modes = installed_mode_tables()?;
     let eff_family = if family.is_empty() {
         if class == 1 { d2r_render::weaponcast::weapon_class().token() } else { "hth" }
     } else {

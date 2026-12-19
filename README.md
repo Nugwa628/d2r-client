@@ -18,10 +18,13 @@ and entitlements (including Reign of the Warlock).
   install. `--volume-serial` accepts an 8-digit hex serial (`XXXXXXXX` or `vol` output
   `XXXX-XXXX`), with an optional `0x` prefix.
 
-To print `--machine-guid` and `--volume-serial`, run `ids.cmd` (shipped in the Windows package
-and at the repository root):
+To print `--machine-guid` and `--volume-serial`, run `ids.cmd` or `ids.sh` (shipped in the
+release package and at the repository root):
 
 - **Windows:** run `ids.cmd` (or pass a path on the D2R drive, e.g. `ids.cmd "D:\Games\Diablo II Resurrected"`).
+- **Linux / macOS (Wine prefix, without launching Wine):** run `./ids.sh /path/to/wineprefix` (or
+  set `WINEPREFIX`; pass `--with-cookie` to also locate `--cookie-path`, or `-d <LETTER>` for a
+  non-`C:` drive).
 - **Wine:** run `wine cmd /c ids.cmd` (optionally with a path on the D2R drive).
 
 When connecting to a realm or host that uses the TLS login proof (`--realm-proof-ca`), only a

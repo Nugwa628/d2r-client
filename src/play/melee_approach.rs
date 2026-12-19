@@ -186,6 +186,10 @@ fn active_tables() -> Option<&'static (HashMap<u16, Range>, HashMap<String, bool
         .as_ref()
 }
 
+pub(super) fn prewarm() {
+    let _ = active_tables();
+}
+
 /// Weapon class for the skill's range and equipped weapon.
 fn weapon_class(range: Range, ranged_weapon: bool) -> u8 {
     match range {

@@ -214,6 +214,38 @@ pub fn parse_difficulty_index(word: &str) -> u8 {
     }
 }
 
+/// Resolves the classic Legacy 2D viewport aspect mode from `D2R_LEGACY_ASPECT`
+/// (`Pillarbox4x3` default, or `WidescreenFit` for `widescreen`/`stretch`/`fit`).
+pub fn legacy_aspect_from_env() -> d2r_ui::legacy_assets::LegacyAspectMode {
+    match std::env::var("D2R_LEGACY_ASPECT").ok().as_deref() {
+        Some("widescreen" | "stretch" | "fit") => {
+            d2r_ui::legacy_assets::LegacyAspectMode::WidescreenFit
+        }
+        _ => d2r_ui::legacy_assets::LegacyAspectMode::Pillarbox4x3,
+    }
+}
+
+/// Returns the exact [`d2r_ui::legacy_assets::LegacyUiSpace`] aligned 1:1 with the active
+/// `LegacyBlitPass` viewport, falling back cleanly to `800x600` (or `640x480` per `opts`)
+/// before the first Legacy 2D world frame or in worldless test harnesses.
+pub fn legacy_ui_space(
+    active_viewport: Option<d2r_ui::legacy_assets::LegacyViewport>,
+    opts: &disp_opts::LegacyVideoOptions,
+    dst_size: [u32; 2],
+) -> d2r_ui::legacy_assets::LegacyUiSpace {
+    let dst = (dst_size[0].max(1), dst_size[1].max(1));
+    if let Some(mut vp) = active_viewport {
+        vp.dst_size = dst;
+        return d2r_ui::legacy_assets::LegacyUiSpace::new(vp);
+    }
+    let src = if opts.resolution.trim().eq_ignore_ascii_case("640x480") {
+        (640, 480)
+    } else {
+        (800, 600)
+    };
+    d2r_ui::legacy_assets::LegacyUiSpace::from_sizes(src, dst, legacy_aspect_from_env())
+}
+
 #[cfg(feature = "world")]
 pub use live::LegacyClientBridge;
 
@@ -1328,6 +1360,19 @@ mod live {
                     None
                 }
             }
+        }
+
+        /// Returns the active [`d2r_ui::legacy_assets::LegacyViewport`] from the last presented
+        /// classic 2D world frame, updated with `extent` when non-zero.
+        pub fn active_viewport(
+            &self,
+            extent: [u32; 2],
+        ) -> Option<d2r_ui::legacy_assets::LegacyViewport> {
+            let mut vp = self.last_output.as_ref()?.viewport;
+            if extent[0] > 0 && extent[1] > 0 {
+                vp.dst_size = (extent[0], extent[1]);
+            }
+            Some(vp)
         }
 
         /// Maps an output swapchain cursor pixel into act subtile `Position` using the last

@@ -456,30 +456,17 @@ impl StageState {
         let first = self.first.take();
         let job = crate::worker_stack::builder("realm stage open").spawn(move || {
             let root = root();
-            // The prepared installation starts beside the stage specifications and is
-            // joined before the open (D2R_FE_PREPARED_AHEAD=0: started by the open after them, as before).
-            let ahead = (!std::env::var("D2R_FE_PREPARED_AHEAD").is_ok_and(|v| v.trim() == "0")).then(|| {
-                let root = root.clone();
-                crate::worker_stack::builder("realm prepared ahead").spawn(move || d2r_render::world_host::frontend::prepared_ahead(&root)).ok()
-            }).flatten();
             let t_specs = std::time::Instant::now();
             let stage_result = roster_specs(&root, &live, &worn).and_then(|(mut specs, shots)| {
                 add_default_backdrop(&mut specs)?;
                 Ok((specs, shots))
             });
             let specs_ms = t_specs.elapsed().as_secs_f64() * 1e3;
-            // joined on every path: the installation never outlives this thread
-            let ahead = ahead.map(|job| job.join().ok().flatten());
             let (specs, shots) = stage_result.map_err(|e| {
                 if let Some((open, _)) = &ticket { open.cancellation().revoke_unclaimed(); }
                 OpenFailure::BeforeHost(e)
             })?;
-            eprintln!("d2r-client realm: stage specifications in {specs_ms:.0} ms (loadperf, before the open's own split); prepared installation beside them: {}",
-                match ahead {
-                    Some(Some(ms)) => format!("{ms:.0} ms, waited {:.0} ms for it after them", t_specs.elapsed().as_secs_f64() * 1e3 - specs_ms),
-                    Some(None) => "not made there (the open starts it)".into(),
-                    None => "off (D2R_FE_PREPARED_AHEAD=0)".into(),
-                });
+            eprintln!("d2r-client realm: stage specifications in {specs_ms:.0} ms (before scene open)");
             let create = specs.first().map_or(vec![], |s| s.heroes.iter().map(|h| h.hero.class.name.clone()).collect());
             let acts = specs.iter().map(|spec| spec.act).collect();
             d2r_render::world_host::frontend::first_shown(first.and_then(|act| specs.iter().position(|spec| spec.act == Some(act))));

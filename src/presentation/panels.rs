@@ -292,8 +292,15 @@ pub fn bank_item_size(code: &str) -> Option<[u8; 2]> {
 
 fn bank_item(code: &str) -> Option<&'static d2r_assets::item_catalog::ItemEntry> {
     static CATALOG: OnceLock<Option<d2r_assets::item_catalog::ItemCatalog>> = OnceLock::new();
+    let _ = d2r_assets::gamefiles::active()?;
     let catalog = CATALOG.get_or_init(|| d2r_assets::item_catalog::ItemCatalog::from_active(TEXT_LANGUAGE)).as_ref()?;
     catalog.resolve(&d2r_assets::item_catalog::ItemCode::new(code)?)
+}
+
+/// Pre-warms quest dialogue VO strings and the panel item catalog once game files are active.
+pub(crate) fn prewarm() {
+    let _ = raw_lines();
+    let _ = bank_item("");
 }
 
 #[cfg(test)]

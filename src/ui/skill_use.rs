@@ -230,6 +230,11 @@ fn table() -> Option<&'static UseTable> {
     .and_then(Option::as_ref)
 }
 
+/// Pre-warms the skill use/shade evaluation table once game files are active.
+pub(crate) fn prewarm() {
+    let _ = table();
+}
+
 /// `D2R_CLIENT_NO_QUANTITY_IS_ZERO=0` restores the old reading (a book or scroll skill without any 0x22
 /// stays usable in the HUD and the cast guard).
 pub fn no_quantity_is_zero() -> bool {
