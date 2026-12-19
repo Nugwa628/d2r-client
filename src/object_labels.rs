@@ -101,6 +101,27 @@ impl ObjectLabelCatalog {
         })
     }
 
+    pub(crate) fn load_namespaced(&mut self, files: &dyn d2r_assets::item_catalog::CatalogFiles, language: &str) {
+        let mut paths = files.namespaced_strings();
+        paths.sort_unstable_by_key(|p| p.replace('\\', "/").to_ascii_lowercase());
+        paths.dedup();
+        let mut overlay = HashMap::new();
+        for rel in &paths {
+            if let Ok(bytes) = files.read(rel) {
+                d2r_assets::item_catalog::insert_namespaced_strings(&mut overlay, rel, &bytes, language);
+            }
+        }
+        for (key, value) in overlay {
+            if !key.eq_ignore_ascii_case("dummy") && !value.trim().is_empty() {
+                let text: Arc<str> = Arc::from(value);
+                if key == SEWER_CHEST_KEY {
+                    self.sewer_chest = Some(Arc::clone(&text));
+                }
+                self.objects.insert(key, Some(text));
+            }
+        }
+    }
+
     #[cfg(feature = "world")]
     pub(crate) fn from_active() -> Self {
         let Some(files) = d2r_assets::gamefiles::active() else {
@@ -136,6 +157,7 @@ impl ObjectLabelCatalog {
         {
             let _ = catalog.add_fallback(&bytes, language);
         }
+        catalog.load_namespaced(files, language);
         catalog
     }
 
@@ -304,3 +326,61 @@ pub fn note_scripted(key: ObjectKey, failed: Option<&'static str>) {
 #[cfg(test)]
 #[path = "object_labels/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod namespaced_tests {
+    use std::collections::HashMap;
+
+    use d2r_assets::item_catalog::CatalogFiles;
+
+    use super::ObjectLabelCatalog;
+    use crate::stash_pick::ObjectRow;
+
+    struct MemFiles {
+        files: HashMap<&'static str, &'static str>,
+        namespaced: Vec<String>,
+    }
+
+    impl CatalogFiles for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.files.get(rel).map(|s| s.as_bytes().to_vec()).ok_or_else(|| format!("{rel}: missing"))
+        }
+        fn contains(&self, rel: &str) -> bool {
+            self.files.contains_key(rel)
+        }
+        fn namespaced_strings(&self) -> Vec<String> {
+            self.namespaced.clone()
+        }
+    }
+
+    fn row(name: &str) -> ObjectRow {
+        ObjectRow {
+            record: 100,
+            class: "Obj".into(),
+            name: name.into(),
+            token: "xx".into(),
+            selectable: [true; 8],
+            size: [1, 1],
+            name_offset: -40,
+            operate_fn: 0,
+            operate_ms: None,
+        }
+    }
+
+    #[test]
+    fn namespaced_strings_override_object_labels_and_skip_dummy() {
+        let ns_path = "data/local/lng/strings/samplepack/objects.json";
+        let files = MemFiles {
+            files: HashMap::from([(
+                ns_path,
+                r#"[{"Key":"d2r:Chest","enUS":"Relic Chest"},{"Key":"AltarKey","enUS":"Sun Altar"},{"Key":"Dummy","enUS":"Should Ignore"}]"#,
+            )]),
+            namespaced: vec![ns_path.to_owned()],
+        };
+        let mut catalog = ObjectLabelCatalog::parse(br#"[{"Key":"Chest","enUS":"Chest"}]"#, "enUS").unwrap();
+        catalog.load_namespaced(&files, "enUS");
+        assert_eq!(catalog.resolve(&row("Chest")).map(|m| m.text.to_string()).as_deref(), Some("Relic Chest"));
+        assert_eq!(catalog.resolve(&row("samplepack:AltarKey")).map(|m| m.text.to_string()).as_deref(), Some("Sun Altar"));
+        assert_eq!(catalog.resolve(&row("Dummy")), None);
+    }
+}

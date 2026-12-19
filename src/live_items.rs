@@ -2176,7 +2176,7 @@ impl LiveItems {
             notes.push(format!("item code {}: no inventory size in its table row", code.as_str()));
             return None;
         };
-        let Named { label, art, classic_art, base_name, status } = Self::label_and_art(catalog, entry, item, notes);
+        let Named { label, art, classic_art, base_name, status } = self.label_and_art(catalog, entry, item, notes);
         let mut hover = hover_of(item, entry, self, base_name, status, notes);
         if let Some(&(spawn, broken)) = self.tooltip_broken.get(&id) && spawn == item.spawn {
             hover.broken = Some(broken);
@@ -2273,7 +2273,7 @@ impl LiveItems {
         let catalog = self.catalog.as_deref();
         match catalog.zip(child.code.as_ref()).and_then(|(c, code)| Some((c, c.resolve(code)?))) {
             Some((catalog, entry)) => {
-                let Named { label, art, classic_art, .. } = Self::label_and_art(catalog, entry, child, notes);
+                let Named { label, art, classic_art, .. } = self.label_and_art(catalog, entry, child, notes);
                 HoverSocketItem { id: child.id, label, art, classic_art }
             }
             None => {
@@ -2317,7 +2317,7 @@ impl LiveItems {
                 notes.push(format!("item code {}: no row in the installed item tables", code.as_str()));
                 continue;
             };
-            let Named { label, art, classic_art, .. } = Self::label_and_art(catalog, entry, item, &mut notes);
+            let Named { label, art, classic_art, .. } = self.label_and_art(catalog, entry, item, &mut notes);
             items.push(BeltItemView { id, slot, label, art, classic_art });
             // The inventory's item view of the belt item (`ui::belt_tip`, its location unused)
             tips.extend(self.resolve_view(item, Location::Bag { column: slot % 4, row: slot / 4 }, &mut notes));
@@ -2410,7 +2410,30 @@ impl LiveItems {
     /// it is not final; an ear's or personalized item's owner through the installed owner formats. A
     /// picture not in storage is `None` with a note. `base_name` is the localized base name drawn under a record,
     /// rare, crafted or runeword name.
+    fn matched_runeword_name(
+        &self,
+        catalog: &ItemCatalog,
+        entry: &ItemEntry,
+        item: &LiveItem,
+    ) -> Option<(String, Option<String>)> {
+        if !item.flags.is_some_and(|f| f.has(ItemFlags::RUNEWORD)) || !self.socket_children_current(item.id) {
+            return None;
+        }
+        let fillers = self.socketed(item.id);
+        let filler_codes: Vec<&ItemCode> = fillers.iter().map(|child| child.code.as_ref()).collect::<Option<Vec<_>>>()?;
+        let socket_total = match &item.tail {
+            InstanceTail::Decoded { item_level, tail: ItemTail { sockets: TailField::Value(wire), .. }, .. } => {
+                entry.socket_total(*wire, *item_level).unwrap_or(*wire)
+            }
+            InstanceTail::Decoded { sockets_filled, .. } if *sockets_filled > 0 => *sockets_filled,
+            _ => u8::try_from(filler_codes.len()).ok()?,
+        };
+        let recipe = catalog.match_runeword(entry, socket_total, &filler_codes)?;
+        Some((recipe.display_name()?.to_owned(), entry.display_name.clone()))
+    }
+
     fn label_and_art(
+        &self,
         catalog: &ItemCatalog,
         entry: &ItemEntry,
         item: &LiveItem,
@@ -2474,8 +2497,12 @@ impl LiveItems {
                 InstanceName::Unidentified => (label, None, NameStatus::Unidentified),
                 InstanceName::NotDecoded => (label, None, NameStatus::NotDecoded),
                 InstanceName::Unresolved(why) => {
-                    notes.push(format!("item {id}: name UNRESOLVED, base name shown ({why})"));
-                    (label, None, NameStatus::Unresolved)
+                    if let Some((name, base_name)) = self.matched_runeword_name(catalog, entry, item) {
+                        (name, base_name, NameStatus::Final)
+                    } else {
+                        notes.push(format!("item {id}: name UNRESOLVED, base name shown ({why})"));
+                        (label, None, NameStatus::Unresolved)
+                    }
                 }
             }
         };
@@ -6666,6 +6693,86 @@ Odd	odd	1	1	x
         ));
         let shop = l.get(402).expect("vendor stock tracked");
         assert_eq!((shop.place, shop.holder), (Place::Shop { x: 0, y: 0 }, Holder::Vendor));
+    }
+
+    #[test]
+    fn idless_namespaced_runeword_resolves_via_socket_fillers() {
+        use d2r_assets::item_catalog::ITEMTYPES;
+
+        struct NsFiles {
+            files: HashMap<&'static str, String>,
+            namespaced: Vec<String>,
+        }
+        impl CatalogFiles for NsFiles {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.files.get(rel).map(|s| s.as_bytes().to_vec()).ok_or_else(|| format!("{rel}: not found"))
+            }
+            fn contains(&self, _rel: &str) -> bool {
+                false
+            }
+            fn namespaced_strings(&self) -> Vec<String> {
+                self.namespaced.clone()
+            }
+        }
+
+        let ns_path = "data/local/lng/strings/samplepack/runewords.json";
+        let files = NsFiles {
+            files: HashMap::from([
+                (ITEMTYPES, "Code\tEquiv1\tEquiv2\tMaxSockets1\tMaxSockets2\tMaxSockets3\nweap\t\t\t6\t6\t6\naxe\tweap\t\t6\t6\t6\nrune\t\t\t0\t0\t0\n".to_owned()),
+                (WEAPONS, "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\tgemsockets\nHand Axe\taxe\thax\thax\t1\t3\tinvhax\t2\n".to_owned()),
+                (MISC, "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\nEl Rune\trune\tr01\tr01\t1\t1\tinvr01\nEld Rune\trune\tr02\tr02\t1\t1\tinvr02\n".to_owned()),
+                (RUNES, "Name\tcomplete\titype1\tRune1\tRune2\nsamplepack:IronWord\t1\tweap\tr01\t\n".to_owned()),
+                (STRING_FILES[0], r#"[{"Key":"hax","enUS":"Hand Axe"},{"Key":"r01","enUS":"El Rune"},{"Key":"r02","enUS":"Eld Rune"}]"#.to_owned()),
+                (ns_path, r#"[{"Key":"IronWord","enUS":"Iron Word"}]"#.to_owned()),
+            ]),
+            namespaced: vec![ns_path.to_owned()],
+        };
+        let mut l = LiveItems::new(Some(Arc::new(ItemCatalog::load(&files, "enUS"))));
+        l.set_player(ME);
+        l.set_bag_size([10, 4]);
+
+        let normal = || Some(QualityData::Normal { charm_affix: None, monster_file: None, scroll_type: None });
+        let mut matched = axe(500, ItemQuality::Normal, F | ItemFlags::SOCKETED | ItemFlags::RUNEWORD, normal(), 0);
+        matched.item.runeword = Some(0);
+        l.apply(&matched);
+        l.items.get_mut(&500).unwrap().tail = InstanceTail::Decoded {
+            item_level: 10,
+            sockets_filled: 1,
+            tail: ItemTail { sockets: TailField::Value(1), ..Default::default() },
+            stats: ItemStats::default(),
+        };
+        l.apply(&owned(
+            ItemAction::ItemInSocket,
+            501,
+            (UNIT_ITEM, 500),
+            bits(F | ItemFlags::COMPACT_SAVE, ItemMode::Socketed, stored(0, 0, None), code(b"r01 ")),
+        ));
+
+        let mut unmatched = axe(510, ItemQuality::Normal, F | ItemFlags::SOCKETED | ItemFlags::RUNEWORD, normal(), 2);
+        unmatched.item.runeword = Some(0);
+        l.apply(&unmatched);
+        l.items.get_mut(&510).unwrap().tail = InstanceTail::Decoded {
+            item_level: 10,
+            sockets_filled: 1,
+            tail: ItemTail { sockets: TailField::Value(1), ..Default::default() },
+            stats: ItemStats::default(),
+        };
+        l.apply(&owned(
+            ItemAction::ItemInSocket,
+            511,
+            (UNIT_ITEM, 510),
+            bits(F | ItemFlags::COMPACT_SAVE, ItemMode::Socketed, stored(0, 0, None), code(b"r02 ")),
+        ));
+
+        let v = l.view();
+        let rw = v.items.iter().find(|i| i.id == 500).expect("matched runeword in bag");
+        assert_eq!(rw.label, "Iron Word");
+        assert_eq!(rw.hover.base_name.as_deref(), Some("Hand Axe"));
+        assert_eq!(rw.hover.name, NameStatus::Final);
+
+        let bad = v.items.iter().find(|i| i.id == 510).expect("unmatched runeword in bag");
+        assert_eq!(bad.label, "Hand Axe");
+        assert_eq!(bad.hover.name, NameStatus::Unresolved);
     }
 
 }

@@ -92,6 +92,10 @@ pub struct MonsterClassView {
     pub npc: bool,
     /// Monstats `interact` (`MonsterEntry::interact`); false when unresolved.
     pub interact: bool,
+    /// Monstats `killable` (`MonsterEntry::killable`); false when unresolved.
+    pub killable: bool,
+    /// Monstats2 `isSel` without `noSel` (`MonsterEntry::selectable`); false when unresolved.
+    pub selectable: bool,
     /// Why the name or the entity is missing (the catalog's UNRESOLVED text); `None` when both resolved.
     pub unresolved: Option<String>,
     /// Installed monstats `Velocity` (`monster_motion`); `None` when unresolved.
@@ -140,6 +144,8 @@ impl MonsterClassView {
                 entity_folder: None,
                 npc: false,
                 interact: false,
+                killable: false,
+                selectable: false,
                 unresolved: Some("UNRESOLVED: no installed monster catalog".into()),
                 velocity: None,
                 size_x: None,
@@ -166,7 +172,9 @@ impl MonsterClassView {
                     entity_path: None,
                     entity_folder: None,
                     npc: false,
-                interact: false,
+                    interact: false,
+                    killable: false,
+                    selectable: false,
                     unresolved: Some(e.to_string()),
                     velocity: None,
                     size_x: None,
@@ -203,6 +211,8 @@ impl MonsterClassView {
             entity_folder,
             npc: entry.npc,
             interact: entry.interact,
+            killable: entry.killable,
+            selectable: entry.selectable,
             unresolved: (!problems.is_empty()).then(|| problems.join("; ")),
             velocity: entry.velocity,
             size_x: entry.size_x,

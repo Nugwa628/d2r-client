@@ -485,6 +485,17 @@ impl Tables {
         Ok(())
     }
 
+    pub fn load_namespaced_strings(&mut self, files: &dyn d2r_assets::item_catalog::CatalogFiles, language: &str) {
+        let mut paths = files.namespaced_strings();
+        paths.sort_unstable_by_key(|p| p.replace('\\', "/").to_ascii_lowercase());
+        paths.dedup();
+        for rel in &paths {
+            if let Ok(bytes) = files.read(rel) {
+                d2r_assets::item_catalog::insert_namespaced_strings(&mut self.by_key, rel, &bytes, language);
+            }
+        }
+    }
+
     fn key_text(&self, key: &str) -> Option<String> {
         self.by_key.get(key).cloned().filter(|t| !t.is_empty())
     }
@@ -546,6 +557,7 @@ impl Tables {
             if std::env::var("D2R_OBJECT_NAME_MONSTER_STRINGS").map_or(true, |v| v.trim() != "0") {
                 let _ = read(MONSTER_STRINGS).and_then(|b| t.add_strings(&b, lang));
             }
+            t.load_namespaced_strings(files, lang);
             t.load_state_audio(&|p| files.read(p).map_err(|e| format!("{p}: {e}")));
             Ok(t)
         };
@@ -2019,3 +2031,54 @@ fn chronicle_footsteps_sync_is_scoped_to_the_bound_game() {
 #[cfg(test)]
 #[path = "portal_pick_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod namespaced_tests {
+    use std::collections::HashMap;
+
+    use d2r_assets::item_catalog::CatalogFiles;
+
+    use super::{LevelRow, Tables};
+
+    struct MemFiles {
+        files: HashMap<&'static str, &'static str>,
+        namespaced: Vec<String>,
+    }
+
+    impl CatalogFiles for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.files.get(rel).map(|s| s.as_bytes().to_vec()).ok_or_else(|| format!("{rel}: missing"))
+        }
+        fn contains(&self, rel: &str) -> bool {
+            self.files.contains_key(rel)
+        }
+        fn namespaced_strings(&self) -> Vec<String> {
+            self.namespaced.clone()
+        }
+    }
+
+    #[test]
+    fn namespaced_strings_override_portal_and_level_titles() {
+        let ns_path = "data/local/lng/strings/samplepack/levels.json";
+        let files = MemFiles {
+            files: HashMap::from([(
+                ns_path,
+                r#"[{"Key":"d2r:LvlBase","enUS":"Overridden Base"},{"Key":"CustomWarp","enUS":"To Hidden Sanctum"}]"#,
+            )]),
+            namespaced: vec![ns_path.to_owned()],
+        };
+        let mut tables = Tables::default();
+        tables.levels.insert(
+            2,
+            LevelRow {
+                name: "LvlBase".to_owned(),
+                warp_name: "samplepack:CustomWarp".to_owned(),
+                ..LevelRow::default()
+            },
+        );
+        tables.add_strings(br#"[{"Key":"LvlBase","enUS":"Base Level"}]"#, "enUS").unwrap();
+        tables.load_namespaced_strings(&files, "enUS");
+        assert_eq!(tables.level_name(2, None).as_deref(), Some("Overridden Base"));
+        assert_eq!(tables.warp_label_for_dest(2, None).as_deref(), Some("To Hidden Sanctum"));
+    }
+}

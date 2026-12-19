@@ -447,7 +447,13 @@ fn hud_units_raw_and_projected(actors: &ActorSync) -> (Vec<d2_mod::ui_abi::HudUn
     };
     let raw: Vec<d2_mod::ui_abi::HudUnitSnapshot> = actors
         .actors()
-        .filter(|a| !(a.class.npc || a.class.interact || a.class.pet_presence))
+        .filter(|a| {
+            !(a.class.npc
+                || a.class.interact
+                || a.class.pet_presence
+                || !a.class.killable
+                || !a.class.selectable)
+        })
         .map(|a| {
             let alive = !a.corpse() && !a.dying() && a.life > 0.0;
             let mut flags = 0;
@@ -2644,5 +2650,72 @@ mod tests {
         play.append(vec![UnitCommand::Despawn(k(3))]);
         play.append(vec![UnitCommand::Despawn(k(4)), UnitCommand::Reset(None), UnitCommand::Despawn(k(5))]);
         assert_eq!(window.drain(), [UnitCommand::Reset(None), UnitCommand::Despawn(k(5))]);
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn hud_units_include_combat_monsters_and_exclude_dummy_classes() {
+        use d2r_assets::monster_catalog::{self as cat, EntityFolder, MonsterCatalog, MonsterFiles};
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        struct Fake(HashMap<&'static str, Vec<u8>>, HashSet<String>);
+        impl MonsterFiles for Fake {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.0.get(rel).cloned().ok_or_else(|| format!("{rel} missing"))
+            }
+            fn contains(&self, rel: &str) -> bool {
+                self.1.contains(rel)
+            }
+        }
+
+        let monstats = concat!(
+            "Id\t*hcIdx\tBaseId\tNameStr\tMonStatsEx\tCode\tenabled\tkillable\n",
+            "combat_mob\t19\tcombat_mob\tCombatKey\tcombat_mob\tFA\t1\t1\n",
+            "dummy_light\t20\tdummy_light\tDummyKey\tdummy_light\tFA\t1\t0\n",
+            "immortal_mob\t21\timmortal_mob\tImmortalKey\timmortal_mob\tFA\t1\t0\n",
+            "unselectable_mob\t22\tunselectable_mob\tUnselectableKey\tunselectable_mob\tFA\t1\t1\n",
+        );
+        let monstats2 = concat!(
+            "Id\tisSel\tnoSel\n",
+            "combat_mob\t1\t\n",
+            "dummy_light\t\t\n",
+            "immortal_mob\t1\t0\n",
+            "unselectable_mob\t1\t1\n",
+        );
+        let files = HashMap::from([
+            (cat::MONSTATS, monstats.as_bytes().to_vec()),
+            (cat::MONSTATS2, monstats2.as_bytes().to_vec()),
+            (cat::STRING_FILES[0], br#"[{"Key":"CombatKey","enUS":"Combat Mob"},{"Key":"DummyKey","enUS":"Dummy Light"},{"Key":"ImmortalKey","enUS":"Immortal Mob"},{"Key":"UnselectableKey","enUS":"Unselectable Mob"}]"#.to_vec()),
+        ]);
+        let exists = ["combat_mob", "dummy_light", "immortal_mob", "unselectable_mob"]
+            .into_iter()
+            .map(|name| cat::entity_path(EntityFolder::Enemy, name))
+            .collect();
+        let catalog = Arc::new(MonsterCatalog::load(&Fake(files, exists), cat::DEFAULT_LANGUAGE));
+        let mut registry = MonsterRegistry::new(Some(catalog));
+
+        let assign = |id: u32, class: u16| {
+            let mut pkt = vec![0xAC];
+            pkt.extend_from_slice(&id.to_le_bytes());
+            pkt.extend_from_slice(&class.to_le_bytes());
+            pkt.extend_from_slice(&5000u16.to_le_bytes());
+            pkt.extend_from_slice(&5100u16.to_le_bytes());
+            pkt.extend_from_slice(&[128, 14, 1]);
+            pkt
+        };
+        for (id, class) in [(1, 19), (2, 20), (3, 21), (4, 22)] {
+            feed_packet(&mut registry, &assign(id, class));
+        }
+
+        let combat_class = registry.class(d2_gs::monsters::MonsterClassId(19));
+        let dummy_class = registry.class(d2_gs::monsters::MonsterClassId(20));
+        assert!((combat_class.killable, combat_class.selectable) == (true, true));
+        assert!((dummy_class.killable, dummy_class.selectable) == (false, false));
+
+        let mut actors = ActorSync::new();
+        actors.sync(&registry, 0);
+        let (raw, _) = hud_units_raw_and_projected(&actors);
+        assert_eq!(raw.iter().map(|u| (u.unit_id, u.class_id, u.name.as_str())).collect::<Vec<_>>(), [(1, 19, "Combat Mob")]);
     }
 }

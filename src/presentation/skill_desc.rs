@@ -262,6 +262,7 @@ impl SkillDescTable {
         for (key, value) in strings_en(&text(MODIFIER_STRINGS)?).map_err(|e| format!("{MODIFIER_STRINGS}: {e}"))? {
             strings.entry(key).or_insert(value);
         }
+        super::tables::overlay_namespaced_strings(&mut strings, files);
         Ok(Self::parse(
             &Tsv::parse(text(SKILLS)?.as_bytes()),
             &Tsv::parse(text(SKILLDESC)?.as_bytes()),

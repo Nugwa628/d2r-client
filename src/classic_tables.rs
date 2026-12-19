@@ -209,6 +209,9 @@ impl CatalogFiles for ClassicFiles<'_> {
     fn contains(&self, rel: &str) -> bool {
         self.files.contains(rel)
     }
+    fn namespaced_strings(&self) -> Vec<String> {
+        self.files.namespaced_strings()
+    }
 }
 
 /// The active session's item catalog, or `None` when no storage is open.
@@ -225,3 +228,56 @@ pub fn item_catalog(language: &str) -> Option<ItemCatalog> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod namespaced_tests {
+    use std::collections::HashMap;
+
+    use d2r_assets::item_catalog::{CatalogFiles, GEMS, ItemCatalog, ItemCode, MISC, STRING_FILES, WEAPONS};
+
+    use super::{ClassicFiles, TableView};
+
+    struct MemFiles {
+        files: HashMap<&'static str, &'static str>,
+        namespaced: Vec<String>,
+    }
+
+    impl CatalogFiles for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.files.get(rel).map(|s| s.as_bytes().to_vec()).ok_or_else(|| format!("{rel}: not found"))
+        }
+
+        fn contains(&self, rel: &str) -> bool {
+            self.files.contains_key(rel)
+        }
+
+        fn namespaced_strings(&self) -> Vec<String> {
+            self.namespaced.clone()
+        }
+    }
+
+    #[test]
+    fn classic_files_forwards_namespaced_strings_for_pack_names_and_gem_letters() {
+        let pack_path = "data/local/lng/strings/samplepack/items.json";
+        let letters_path = "data/local/lng/strings/samplepack/letters.json";
+        let files = MemFiles {
+            files: HashMap::from([
+                (WEAPONS, "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\nDirk\tknif\tdgr\tsamplepack:101\t1\t2\tinvdgr\n"),
+                (MISC, "code\tname\tnamestr\thasinv\nr01\tEl Rune\tr01\t0\nrin\tRing\trin\t0\n"),
+                (GEMS, "code\tletter\nr01\tEl\n"),
+                (STRING_FILES[0], r#"[{"Key":"rin","enUS":"Ring"}]"#),
+                (pack_path, r#"[{"Key":"101","enUS":"Custom Dirk"},{"Key":"d2r:rin","enUS":"Overridden Ring"}]"#),
+                (letters_path, r#"[{"Key":"El","enUS":"El"}]"#),
+            ]),
+            namespaced: vec![pack_path.to_owned(), letters_path.to_owned()],
+        };
+        let view = ClassicFiles::with_view(&files, TableView::Classic);
+        assert_eq!(view.namespaced_strings(), files.namespaced_strings());
+
+        let catalog = ItemCatalog::load(&view, "enUS");
+        let code = |s| ItemCode::new(s).unwrap();
+        assert_eq!(catalog.resolve(&code("dgr")).and_then(|e| e.display_name.as_deref()), Some("Custom Dirk"));
+        assert_eq!(catalog.resolve(&code("rin")).and_then(|e| e.display_name.as_deref()), Some("Overridden Ring"));
+        assert_eq!(catalog.resolve(&code("r01")).and_then(|e| e.rune_letter.as_deref()), Some("El"));
+    }
+}

@@ -248,7 +248,8 @@ impl Tables {
         }
         // The hand captions; without the strings the sheet falls back to the skill name.
         match text(SKILL_STRINGS).and_then(|s| strings_en(&s)) {
-            Ok(strings) => {
+            Ok(mut strings) => {
+                overlay_namespaced_strings(&mut strings, files);
                 t.attack_captions = captions_of(&t.attack, &strings);
                 t.skill_tooltips.set_strings(strings);
             }
@@ -261,22 +262,7 @@ impl Tables {
                 HashMap::new()
             }
         };
-        for rel in files.namespaced_strings().iter().rev() {
-            if let Ok(raw) = text(rel)
-                && let Ok(extra) = strings_en(&raw)
-            {
-                let ns = rel
-                    .strip_prefix("data/local/lng/strings/")
-                    .and_then(|rest| rest.split_once('/'))
-                    .and_then(|(ns, file)| (!ns.is_empty() && !file.contains('/')).then_some(ns));
-                for (k, v) in extra {
-                    if let Some(ns) = ns {
-                        mods.entry(format!("{ns}:{k}")).or_insert_with(|| v.clone());
-                    }
-                    mods.entry(k).or_insert(v);
-                }
-            }
-        }
+        overlay_namespaced_strings(&mut mods, files);
         t.item_modifiers = mods;
         if !t.item_modifiers.is_empty() {
             t.load_stat_text(TableView::current(), || files.read(ITEMSTATCOST));
@@ -286,7 +272,8 @@ impl Tables {
             Err(e) => t.missing.push(format!("item skill names: {e}")),
         }
         match (files.read(LEVELS), text(LEVEL_STRINGS).and_then(|s| strings_en(&s))) {
-            (Ok(b), Ok(strings)) => {
+            (Ok(b), Ok(mut strings)) => {
+                overlay_namespaced_strings(&mut strings, files);
                 let levels = Tsv::parse(&b);
                 t.level_names = level_names_of(&levels, &strings);
                 let den_hack = text(super::level_banner::LAYOUT_PATH).ok().and_then(|l| super::level_banner::den_hack_of(&l));
@@ -461,6 +448,22 @@ impl Tables {
     /// Installed weapons.txt `quiver` item code (`"aqv"` for bows, `"cqv"` for crossbows).
     pub fn weapon_quiver(&self, code: &str) -> Option<&str> {
         self.weapon_quivers.get(code.trim()).map(String::as_str)
+    }
+}
+
+pub(super) fn overlay_namespaced_strings(dst: &mut HashMap<String, String>, files: &dyn Files) {
+    let mut paths = files.namespaced_strings();
+    paths.sort_unstable_by_key(|p| p.replace('\\', "/").to_ascii_lowercase());
+    paths.dedup();
+    for rel in &paths {
+        if let Ok(bytes) = files.read(rel) {
+            d2r_assets::item_catalog::insert_namespaced_strings(
+                dst,
+                rel,
+                &bytes,
+                d2r_assets::item_catalog::DEFAULT_LANGUAGE,
+            );
+        }
     }
 }
 
@@ -987,5 +990,56 @@ mod tests {
             .map(|l| (l.text.into_owned(), l.tint))
             .collect();
         assert_eq!(rendered, [("+1 to Dark Summoning".to_string(), Tint::Magic)]);
+    }
+
+    #[test]
+    fn tables_load_overlays_namespaced_and_d2r_overrides_for_modifiers_skills_and_levels() {
+        use super::super::skill_desc::{MISSILES, UI_STRINGS};
+
+        struct MemFiles {
+            files: HashMap<&'static str, Vec<u8>>,
+            namespaced: Vec<String>,
+        }
+        impl Files for MemFiles {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                self.files.get(path).cloned().ok_or_else(|| format!("missing {path}"))
+            }
+            fn namespaced_strings(&self) -> Vec<String> {
+                self.namespaced.clone()
+            }
+        }
+
+        let ns_a = "data/local/lng/strings/samplepack/a_base.json";
+        let ns_b = "data/local/lng/strings/samplepack/z_override.json";
+        let files = MemFiles {
+            files: HashMap::from([
+                (ITEM_MODIFIERS, br#"[{"Key":"ModStr1a","enUS":"Vanilla Strength"}]"#.to_vec()),
+                (SKILL_STRINGS, br#"[{"Key":"SkStrike","enUS":"Vanilla Strike"}]"#.to_vec()),
+                (UI_STRINGS, br#"[{"Key":"UiHint","enUS":"Vanilla Hint"}]"#.to_vec()),
+                (LEVEL_STRINGS, br#"[{"Key":"LvlTown","enUS":"Vanilla Town"}]"#.to_vec()),
+                (SKILLS, b"skill\t*Id\tcharclass\tskilldesc\nStrike\t10\tama\tstrike_desc\n".to_vec()),
+                (SKILLDESC, b"skilldesc\tdescdam\tdescatt\tstr name\tstr long\tstr alt\tdescline1\tdesctexta1\nstrike_desc\t1\t1\tSkStrike\tsamplepack:StrikeLong\tSkStrike\t18\tUiHint\n".to_vec()),
+                (MISSILES, b"Missile\n".to_vec()),
+                (LEVELS, b"Name\tId\tLevelName\tLevelEntry\nTown\t1\tLvlTown\tLvlTown\nZone\t2\tsamplepack:ZoneName\tsamplepack:ZoneEntry\n".to_vec()),
+                (ns_a, br#"[{"Key":"d2r:ModStr1a","enUS":"Early Override"},{"Key":"PackMod","enUS":"Pack Modifier"},{"Key":"d2r:SkStrike","enUS":"Overridden Strike"},{"Key":"StrikeLong","enUS":"Custom Strike Long"},{"Key":"d2r:UiHint","enUS":"Overridden Hint"},{"Key":"d2r:LvlTown","enUS":"Overridden Town"},{"Key":"ZoneName","enUS":"Shadow Basin"},{"Key":"ZoneEntry","enUS":"Entering Shadow Basin"}]"#.to_vec()),
+                (ns_b, br#"[{"Key":"d2r:ModStr1a","enUS":"Final Strength Override"}]"#.to_vec()),
+            ]),
+            // Reverse order intentionally to verify deterministic path sorting (later file wins).
+            namespaced: vec![ns_b.to_owned(), ns_a.to_owned()],
+        };
+
+        let tables = Tables::load(&files);
+        assert_eq!(tables.item_modifier("ModStr1a").as_deref(), Some("Final Strength Override"));
+        assert_eq!(tables.item_modifier("samplepack:PackMod").as_deref(), Some("Pack Modifier"));
+        assert_eq!(tables.item_modifier("PackMod").as_deref(), Some("Pack Modifier"));
+        assert_eq!(tables.attack_caption(10), Some("Overridden Strike"));
+        assert_eq!(tables.level_name(1), Some("Overridden Town"));
+        assert_eq!(tables.level_name(2), Some("Shadow Basin"));
+        let mut inputs = super::super::skill_desc::SkillDescInputs::default();
+        inputs.ranks.insert(10, super::super::skill_desc::DescRank { hard: Some(1), effective: Some(1) });
+        let tip = tables.skill_desc.lines(&inputs, 10, super::super::skill_desc::TipKind::Bar).expect("skill tooltip resolved");
+        assert!(tip.iter().any(|l| l.text == "Overridden Strike"), "{tip:?}");
+        assert!(tip.iter().any(|l| l.text == "Custom Strike Long"), "{tip:?}");
+        assert!(tip.iter().any(|l| l.text == "Overridden Hint"), "{tip:?}");
     }
 }
