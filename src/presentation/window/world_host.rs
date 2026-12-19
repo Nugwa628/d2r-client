@@ -1522,7 +1522,7 @@ fn live_want_rule(
 /// and the view's extent. Returns true when the surface was reconfigured.
 fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 2])>, now: std::time::Instant) -> bool {
     use d2r_render::world_frame::ResizeOutput as Out;
-    let super::Gfx { surface, config, world, window, device, .. } = g;
+    let super::Gfx { surface, config, world, window, window_state, device, .. } = g;
     let WorldSlot::Open(v) = world else { return false };
     if v.unshowable {
         return false;
@@ -1539,7 +1539,7 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
     let mut configured_swap = [old.width, old.height];
     let mut surface_reconfigured = false;
     let target_window = v.live_window.unwrap_or_else(|| {
-        let s = window.inner_size();
+        let s = window_state.inner_size();
         [s.width, s.height]
     });
     let out = v.host.resize_output(v.live_want, &mut |device, extent| {
@@ -1556,7 +1556,7 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
     });
     match out {
         Out::Committed(extent) => {
-            eprintln!("d2r-client world: live resize {:?} -> {extent:?} (swap {configured_swap:?}, window {:?})", v.extent, window.inner_size());
+            eprintln!("d2r-client world: live resize {:?} -> {extent:?} (swap {configured_swap:?}, window {:?})", v.extent, window_state.inner_size());
             (config.width, config.height) = (configured_swap[0], configured_swap[1]);
             v.extent = extent;
             v.open.extent = extent;
@@ -1742,7 +1742,8 @@ impl App {
             && std::env::var("D2R_OPEN_IMMEDIATE").map_or(true, |v| v.trim() != "0");
         if !open_immediate && !matches!(&g.world, WorldSlot::Due(due) if *due == identity) {
             eprintln!("d2r-client world: opening {identity:?} at the next frame (the window waits for the engine start)");
-            g.world = WorldSlot::Due(identity);
+            g.window_state.sync_occluded(self.occluded);
+        g.world = WorldSlot::Due(identity);
             g.window.request_redraw();
             return Ok(false);
         }
@@ -1753,7 +1754,7 @@ impl App {
         let stage = crate::offline_stage::fixed_dt().and_then(|_| super::initial_placement::native_dump_size());
         #[cfg(not(windows))]
         let stage = None;
-        let inner = g.window.inner_size();
+        let inner = g.window_state.inner_size();
         let window = if inner.width > 0 && inner.height > 0 {
             [inner.width, inner.height]
         } else {
@@ -1885,14 +1886,15 @@ impl App {
         }
         let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
-            Ok(gfx) => {
+            Ok(mut gfx) => {
+                gfx.window_state.sync_occluded(self.occluded);
                 let unshowable = matches!(&gfx.world, WorldSlot::Open(view) if view.unshowable);
                 #[cfg(d2r_world_host)]
                 if let (Some(lease), Some(retired)) = (self.game_lease.as_ref(), retired) {
                     let fresh = lease.surface_key(gfx.window.id(), gfx.device_epoch).map_err(PresentationError)?;
                     self.surface_replacements.push((retired, fresh));
                 }
-                let cur = gfx.window.inner_size();
+                let cur = gfx.window_state.inner_size();
                 if adopt_resize_needed(extent, [gfx.config.width, gfx.config.height], [cur.width, cur.height], fixed_extent_override()) {
                     let settled = std::time::Instant::now().checked_sub(EXTENT_SETTLE).unwrap_or_else(std::time::Instant::now);
                     self.extent_resize = Some((settled, [cur.width, cur.height]));
@@ -1967,6 +1969,7 @@ impl App {
             let fresh = lease.surface_key(g.window.id(), g.device_epoch).map_err(PresentationError)?;
             self.surface_replacements.push((retired, fresh));
         }
+        g.window_state.sync_occluded(self.occluded);
         g.world = WorldSlot::Due(identity);
         g.window.request_redraw();
         self.surface_healthy = false;
@@ -2454,7 +2457,8 @@ impl Gfx {
         })();
         match surface_parts {
             Ok((surface, device, queue, config, renderer, device_epoch)) => {
-                Ok(Self { window, surface, device, queue, config, renderer, device_epoch, world: WorldSlot::Open(world) })
+                let window_state = crate::display::CachedWindowState::from_window(&window);
+                Ok(Self { window, window_state, surface, device, queue, config, renderer, device_epoch, world: WorldSlot::Open(world) })
             }
             Err(error) => Err((error, world)),
         }

@@ -1646,6 +1646,7 @@ struct Gfx {
     // Drop the pass and its uploaded planes before the window's device handles.
     cinema_pass: Option<d2r_cinema::gpu::MoviePass>,
     window: Arc<Window>,
+    window_state: crate::display::CachedWindowState,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1749,7 +1750,8 @@ impl Gfx {
     fn with_ui_surface(window: Arc<Window>, surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter,
         device: wgpu::Device, queue: wgpu::Queue,
     ) -> Result<Self, String> {
-        let size = window.inner_size();
+        let window_state = crate::display::CachedWindowState::from_window(&window);
+        let size = window_state.inner_size();
         let mut config = surface.get_default_config(adapter, size.width.max(1), size.height.max(1)).ok_or("the window surface does not support this adapter")?;
         let formats = surface.get_capabilities(adapter).formats;
         if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| formats.contains(f)) {
@@ -1762,7 +1764,7 @@ impl Gfx {
         config.present_mode = wgpu::PresentMode::AutoVsync;
         let configured = configure_new_surface(&surface, &device, &config, false);
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
-        Ok(Self { window, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
+        Ok(Self { window, window_state, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
     }
 
     /// The window on the 3D stage's device (`stage`; the game window's `Gfx::with_world` rule): the
@@ -1811,8 +1813,9 @@ impl Gfx {
         }
         config.present_mode = wgpu::PresentMode::AutoVsync;
         let configured = configure_new_surface(&surface, &device, &config, true);
+        let window_state = crate::display::CachedWindowState::from_window(&window);
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
-        Ok(Self { window, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
+        Ok(Self { window, window_state, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
     }
 }
 
@@ -2242,8 +2245,8 @@ impl App {
             // the realm window steps aside once the game is connected
             if c.just_connected() && self.front.screen == Screen::InGame {
                 self.front.game_connected();
-                if let Some(g) = &self.gfx {
-                    g.window.set_minimized(true);
+                if let Some(g) = &mut self.gfx {
+                    g.window_state.set_minimized(&g.window, true, Instant::now());
                 }
             }
             match c.child.try_wait() {
@@ -2261,8 +2264,8 @@ impl App {
                         self.record_game_completed();
                     }
                     self.front.game_ended(generation, connected);
-                    if let Some(g) = &self.gfx {
-                        g.window.set_minimized(false);
+                    if let Some(g) = &mut self.gfx {
+                        g.window_state.set_minimized(&g.window, false, Instant::now());
                         g.window.focus_window();
                     }
                 }
@@ -2645,7 +2648,11 @@ impl ApplicationHandler<Wake> for App {
             event_loop.exit();
             return;
         }
-        let minimized = self.gfx.as_ref().is_some_and(|g| g.window.is_minimized().unwrap_or(false));
+        let now = Instant::now();
+        let (minimized, recheck_deadline) = self.gfx.as_mut().map_or((false, None), |g| {
+            g.window_state.poll_pending_minimize_recheck(&g.window, now);
+            (g.window_state.is_minimized().unwrap_or(false), g.window_state.next_recheck_deadline())
+        });
         // While the game child runs, the realm skips its 3D stage even if restored.
         // The realm event loop still polls the child and can feed its own watchdog.
         #[cfg(d2r_world_host)]
@@ -2658,7 +2665,9 @@ impl ApplicationHandler<Wake> for App {
             g.window.request_redraw();
         }
         // the worker and the game process are polled: wake at the frame rate, slower while minimized
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + if minimized { Duration::from_millis(250) } else { FRAME }));
+        let wait = Instant::now() + if minimized { Duration::from_millis(250) } else { FRAME };
+        let wait = recheck_deadline.map_or(wait, |d| wait.min(d));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wait));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
@@ -2699,18 +2708,31 @@ impl ApplicationHandler<Wake> for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(s) => {
-                if let Some(g) = self.gfx.as_mut()
-                    && s.width > 0
-                    && s.height > 0
-                {
-                    g.config.width = s.width;
-                    g.config.height = s.height;
-                    g.configured |= crate::surface::configure(&g.surface, &g.device, &g.config);
+                if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.on_resized_event(&g.window, s, Instant::now());
+                    if s.width > 0 && s.height > 0 {
+                        g.config.width = s.width;
+                        g.config.height = s.height;
+                        g.configured |= crate::surface::configure(&g.surface, &g.device, &g.config);
+                    }
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.on_occluded_event(&g.window, occluded, Instant::now());
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.refresh_from_window(&g.window, Instant::now());
                 }
             }
             WindowEvent::CursorMoved { position, .. } => self.input.cursor = [position.x as f32, position.y as f32],
             WindowEvent::CursorLeft { .. } => self.input.cursor = [-1., -1.],
             WindowEvent::Focused(false) => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.on_focused_event(&g.window, false, Instant::now());
+                }
                 if self.cinema.screen.is_some() {
                     self.input.cut_cinema_gesture();
                 } else {
@@ -2722,6 +2744,11 @@ impl ApplicationHandler<Wake> for App {
                 self.shift = false;
                 self.overlay.options.cancel_capture();
                 self.cinema.focus_lost();
+            }
+            WindowEvent::Focused(true) => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.on_focused_event(&g.window, true, Instant::now());
+                }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } if self.cinema.screen.is_none() => {
                 let realm_opt_keys = std::env::var("D2R_REALM_OPTIONS_KEYS").map_or(true, |v| v.trim() != "0");

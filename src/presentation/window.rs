@@ -866,6 +866,7 @@ fn allow_any_thread(_: &mut winit::event_loop::EventLoopBuilder<Wake>) {}
 
 struct Gfx {
     window: Arc<Window>,
+    window_state: crate::display::CachedWindowState,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -883,7 +884,7 @@ impl Gfx {
     /// The exit's teardown, timed (`crate::exit`): the world (host, scene, producers) first, then the
     /// UI renderer, the surface, the queue and device, and the window last.
     fn release(self) {
-        let Gfx { window, surface, device, queue, config, renderer, device_epoch: _, #[cfg(feature = "world")] world } = self;
+        let Gfx { window, window_state: _, surface, device, queue, config, renderer, device_epoch: _, #[cfg(feature = "world")] world } = self;
         #[cfg(feature = "world")]
         {
             world.release();
@@ -3799,14 +3800,6 @@ fn draw_death_banner(u: &mut Ui<'_>, lines: &[String], show_continue: bool, cont
     clicked
 }
 
-fn frame_visible(window: &Window) -> bool {
-    let extent = window.inner_size();
-    window.is_minimized() != Some(true)
-        && window.is_visible() != Some(false)
-        && extent.width != 0 && extent.height != 0
-}
-
-
 fn deferred_acquire_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_DEFERRED_ACQUIRE").map_or(true, |v| v.trim() != "0"))
@@ -4003,7 +3996,7 @@ impl App {
             return;
         }
         if let Some(g) = &self.gfx
-            && !self.occluded && !self.surface_occluded && frame_visible(&g.window)
+            && !self.occluded && !self.surface_occluded && g.window_state.frame_visible()
         {
             g.window.request_redraw();
         }
@@ -4320,9 +4313,9 @@ impl App {
             // Create the wgpu surface on [main] (winit requires the event-loop thread for window_handle()),
             // then run adapter + device + swapchain configure + UI renderer off-thread
             // in parallel with CPU/CASC create_ui (~450 ms) on [main].
-            let (instance, surface, size, t_gfx) = Gfx::open_surface_on_main(&window)?;
+            let (instance, surface, window_state, t_gfx) = Gfx::open_surface_on_main(&window)?;
             let gfx_job = crate::worker_stack::builder("gfx-init")
-                .spawn(move || Gfx::finish_new_from_surface(window, instance, surface, size, t_gfx))
+                .spawn(move || Gfx::finish_new_from_surface(window, window_state, instance, surface, t_gfx))
                 .ok();
             let t_ui = Instant::now();
             self.create_ui(Self::settings(), None)?;
@@ -4395,7 +4388,7 @@ impl App {
         if reconfigured {
             self.surface_healthy = false;
         }
-        if !crate::surface::extent_valid(g.config.width, g.config.height) || !frame_visible(&g.window) {
+        if !crate::surface::extent_valid(g.config.width, g.config.height) || !g.window_state.frame_visible() {
             return Ok(());
         }
         let acquire_scoped = crate::surface::acquire_scope_needed(self.surface_healthy, self.surface_loss.is_some());
@@ -4466,7 +4459,7 @@ impl App {
                 && ui.cursor[0] >= 0.0
                 && ui.cursor[1] >= 0.0
             {
-                let win_size = g.window.inner_size();
+                let win_size = g.window_state.inner_size();
                 let window_px = [win_size.width as f32, win_size.height as f32];
                 let delta_x = panel_cursor_shift_delta_between(
                     prev_mode,
@@ -4588,7 +4581,7 @@ impl App {
                 legacy::toggle_legacy_mode_live(&ui.overlay.options.store, true);
             }
             let legacy_opts = legacy::read_legacy_options(&ui.overlay.options.store);
-            let win_sz = g.window.inner_size();
+            let win_sz = g.window_state.inner_size();
             let frame_cursor_px = (ui.cursor[0] >= 0.0 && ui.cursor[1] >= 0.0).then(|| {
                 super::world_view::frame_cursor(ui.cursor, [win_sz.width, win_sz.height], [w, h])
             });
@@ -4680,7 +4673,7 @@ impl App {
         #[cfg(feature = "world")]
         trace::mark(trace::Mark::World);
         let t_world = ui_frame_trace_now();
-        let s = g.window.inner_size();
+        let s = g.window_state.inner_size();
         #[cfg(feature = "world")]
         let walk_at = |q: ground_query::WalkQuery| g.ground_walk_target(q.pixel, [w, h], q.press);
         #[cfg(not(feature = "world"))]
@@ -4859,7 +4852,7 @@ impl App {
         #[cfg(d2r_world_host)]
         if direct_world && _surface_current && peer_extent_matches && world_drawn
             && !_covered && !self.occluded && self.stop_intent.is_none()
-            && !self.shared.ended() && frame_visible(&g.window)
+            && !self.shared.ended() && g.window_state.frame_visible()
         {
             self.direct_exit.presented = true;
         }
@@ -4882,7 +4875,7 @@ impl App {
         if let Some(drawn) = ui.drawn_quest.take()
             && ui.overlay.screen == Screen::Closed
             && !_covered && !self.occluded
-            && frame_visible(&g.window)
+            && g.window_state.frame_visible()
             && ui.npc_menu.may_publish_quest(drawn.line)
             && super::npc_quest_text::QuestLine::is_offered(&ui.snapshot, drawn.line)
             && self.shared.pending_snapshot_matches(|snapshot| super::npc_quest_text::QuestLine::is_offered(snapshot, drawn.line))
@@ -10315,7 +10308,7 @@ fn ui_graphics_error<E: std::fmt::Display>(what: &'static str) -> impl FnOnce(E)
 impl Gfx {
     fn open_surface_on_main(
         window: &Arc<Window>,
-    ) -> Result<(wgpu::Instance, wgpu::Surface<'static>, [u32; 2], Instant), PresentationError> {
+    ) -> Result<(wgpu::Instance, wgpu::Surface<'static>, crate::display::CachedWindowState, Instant), PresentationError> {
         let t0 = Instant::now();
         let (instance, surface) = open_ui_backend("surface", |backends| {
             let instance = take_prewarmed_ui_instance(backends).unwrap_or_else(|| new_ui_instance(backends));
@@ -10323,15 +10316,15 @@ impl Gfx {
             let surface = instance.create_surface(window.clone()).map_err(ui_graphics_error("surface"))?;
             Ok((instance, surface))
         })?;
-        let s = window.inner_size();
-        Ok((instance, surface, [s.width.max(1), s.height.max(1)], t0))
+        let window_state = crate::display::CachedWindowState::from_window(window);
+        Ok((instance, surface, window_state, t0))
     }
 
     fn finish_new_from_surface(
         window: Arc<Window>,
+        window_state: crate::display::CachedWindowState,
         instance: wgpu::Instance,
         surface: wgpu::Surface<'static>,
-        size: [u32; 2],
         t0: Instant,
     ) -> Result<Self, PresentationError> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -10348,7 +10341,7 @@ impl Gfx {
         }))
         .map_err(ui_graphics_error("graphics device"))?;
         trace::step("Gfx::new device", t0);
-        Self::with_ui_surface_sized(window, surface, &adapter, device, queue, size, t0)
+        Self::with_ui_surface_sized(window, window_state, surface, &adapter, device, queue, t0)
     }
 
     fn new(window: Arc<Window>) -> Result<Self, PresentationError> {
@@ -10392,13 +10385,16 @@ impl Gfx {
     fn with_ui_surface(window: Arc<Window>, surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter,
         device: wgpu::Device, queue: wgpu::Queue, t0: Instant,
     ) -> Result<Self, PresentationError> {
-        let size = window.inner_size();
-        Self::with_ui_surface_sized(window, surface, adapter, device, queue, [size.width.max(1), size.height.max(1)], t0)
+        let window_state = crate::display::CachedWindowState::from_window(&window);
+        Self::with_ui_surface_sized(window, window_state, surface, adapter, device, queue, t0)
     }
 
-    fn with_ui_surface_sized(window: Arc<Window>, surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter,
-        device: wgpu::Device, queue: wgpu::Queue, [width, height]: [u32; 2], t0: Instant,
+    fn with_ui_surface_sized(window: Arc<Window>, window_state: crate::display::CachedWindowState,
+        surface: wgpu::Surface<'static>, adapter: &wgpu::Adapter,
+        device: wgpu::Device, queue: wgpu::Queue, t0: Instant,
     ) -> Result<Self, PresentationError> {
+        let size = window_state.inner_size();
+        let [width, height] = [size.width.max(1), size.height.max(1)];
         #[cfg(windows)]
         {
             let info = adapter.get_info();
@@ -10427,6 +10423,7 @@ impl Gfx {
         trace::step("Gfx::new UI renderer", t0);
         Ok(Self {
             window,
+            window_state,
             surface,
             device,
             queue,
@@ -10467,11 +10464,22 @@ impl App {
 
     /// Supplies a deadline to whichever event loop owns the window.
     fn presentation_deadline(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
+        let now = Instant::now();
+        let recheck_deadline = if let Some(g) = self.gfx.as_mut() {
+            g.window_state.poll_pending_minimize_recheck(&g.window, now);
+            g.window_state.next_recheck_deadline()
+        } else {
+            None
+        };
+        let clamp = |deadline: Option<Instant>| match (deadline, recheck_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let g = self.gfx.as_ref()?;
         if let Some(ui) = self.ui.as_mut() {
             ui.ui.cursor.update(event_loop, &g.window, Instant::now()); // The HD hand cursor
         }
-        if self.occluded || !frame_visible(&g.window) {
+        if self.occluded || !g.window_state.frame_visible() {
             #[cfg(feature = "world")]
             let world_level = self.ui.as_ref().and_then(|ui| world_host::bestiary::area_sound_level(&ui.snapshot));
             #[cfg(not(feature = "world"))]
@@ -10487,25 +10495,25 @@ impl App {
             // event loop, so a blocked acquire, renderer or present cannot feed it.
             #[cfg(feature = "world")]
             if d2r_render::world_limits::heartbeat_waiting() || world_level.is_some() {
-                return Some(Instant::now() + OCCLUDED_RETRY);
+                return clamp(Some(Instant::now() + OCCLUDED_RETRY));
             }
-            return None;
+            return clamp(None);
         }
         let now = Instant::now();
         let deadline = self.next_frame.unwrap_or(now);
         if now < deadline {
-            return Some(deadline);
+            return clamp(Some(deadline));
         }
         let period = self.frame_pacing();
         if period.is_zero() {
             self.next_frame = None;
             g.window.request_redraw();
-            return Some(now);
+            return clamp(Some(now));
         }
         let next = advance_frame_deadline(deadline, now, period);
         self.next_frame = Some(next);
         g.window.request_redraw();
-        Some(next)
+        clamp(Some(next))
     }
 
     /// One frame of the unattended mouse hand (`hand`): a cursor event and, on a change, a left
@@ -10536,7 +10544,7 @@ impl App {
                 if down || right_down || ui.released || !ui.mouse_presses.is_empty() {
                     return Err("pointer busy");
                 }
-                let window = g.window.inner_size();
+                let window = g.window_state.inner_size();
                 click.target(ui, [g.config.width, g.config.height], [window.width, window.height])
             },
             // the walkable cell path itself (a point every 5 sub-tiles), so the hand's cursor stays on ground a
@@ -11690,7 +11698,7 @@ impl App {
                             let monitor = g.window.current_monitor().map(|m| m.size());
                             eprintln!(
                                 "hand: fullscreen B toggle to {} inner={:?} monitor={monitor:?} surface={}x{}",
-                                if next_fs { "fullscreen" } else { "windowed" }, g.window.inner_size(), g.config.width, g.config.height,
+                                if next_fs { "fullscreen" } else { "windowed" }, g.window_state.inner_size(), g.config.width, g.config.height,
                             );
                         }
                     }
@@ -12589,19 +12597,23 @@ impl App {
                             }
                             4 => {
                                 // Live window resize reflow to 1280x720 with panels open.
-                                if let Some(g) = self.gfx.as_ref() {
-                                    let before = g.window.inner_size();
-                                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(1280u32, 720u32));
-                                    let after = g.window.inner_size();
+                                if let Some(g) = self.gfx.as_mut() {
+                                    let before = g.window_state.inner_size();
+                                    if let Some(applied) = g.window_state.request_inner_size(&g.window, winit::dpi::PhysicalSize::new(1280u32, 720u32).into()) {
+                                        ui.ui.cursor.set_inner_height(applied.height);
+                                    }
+                                    let after = g.window_state.inner_size();
                                     eprintln!("hand: R62 step=4 resize_1280x720 before={}x{} after={}x{}", before.width, before.height, after.width, after.height);
                                 }
                             }
                             5 => {
                                 // Live window resize reflow back to 1680x945 (native windowed extent).
-                                if let Some(g) = self.gfx.as_ref() {
-                                    let before = g.window.inner_size();
-                                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(1680u32, 945u32));
-                                    let after = g.window.inner_size();
+                                if let Some(g) = self.gfx.as_mut() {
+                                    let before = g.window_state.inner_size();
+                                    if let Some(applied) = g.window_state.request_inner_size(&g.window, winit::dpi::PhysicalSize::new(1680u32, 945u32).into()) {
+                                        ui.ui.cursor.set_inner_height(applied.height);
+                                    }
+                                    let after = g.window_state.inner_size();
                                     eprintln!("hand: R62 step=5 resize_1680x945 before={}x{} after={}x{}", before.width, before.height, after.width, after.height);
                                 }
                             }
@@ -12659,8 +12671,10 @@ impl App {
                                 if let Ok(mut s) = ui.overlay.options.store.write() {
                                     s.set(d2r_ui::options::store::gameplay::ids::LARGE_FONT, true.into());
                                 }
-                                if let Some(g) = self.gfx.as_ref() {
-                                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(1280u32, 720u32));
+                                if let Some(g) = self.gfx.as_mut()
+                                    && let Some(applied) = g.window_state.request_inner_size(&g.window, winit::dpi::PhysicalSize::new(1280u32, 720u32).into())
+                                {
+                                    ui.ui.cursor.set_inner_height(applied.height);
                                 }
                                 eprintln!(
                                     "hand: R63 step=2 minimap_right_lf_resize layout={} visible={}",
@@ -12670,8 +12684,10 @@ impl App {
                             }
                             3 => {
                                 // Restore 1680x945, Large Font OFF, close Automap, open Skill Tree (`T`, Fire tab=2).
-                                if let Some(g) = self.gfx.as_ref() {
-                                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(1680u32, 945u32));
+                                if let Some(g) = self.gfx.as_mut()
+                                    && let Some(applied) = g.window_state.request_inner_size(&g.window, winit::dpi::PhysicalSize::new(1680u32, 945u32).into())
+                                {
+                                    ui.ui.cursor.set_inner_height(applied.height);
                                 }
                                 if let Ok(mut s) = ui.overlay.options.store.write() {
                                     s.set(d2r_ui::options::store::gameplay::ids::LARGE_FONT, false.into());
@@ -12770,8 +12786,10 @@ impl App {
                                 if let Ok(mut s) = ui.overlay.options.store.write() {
                                     s.set(d2r_ui::options::store::gameplay::ids::LARGE_FONT, true.into());
                                 }
-                                if let Some(g) = self.gfx.as_ref() {
-                                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(1280u32, 720u32));
+                                if let Some(g) = self.gfx.as_mut()
+                                    && let Some(applied) = g.window_state.request_inner_size(&g.window, winit::dpi::PhysicalSize::new(1280u32, 720u32).into())
+                                {
+                                    ui.ui.cursor.set_inner_height(applied.height);
                                 }
                                 eprintln!(
                                     "hand: R64 step=1 quest_act5_lf open={} tab={} sel={:?}",
@@ -12783,8 +12801,10 @@ impl App {
                             2 => {
                                 // Restore 1680x945, Large Font OFF, close Quest Log, raise closed-log Quest Alert (`!`)
                                 // for Act III quest (quest_id 17 / Lam Esen or quest_id 1 Den of Evil).
-                                if let Some(g) = self.gfx.as_ref() {
-                                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(1680u32, 945u32));
+                                if let Some(g) = self.gfx.as_mut()
+                                    && let Some(applied) = g.window_state.request_inner_size(&g.window, winit::dpi::PhysicalSize::new(1680u32, 945u32).into())
+                                {
+                                    ui.ui.cursor.set_inner_height(applied.height);
                                 }
                                 if let Ok(mut s) = ui.overlay.options.store.write() {
                                     s.set(d2r_ui::options::store::gameplay::ids::LARGE_FONT, false.into());
@@ -12884,8 +12904,10 @@ impl App {
                                 if let Ok(mut s) = ui.overlay.options.store.write() {
                                     s.set(d2r_ui::options::store::gameplay::ids::LARGE_FONT, true.into());
                                 }
-                                if let Some(g) = self.gfx.as_ref() {
-                                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(1280u32, 720u32));
+                                if let Some(g) = self.gfx.as_mut()
+                                    && let Some(applied) = g.window_state.request_inner_size(&g.window, winit::dpi::PhysicalSize::new(1280u32, 720u32).into())
+                                {
+                                    ui.ui.cursor.set_inner_height(applied.height);
                                 }
                                 eprintln!(
                                     "hand: R65 step=1 vendor_1280_lf open={} repair_active={}",
@@ -12898,8 +12920,10 @@ impl App {
                                 if let Ok(mut s) = ui.overlay.options.store.write() {
                                     s.set(d2r_ui::options::store::gameplay::ids::LARGE_FONT, false.into());
                                 }
-                                if let Some(g) = self.gfx.as_ref() {
-                                    let _ = g.window.request_inner_size(winit::dpi::PhysicalSize::new(1680u32, 945u32));
+                                if let Some(g) = self.gfx.as_mut()
+                                    && let Some(applied) = g.window_state.request_inner_size(&g.window, winit::dpi::PhysicalSize::new(1680u32, 945u32).into())
+                                {
+                                    ui.ui.cursor.set_inner_height(applied.height);
                                 }
                                 eprintln!(
                                     "hand: R65 step=2 before_rmb_cancel open={} repair_active={}",
@@ -13406,6 +13430,7 @@ impl App {
                     }
                 }
                 if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.on_resized_event(&g.window, size, Instant::now());
                     g.resize(size.width, size.height);
                     #[cfg(feature = "world")]
                     if matches!(g.world, world_host::WorldSlot::Open(_) | world_host::WorldSlot::Opening(_))
@@ -13421,9 +13446,12 @@ impl App {
                 self.redraw();
             }
             WindowEvent::Occluded(occluded) => {
-                #[cfg(feature = "world")]
-                if occluded && let Some(gfx) = self.gfx.as_mut() {
-                    gfx.pause_unit_overlays();
+                if let Some(gfx) = self.gfx.as_mut() {
+                    gfx.window_state.on_occluded_event(&gfx.window, occluded, Instant::now());
+                    #[cfg(feature = "world")]
+                    if occluded {
+                        gfx.pause_unit_overlays();
+                    }
                 }
                 self.occluded = occluded;
                 self.surface_healthy = false;
@@ -13458,7 +13486,13 @@ impl App {
                 }
                 self.redraw();
             }
-            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Moved(_) => {
+                self.refresh_frame_period();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.refresh_from_window(&g.window, Instant::now());
+                }
                 self.refresh_frame_period();
             }
             WindowEvent::CursorMoved { position: PhysicalPosition { x, y }, .. } => {
@@ -13622,6 +13656,9 @@ impl App {
             }
             // A Shift or Ctrl released outside the window is not reported: no stuck hireling use or sell click.
             WindowEvent::Focused(false) => {
+                if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.on_focused_event(&g.window, false, Instant::now());
+                }
                 self.surface_healthy = false;
                 if let Some(ui) = self.ui.as_mut() {
                     if ui.trade_holds_panels() {
@@ -13674,6 +13711,9 @@ impl App {
                 // Occluded(false) and without CursorMoved when the pointer already rests over the window,
                 // leaving `occluded = true` or `ui.cursor = [-1, -1]` (breaking waypoint / world hover).
                 self.occluded = false;
+                if let Some(g) = self.gfx.as_mut() {
+                    g.window_state.on_focused_event(&g.window, true, Instant::now());
+                }
                 self.surface_healthy = false;
                 self.surface_occluded = false;
                 self.next_frame = None;
@@ -14379,7 +14419,7 @@ impl App {
                 self.redraw();
             }
             WindowEvent::RedrawRequested => {
-                if self.occluded || self.gfx.as_ref().is_none_or(|g| !frame_visible(&g.window)) {
+                if self.occluded || self.gfx.as_ref().is_none_or(|g| !g.window_state.frame_visible()) {
                     if let Some(ui) = self.ui.as_mut() && let Some(hold) = ui.held_input() {
                         ui.trace_hold(hold, press_trace::HeldResult::WindowHidden, format_args!("occluded={} action=skip-redraw", self.occluded));
                     }

@@ -325,7 +325,7 @@ pub(crate) fn native_close_ends_process() {
 fn loading_event(event: &WindowEvent) -> bool {
     matches!(event, WindowEvent::RedrawRequested | WindowEvent::Resized(_)
         | WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
-        | WindowEvent::Occluded(_) | WindowEvent::Focused(false))
+        | WindowEvent::Occluded(_) | WindowEvent::Focused(_))
 }
 
 fn release_play_renderer(mut app: App) -> (world_host::WorldClose, Result<Option<DrainEvidence>, String>) {
@@ -371,4 +371,20 @@ fn release_play_renderer(mut app: App) -> (world_host::WorldClose, Result<Option
     };
     drop(app);
     (world.drain_attachment(), evidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loading_event;
+    use winit::event::WindowEvent;
+
+    #[test]
+    fn loading_event_forwards_focus_gain_and_loss() {
+        assert!(loading_event(&WindowEvent::Focused(false)));
+        assert!(loading_event(&WindowEvent::Focused(true)));
+        assert!(loading_event(&WindowEvent::Occluded(true)));
+        assert!(loading_event(&WindowEvent::Occluded(false)));
+        assert!(loading_event(&WindowEvent::RedrawRequested));
+        assert!(!loading_event(&WindowEvent::CloseRequested));
+    }
 }

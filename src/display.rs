@@ -1,9 +1,11 @@
 //! Display mode transitions, DPI sizing, VSync present-mode selection,
 //! foreground/background framerate cap pacing, and Legacy Video toggle guards.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use d2r_ui::options::store::{self, display as disp_opts, video};
+use winit::dpi::{PhysicalSize, Size};
+use winit::window::Window;
 
 /// Default background framerate cap when the window is unfocused but still visible.
 pub const DEFAULT_BACKGROUND_CAP: u32 = disp_opts::BACKGROUND_FRAMERATE_CAP_DEFAULT as u32;
@@ -245,6 +247,304 @@ pub fn legacy_toggle_allowed(
     !(overlay_open || text_focused || capturing || modal_open)
 }
 
+const MINIMIZE_RECHECK_INTERVAL: Duration = OCCLUDED_RETRY;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachedWindowState {
+    inner_size: PhysicalSize<u32>,
+    minimized: Option<bool>,
+    visible: Option<bool>,
+    occluded: bool,
+    focused: bool,
+    explicitly_hidden: bool,
+    pending_minimize_recheck: Option<Instant>,
+}
+
+impl CachedWindowState {
+    pub fn new(
+        inner_size: PhysicalSize<u32>,
+        minimized: Option<bool>,
+        visible: Option<bool>,
+        focused: bool,
+    ) -> Self {
+        Self {
+            inner_size,
+            minimized,
+            visible,
+            occluded: false,
+            focused,
+            explicitly_hidden: false,
+            pending_minimize_recheck: None,
+        }
+    }
+
+    pub fn from_window(window: &Window) -> Self {
+        Self::new(
+            window.inner_size(),
+            window.is_minimized(),
+            window.is_visible(),
+            window.has_focus(),
+        )
+    }
+
+    pub fn inner_size(&self) -> PhysicalSize<u32> {
+        self.inner_size
+    }
+
+    pub fn is_minimized(&self) -> Option<bool> {
+        self.minimized
+    }
+
+    pub fn is_visible(&self) -> Option<bool> {
+        self.visible
+    }
+
+    pub fn is_occluded(&self) -> bool {
+        self.occluded
+    }
+
+    pub fn has_focus(&self) -> bool {
+        self.focused
+    }
+
+    pub fn next_recheck_deadline(&self) -> Option<Instant> {
+        self.pending_minimize_recheck
+    }
+
+    pub fn frame_visible(&self) -> bool {
+        !self.occluded
+            && self.minimized != Some(true)
+            && self.visible != Some(false)
+            && self.inner_size.width != 0
+            && self.inner_size.height != 0
+    }
+
+    pub fn sync_occluded(&mut self, occluded: bool) {
+        self.occluded = occluded;
+    }
+
+    fn needs_minimize_recheck(&self) -> bool {
+        !self.focused || self.minimized == Some(true)
+    }
+
+    fn update_recheck_schedule(&mut self, now: Instant) {
+        if self.needs_minimize_recheck() {
+            if self.pending_minimize_recheck.is_none() {
+                self.pending_minimize_recheck = Some(now + MINIMIZE_RECHECK_INTERVAL);
+            }
+        } else {
+            self.pending_minimize_recheck = None;
+        }
+    }
+
+    fn sync_visible_monotonic(&mut self, queried: Option<bool>) {
+        if self.explicitly_hidden {
+            return;
+        }
+        match (self.visible, queried) {
+            (_, Some(true)) => self.visible = Some(true),
+            (Some(true), Some(false)) => {}
+            _ => self.visible = queried,
+        }
+    }
+
+    pub fn on_resized(&mut self, size: PhysicalSize<u32>) {
+        self.inner_size = size;
+        if size.width == 0 || size.height == 0 {
+            self.minimized = Some(true);
+        } else if self.minimized == Some(true) {
+            self.minimized = Some(false);
+        }
+        if !self.needs_minimize_recheck() {
+            self.pending_minimize_recheck = None;
+        }
+    }
+
+    pub fn on_occluded(&mut self, occluded: bool) {
+        self.occluded = occluded;
+        // X11 delivers Occluded from VisibilityNotify right before winit promotes YesWait to Yes.
+        if !self.explicitly_hidden && self.visible == Some(false) {
+            self.visible = Some(true);
+        }
+        if !occluded && self.minimized == Some(true) && self.inner_size.width > 0 && self.inner_size.height > 0 {
+            self.minimized = Some(false);
+            if !self.needs_minimize_recheck() {
+                self.pending_minimize_recheck = None;
+            }
+        }
+    }
+
+    pub fn on_focused(&mut self, focused: bool, now: Instant) {
+        self.focused = focused;
+        if focused {
+            self.occluded = false;
+            if self.inner_size.width > 0 && self.inner_size.height > 0 && self.minimized == Some(true) {
+                self.minimized = Some(false);
+            }
+        }
+        self.update_recheck_schedule(now);
+    }
+
+    pub fn on_visible_changed(&mut self, visible: bool) {
+        self.explicitly_hidden = !visible;
+        self.visible = Some(visible);
+    }
+
+    pub fn on_minimized_changed(&mut self, minimized: bool, now: Instant) {
+        self.minimized = Some(minimized);
+        self.update_recheck_schedule(now);
+    }
+
+    pub fn refresh_from_window_with(
+        &mut self,
+        now: Instant,
+        inner_size: PhysicalSize<u32>,
+        minimized: Option<bool>,
+        visible: Option<bool>,
+        focused: bool,
+    ) {
+        self.inner_size = inner_size;
+        self.focused = focused;
+        self.minimized = if inner_size.width == 0 || inner_size.height == 0 {
+            Some(true)
+        } else if focused && minimized == Some(true) {
+            Some(false)
+        } else {
+            minimized
+        };
+        self.sync_visible_monotonic(visible);
+        self.update_recheck_schedule(now);
+    }
+
+    pub fn refresh_from_window(&mut self, window: &Window, now: Instant) {
+        self.refresh_from_window_with(
+            now,
+            window.inner_size(),
+            window.is_minimized(),
+            window.is_visible(),
+            window.has_focus(),
+        );
+    }
+
+    pub fn on_resized_event_with(
+        &mut self,
+        size: PhysicalSize<u32>,
+        now: Instant,
+        query_minimized: impl FnOnce() -> Option<bool>,
+        query_visible: impl FnOnce() -> Option<bool>,
+    ) {
+        self.on_resized(size);
+        if size.width > 0 && size.height > 0 {
+            if !self.focused {
+                self.minimized = query_minimized();
+            }
+            self.sync_visible_monotonic(query_visible());
+        }
+        self.update_recheck_schedule(now);
+    }
+
+    pub fn on_resized_event(&mut self, window: &Window, size: PhysicalSize<u32>, now: Instant) {
+        self.on_resized_event_with(size, now, || window.is_minimized(), || window.is_visible());
+    }
+
+    pub fn on_occluded_event_with(
+        &mut self,
+        occluded: bool,
+        now: Instant,
+        query_minimized: impl FnOnce() -> Option<bool>,
+        query_visible: impl FnOnce() -> Option<bool>,
+    ) {
+        self.on_occluded(occluded);
+        if occluded {
+            self.minimized = if self.inner_size.width == 0 || self.inner_size.height == 0 {
+                Some(true)
+            } else {
+                query_minimized()
+            };
+        }
+        self.sync_visible_monotonic(query_visible());
+        self.update_recheck_schedule(now);
+    }
+
+    pub fn on_occluded_event(&mut self, window: &Window, occluded: bool, now: Instant) {
+        self.on_occluded_event_with(occluded, now, || window.is_minimized(), || window.is_visible());
+    }
+
+    pub fn on_focused_event_with(
+        &mut self,
+        focused: bool,
+        now: Instant,
+        query_minimized: impl FnOnce() -> Option<bool>,
+        query_visible: impl FnOnce() -> Option<bool>,
+    ) {
+        self.on_focused(focused, now);
+        if !focused {
+            self.minimized = if self.inner_size.width == 0 || self.inner_size.height == 0 {
+                Some(true)
+            } else {
+                query_minimized()
+            };
+        }
+        self.sync_visible_monotonic(query_visible());
+        self.update_recheck_schedule(now);
+    }
+
+    pub fn on_focused_event(&mut self, window: &Window, focused: bool, now: Instant) {
+        self.on_focused_event_with(focused, now, || window.is_minimized(), || window.is_visible());
+    }
+
+    pub fn poll_minimize_recheck_with(
+        &mut self,
+        now: Instant,
+        query_minimized: impl FnOnce() -> Option<bool>,
+    ) -> bool {
+        if !self.needs_minimize_recheck() {
+            self.pending_minimize_recheck = None;
+            return false;
+        }
+        let Some(due) = self.pending_minimize_recheck else {
+            self.pending_minimize_recheck = Some(now + MINIMIZE_RECHECK_INTERVAL);
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        self.minimized = if self.inner_size.width == 0 || self.inner_size.height == 0 {
+            Some(true)
+        } else {
+            query_minimized()
+        };
+        self.pending_minimize_recheck = if self.needs_minimize_recheck() {
+            Some(now + MINIMIZE_RECHECK_INTERVAL)
+        } else {
+            None
+        };
+        true
+    }
+
+    pub fn poll_pending_minimize_recheck(&mut self, window: &Window, now: Instant) -> bool {
+        self.poll_minimize_recheck_with(now, || window.is_minimized())
+    }
+
+    pub fn set_visible(&mut self, window: &Window, visible: bool) {
+        window.set_visible(visible);
+        self.on_visible_changed(visible);
+    }
+
+    pub fn set_minimized(&mut self, window: &Window, minimized: bool, now: Instant) {
+        window.set_minimized(minimized);
+        self.on_minimized_changed(minimized, now);
+    }
+
+    pub fn request_inner_size(&mut self, window: &Window, size: Size) -> Option<PhysicalSize<u32>> {
+        let applied = window.request_inner_size(size);
+        if let Some(new_size) = applied {
+            self.on_resized(new_size);
+        }
+        applied
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +644,179 @@ mod tests {
             disp_opts::WindowMode::from_store(&reloaded),
             disp_opts::WindowMode::BorderlessFullscreen
         );
+    }
+
+    #[test]
+    fn cached_window_state_tracks_initial_resize_occlusion_and_mutations() {
+        let t0 = Instant::now();
+        let mut s = CachedWindowState::new(
+            PhysicalSize::new(1920, 1080),
+            Some(false),
+            Some(true),
+            true,
+        );
+        assert_eq!(s.inner_size(), PhysicalSize::new(1920, 1080));
+        assert_eq!(s.is_minimized(), Some(false));
+        assert_eq!(s.is_visible(), Some(true));
+        assert!(!s.is_occluded());
+        assert!(s.has_focus());
+        assert_eq!(s.next_recheck_deadline(), None);
+        assert!(s.frame_visible());
+
+        s.on_resized(PhysicalSize::new(0, 0));
+        assert_eq!(s.inner_size(), PhysicalSize::new(0, 0));
+        assert_eq!(s.is_minimized(), Some(true));
+        assert!(!s.frame_visible());
+
+        s.on_resized(PhysicalSize::new(1280, 720));
+        assert_eq!(s.inner_size(), PhysicalSize::new(1280, 720));
+        assert_eq!(s.is_minimized(), Some(false));
+        assert!(s.frame_visible());
+
+        s.on_occluded(true);
+        assert!(s.is_occluded());
+        assert!(!s.frame_visible());
+        s.on_occluded(false);
+        assert!(!s.is_occluded());
+        assert!(s.frame_visible());
+
+        s.on_minimized_changed(true, t0);
+        assert_eq!(s.is_minimized(), Some(true));
+        assert_eq!(s.next_recheck_deadline(), Some(t0 + MINIMIZE_RECHECK_INTERVAL));
+        assert!(!s.frame_visible());
+        s.on_focused(true, t0);
+        assert_eq!(s.is_minimized(), Some(false));
+        assert_eq!(s.next_recheck_deadline(), None);
+        assert!(s.frame_visible());
+
+        s.on_occluded(true);
+        assert!(!s.frame_visible());
+        s.on_focused(true, t0);
+        assert!(!s.is_occluded());
+        assert!(s.frame_visible());
+    }
+
+    #[test]
+    fn cached_window_state_ignores_stale_minimized_on_focus_gain_and_unocclude() {
+        let t0 = Instant::now();
+        let mut s = CachedWindowState::new(
+            PhysicalSize::new(1600, 900),
+            Some(true),
+            Some(true),
+            false,
+        );
+        s.on_occluded(true);
+        assert!(!s.frame_visible());
+
+        // Stale X11 _NET_WM_STATE_HIDDEN must not clobber Focused(true) or Occluded(false).
+        s.on_focused_event_with(true, t0, || Some(true), || Some(true));
+        assert_eq!(s.is_minimized(), Some(false));
+        assert!(!s.is_occluded());
+        assert_eq!(s.next_recheck_deadline(), None);
+        assert!(s.frame_visible());
+
+        s.on_minimized_changed(true, t0);
+        s.on_occluded(true);
+        s.on_focused(false, t0);
+        s.on_occluded_event_with(false, t0, || Some(true), || Some(true));
+        assert_eq!(s.is_minimized(), Some(false));
+        assert!(!s.is_occluded());
+        assert!(s.frame_visible());
+        assert_eq!(s.next_recheck_deadline(), Some(t0 + MINIMIZE_RECHECK_INTERVAL));
+    }
+
+    #[test]
+    fn cached_window_state_polls_periodically_when_unfocused_or_minimized() {
+        let t0 = Instant::now();
+        let mut s = CachedWindowState::new(
+            PhysicalSize::new(1600, 900),
+            Some(false),
+            Some(true),
+            true,
+        );
+        let mut queries = 0usize;
+        assert!(!s.poll_minimize_recheck_with(t0 + Duration::from_secs(5), || {
+            queries += 1;
+            Some(false)
+        }));
+        assert_eq!(queries, 0, "focused visible hot path never polls X11");
+        assert_eq!(s.next_recheck_deadline(), None);
+
+        s.on_focused_event_with(false, t0, || Some(false), || Some(true));
+        assert_eq!(s.next_recheck_deadline(), Some(t0 + MINIMIZE_RECHECK_INTERVAL));
+        assert!(!s.poll_minimize_recheck_with(t0 + Duration::from_millis(100), || {
+            queries += 1;
+            Some(true)
+        }));
+        assert_eq!(queries, 0);
+
+        let t1 = t0 + MINIMIZE_RECHECK_INTERVAL;
+        assert!(s.poll_minimize_recheck_with(t1, || {
+            queries += 1;
+            Some(true)
+        }));
+        assert_eq!(queries, 1);
+        assert_eq!(s.is_minimized(), Some(true));
+        assert!(!s.frame_visible());
+        assert_eq!(s.next_recheck_deadline(), Some(t1 + MINIMIZE_RECHECK_INTERVAL));
+
+        let t2 = t1 + MINIMIZE_RECHECK_INTERVAL;
+        assert!(s.poll_minimize_recheck_with(t2, || {
+            queries += 1;
+            Some(false)
+        }));
+        assert_eq!(queries, 2);
+        assert_eq!(s.is_minimized(), Some(false));
+        assert!(s.frame_visible());
+        assert_eq!(s.next_recheck_deadline(), Some(t2 + MINIMIZE_RECHECK_INTERVAL));
+
+        s.on_focused_event_with(true, t2, || Some(true), || Some(true));
+        assert_eq!(s.next_recheck_deadline(), None);
+    }
+
+    #[test]
+    fn cached_window_state_visible_promotion_is_monotonic_during_x11_yeswait() {
+        let t0 = Instant::now();
+        let mut s = CachedWindowState::new(
+            PhysicalSize::new(1600, 900),
+            Some(false),
+            Some(false),
+            false,
+        );
+        assert!(!s.frame_visible());
+        s.on_occluded_event_with(false, t0, || Some(false), || Some(false));
+        assert_eq!(s.is_visible(), Some(true));
+        assert!(s.frame_visible());
+
+        // Subsequent events seeing stale Some(false) must not regress visibility.
+        s.on_resized_event_with(PhysicalSize::new(1280, 720), t0, || Some(false), || Some(false));
+        assert_eq!(s.is_visible(), Some(true));
+        assert!(s.frame_visible());
+        s.refresh_from_window_with(t0, PhysicalSize::new(1280, 720), Some(false), Some(false), true);
+        assert_eq!(s.is_visible(), Some(true));
+        assert!(s.frame_visible());
+
+        s.on_visible_changed(false);
+        assert!(!s.frame_visible());
+        s.on_occluded_event_with(false, t0, || Some(false), || Some(true));
+        assert_eq!(s.is_visible(), Some(false));
+        assert!(!s.frame_visible());
+
+        s.on_visible_changed(true);
+        assert!(s.frame_visible());
+
+        let wayland = CachedWindowState::new(
+            PhysicalSize::new(1600, 900),
+            None,
+            None,
+            true,
+        );
+        assert!(wayland.frame_visible());
+        let mut zero_w = wayland;
+        zero_w.on_resized(PhysicalSize::new(0, 900));
+        assert!(!zero_w.frame_visible());
+        let mut zero_h = wayland;
+        zero_h.on_resized(PhysicalSize::new(1600, 0));
+        assert!(!zero_h.frame_visible());
     }
 }

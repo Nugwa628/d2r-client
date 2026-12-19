@@ -185,6 +185,7 @@ pub struct HandCursor {
     visible: bool,
     /// (clip, frame, height) last given to the window; None: the system arrow.
     shown: Option<(usize, usize, i32)>,
+    inner_height: Option<u32>,
     cursors: HashMap<(usize, usize, i32), CustomCursor>,
 }
 
@@ -198,6 +199,7 @@ impl Default for HandCursor {
             item_pointer: false,
             visible: true,
             shown: None,
+            inner_height: None,
             cursors: HashMap::new(),
         }
     }
@@ -248,6 +250,8 @@ impl HandCursor {
                 self.focused = *f;
                 self.animation = Animation::new(now);
             }
+            WindowEvent::Resized(size) if size.height > 0 => self.inner_height = Some(size.height),
+            WindowEvent::ScaleFactorChanged { .. } => self.inner_height = None,
             WindowEvent::CursorMoved { .. } => self.animation.wake(now),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => self.animation.wake(now),
             WindowEvent::MouseWheel { .. } => self.animation.wake(now),
@@ -256,6 +260,12 @@ impl HandCursor {
                 bit => self.animation.button(now, bit, *state == ElementState::Pressed),
             },
             _ => {}
+        }
+    }
+
+    pub fn set_inner_height(&mut self, height: u32) {
+        if height > 0 {
+            self.inner_height = Some(height);
         }
     }
 
@@ -307,7 +317,8 @@ impl HandCursor {
         let want = if self.focused && super::switch_on(ENV) {
             art().map(|art| {
                 let (clip, frame) = self.hand_pose(now);
-                (art, (clip, frame, height_at(window.inner_size().height as i32)))
+                let height = *self.inner_height.get_or_insert_with(|| window.inner_size().height);
+                (art, (clip, frame, height_at(height as i32)))
             })
         } else {
             None
@@ -530,5 +541,22 @@ mod tests {
         assert!(!c.is_legacy_mode());
         assert!(c.pointer_visible());
         assert_eq!(c.hand_pose_now(start + FRAME), c.hand_pose(start + FRAME));
+    }
+
+    #[test]
+    fn cursor_caches_inner_height_from_resize_events() {
+        let now = Instant::now();
+        let mut c = HandCursor::default();
+        assert_eq!(c.inner_height, None);
+        c.observe(&WindowEvent::Resized(winit::dpi::PhysicalSize::new(1920, 1080)), now);
+        assert_eq!(c.inner_height, Some(1080));
+        c.observe(&WindowEvent::Resized(winit::dpi::PhysicalSize::new(0, 0)), now);
+        assert_eq!(c.inner_height, Some(1080));
+        c.observe(&WindowEvent::Resized(winit::dpi::PhysicalSize::new(1280, 720)), now);
+        assert_eq!(c.inner_height, Some(720));
+        c.set_inner_height(0);
+        assert_eq!(c.inner_height, Some(720));
+        c.set_inner_height(1440);
+        assert_eq!(c.inner_height, Some(1440));
     }
 }
