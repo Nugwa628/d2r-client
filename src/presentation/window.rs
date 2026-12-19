@@ -162,7 +162,7 @@ use d2r_ui::assets::{Files, GameReader};
 use d2r_ui::belt_panel::BeltPanel;
 use d2r_ui::bindings::game_keys::{self, GameCommand as G, GameKeys};
 use d2r_ui::bindings::Input as KeyInput;
-use d2r_ui::character_panel::{CharacterPanel, CharacterPanelLayout, PanelAction};
+use d2r_ui::character_panel::{CharacterPanel, CharacterPanelLayout, PanelAction, StatBookSidePanel};
 use d2r_ui::inventory::cursor_item::{self, CursorItem};
 use d2r_ui::inventory::gold_drop::{GoldDropDialog, GoldDropEvent, GoldDropKey, GoldDropLayout};
 use d2r_ui::inventory::{panel_rect, InventoryPanel, PanelEvent, PanelFrame, PanelInput};
@@ -1054,6 +1054,8 @@ struct UiState {
     stash_press: Option<crate::inventory_actions::StashClick>,
     char_layout: Option<CharacterPanelLayout>,
     char_panel: CharacterPanel,
+    char_side_layout: Option<CharacterPanelLayout>,
+    char_side_panel: StatBookSidePanel,
     /// The stat book's tabs over the character panel; plain until a mod supplies a `statbook.txt`.
     stat_book: d2r_ui::stat_book::StatBookState,
     /// The mod generation the stat book and the reference panel host were last synced to.
@@ -1489,6 +1491,8 @@ impl UiState {
         }
         self.layout = InventoryLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
         self.char_layout = CharacterPanelLayout::load_for(&self.overlay.assets, mode).ok();
+        self.char_side_layout = CharacterPanelLayout::load_side_panel_for(&self.overlay.assets, mode).ok();
+        self.char_side_panel.cancel_pointer();
         self.tree_layout = SkillTreeLayout::load_for(&self.overlay.assets, mode).ok();
         self.stash_layout = StashLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
         self.stash.ensure_expansion_tabs_loaded_for(&self.overlay.assets, mode);
@@ -1520,6 +1524,7 @@ impl UiState {
         self.panel_borders = d2r_ui::panel_slots::borders::PanelBorders::load(&self.overlay.assets);
         self.layout = InventoryLayout::load_for(&self.overlay.assets, config.mode.inventory_variant(), mode).ok();
         self.char_layout = CharacterPanelLayout::load_for(&self.overlay.assets, mode).ok();
+        self.char_side_layout = CharacterPanelLayout::load_side_panel_for(&self.overlay.assets, mode).ok();
         self.target_layout = TargetLayout::load(&self.overlay.assets);
         self.adv_layout = AdvancedStatsLayout::load(&self.overlay.assets).ok();
         self.tree_layout = SkillTreeLayout::load_for(&self.overlay.assets, mode).ok();
@@ -3767,6 +3772,7 @@ impl App {
         let char_layout = CharacterPanelLayout::load(&overlay.assets)
             .map_err(|e| eprintln!("d2r-client presentation: character panel layout not read: {e}"))
             .ok();
+        let char_side_layout = CharacterPanelLayout::load_side_panel_for(&overlay.assets, d2r_ui::assets::UiMode::Hd).ok();
         let target_layout = TargetLayout::load(&overlay.assets);
         let adv_layout = AdvancedStatsLayout::load(&overlay.assets)
             .map_err(|e| eprintln!("d2r-client presentation: advanced stats layout not read: {e}"))
@@ -3809,6 +3815,8 @@ impl App {
         let belt_labels = model::belt_labels(&keys, &|k| overlay.assets.strings.get(k).cloned());
         let menu_keys = model::menu_key_labels(&keys, &|k| overlay.assets.strings.get(k).cloned());
         let skill_keys = model::skill_key_labels(&keys, &|k| overlay.assets.strings.get(k).cloned());
+        let mut stat_book = d2r_ui::stat_book::StatBookState::plain();
+        stat_book.set_tabs_placement(info_panels::tabs_placement_setting::load());
         Ok(UiState {
             chronicle: Default::default(),
             #[cfg(d2r_world_host)]
@@ -3830,7 +3838,9 @@ impl App {
             stash_press: None,
             char_layout,
             char_panel: CharacterPanel::default(),
-            stat_book: d2r_ui::stat_book::StatBookState::plain(),
+            char_side_layout,
+            char_side_panel: StatBookSidePanel::default(),
+            stat_book,
             info_generation: None,
             stat_spend_press: stat_spend_press::StatSpendPress::default(),
             assign_all: Default::default(),
@@ -5362,11 +5372,12 @@ impl App {
         let extra_fill = ui.panel.fills().map(|fills| fills.stored);
         let extra_char_level = ui.snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied();
         let extra_summary = if side_page_open {
-            build_extra_page_summary(
+            let extra_viewer = item_stat_lines::StatViewer::with_attributes(extra_char_level, &ui.snapshot.hud.attributes);
+            build_extra_page_summary_with_viewer(
                 extra_items.as_ref(),
                 ui.inv_tabs.summary_mode(),
                 &ui.tables,
-                extra_char_level,
+                extra_viewer,
             )
         } else {
             Vec::new()
@@ -5558,6 +5569,7 @@ impl App {
         #[cfg(test)]
         let mut cards_drawn: Vec<item_hints::DrawnCard> = Vec::new();
         let (panel, layout, char_panel, char_layout) = (&mut ui.panel, ui.layout.as_ref(), &mut ui.char_panel, ui.char_layout.as_ref());
+        let (char_side_panel, char_side_layout) = (&mut ui.char_side_panel, ui.char_side_layout.as_ref());
         let stat_book = &mut ui.stat_book;
         let (pinned_belt, target_layout, target_strings) = (ui.belt_panel, &ui.target_layout, &ui.target_strings);
         let gold_layout = match (gold_for, ui.bank_gold_layouts.as_ref()) {
@@ -5858,9 +5870,18 @@ impl App {
             }
             let stats_layout = adv_layout.filter(|_| adv_descs.is_some());
             covered.extend(character_catchers(u, char_panel, char_layout, adv, stats_layout).into_iter().flatten());
-            // The stat book's folder tabs sit above the character panel; its body is the panel's own place.
-            let book_layout = char_layout.filter(|_| char_panel.is_open()).map(|l| info_panels::book_layout(stat_book, CharacterPanel::bounds(u, l), u.h, CharacterPanel::book_art(u, l)));
-            covered.extend(book_layout.as_ref().map(|b| b.tab_strip));
+            let (mut side_active, mut book_layout) = info_panels::active_book_layout(
+                u,
+                char_panel.is_open(),
+                char_layout,
+                char_side_layout,
+                stat_book,
+            );
+            if side_active && let Some(side_layout) = char_side_layout {
+                covered.push(StatBookSidePanel::bounds(u, side_layout));
+            } else {
+                covered.extend(book_layout.as_ref().map(|b| b.tab_strip));
+            }
             covered.extend(ref_window);
             if let Some(l) = quest_layout.filter(|_| quest_log.is_open()) {
                 covered.push(QuestLogPanel::bounds(u, l));
@@ -5972,19 +5993,46 @@ impl App {
                 d2r_ui::ground_labels::paint(u, &look, &shown, &frame.placed, frame.selected.filter(|_| !pointer_moved_after_press), labels_under);
                 ground_target = ground_target_with_nopickup(frame.target, nopickup, show_all);
             }
-            // Tab clicks and the page wheel first; the character panel draws only under its own tab.
+            let side_book_covered = inventory_catcher.is_some_and(|r| r.contains(u.input.cursor))
+                || stash_layout.filter(|_| stash.is_open()).is_some_and(|l| StashPanel::bounds(u, l).contains(u.input.cursor))
+                || tree_layout.filter(|_| tree_visible).is_some_and(|l| SkillTreePanel::bounds(u, l).contains(u.input.cursor))
+                || (inv_tabs.is_side_panel_open()
+                    && inv_tabs.side_panel_bounds_for_ui(u).is_some_and(|r| r.contains(u.input.cursor)));
             if book_layout.is_some() != stat_book.is_open() {
                 if book_layout.is_some() { stat_book.open() } else { stat_book.close() }
             }
             if let Some(layout) = &book_layout {
                 let idle = Input { cursor: [-1., -1.], dt: u.input.dt, ..Default::default() };
-                let input = if gold_was_open || notice_modal { &idle } else { u.input };
+                let blocked = gold_was_open || notice_modal || (side_active && side_book_covered);
+                let input = if blocked { &idle } else { u.input };
                 let style = d2r_ui::text::Style::new(d2r_ui::mod_panel::PanelTheme::default().face, layout.line_h * 0.62 / u.scale.max(f32::EPSILON), [1.; 4]);
-                stat_book.pointer(layout, input, u.st.time, &|s| u.text_width(s, &style));
+                let outcome = stat_book.pointer(layout, input, u.st.time, &|s| u.text_width(s, &style));
+                if outcome.tabs_toggle_clicked {
+                    (side_active, book_layout) = info_panels::active_book_layout(
+                        u,
+                        char_panel.is_open(),
+                        char_layout,
+                        char_side_layout,
+                        stat_book,
+                    );
+                }
+            }
+            for event in stat_book.take_events() {
+                if let d2r_ui::stat_book::StatBookEvent::TabsPlacementToggled { placement } = event {
+                    info_panels::tabs_placement_setting::save_default(placement);
+                }
             }
             let themed = book_layout.as_ref().is_some_and(|b| b.themed);
-            char_panel.set_book_chrome(themed.then(|| stat_book.chrome()));
-            let sheet_view = book_layout.is_none() || stat_book.view() == d2r_ui::stat_book::BookView::Sheet;
+            let themed_book = themed
+                || side_active
+                || char_layout.filter(|_| char_panel.is_open()).is_some_and(|l| CharacterPanel::book_art(u, l).is_some());
+            char_panel.set_book_chrome((themed || side_active).then(|| {
+                let mut chrome = stat_book.chrome();
+                chrome.side_mode = side_active;
+                chrome.page_body = !side_active && stat_book.view() != d2r_ui::stat_book::BookView::Sheet;
+                chrome
+            }));
+            let sheet_view = side_active || book_layout.is_none() || stat_book.view() == d2r_ui::stat_book::BookView::Sheet;
             let pick_cursor = occlusion::title_cursor(cursor, ground_target.is_some());
             if u.input.pressed {
                 ordinary_pick = picks.as_deref().and_then(|picks| {
@@ -6207,7 +6255,7 @@ impl App {
                 };
                 overlays.draw_hud_layer(u, &frame);
             }
-            let book_tabs_hover = book_layout.as_ref().is_some_and(|b| b.tab_strip.contains(u.input.cursor));
+            let book_tabs_hover = !side_active && book_layout.as_ref().is_some_and(|b| !b.themed && b.tab_strip.contains(u.input.cursor));
             with_character_pointer(u, gold_was_open || notice_modal || book_tabs_hover, char_panel, adv, |u, char_panel, adv| {
                 // One pass for every view: a themed book keeps the panel chrome under each tab, sheet controls only on the sheet.
                 if !sheet_view && !themed {
@@ -6228,22 +6276,32 @@ impl App {
                         stat_spend_press.routed(u.st.active.is_some() && u.st.active == u.st.hovered);
                     }
                 }
-                // Its button toggles it; a closed character panel closes it (shared panel's HYPOTHESIS). Without its
-                // layout or the installed wording it stays closed.
-                let adv_ready = adv_layout.is_some() && adv_descs.is_some();
-                adv.follow(char_event.filter(|_| adv_ready), char_panel.is_open() && adv_ready);
-                if let (Some(l), Some(descs)) = (adv_layout, adv_descs) {
-                    // Close is local (the panel closed itself).
-                    with_advanced_pointer(u, inventory_catcher, adv, |u, adv| {
-                        let _ = adv.draw(u, l, descs, &adv_stats);
-                    });
+                if info_panels::route_advanced_stats_action(themed_book, char_event, stat_book) {
+                    adv.follow(None, false);
+                } else {
+                    let adv_ready = adv_layout.is_some() && adv_descs.is_some();
+                    adv.follow(char_event.filter(|_| adv_ready), char_panel.is_open() && adv_ready);
+                    if let (Some(l), Some(descs)) = (adv_layout, adv_descs) {
+                        with_advanced_pointer(u, inventory_catcher, adv, |u, adv| {
+                            let _ = adv.draw(u, l, descs, &adv_stats);
+                        });
+                    }
                 }
             });
-            // The stat book over the character panel: the folder tabs, and the page or All Stats list under any tab but the sheet.
-            if let Some(layout) = &book_layout {
+            if side_active
+                && let (Some(side_layout), Some(layout)) = (char_side_layout, &book_layout)
+            {
                 let hero = info_panels::HeroStats { snapshot: &ui.snapshot, tables: &ui.tables, strings: &u.assets.strings };
-                let frame = stat_book.snapshot(layout, &hero);
-                info_panels::paint_book(u, layout, &frame, char_layout);
+                with_side_book_pointer(u, gold_was_open || notice_modal || side_book_covered, char_side_panel, |u, side_panel| {
+                    side_panel.draw(u, side_layout, stat_book, layout, &hero);
+                });
+            } else {
+                char_side_panel.cancel_pointer();
+                if let Some(layout) = &book_layout {
+                    let hero = info_panels::HeroStats { snapshot: &ui.snapshot, tables: &ui.tables, strings: &u.assets.strings };
+                    let frame = stat_book.snapshot(layout, &hero);
+                    info_panels::paint_book(u, layout, &frame, char_layout);
+                }
             }
             // The character panel's place (module note). No dialogue, fixed icon frames; confirmed progress only.
             if let (Some(l), Some(names)) = (quest_layout, quest_names) {
@@ -6507,19 +6565,25 @@ impl App {
                 // items + Round 37: by-character-level properties take the hireling's level for
                 // hireling equipment (HYPOTHESIS), else the viewing character's level, with extended tooltip parity.
                 let on_hireling = hireling_view.as_deref().is_some_and(|v| v.equipment.iter().any(|i| i.id == item.id));
+                let hero_level = ui.snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied();
                 let char_level = if on_hireling {
                     hireling_view.as_deref().and_then(|v| v.level)
                 } else {
-                    ui.snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied()
+                    hero_level
                 };
-                let mut lines = build_item_tooltip_lines(
+                let tooltip_viewer = if on_hireling {
+                    item_stat_lines::StatViewer::from_level(char_level)
+                } else {
+                    item_stat_lines::StatViewer::with_attributes(char_level, &ui.snapshot.hud.attributes)
+                };
+                let mut lines = build_item_tooltip_lines_with_viewer(
                     item,
                     is_gamble_store_item,
                     show_item_level,
                     inv_view,
                     tables,
                     title_difficulty,
-                    char_level,
+                    tooltip_viewer,
                     viewer_class,
                     viewer_class_id,
                     item_requirements.as_deref(),
@@ -6647,17 +6711,18 @@ impl App {
                     if equipped_hdr.is_none() {
                         MISSING_ONCE.call_once(|| u.assets.missing.borrow_mut().push("item compare tooltip: ui.json currentEquip unresolved".into()));
                     }
+                    let hero_viewer = item_stat_lines::StatViewer::with_attributes(hero_level, &ui.snapshot.hud.attributes);
                     let cards: Vec<item_tooltip::Card<'_>> = compare_targets
                         .iter()
                         .map(|eq_item| {
-                            let body = build_item_tooltip_lines(
+                            let body = build_item_tooltip_lines_with_viewer(
                                 eq_item,
                                 false,
                                 show_item_level,
                                 inv_view,
                                 tables,
                                 title_difficulty,
-                                char_level,
+                                hero_viewer,
                                 viewer_class,
                                 viewer_class_id,
                                 item_requirements.as_deref(),
@@ -13812,18 +13877,27 @@ fn format_summary_stat_lines(tables: &Tables, lines: &[item_stat_lines::StatLine
 }
 
 /// Builds the side extra-page panel's top stat summary lines (summed across items or grouped per item).
+#[cfg(test)]
 fn build_extra_page_summary(
     items: Option<&extra_pages::PageItems>,
     mode: d2r_ui::inventory_tabs::SummaryMode,
     tables: &Tables,
     char_level: Option<u32>,
 ) -> Vec<d2r_ui::inventory_tabs::SummaryLine> {
+    build_extra_page_summary_with_viewer(items, mode, tables, item_stat_lines::StatViewer::from_level(char_level))
+}
+
+fn build_extra_page_summary_with_viewer(
+    items: Option<&extra_pages::PageItems>,
+    mode: d2r_ui::inventory_tabs::SummaryMode,
+    tables: &Tables,
+    viewer: item_stat_lines::StatViewer<'_>,
+) -> Vec<d2r_ui::inventory_tabs::SummaryLine> {
     use d2r_ui::inventory_tabs::{SummaryLine, SummaryLineKind, SummaryMode};
     let Some(page) = items else { return Vec::new() };
     if page.items.is_empty() {
         return Vec::new();
     }
-    let viewer = item_stat_lines::Viewer { level: char_level };
     match mode {
         SummaryMode::All => {
             let mut totals: std::collections::BTreeMap<(u16, u32), i64> = std::collections::BTreeMap::new();
@@ -13848,7 +13922,7 @@ fn build_extra_page_summary(
                 Vec::new()
             } else {
                 let source = StatSource::Lists { stats, complete: true };
-                let lines = item_stat_lines::property_lines_with_level(tables.item_stat_text(), tables.item_skill_names(), &source, viewer.level);
+                let lines = item_stat_lines::property_lines_with_viewer(tables.item_stat_text(), tables.item_skill_names(), &source, viewer);
                 format_summary_stat_lines(tables, &lines)
                     .into_iter()
                     .map(|text| SummaryLine { text, kind: SummaryLineKind::Stat })
@@ -13885,22 +13959,122 @@ fn build_extra_page_summary(
 /// The native info panels' wiring: the stat book's folder tabs over the character panel and the mod reference panels.
 mod info_panels {
     use super::{Snapshot, Tables};
-    use d2r_ui::character_panel::BookArt;
+    use d2r_ui::character_panel::{BookArt, CharacterPanel, CharacterPanelLayout, PanelAction, StatBookSidePanel};
     use d2r_ui::draw::Rect;
     use d2r_ui::mod_panel::{PanelScale, PanelTheme};
     use d2r_ui::ref_panel::RefPanelLayout;
     use d2r_ui::search_list::Key as PanelKey;
     use d2r_ui::stat_book::{
-        BLOCK_RATE_STAT, BodySnapshot, BookView, Line, StatBookLayout, StatBookSnapshot, StatBookState, StatProvider, Tone,
+        BLOCK_RATE_STAT, BodySnapshot, BookView, Line, StatBookLayout, StatBookSnapshot, StatBookState, StatProvider, TabsPlacement, Tone,
     };
     use d2r_ui::text::{HAlign, Style, VAlign};
     use d2r_ui::ui::Ui;
+
+    pub(super) mod tabs_placement_setting {
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use d2r_ui::stat_book::TabsPlacement;
+
+        pub const KEY: &str = "Stat Book Tabs";
+
+        pub fn own_file() -> Option<PathBuf> {
+            d2r_ui::options::store::file::settings_dir().map(|d| d.join("settings1300.json"))
+        }
+
+        pub fn value_in(bytes: &[u8]) -> Option<TabsPlacement> {
+            let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+            let s = v.get(KEY)?.as_str()?.trim();
+            if s.eq_ignore_ascii_case("side") {
+                Some(TabsPlacement::Side)
+            } else if s.eq_ignore_ascii_case("top") {
+                Some(TabsPlacement::Top)
+            } else {
+                None
+            }
+        }
+
+        pub fn load_from(path: &Path) -> TabsPlacement {
+            std::fs::read(path).ok().as_deref().and_then(value_in).unwrap_or(TabsPlacement::Top)
+        }
+
+        pub fn load() -> TabsPlacement {
+            own_file().map(|p| load_from(&p)).unwrap_or(TabsPlacement::Top)
+        }
+
+        pub fn save(path: &Path, placement: TabsPlacement) -> std::io::Result<()> {
+            static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+            let mut doc = std::fs::read(path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .filter(serde_json::Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            let value = match placement {
+                TabsPlacement::Top => "top",
+                TabsPlacement::Side => "side",
+            };
+            doc[KEY] = serde_json::json!(value);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let bytes = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("settings1300.json");
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+            std::fs::write(&tmp, bytes)?;
+            if let Err(err) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        pub fn save_default(placement: TabsPlacement) {
+            if let Some(path) = own_file() {
+                let _ = save(&path, placement);
+            }
+        }
+    }
 
     /// Folder tab height and page line height as fractions of the output height.
     const TAB_HEIGHT: f32 = 0.028;
     const LINE_HEIGHT: f32 = 0.024;
     /// Fixed-point stats (itemstatcost `ValShift`) are shifted down by this many bits; every installed one uses 8.
     const VALUE_SHIFT: u32 = 8;
+
+    pub(super) fn top_book_layout(u: &Ui<'_>, char_layout: &CharacterPanelLayout, book: &StatBookState) -> StatBookLayout {
+        let line_h = (u.h * LINE_HEIGHT).round().max(1.);
+        CharacterPanel::stat_book_layout(u, char_layout, book, line_h)
+            .unwrap_or_else(|| book_layout(book, CharacterPanel::bounds(u, char_layout), u.h, None))
+    }
+
+    pub(super) fn active_book_layout(
+        u: &Ui<'_>,
+        char_open: bool,
+        char_layout: Option<&CharacterPanelLayout>,
+        side_layout: Option<&CharacterPanelLayout>,
+        book: &StatBookState,
+    ) -> (bool, Option<StatBookLayout>) {
+        if !char_open {
+            return (false, None);
+        }
+        if book.tabs_placement() == TabsPlacement::Side
+            && let Some(side) = side_layout
+        {
+            return (true, Some(StatBookSidePanel::stat_book_layout(u, side, book)));
+        }
+        (false, char_layout.map(|l| top_book_layout(u, l, book)))
+    }
+
+    pub(super) fn route_advanced_stats_action(themed_book: bool, action: Option<PanelAction>, book: &mut StatBookState) -> bool {
+        if !themed_book {
+            return false;
+        }
+        if action == Some(PanelAction::ToggleAdvancedStats) {
+            book.select_tab(book.tabs().all_stats());
+        }
+        true
+    }
 
     /// The stat book's panel: the folder tabs sit above the character panel when there is room, else over its top edge.
     pub(super) fn book_layout(book: &StatBookState, character: Rect, screen_h: f32, art: Option<BookArt>) -> StatBookLayout {
@@ -13948,7 +14122,10 @@ mod info_panels {
         }
 
         fn stat_text(&self, stat: u16, value: i32) -> Option<String> {
-            self.tables.stat_descriptions().and_then(|d| d.line(stat, value))
+            self.tables
+                .item_stat_text()
+                .and_then(|t| t.format_stat_line(stat, value))
+                .or_else(|| self.tables.stat_descriptions().and_then(|d| d.line(stat, value)))
         }
 
         fn text(&self, key: &str, english: &str) -> String {
@@ -14564,6 +14741,154 @@ mod info_panels {
             assert!(drive_reference_panel(&mut host, Some(0x4A), Some(&PanelKey::Char('j')), true, true, false));
             assert_eq!(host.active_panel().unwrap().query(), "j");
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn stat_book_tabs_placement_persists_in_settings_preserving_other_keys() {
+            let dir = std::env::temp_dir().join(format!("d2r_client_stat_book_tabs_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("settings1300.json");
+            std::fs::write(&path, r#"{"Always Run": 1, "Other": "keep"}"#).unwrap();
+
+            assert_eq!(tabs_placement_setting::load_from(&path), TabsPlacement::Top);
+
+            tabs_placement_setting::save(&path, TabsPlacement::Side).unwrap();
+            assert_eq!(tabs_placement_setting::load_from(&path), TabsPlacement::Side);
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc["Always Run"], 1);
+            assert_eq!(doc["Other"], "keep");
+            assert_eq!(doc[tabs_placement_setting::KEY], "side");
+
+            tabs_placement_setting::save(&path, TabsPlacement::Top).unwrap();
+            assert_eq!(tabs_placement_setting::load_from(&path), TabsPlacement::Top);
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc["Always Run"], 1);
+            assert_eq!(doc["Other"], "keep");
+            assert_eq!(doc[tabs_placement_setting::KEY], "top");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn hero_stat_text_resolves_all_classic_descfunc_stats_without_raw_stat_fallback() {
+            use d2r_ui::stat_book::Book;
+
+            let isc = "Stat\t*ID\tValShift\tSave Param Bits\top\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpval\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\n\
+                damage_red\t34\t\t\t\t22\t3\t2\tKeyDf3\tKeyDf3\t\t\t\t\t\t\t\n\
+                magic_find\t80\t\t\t\t10\t2\t1\tKeyDf2\tKeyDf2\t\t\t\t\t\t\t\n\
+                light_radius\t89\t\t\t\t6\t1\t1\tKeyDf1\tKeyDf1\t\t\t\t\t\t\t\n\
+                faster_cast\t105\t\t\t\t15\t4\t1\tKeyDf4\tKeyDf4\t\t\t\t\t\t\t\n\
+                hit_flee\t112\t\t\t\t12\t5\t2\tKeyDf5\tKeyDf5\t\t\t\t\t\t\t\n\
+                hit_blind\t113\t\t\t\t11\t12\t0\tKeyDf12\tKeyDf12\t\t\t\t\t\t\t\n\
+                fire_pierce\t333\t\t\t\t30\t20\t1\tKeyDf20\tKeyDf20\t\t\t\t\t\t\t\n";
+            let strings = std::collections::HashMap::from([
+                ("KeyDf1".to_owned(), "to Light Radius".to_owned()),
+                ("KeyDf2".to_owned(), "Better Chance of Getting Magic Items".to_owned()),
+                ("KeyDf3".to_owned(), "Damage Reduced by".to_owned()),
+                ("KeyDf4".to_owned(), "Faster Cast Rate".to_owned()),
+                ("KeyDf5".to_owned(), "Hit Causes Monster to Flee".to_owned()),
+                ("KeyDf12".to_owned(), "Hit Blinds Target".to_owned()),
+                ("KeyDf20".to_owned(), "to Enemy Fire Resistance".to_owned()),
+            ]);
+            let mut tables = Tables::default();
+            tables.load_stat_text_for_test(isc, strings.clone());
+            let mut snapshot = live_snapshot();
+            snapshot.stat_totals = vec![(34, 7), (80, 40), (89, 2), (105, 25), (112, 64), (113, 3), (333, 15)];
+            let values = HeroStats { snapshot: &snapshot, tables: &tables, strings: &strings };
+
+            assert_eq!(values.stat_text(89, 2).as_deref(), Some("+2 to Light Radius"));
+            assert_eq!(values.stat_text(80, 40).as_deref(), Some("40% Better Chance of Getting Magic Items"));
+            assert_eq!(values.stat_text(34, 7).as_deref(), Some("Damage Reduced by 7"));
+            assert_eq!(values.stat_text(105, 25).as_deref(), Some("+25% Faster Cast Rate"));
+            assert_eq!(values.stat_text(112, 64).as_deref(), Some("Hit Causes Monster to Flee 50%"));
+            assert_eq!(values.stat_text(113, 3).as_deref(), Some("Hit Blinds Target +3"));
+            assert_eq!(values.stat_text(333, 15).as_deref(), Some("-15% to Enemy Fire Resistance"));
+
+            let book_txt = "statbook\t1\n\
+                page\tp1\tStats\nsection\tCore\nrow\tLight\t89\t%+d\tw\t-\t-\th\n\
+                group\tg1\tAll\n\
+                all\tstat\t89\t-\t-\n\
+                all\tstat\t80\t-\t-\n\
+                all\tstat\t34\t-\t-\n\
+                all\tstat\t105\t-\t-\n\
+                all\tstat\t112\t-\t-\n\
+                all\tstat\t113\t-\t-\n\
+                all\tstat\t333\t-\t-\n";
+            let mut book = StatBookState::new(Book::parse(book_txt));
+            book.open();
+            let layout = book_layout(&book, Rect::new(100., 300., 800., 700.), 1080., None);
+            book.select_tab(book.tabs().all_stats());
+            let BodySnapshot::AllStats(all) = book.snapshot(&layout, &values).body else { panic!("All Stats") };
+            let texts: Vec<&str> = all.rows.iter().filter(|r| !r.heading).map(|r| r.text.as_str()).collect();
+            for expected in [
+                "+2 to Light Radius",
+                "40% Better Chance of Getting Magic Items",
+                "Damage Reduced by 7",
+                "+25% Faster Cast Rate",
+                "Hit Causes Monster to Flee 50%",
+                "Hit Blinds Target +3",
+                "-15% to Enemy Fire Resistance",
+            ] {
+                assert!(texts.contains(&expected), "missing {expected:?} in {texts:?}");
+            }
+            assert!(texts.iter().all(|t| !t.starts_with("stat ")), "raw stat fallback appeared: {texts:?}");
+        }
+
+        #[test]
+        fn themed_book_toggle_switches_between_top_and_side_and_advanced_opens_all_stats() {
+            let mut book = StatBookState::plain();
+            book.open();
+            let count = book.tabs().count() as usize;
+            let panel = Rect::new(100., 300., 800., 700.);
+            let tabs: Vec<Rect> = (0..count).map(|i| Rect::new(120. + 90. * i as f32, 340., 80., 50.)).collect();
+            let adv_rect = Rect::new(820., 600., 40., 40.);
+            let top_toggle = Rect::new(820., 420., 40., 40.);
+            let top_layout = book_layout(
+                &book,
+                panel,
+                1080.,
+                Some(BookArt { tabs, body: Rect::new(110., 420., 780., 560.), slots: None }),
+            )
+            .with_controls(Some(adv_rect), Some(top_toggle));
+            let click_at = |r: Rect| d2r_ui::ui::Input { cursor: r.center(), pressed: true, down: true, ..Default::default() };
+
+            assert_eq!(book.tabs_placement(), TabsPlacement::Top);
+            assert_eq!(book.view(), BookView::Sheet);
+            let adv_out = book.pointer(&top_layout, &click_at(adv_rect), 0., &|s| s.len() as f32 * 6.);
+            assert!(adv_out.advanced_clicked);
+            assert_eq!(book.view(), BookView::AllStats);
+            book.take_events();
+
+            let to_side = book.pointer(&top_layout, &click_at(top_toggle), 0.1, &|s| s.len() as f32 * 6.);
+            assert!(to_side.tabs_toggle_clicked);
+            assert_eq!(book.tabs_placement(), TabsPlacement::Side);
+            assert!(book.take_events().contains(&StatBookEvent::TabsPlacementToggled { placement: TabsPlacement::Side }));
+
+            assert!(book.select_tab(1));
+            assert!(matches!(book.view(), BookView::Page(0)));
+            assert!(route_advanced_stats_action(true, Some(PanelAction::ToggleAdvancedStats), &mut book));
+            assert_eq!(book.view(), BookView::AllStats);
+
+            let side_toggle = Rect::new(1200., 360., 40., 40.);
+            let side_tabs: Vec<Rect> = (0..count)
+                .map(|i| if i == 0 { Rect::new(0., 0., 0., 0.) } else { Rect::new(920., 320. + 60. * i as f32, 100., 50.) })
+                .collect();
+            let side_layout = StatBookLayout::themed(
+                Rect::new(900., 300., 500., 700.),
+                side_tabs,
+                Rect::new(1040., 360., 340., 600.),
+                24.,
+            )
+            .with_controls(None, Some(side_toggle));
+            book.take_events();
+            let to_top = book.pointer(&side_layout, &click_at(side_toggle), 0.2, &|s| s.len() as f32 * 6.);
+            assert!(to_top.tabs_toggle_clicked);
+            assert_eq!(book.tabs_placement(), TabsPlacement::Top);
+            assert!(book.take_events().contains(&StatBookEvent::TabsPlacementToggled { placement: TabsPlacement::Top }));
+
+            assert!(book.select_tab(0));
+            assert!(!route_advanced_stats_action(false, Some(PanelAction::ToggleAdvancedStats), &mut book));
+            assert_eq!(book.view(), BookView::Sheet);
         }
 
         #[test]
@@ -15540,17 +15865,17 @@ fn item_tooltip_parity() -> bool {
 }
 
 fn hover_facts<'a>(item: &'a super::ItemView, tables: &Tables, difficulty: Option<usize>) -> ItemFacts<'a> {
-    hover_facts_inner(item, tables, difficulty, item_stat_lines::Viewer::default(), false)
+    hover_facts_inner(item, tables, difficulty, item_stat_lines::StatViewer::default(), false)
 }
 
-fn hover_facts_with_level<'a>(
-    item: &'a super::ItemView, tables: &Tables, difficulty: Option<usize>, char_level: Option<u32>,
+fn hover_facts_with_viewer<'a>(
+    item: &'a super::ItemView, tables: &Tables, difficulty: Option<usize>, viewer: item_stat_lines::StatViewer<'_>,
 ) -> ItemFacts<'a> {
-    hover_facts_inner(item, tables, difficulty, item_stat_lines::Viewer { level: char_level }, item_tooltip_parity())
+    hover_facts_inner(item, tables, difficulty, viewer, item_tooltip_parity())
 }
 
 fn hover_facts_inner<'a>(
-    item: &'a super::ItemView, tables: &Tables, difficulty: Option<usize>, viewer: item_stat_lines::Viewer, extended: bool,
+    item: &'a super::ItemView, tables: &Tables, difficulty: Option<usize>, viewer: item_stat_lines::StatViewer<'_>, extended: bool,
 ) -> ItemFacts<'a> {
     let h = &item.hover;
     // Derive title colours from the decoded item. At zero durability the title is red and the durability line stays white.
@@ -15625,6 +15950,7 @@ fn item_level_enabled(store: &d2r_ui::options::store::Shared) -> bool {
 
 /// Builds full localized item tooltip lines (shared between the primary hovered tooltip and
 /// Shift-held side-by-side Equipped comparison tooltips).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_item_tooltip_lines<'a>(
     item: &'a super::ItemView,
@@ -15640,6 +15966,37 @@ fn build_item_tooltip_lines<'a>(
     ui_strings: &std::collections::HashMap<String, String>,
     item_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<item_tooltip::Line<'a>> {
+    build_item_tooltip_lines_with_viewer(
+        item,
+        is_gamble_store_item,
+        show_item_level,
+        inv_view,
+        tables,
+        title_difficulty,
+        item_stat_lines::StatViewer::from_level(char_level),
+        viewer_class,
+        viewer_class_id,
+        item_requirements,
+        ui_strings,
+        item_lookup,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_item_tooltip_lines_with_viewer<'a>(
+    item: &'a super::ItemView,
+    is_gamble_store_item: bool,
+    show_item_level: bool,
+    inv_view: Option<&super::InventoryView>,
+    tables: &Tables,
+    title_difficulty: Option<usize>,
+    viewer: item_stat_lines::StatViewer<'_>,
+    viewer_class: Option<&str>,
+    viewer_class_id: Option<u8>,
+    item_requirements: Option<&crate::item_requirements::RequirementsView>,
+    ui_strings: &std::collections::HashMap<String, String>,
+    item_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<item_tooltip::Line<'a>> {
     let mut facts = if is_gamble_store_item {
         d2r_ui::item_tooltip::ItemFacts {
             name: &item.label,
@@ -15648,7 +16005,7 @@ fn build_item_tooltip_lines<'a>(
             ..Default::default()
         }
     } else {
-        hover_facts_with_level(item, tables, title_difficulty, char_level)
+        hover_facts_with_viewer(item, tables, title_difficulty, viewer)
     };
     if !is_gamble_store_item {
         if let Some(line) = item.hover.armor_base_code.as_deref()
@@ -15677,7 +16034,7 @@ fn build_item_tooltip_lines<'a>(
         }
         let owned = inv_view.is_some_and(|view| view.items.iter().any(|owned| owned.id == item.id));
         if item_tooltip_parity() {
-            tables.shields.fill_armor_and_shield(&item.hover, viewer_class, char_level, true, &mut facts);
+            tables.shields.fill_armor_and_shield(&item.hover, viewer_class, viewer.level, true, &mut facts);
         } else if owned {
             tables.shields.fill(&item.hover, viewer_class, &mut facts);
         }
@@ -15843,6 +16200,53 @@ fn inventory_hover_draws_socket_rune_letters_gold_after_the_title() {
     item.hover.identified = Some(false);
     assert_eq!(lines(&item)[2], ("'AB'".to_owned(), Tint::Unique));
     assert_eq!(lines(&item)[3], ("ItemStats1b".to_owned(), Tint::Red));
+}
+
+#[cfg(test)]
+#[test]
+fn hover_facts_with_viewer_formats_op_base_attribute_stats() {
+    use super::{HoverField, HoverQuality, HoverStat, HoverStatLists, ItemHover, ItemView};
+    use d2r_ui::inventory::Location;
+
+    let isc = "Stat\t*ID\tValShift\tSave Param Bits\top\top param\top base\tdescpriority\tdescfunc\tdescval\tdescstrpos\tdescstrneg\tdescstr2\tdgrp\tdgrpfunc\tdgrpval\tdgrpstrpos\tdgrpstrneg\tdgrpstr2\n\
+        dexterity\t2\t\t\t\t\t\t65\t19\t\tDexKey\tDexKey\t\t\t\t\t\t\t\n\
+        dexterity_bonus_wpn\t360\t\t\t2\t3\tdexterity\t50\t19\t\tBonusKey\tBonusKey\tBaseKey\t\t\t\t\t\t\n";
+    let strings = std::collections::HashMap::from([
+        ("DexKey".to_owned(), "%+d to Dexterity".to_owned()),
+        ("BonusKey".to_owned(), "%+d to Damage".to_owned()),
+        ("BaseKey".to_owned(), "(Based on Dexterity)".to_owned()),
+    ]);
+    let mut tables = Tables::default();
+    tables.load_stat_text_for_test(isc, strings);
+    let item = ItemView {
+        id: 1,
+        label: "Test Blade".into(),
+        size: [1, 3],
+        location: Location::Bag { column: 0, row: 0 },
+        art: None,
+        classic_art: None,
+        usable: false,
+        hover: ItemHover {
+            quality: Some(HoverQuality::Magic),
+            identified: Some(true),
+            stats: HoverField::Value(HoverStatLists {
+                base: vec![HoverStat { id: 360, param: 0, value: 4 }],
+                runeword: Vec::new(),
+                sets: Vec::new(),
+                complete: true,
+            }),
+            ..Default::default()
+        },
+    };
+    let attrs = std::collections::BTreeMap::from([(2u16, 80u32), (12u16, 50u32)]);
+    let viewer = item_stat_lines::StatViewer::with_attributes(Some(50), &attrs);
+    let facts = hover_facts_inner(&item, &tables, None, viewer, true);
+    let lines: Vec<(String, Tint)> = facts.lines(&|_| None).into_iter().map(|l| (l.text.into_owned(), l.tint)).collect();
+    assert!(
+        lines.iter().any(|(text, tint)| text == "+40 to Damage (Based on Dexterity)" && *tint == Tint::Magic),
+        "expected scaled op_base line, got {lines:?}"
+    );
+    assert!(lines.iter().all(|(text, _)| !text.contains("dexterity_bonus_wpn")), "raw stat leaked: {lines:?}");
 }
 
 /// sormastery61: an ear's owner detail lines under its name, from `ItemHover::ear_owner` (the packet's 3-bit class id
@@ -16051,7 +16455,7 @@ mod filler_block_tests {
 /// classes: the hovered item's property lines (`hover_facts` note). `HoverStat::value` is in save units, the
 /// unit `item_stat_lines` takes.
 fn hover_property_lines_inner(
-    h: &super::ItemHover, tables: &Tables, viewer: item_stat_lines::Viewer, extended: bool,
+    h: &super::ItemHover, tables: &Tables, viewer: item_stat_lines::StatViewer<'_>, extended: bool,
 ) -> Vec<item_stat_lines::StatLine> {
     use super::HoverField;
     let source = match (&h.stats, h.socket_tooltip_stats()) {
@@ -16072,9 +16476,14 @@ fn hover_property_lines_inner(
         (HoverField::Unknown | HoverField::Absent, None) => return Vec::new(),
     };
     if extended {
-        item_stat_lines::property_lines_with_level(tables.item_stat_text(), tables.item_skill_names(), &source, viewer.level)
+        item_stat_lines::property_lines_with_viewer(tables.item_stat_text(), tables.item_skill_names(), &source, viewer)
     } else {
-        item_stat_lines::property_lines_for(tables.item_stat_text(), tables.item_skill_names(), &source, viewer)
+        item_stat_lines::property_lines_for(
+            tables.item_stat_text(),
+            tables.item_skill_names(),
+            &source,
+            item_stat_lines::Viewer { level: viewer.level },
+        )
     }
 }
 
@@ -16214,6 +16623,18 @@ fn with_advanced_pointer<R>(
         advanced.cancel_pointer();
     }
     u.with_pointer_blocked(covered, |u| draw(u, advanced))
+}
+
+fn with_side_book_pointer<R>(
+    u: &mut Ui<'_>,
+    covered: bool,
+    side_panel: &mut StatBookSidePanel,
+    draw: impl FnOnce(&mut Ui<'_>, &mut StatBookSidePanel) -> R,
+) -> R {
+    if covered {
+        side_panel.cancel_pointer();
+    }
+    u.with_pointer_blocked(covered, |u| draw(u, side_panel))
 }
 
 /// Gold and transaction confirmations own the pointer even when the panels remain visible underneath.
@@ -18762,6 +19183,30 @@ mod classic_ui_mode_tests {
         assert_eq!(ui.stat_book.view(), BookView::AllStats);
         assert_eq!(ui.inv_tabs.active(), Tab::Page(5));
         assert!(ui.inv_tabs.is_side_panel_open());
+    }
+
+    #[test]
+    fn hd_classic_g_switch_preserves_side_placement_and_active_tab() {
+        use d2r_ui::stat_book::TabsPlacement;
+
+        let (mut ui, config) = test_ui_state();
+        ui.char_panel.set_open(true);
+        ui.stat_book.open();
+        ui.stat_book.set_tabs_placement(TabsPlacement::Side);
+        assert!(ui.stat_book.select_tab(2));
+        assert_eq!(ui.stat_book.tabs_placement(), TabsPlacement::Side);
+        assert_eq!(ui.stat_book.tabs().current, 2);
+
+        let classic_800 = UiMode::classic(Rect::new(240., 0., 1440., 1080.), UiMode::CLASSIC_REF_SIZE);
+        ui.sync_ui_mode(&config, classic_800);
+        assert!(ui.char_panel.is_open());
+        assert_eq!(ui.stat_book.tabs_placement(), TabsPlacement::Side);
+        assert_eq!(ui.stat_book.tabs().current, 2);
+
+        ui.sync_ui_mode(&config, UiMode::Hd);
+        assert!(ui.char_panel.is_open());
+        assert_eq!(ui.stat_book.tabs_placement(), TabsPlacement::Side);
+        assert_eq!(ui.stat_book.tabs().current, 2);
     }
 
     #[test]
