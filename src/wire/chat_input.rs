@@ -39,6 +39,9 @@ pub enum ChatLine {
 const CLIENT_LINES: [&str; 4] = ["/fps", "/framerate", "/nopickup", "soundchaosdebug"];
 const CLIENT_PREFIXES: [&str; 7] = ["/ignorepersist", "/ignore ", "/squelch ", "/unignore ", "/unsquelch ", "/filtermsg ", "/unfiltermsg "];
 const WHISPER_COMMANDS: [&str; 4] = ["/msg", "/m", "/whisper", "/w"];
+const SERVER_DEV_COMMANDS: [&str; 9] = [
+    "/devhelp", "/debug", "/god", "/godmode", "/gold", "/heal", "/level", "/respec", "/killall",
+];
 
 /// Enable interactive client slash commands (`/fps`, `/nopickup`, `/r`, `/help`,
 /// in-game whisper usage notices). `D2R_CHAT_COMMANDS=0` disables.
@@ -199,6 +202,13 @@ fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
+fn is_server_dev_command(line: &str) -> bool {
+    let Some(token) = line.split_ascii_whitespace().next() else {
+        return false;
+    };
+    SERVER_DEV_COMMANDS.iter().any(|cmd| token.eq_ignore_ascii_case(cmd))
+}
+
 /// The line typed into the chat box (the caller trims nothing). `in_roster` tells whether a name (any case) is a
 /// player of the game's roster.
 pub fn parse_line(typed: &str, in_roster: impl Fn(&str) -> bool) -> Result<ChatLine, Refusal> {
@@ -244,6 +254,9 @@ fn command_line(line: &str, in_roster: impl Fn(&str) -> bool) -> Result<ChatLine
             PlayersCommand::Usage => ChatLine::Usage(PLAYERS_USAGE.into()),
             PlayersCommand::Invalid => ChatLine::Usage(PLAYERS_INVALID.into()),
         });
+    }
+    if is_server_dev_command(line) {
+        return Ok(ChatLine::Send(WireCommand::Say { text: ChatMessage::new(line)? }));
     }
     for command in WHISPER_COMMANDS {
         if !starts_with_ignore_case(line, command) || !matches!(line.as_bytes().get(command.len()), None | Some(b' ')) {
@@ -427,5 +440,72 @@ mod tests {
         assert_eq!(parse_players_command("/playerslist"), None);
         assert_eq!(parse_client_command("/playerslist"), None);
         assert_eq!(parse_line("/playerslist", roster), Ok(ChatLine::Realm("/playerslist".into())));
+    }
+
+    #[test]
+    fn server_dev_slash_commands_route_to_game_server_say() {
+        let say = |t: &str| Ok(ChatLine::Send(WireCommand::Say { text: ChatMessage::new(t).unwrap() }));
+        for input in [
+            "/devhelp",
+            "/debug",
+            "/god",
+            "/god on",
+            "/godmode",
+            "/gold",
+            "/gold 50000",
+            "/heal",
+            "/level 50",
+            "/respec",
+            "/killall",
+            "/DEVHELP",
+            "/DeBuG",
+            "/GoD",
+            "/GODMODE",
+            "/GoLd 50000",
+            "/HEAL",
+            "/LEVEL 50",
+            "/ReSpEc",
+            "/KiLlAlL",
+            "/gold\t50000",
+            "/god   ",
+        ] {
+            assert_eq!(parse_client_command(input), None, "{input:?}");
+            assert_eq!(parse_line(input, roster), say(input), "{input:?}");
+        }
+        assert_eq!(parse_line("  /gold 50000", roster), say("/gold 50000"));
+        assert_eq!(
+            parse_line(&format!("/gold {}", "9".repeat(256)), roster),
+            Err(Refusal::TextTooLong(262))
+        );
+
+        for realm_cmd in [
+            "/whois foo",
+            "/f l",
+            "/join op",
+            "/foo",
+            "/devhelper",
+            "/debugger",
+            "/gods",
+            "/godmode2",
+            "/golden 100",
+            "/healer",
+            "/levels 50",
+            "/respecs",
+            "/killallnow",
+            "/w Stranger hi",
+        ] {
+            assert_eq!(parse_line(realm_cmd, roster), Ok(ChatLine::Realm(realm_cmd.into())), "{realm_cmd:?}");
+        }
+
+        assert_eq!(parse_line("/players 8", roster), say("/players 8"));
+        assert_eq!(
+            parse_line("/w CapDuoB hi", roster),
+            Ok(ChatLine::Send(WireCommand::Whisper {
+                to: ChatName::new("CapDuoB").unwrap(),
+                text: ChatMessage::new("hi").unwrap(),
+            }))
+        );
+        assert_eq!(parse_line("/fps", roster), Ok(ChatLine::Client("/fps".into())));
+        assert_eq!(parse_line("/nopickup", roster), Ok(ChatLine::Client("/nopickup".into())));
     }
 }
