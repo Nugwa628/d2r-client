@@ -61,12 +61,12 @@ impl SetTables {
         }
         let mut record = 0u32;
         for [id_cell, set, name, base] in columns(pieces, ["*ID", "set", "index", "item"])? {
-            if name == "Expansion" || (id_cell.is_empty() && set.is_empty() && name.is_empty() && base.is_empty()) {
+            if name == "Expansion" {
                 continue;
             }
             let id = if id_cell.is_empty() { u16::try_from(record).ok() } else { id_cell.parse::<u16>().ok() };
             record += 1;
-            if id_cell.is_empty() && set.is_empty() && base.is_empty() {
+            if id_cell.is_empty() && base.is_empty() {
                 continue;
             }
             let Some(id) = id else { continue };
@@ -179,10 +179,13 @@ fn columns<'a, const N: usize>(text: &'a str, names: [&str; N]) -> Result<Vec<[&
     for (i, name) in names.into_iter().enumerate() {
         positions[i] = header.iter().position(|&col| col == name).ok_or_else(|| format!("missing set table column {name}"))?;
     }
-    Ok(lines.map(|line| {
-        let cells: Vec<_> = line.split('\t').collect();
-        positions.map(|i| cells.get(i).map_or("", |cell| cell.trim()))
-    }).collect())
+    Ok(lines
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let cells: Vec<_> = line.split('\t').collect();
+            positions.map(|i| cells.get(i).map_or("", |cell| cell.trim()))
+        })
+        .collect())
 }
 
 pub fn installed() -> Option<Arc<SetTables>> {
@@ -321,5 +324,30 @@ mod tests {
         assert_eq!(tables.by_piece.get(&1), Some(&(0, ItemCode::new("tow").unwrap())));
         assert!(!tables.by_piece.contains_key(&2));
         assert_eq!(tables.by_piece.get(&3), Some(&(0, ItemCode::new("ghm").unwrap())));
+    }
+
+    #[test]
+    fn set_tables_blank_lines_spacer_and_stub_rows_keep_ordinals_aligned() {
+        let pieces = "index\t*ID\tset\titem\t*eol\n\
+            Sigon's Gage\t\tSigon's Complete Steel\thgl\t0\n\
+            \t\t\t\t\n\
+            Sigon's Guard\t\tSigon's Complete Steel\ttow\t0\n\
+            \t\t\t\t0\n\
+            Stub Piece\t\tSigon's Complete Steel\t\t0\n\
+            Sigon's Visor\t\tSigon's Complete Steel\tghm\t0\n";
+        let tables = SetTables::parse(SET_TEXT, pieces).unwrap();
+        assert_eq!(
+            tables.sets[0].members,
+            vec![
+                (0, "Sigon's Gage".to_owned()),
+                (1, "Sigon's Guard".to_owned()),
+                (4, "Sigon's Visor".to_owned()),
+            ]
+        );
+        assert_eq!(tables.by_piece.get(&0), Some(&(0, ItemCode::new("hgl").unwrap())));
+        assert_eq!(tables.by_piece.get(&1), Some(&(0, ItemCode::new("tow").unwrap())));
+        assert!(!tables.by_piece.contains_key(&2));
+        assert!(!tables.by_piece.contains_key(&3));
+        assert_eq!(tables.by_piece.get(&4), Some(&(0, ItemCode::new("ghm").unwrap())));
     }
 }
