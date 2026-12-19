@@ -870,6 +870,84 @@ impl DeferredAcquire {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LegacyPresentMode {
+    DirectCopy,
+    Blit,
+}
+
+fn legacy_target_matches(
+    current: Option<([u32; 2], wgpu::TextureFormat)>,
+    want_size: [u32; 2],
+    want_format: wgpu::TextureFormat,
+) -> bool {
+    want_size[0] > 0 && want_size[1] > 0 && current == Some((want_size, want_format))
+}
+
+fn legacy_present_mode(
+    src_size: [u32; 2],
+    src_format: wgpu::TextureFormat,
+    swap_size: [u32; 2],
+    swap_format: wgpu::TextureFormat,
+    swap_usage: wgpu::TextureUsages,
+) -> LegacyPresentMode {
+    if src_size == swap_size
+        && src_format == swap_format
+        && swap_usage.contains(wgpu::TextureUsages::COPY_DST)
+    {
+        LegacyPresentMode::DirectCopy
+    } else {
+        LegacyPresentMode::Blit
+    }
+}
+
+fn ensure_legacy_target<'a>(
+    slot: &'a mut Option<wgpu::Texture>,
+    device: &wgpu::Device,
+    size: [u32; 2],
+    format: wgpu::TextureFormat,
+) -> Option<&'a wgpu::Texture> {
+    if size[0] == 0 || size[1] == 0 {
+        *slot = None;
+        return None;
+    }
+    let current = slot.as_ref().map(|t| ([t.width(), t.height()], t.format()));
+    if !legacy_target_matches(current, size, format) {
+        *slot = Some(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("d2r-legacy-offscreen-target"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }));
+    }
+    slot.as_ref()
+}
+
+fn present_legacy_target(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    swap: &wgpu::Texture,
+    aspect_blitter: &mut AspectBlitter,
+) -> bool {
+    let src_size = [target.width(), target.height()];
+    let swap_size = [swap.width(), swap.height()];
+    match legacy_present_mode(src_size, target.format(), swap_size, swap.format(), swap.usage()) {
+        LegacyPresentMode::DirectCopy => {
+            encoder.copy_texture_to_texture(target.as_image_copy(), swap.as_image_copy(), swap.size());
+            true
+        }
+        LegacyPresentMode::Blit => aspect_blitter.present(device, queue, encoder, target, swap).is_some(),
+    }
+}
+
 /// Computes the centered aspect-preserving viewport `[x, y, width, height]` for presenting a
 /// `src`-sized 3D scene onto a `dst`-sized native swapchain without stretching.
 pub(super) fn aspect_fit_rect(src: [u32; 2], dst: [u32; 2]) -> [f32; 4] {
@@ -1186,6 +1264,8 @@ pub(super) struct WorldView {
     server_drops: std::collections::HashMap<u64, (u64, std::time::Instant, bool)>,
     /// Live classic Diablo II 2D renderer bridge (kept beside the warm 3D `host` for 1-frame `G` switching).
     legacy: super::legacy::LegacyClientBridge,
+    // Lazily allocated while Legacy 2D uses deferred swapchain acquire; dropped outside Legacy mode.
+    legacy_target: Option<wgpu::Texture>,
     /// True while the last presented frame used classic 2D Legacy mode (routes 2D cursor picking).
     legacy_active: bool,
     legacy_gate: Legacy2dGate,
@@ -1284,11 +1364,11 @@ impl WorldSlot {
     pub(super) fn release(self) {
         match self {
             WorldSlot::Open(view) => {
-                let WorldView { host, frame_presentation, objects, .. } = view;
+                let WorldView { host, frame_presentation, legacy_target, objects, .. } = view;
                 crate::exit::mark("world host drop starts");
                 drop(host);
                 crate::exit::mark("world host dropped");
-                drop((frame_presentation, objects));
+                drop((frame_presentation, legacy_target, objects));
             }
             WorldSlot::Opening(opening) => {
                 crate::exit::mark("world open still running; its thread is left to the process end");
@@ -1803,7 +1883,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
+        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(gfx) => {
                 let unshowable = matches!(&gfx.world, WorldSlot::Open(view) if view.unshowable);
@@ -1830,7 +1910,7 @@ impl App {
                 Ok(true)
             }
             Err((error, view)) => {
-                drop(view.frame_presentation);
+                drop((view.frame_presentation, view.legacy_target));
                 close(view.host, view.identity, self.loading_actions.is_some());
                 Err(error)
             }
@@ -1865,8 +1945,8 @@ impl App {
         };
         #[cfg(not(d2r_world_host))]
         drop((renderer, surface, queue, device));
-        if let WorldSlot::Open(WorldView { host, frame_presentation, identity: closed, .. }) = world {
-            drop(frame_presentation);
+        if let WorldSlot::Open(WorldView { host, frame_presentation, legacy_target, identity: closed, .. }) = world {
+            drop((frame_presentation, legacy_target));
             eprintln!("d2r-client world: the server loaded {identity:?}; closing {closed:?} and opening it at the next frame");
             close(host, closed, self.loading_actions.is_some());
         }
@@ -2056,8 +2136,8 @@ impl WorldSlot {
     #[cfg(d2r_world_host)]
     pub(super) fn drain_attachment(self) -> WorldClose {
         let (host, opener) = match self {
-            Self::Open(WorldView { host, frame_presentation, .. }) => {
-                drop(frame_presentation);
+            Self::Open(WorldView { host, frame_presentation, legacy_target, .. }) => {
+                drop((frame_presentation, legacy_target));
                 (Some(host), None)
             }
             Self::Opening(Opening { job, .. }) => (None, Some(job)),
@@ -2712,11 +2792,26 @@ impl Gfx {
         };
         let was_legacy = world.legacy_active;
         world.legacy_active = legacy_opts.active && !world.legacy.is_failed();
+        if !world.legacy_active {
+            world.legacy_target = None;
+        }
         if world.legacy_active {
-            // Keep the 3D `WorldScene` warm in memory and present the classic 2D software frame directly.
-            let Some(swap) = acquire.acquire(surface, device) else {
-                world.hide_frame_inputs();
-                return None;
+            // Defer swapchain acquire until after Legacy 2D CPU rasterization so it overlaps with the prior present.
+            let deferred = acquire.frame.is_none();
+            let render_target = if deferred {
+                let Some(target) = ensure_legacy_target(
+                    &mut world.legacy_target,
+                    device,
+                    [config.width, config.height],
+                    config.format,
+                ) else {
+                    world.hide_frame_inputs();
+                    return None;
+                };
+                target
+            } else {
+                world.legacy_target = None;
+                &acquire.frame.as_ref().expect("eager swapchain frame present").0.texture
             };
             use d2r_render::world_frame::unit_overlay::StagedOverlays;
             let now = std::time::Instant::now();
@@ -2739,7 +2834,7 @@ impl Gfx {
             if let Some(bounds) = world.legacy.render_frame(
                 device,
                 queue,
-                swap,
+                render_target,
                 legacy_opts,
                 world.identity,
                 difficulty,
@@ -2754,10 +2849,29 @@ impl Gfx {
                 &legacy_overhead_roots,
                 cursor_px,
             ) {
-                if world.unit_overlay_lease.is_some() {
-                    world.unit_overlay_slots.commit_legacy(&overlay_commands);
-                }
-                if frame_dump::wants_world_dump() {
+                if deferred {
+                    let Some(swap) = acquire.acquire(surface, device) else {
+                        world.hide_frame_inputs();
+                        return None;
+                    };
+                    let target = world.legacy_target.as_ref().expect("legacy offscreen target initialized");
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("d2r-legacy-present-encoder"),
+                    });
+                    if !present_legacy_target(device, queue, &mut enc, target, swap, &mut world.aspect_blitter) {
+                        world.hide_frame_inputs();
+                        return None;
+                    }
+                    let want_dump = frame_dump::wants_world_dump();
+                    if want_dump {
+                        frame_dump::record(device, &mut enc, target);
+                    }
+                    queue.submit(Some(enc.finish()));
+                    if want_dump {
+                        frame_dump::finish();
+                    }
+                } else if frame_dump::wants_world_dump() {
+                    let swap = &acquire.frame.as_ref().expect("eager swapchain frame present").0.texture;
                     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("d2r-legacy-dump-encoder"),
                     });
@@ -2765,6 +2879,10 @@ impl Gfx {
                     queue.submit(Some(enc.finish()));
                     frame_dump::finish();
                 }
+                if world.unit_overlay_lease.is_some() {
+                    world.unit_overlay_slots.commit_legacy(&overlay_commands);
+                }
+                d2r_render::world_limits::heartbeat_beat();
                 note_legacy_frame_presented(&mut world.legacy_gate, was_legacy, || {
                     if let Some((scene, _)) = world.host.bestiary_scene() {
                         scene.pause_for_legacy_2d();
@@ -2789,6 +2907,7 @@ impl Gfx {
                     revealed: true,
                 });
             }
+            world.legacy_target = None;
             world.legacy_active = false;
             world.legacy_gate.exit();
             world
@@ -3748,5 +3867,42 @@ mod tests {
             assert!(castspawn::legacy_2d());
         }
         assert!(!castspawn::legacy_2d(), "dropping Legacy2dGate restores HD gating");
+    }
+
+    #[test]
+    fn legacy_target_reuse_tracks_extent_format_and_zero_size() {
+        let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let alt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        assert!(!legacy_target_matches(None, [1920, 1080], fmt));
+        assert!(legacy_target_matches(Some(([1920, 1080], fmt)), [1920, 1080], fmt));
+        assert!(!legacy_target_matches(Some(([1920, 1080], fmt)), [2560, 1440], fmt));
+        assert!(!legacy_target_matches(Some(([1920, 1080], fmt)), [1920, 1080], alt));
+        assert!(!legacy_target_matches(Some(([0, 1080], fmt)), [0, 1080], fmt));
+        assert!(!legacy_target_matches(Some(([1920, 0], fmt)), [1920, 0], fmt));
+    }
+
+    #[test]
+    fn legacy_present_mode_selects_direct_copy_or_blit_fallback() {
+        let fmt = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let alt = wgpu::TextureFormat::Rgba8Unorm;
+        let copy_dst = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST;
+        let render_only = wgpu::TextureUsages::RENDER_ATTACHMENT;
+
+        assert_eq!(
+            legacy_present_mode([1920, 1080], fmt, [1920, 1080], fmt, copy_dst),
+            LegacyPresentMode::DirectCopy
+        );
+        assert_eq!(
+            legacy_present_mode([1920, 1080], fmt, [2560, 1440], fmt, copy_dst),
+            LegacyPresentMode::Blit
+        );
+        assert_eq!(
+            legacy_present_mode([1920, 1080], fmt, [1920, 1080], alt, copy_dst),
+            LegacyPresentMode::Blit
+        );
+        assert_eq!(
+            legacy_present_mode([1920, 1080], fmt, [1920, 1080], fmt, render_only),
+            LegacyPresentMode::Blit
+        );
     }
 }
