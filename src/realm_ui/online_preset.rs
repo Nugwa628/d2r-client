@@ -213,16 +213,16 @@ fn resolve_mod_sidecars(enabled_mods: &[EnabledModDir], quic_compiled: bool) -> 
             continue;
         };
         let Some(realm) = root.get("realm") else { continue };
-        let dup = reject_duplicate_json_keys(&text);
         if realm.is_null() {
-            if let Err(e) = dup
-                && e.contains("'realm'")
-            {
-                declared.push(SidecarRealm { id: m.id.clone(), outcome: Err(format!("mod '{}' {}: {e}", m.id, file.display())) });
+            if has_duplicate_top_level_key(&text, "realm") {
+                declared.push(SidecarRealm {
+                    id: m.id.clone(),
+                    outcome: Err(format!("mod '{}' {}: duplicate JSON key 'realm'", m.id, file.display())),
+                });
             }
             continue;
         }
-        let outcome = dup
+        let outcome = reject_duplicate_json_keys(&text)
             .and_then(|()| check_sidecar_header(&root))
             .and_then(|()| parse_realm(realm, &CaRule::ModSidecar { mod_dir: &m.dir }, quic_compiled))
             .map_err(|e| format!("mod '{}' {}: {e}", m.id, file.display()));
@@ -248,10 +248,45 @@ fn resolve_mod_sidecars(enabled_mods: &[EnabledModDir], quic_compiled: bool) -> 
 /// Refuses a JSON object that repeats a key (after escapes are decoded), at any depth. Syntax errors are left to the
 /// JSON parser, so a malformed text passes here and fails there.
 fn reject_duplicate_json_keys(src: &str) -> Result<(), String> {
-    let mut scan = KeyScan { bytes: src.as_bytes(), at: 0 };
+    let mut scan = KeyScan { bytes: src.as_bytes(), at: 0, check_dups: true };
     match scan.value(0) {
         Err(Scan::Duplicate(key)) => Err(format!("duplicate JSON key '{key}'")),
         Ok(()) | Err(Scan::Malformed) => Ok(()),
+    }
+}
+
+/// Reports whether a top-level JSON object repeats `target` (after escapes are decoded), independently of any
+/// duplicates inside nested values.
+fn has_duplicate_top_level_key(src: &str, target: &str) -> bool {
+    let mut scan = KeyScan { bytes: src.as_bytes(), at: 0, check_dups: false };
+    scan.skip_ws();
+    if scan.expect(b'{').is_err() {
+        return false;
+    }
+    scan.skip_ws();
+    if scan.peek() == Some(b'}') {
+        return false;
+    }
+    let mut count = 0usize;
+    loop {
+        scan.skip_ws();
+        let Ok(key) = scan.string() else { return false };
+        if key == target {
+            count += 1;
+            if count > 1 {
+                return true;
+            }
+        }
+        scan.skip_ws();
+        if scan.expect(b':').is_err() || scan.value(1).is_err() {
+            return false;
+        }
+        scan.skip_ws();
+        match scan.peek() {
+            Some(b',') => scan.at += 1,
+            Some(b'}') => return false,
+            _ => return false,
+        }
     }
 }
 
@@ -263,6 +298,7 @@ enum Scan {
 struct KeyScan<'a> {
     bytes: &'a [u8],
     at: usize,
+    check_dups: bool,
 }
 
 impl KeyScan<'_> {
@@ -321,7 +357,7 @@ impl KeyScan<'_> {
             self.skip_ws();
             self.expect(b':')?;
             self.value(depth + 1)?;
-            if !keys.insert(key.clone()) {
+            if self.check_dups && !keys.insert(key.clone()) {
                 return Err(Scan::Duplicate(key));
             }
             self.skip_ws();
@@ -1051,6 +1087,7 @@ mod tests {
         for text in [
             r#"{"schemaVersion":1,"realm":{"host":"a.example.invalid"},"realm":{"host":"b.example.invalid"}}"#,
             r#"{"realm":{"host":"a.example.invalid"},"realm":null}"#,
+            r#"{"login":{"logo":"a","logo":"b"},"realm":{"host":"a.example.invalid"},"realm":null}"#,
             r#"{"realm":{"host":"a.example.invalid","host":"b.example.invalid"}}"#,
             r#"{"login":{"x":1,"x":2},"realm":{"host":"a.example.invalid"}}"#,
         ] {
@@ -1065,6 +1102,7 @@ mod tests {
     fn a_login_only_sidecar_with_duplicate_keys_never_declares_a_realm_or_triggers_d4() {
         let login_only = r#"{"login":{"logo":"a","logo":"b"}}"#;
         assert_eq!(sidecar_state("brand-only", login_only, |_| {}), None);
+        assert_eq!(sidecar_state("brand-null-realm", r#"{"login":{"realm":"a","realm":"b"},"realm":null}"#, |_| {}), None);
 
         let dir = TempDir::new("login_only_dup_with_valid_realm");
         let brand_dir = dir.path().join("brand-only");
