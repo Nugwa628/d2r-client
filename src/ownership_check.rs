@@ -251,6 +251,9 @@ pub(crate) fn take_startup_flags(args: &mut Vec<String>) -> Result<StartupConfig
             if i + 1 >= args.len() {
                 return Err("--ownership-path requires a file or directory path".to_owned());
             }
+            if crate::realm_proof::is_recognized_cli_flag(&args[i + 1]) {
+                return Err(format!("--ownership-path requires a file or directory path, got flag '{}'", args[i + 1]));
+            }
             let path = args.remove(i + 1);
             args.remove(i);
             if path.trim().is_empty() {
@@ -275,6 +278,9 @@ pub(crate) fn take_startup_flags(args: &mut Vec<String>) -> Result<StartupConfig
         if args[i] == "--cookie-path" {
             if i + 1 >= args.len() {
                 return Err("--cookie-path requires a file path".to_owned());
+            }
+            if crate::realm_proof::is_recognized_cli_flag(&args[i + 1]) {
+                return Err(format!("--cookie-path requires a file path, got flag '{}'", args[i + 1]));
             }
             let path = args.remove(i + 1);
             args.remove(i);

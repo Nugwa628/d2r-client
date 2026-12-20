@@ -415,6 +415,7 @@ pub fn run(mut session: Session, mut world: ClientWorld) -> Result<(), Box<dyn s
             break;
         }
     }
+    crate::realm_proof::finish_quic_leave(&mut session);
     let passed = verdicts.0.iter().filter(|v| v.1).count();
     let names: Vec<String> = verdicts.0.iter().map(|(n, ok, _)| format!("{n}={}", if *ok { "PASS" } else { "FAIL" })).collect();
     println!("panels live: summary {passed}/{} {}", verdicts.0.len(), names.join(" "));

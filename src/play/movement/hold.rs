@@ -201,6 +201,7 @@ pub fn run(mut session: Session, mut world: ClientWorld, plan_text: &str) -> Res
         }
         if elapsed + 2 * CLICK_MS >= seconds * 1000 {
             session.send(Command::Leave)?;
+            crate::realm_proof::finish_quic_leave(&mut session);
             pacing.summary();
             let minutes = elapsed as f32 / 60_000.;
             // a 0x15 that answers the lane's own 0x4B resync is not a server reset

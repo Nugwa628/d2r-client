@@ -1,0 +1,691 @@
+//! The QUIC realm transport of the client: startup settings, the shared gateway endpoint and the D2GS join of a
+//! `QuicJoinTarget`. The realm proof binds to the exporter of the game connection itself, so no loopback TLS bridge
+//! exists on this path, and under `TransportPolicy::QuicOnly` nothing here ever dials TCP.
+
+use std::io::{self, ErrorKind};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use d2_bnet::session::{BncsSession, Config, DEFAULT_BNCS_PORT};
+use super::RealmProofProfileMode;
+use d2_gs::d2gs::{GameLogon, Session};
+use d2_gs::d2r::{ClientModEntry, ModNegotiationError, Profile, ProofChallenge, ProofNegotiationError, ProofPresentation};
+use d2_transport::udp::parse_host_port;
+use d2_transport::{ServerTrust, TransportPolicy, parse_fingerprint_hex};
+
+/// Environment variable of the realm transport policy (`tcp`, `dual` or `quic-only`), the config twin of `--quic-only`.
+pub const ENV_TRANSPORT: &str = "D2R_REALM_TRANSPORT";
+/// Environment variable of the realm CA root PEM path, the twin of `--realm-ca-cert`.
+pub const ENV_CA_CERT: &str = "D2R_REALM_CA_CERT";
+/// The most game node addresses one join carries (the `0xE4` limit).
+pub const MAX_NODE_CANDIDATES: usize = 4;
+/// How long a failed negotiation may flush its last bytes before its stream is dropped.
+#[cfg(any(feature = "quic", test))]
+const FAILED_JOIN_DRAIN: Duration = Duration::from_secs(2);
+
+/// How long a graceful QUIC exit may wait for the peer to take its final command before the stream is dropped.
+const EXIT_DRAIN: Duration = Duration::from_secs(2);
+
+/// The QUIC join target: the shared endpoint, the node candidates, its pinned fingerprint and the join ticket.
+#[cfg(feature = "quic")]
+pub type QuicTarget = d2_bnet::session::QuicJoinTarget;
+
+/// Without the `quic` feature no join target exists, so every `Option<QuicTarget>` is `None`.
+#[cfg(not(feature = "quic"))]
+#[derive(Clone, Debug)]
+pub enum QuicTarget {}
+
+/// The QUIC options of the startup arguments (`--quic-only`, `--realm-ca-cert`, `--realm-spki-pin`, `--node-fp`,
+/// `--node`), before the environment and the trust files are applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuicCliOptions {
+    pub transport: Option<TransportPolicy>,
+    pub realm_ca_certs: Vec<PathBuf>,
+    /// The current and the backup SHA-256 of the gateway leaf's SPKI.
+    pub spki_pins: Vec<[u8; 32]>,
+    pub node_fp: Option<[u8; 32]>,
+    pub nodes: Vec<SocketAddr>,
+}
+
+impl QuicCliOptions {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The value flags `take_startup_flags` extracts for QUIC.
+    pub(super) const VALUE_FLAGS: [&'static str; 4] = ["--realm-ca-cert", "--realm-spki-pin", "--node-fp", "--node"];
+
+    pub(super) fn apply_value(&mut self, flag: &str, value: String) -> Result<(), String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!("{flag} requires a non-empty value"));
+        }
+        match flag {
+            "--realm-ca-cert" => self.realm_ca_certs.push(PathBuf::from(value)),
+            "--realm-spki-pin" => self.spki_pins.push(parse_fingerprint_hex(value).ok_or_else(|| {
+                format!("invalid --realm-spki-pin: expected 64 hex digits (SHA-256 of the gateway leaf SPKI), got {value:?}")
+            })?),
+            "--node-fp" => {
+                let fp = parse_fingerprint_hex(value)
+                    .ok_or_else(|| format!("invalid --node-fp: expected 64 hex digits (SHA-256 of the node certificate), got {value:?}"))?;
+                if self.node_fp.replace(fp).is_some() {
+                    return Err("--node-fp was given more than once".into());
+                }
+            }
+            "--node" => {
+                let addr = value.parse::<SocketAddr>().map_err(|e| format!("invalid --node {value:?}: {e} (expected IP:PORT or [IPV6]:PORT)"))?;
+                if self.nodes.len() == MAX_NODE_CANDIDATES {
+                    return Err(format!("at most {MAX_NODE_CANDIDATES} --node addresses are allowed"));
+                }
+                self.nodes.push(addr);
+            }
+            other => unreachable!("not a QUIC value flag: {other}"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_quic_only(&mut self) {
+        self.transport = Some(TransportPolicy::QuicOnly);
+    }
+}
+
+/// The resolved QUIC realm settings of the process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuicSettings {
+    pub policy: TransportPolicy,
+    /// DER of the realm CA roots that authenticate the gateway.
+    pub realm_roots_der: Vec<Vec<u8>>,
+    pub spki_pins: Vec<[u8; 32]>,
+    /// Set for an out-of-process `attach` or `play`: the node this process dials, with its own endpoint.
+    pub node_fp: Option<[u8; 32]>,
+    pub nodes: Vec<SocketAddr>,
+    /// Explicit `--realm-proof-profile` / `D2R_REALM_PROOF_PROFILE` for QUIC game joins.
+    pub proof_profile: Option<RealmProofProfileMode>,
+}
+
+impl Default for QuicSettings {
+    fn default() -> Self {
+        Self {
+            policy: TransportPolicy::Tcp,
+            realm_roots_der: Vec::new(),
+            spki_pins: Vec::new(),
+            node_fp: None,
+            nodes: Vec::new(),
+            proof_profile: None,
+        }
+    }
+}
+
+/// Unresolved QUIC startup inputs staged at process startup and validated only on online realm entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingQuic {
+    pub cli: QuicCliOptions,
+    pub env_transport: Option<String>,
+    pub env_ca_cert: Option<String>,
+    pub proof_profile: Option<RealmProofProfileMode>,
+}
+
+impl PendingQuic {
+    /// Resolves and validates QUIC settings for an online realm (`Some(server)`) or `play`/`attach` (`None`).
+    pub fn activate(&self, gateway_server: Option<&str>) -> Result<QuicSettings, String> {
+        let settings = QuicSettings::resolve_with_profile(
+            &self.cli,
+            self.env_transport.as_deref(),
+            self.env_ca_cert.as_deref(),
+            self.proof_profile,
+        )?;
+        settings.validate_online(gateway_server)?;
+        Ok(settings)
+    }
+}
+
+impl QuicSettings {
+    /// Merges the options with the environment (options win) and loads the CA files. Fails closed.
+    pub fn resolve(cli: &QuicCliOptions, env_transport: Option<&str>, env_ca_cert: Option<&str>) -> Result<Self, String> {
+        Self::resolve_with_profile(cli, env_transport, env_ca_cert, None)
+    }
+
+    /// Merges QUIC options, env overrides, and optional `--realm-proof-profile`, then loads the CA files.
+    pub fn resolve_with_profile(
+        cli: &QuicCliOptions,
+        env_transport: Option<&str>,
+        env_ca_cert: Option<&str>,
+        proof_profile: Option<RealmProofProfileMode>,
+    ) -> Result<Self, String> {
+        let mut policy = match (cli.transport, env_transport.map(str::trim)) {
+            (Some(policy), _) => policy,
+            (None, Some(raw)) => TransportPolicy::from_str(raw).map_err(|e| format!("{ENV_TRANSPORT}: {e}"))?,
+            (None, None) => TransportPolicy::Tcp,
+        };
+        if cli.node_fp.is_some() != !cli.nodes.is_empty() {
+            return Err("--node-fp and --node must be given together".into());
+        }
+        // A child launched with a node target dials it over QUIC even when the parent did not say `--quic-only`.
+        if cli.node_fp.is_some() && policy == TransportPolicy::Tcp {
+            policy = TransportPolicy::Dual;
+        }
+        if policy.allows_quic() && !cfg!(feature = "quic") {
+            return Err(format!("transport policy {policy} requires a client built with the quic feature"));
+        }
+        let mut ca_paths = cli.realm_ca_certs.clone();
+        if ca_paths.is_empty() && let Some(raw) = env_ca_cert {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                return Err(format!("{ENV_CA_CERT} must not be empty"));
+            }
+            ca_paths.push(PathBuf::from(raw));
+        }
+        let mut realm_roots_der = Vec::new();
+        for path in &ca_paths {
+            let certs = d2_realm_tls::load_pem_certs(path).map_err(|e| format!("invalid --realm-ca-cert {}: {e}", path.display()))?;
+            realm_roots_der.extend(certs.iter().map(|cert| cert.as_ref().to_vec()));
+        }
+        Ok(Self { policy, realm_roots_der, spki_pins: cli.spki_pins.clone(), node_fp: cli.node_fp, nodes: cli.nodes.clone(), proof_profile })
+    }
+
+    pub(super) fn validate_online(&self, gateway_server: Option<&str>) -> Result<(), String> {
+        if self.policy.allows_quic() && !cfg!(feature = "quic") {
+            return Err(format!("transport policy {} requires a client built with the quic feature", self.policy));
+        }
+        if let Some(server) = gateway_server {
+            self.gateway_trust(server).map_err(|e| e.to_string())?;
+        } else if self.policy.require_quic() && self.node_fp.is_none() {
+            return Err(
+                "transport policy quic-only: the join has no QUIC endpoint, and no TCP game connection is allowed"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The gateway trust for `server` (`host[:port]`): the realm CA chain, the DNS name and the optional SPKI pins.
+    /// `None` under the plain TCP policy. A QUIC policy without a CA root is an error, never a trust-less dial.
+    pub fn gateway_trust(&self, server: &str) -> io::Result<Option<ServerTrust>> {
+        if !self.policy.allows_quic() {
+            return Ok(None);
+        }
+        if self.realm_roots_der.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("transport policy {} needs a realm CA root (--realm-ca-cert or {ENV_CA_CERT})", self.policy),
+            ));
+        }
+        let (server_name, _) = parse_host_port(server, DEFAULT_BNCS_PORT)?;
+        let trust = ServerTrust::RealmCa { roots_der: self.realm_roots_der.clone(), server_name, spki_pins: self.spki_pins.clone() };
+        trust.validate()?;
+        Ok(Some(trust))
+    }
+}
+
+static PENDING: RwLock<Option<PendingQuic>> = RwLock::new(None);
+static SETTINGS: RwLock<Option<Arc<QuicSettings>>> = RwLock::new(None);
+
+pub(super) fn stage_pending(pending: PendingQuic) -> Result<(), String> {
+    *PENDING.write().map_err(|_| "QUIC pending settings lock poisoned".to_owned())? = Some(pending);
+    *SETTINGS.write().map_err(|_| "QUIC realm settings lock poisoned".to_owned())? = None;
+    Ok(())
+}
+
+/// Validates and installs staged QUIC settings when entering an online realm (`Some(server)`) or `play`/`attach` (`None`).
+pub fn activate_online(gateway_server: Option<&str>) -> Result<Arc<QuicSettings>, String> {
+    if let Some(existing) = SETTINGS.read().map_err(|_| "QUIC realm settings lock poisoned".to_owned())?.clone() {
+        existing.validate_online(gateway_server)?;
+        return Ok(existing);
+    }
+    let pending = PENDING
+        .read()
+        .map_err(|_| "QUIC pending settings lock poisoned".to_owned())?
+        .clone()
+        .unwrap_or_default();
+    let settings = Arc::new(pending.activate(gateway_server)?);
+    *SETTINGS.write().map_err(|_| "QUIC realm settings lock poisoned".to_owned())? = Some(Arc::clone(&settings));
+    Ok(settings)
+}
+
+fn active_or_thread_settings() -> Option<Arc<QuicSettings>> {
+    if let Some(scoped) = THREAD_SETTINGS.with(|slot| slot.borrow().clone()) {
+        return Some(scoped);
+    }
+    SETTINGS.read().ok().and_then(|slot| slot.clone())
+}
+
+/// The process-wide QUIC realm settings; the plain TCP policy until online realm entry activates others.
+pub fn settings() -> Arc<QuicSettings> {
+    active_or_thread_settings().unwrap_or_default()
+}
+
+thread_local! {
+    static THREAD_SETTINGS: std::cell::RefCell<Option<Arc<QuicSettings>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `body` with `settings` as this thread's realm settings, so parallel tests never share the process slot.
+#[doc(hidden)]
+pub fn with_settings_for_test<R>(settings: QuicSettings, body: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<QuicSettings>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_SETTINGS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(THREAD_SETTINGS.with(|slot| slot.borrow_mut().replace(Arc::new(settings))));
+    body()
+}
+
+pub fn transport_policy() -> TransportPolicy {
+    settings().policy
+}
+
+/// The `--quic-only`, `--node-fp` and `--node` arguments that make a child `attach` or `play` process dial `target`.
+pub fn child_args(target: Option<&QuicTarget>) -> Vec<String> {
+    child_args_for(transport_policy(), target)
+}
+
+fn child_args_for(policy: TransportPolicy, target: Option<&QuicTarget>) -> Vec<String> {
+    let mut out = Vec::new();
+    if policy.require_quic() {
+        out.push("--quic-only".to_owned());
+    }
+    #[cfg(feature = "quic")]
+    if let Some(target) = target {
+        out.push("--node-fp".to_owned());
+        out.push(d2_transport::format_fingerprint_hex(&target.node_fp));
+        for candidate in &target.candidates {
+            out.push("--node".to_owned());
+            out.push(candidate.to_string());
+        }
+    }
+    #[cfg(not(feature = "quic"))]
+    if let Some(target) = target {
+        match *target {}
+    }
+    out
+}
+
+/// What a realm game join dials: never TCP under a QUIC-only policy.
+pub enum RealmDial<'a> {
+    Tcp,
+    Quic(&'a QuicTarget),
+}
+
+/// Picks the transport of a realm game join. A join target always wins when the policy allows QUIC; a QUIC-only
+/// policy without a target is an error before any socket exists.
+pub fn realm_dial(policy: TransportPolicy, target: Option<&QuicTarget>) -> io::Result<RealmDial<'_>> {
+    match target {
+        Some(target) if policy.allows_quic() => Ok(RealmDial::Quic(target)),
+        Some(_) => Err(io::Error::new(ErrorKind::InvalidInput, format!("a QUIC join target conflicts with transport policy {policy}"))),
+        None if policy.require_quic() => Err(io::Error::new(
+            ErrorKind::NotConnected,
+            "transport policy quic-only: the join has no QUIC endpoint, and no TCP game connection is allowed",
+        )),
+        None => Ok(RealmDial::Tcp),
+    }
+}
+
+/// The join target of an out-of-process `attach` or `play`: this process opens its own endpoint.
+pub fn startup_target() -> io::Result<Option<QuicTarget>> {
+    let settings = settings();
+    let (Some(node_fp), false) = (settings.node_fp, settings.nodes.is_empty()) else { return Ok(None) };
+    target_for(node_fp, settings.nodes.clone()).map(Some)
+}
+
+#[cfg(feature = "quic")]
+fn target_for(node_fp: [u8; 32], candidates: Vec<SocketAddr>) -> io::Result<QuicTarget> {
+    let endpoint = d2_transport::quic::QuicEndpoint::client_default()?;
+    Ok(QuicTarget { endpoint, candidates, node_fp, reach: d2_transport::JoinReach::Direct, ticket: None })
+}
+
+#[cfg(not(feature = "quic"))]
+fn target_for(_: [u8; 32], _: Vec<SocketAddr>) -> io::Result<QuicTarget> {
+    Err(io::Error::new(ErrorKind::Unsupported, "the quic feature is not built"))
+}
+
+/// True when this process joins realm games over QUIC and so needs the startup login check for the proof.
+pub fn proof_wanted() -> bool {
+    let settings = settings();
+    settings.node_fp.is_some() && !super::is_disabled()
+}
+
+/// Applies the process QUIC policy to a realm gateway session: the policy, the CA trust and the shared endpoint.
+pub fn configure_gateway(config: &mut Config, server: &str) -> io::Result<()> {
+    let settings = match active_or_thread_settings() {
+        Some(settings) => settings,
+        None => {
+            let pending = PENDING.read().ok().and_then(|slot| slot.clone());
+            match pending {
+                Some(_) => activate_online(Some(server)).map_err(|msg| {
+                    let kind = if msg.contains("quic feature") { ErrorKind::Unsupported } else { ErrorKind::InvalidInput };
+                    io::Error::new(kind, msg)
+                })?,
+                None => Arc::new(QuicSettings::default()),
+            }
+        }
+    };
+    let Some(trust) = settings.gateway_trust(server)? else { return Ok(()) };
+    config.policy = settings.policy;
+    config.trust = Some(trust);
+    attach_gateway_endpoint(config)
+}
+
+#[cfg(feature = "quic")]
+fn attach_gateway_endpoint(config: &mut Config) -> io::Result<()> {
+    config.quic_endpoint = Some(hub::GATEWAY.current()?);
+    Ok(())
+}
+
+#[cfg(not(feature = "quic"))]
+fn attach_gateway_endpoint(_: &mut Config) -> io::Result<()> {
+    Err(io::Error::new(ErrorKind::Unsupported, "the quic feature is not built"))
+}
+
+/// True when the gateway session's shared endpoint lost its driver and must be recreated.
+#[cfg(feature = "quic")]
+pub fn gateway_endpoint_lost(config: &Config) -> bool {
+    config.quic_endpoint.as_ref().is_some_and(|endpoint| !endpoint.is_healthy())
+}
+
+#[cfg(not(feature = "quic"))]
+pub fn gateway_endpoint_lost(_: &Config) -> bool {
+    false
+}
+
+/// Recreates a lost shared endpoint (keeping its token store) so the next sign-in dials a live one.
+#[cfg(feature = "quic")]
+pub fn recover_gateway_endpoint(config: &mut Config) -> io::Result<()> {
+    if let Some(lost) = config.quic_endpoint.as_ref().filter(|endpoint| !endpoint.is_healthy()) {
+        config.quic_endpoint = Some(hub::GATEWAY.replace(lost)?);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "quic"))]
+pub fn recover_gateway_endpoint(_: &mut Config) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "quic")]
+pub(super) mod hub {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use d2_transport::quic::QuicEndpoint;
+
+    /// The one shared dual-stack client endpoint (`[::]:0`) of the realm window. All gateway and game dials share its
+    /// socket and token store; it is recreated once its driver exits fatally.
+    pub struct EndpointHub {
+        slot: Mutex<Option<Arc<QuicEndpoint>>>,
+    }
+
+    pub static GATEWAY: EndpointHub = EndpointHub::new();
+
+    impl EndpointHub {
+        pub const fn new() -> Self {
+            Self { slot: Mutex::new(None) }
+        }
+
+        /// The shared endpoint: created on first use, recreated when unhealthy.
+        pub fn current(&self) -> io::Result<Arc<QuicEndpoint>> {
+            let mut slot = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = match slot.as_ref() {
+                Some(endpoint) if endpoint.is_healthy() => return Ok(Arc::clone(endpoint)),
+                Some(lost) => lost.recreate()?,
+                None => QuicEndpoint::client_default()?,
+            };
+            *slot = Some(Arc::clone(&next));
+            Ok(next)
+        }
+
+        /// Replaces `lost` with a recreated endpoint unless another caller already did.
+        pub fn replace(&self, lost: &Arc<QuicEndpoint>) -> io::Result<Arc<QuicEndpoint>> {
+            let mut slot = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(current) = slot.as_ref().filter(|current| !Arc::ptr_eq(current, lost) && current.is_healthy()) {
+                return Ok(Arc::clone(current));
+            }
+            let next = lost.recreate()?;
+            *slot = Some(Arc::clone(&next));
+            Ok(next)
+        }
+    }
+}
+
+/// The `0xED` presentation of the startup-prepared login for one challenge and channel binding.
+pub(super) fn prepared_presentation(
+    ready: &bnet_crypt_vm::PreparedLogin<'_>,
+    challenge: &ProofChallenge,
+    channel_binding: &[u8; 32],
+) -> Result<ProofPresentation, ProofNegotiationError> {
+    let proof = ready.prove(challenge.nonce, *channel_binding).ok_or_else(|| {
+        ProofNegotiationError::Io(io::Error::new(ErrorKind::PermissionDenied, d2_gs::d2r::SESSION_EXPIRED_MESSAGE))
+    })?;
+    Ok(ProofPresentation::new(proof.to_vec(), ready.token().to_vec(), ready.machine_hash()))
+}
+
+/// The wire profile of a QUIC game join: classic 1.14d with the proof, or the native profile with it. `mode` is the
+/// explicit `--realm-proof-profile`, which fails closed on a conflicting base as it does on the TCP joins. `stash`
+/// demands the shared-stash profile, otherwise the full native profile.
+#[cfg(any(feature = "quic", test))]
+pub(super) fn wire_profile(mode: Option<RealmProofProfileMode>, base_native: Option<Profile>, stash: bool) -> io::Result<Profile> {
+    let Some(native) = base_native else {
+        return super::wire_profile_for_mode(mode, None);
+    };
+    let fits = if stash { native.shared_stash() } else { native.capabilities == d2_gs::d2r::ALL_CAPABILITIES };
+    if !fits {
+        let wanted = if stash { "shared stash" } else { "native realm" };
+        return Err(io::Error::new(ErrorKind::InvalidInput, format!("expected the {wanted} profile")));
+    }
+    super::wire_profile_for_mode(mode, Some(native))
+}
+
+/// How a QUIC join proves the realm login: the startup-prepared login, or a test's own presentation.
+#[cfg(any(feature = "quic", test))]
+pub type BuildPresentation<'a> = &'a mut dyn FnMut(&ProofChallenge, &[u8; 32]) -> Result<ProofPresentation, ProofNegotiationError>;
+
+/// Runs the preface, the proof and the mod negotiation on a game stream that is already open and has its timeouts
+/// set, then resumes the session. A failed negotiation finishes and drains the stream so its last bytes arrive.
+#[cfg(any(feature = "quic", test))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn join_over_stream(
+    mut stream: d2_transport::PeerStream,
+    channel_binding: [u8; 32],
+    ticket: Option<&[u8]>,
+    logon: &GameLogon<'_>,
+    wire: Profile,
+    expected_base: Option<Profile>,
+    installed_mods: &[ClientModEntry],
+    build: BuildPresentation<'_>,
+) -> Result<Session, ModNegotiationError> {
+    let negotiated = d2_gs::d2gs::write_gs_preface(&mut stream, ticket).map_err(ModNegotiationError::Io).and_then(|()| {
+        d2_gs::d2r::negotiate_client_proof_and_mods(&mut stream, wire, installed_mods, |challenge| build(challenge, &channel_binding))
+            .map_err(|error| match error {
+                d2_gs::d2r::ProofAndModsError::Proof(error) => ModNegotiationError::Io(super::proof_negotiation_error_to_io(error)),
+                d2_gs::d2r::ProofAndModsError::Mods(error) => error,
+            })
+    });
+    let outcome = match negotiated {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let _ = stream.finish_and_drain(FAILED_JOIN_DRAIN);
+            return Err(error);
+        }
+    };
+    if expected_base.is_some_and(|expected| outcome.base_profile != expected) {
+        let _ = stream.finish_and_drain(FAILED_JOIN_DRAIN);
+        return Err(io::Error::new(ErrorKind::InvalidData, "the realm negotiated a different base profile").into());
+    }
+    Session::resume_after_proof(stream, logon, outcome).map_err(ModNegotiationError::Io)
+}
+
+/// Dials the node of `target`: the candidates by their `d2-ping/1` round trip, `Pinned(node_fp)`, stream 0.
+/// The returned stream has its read and write timeouts set and never used 0-RTT.
+#[cfg(feature = "quic")]
+fn open_game_stream(target: &QuicTarget, timeout: Duration) -> io::Result<(d2_transport::PeerStream, [u8; 32])> {
+    use d2_transport::quic::ALPN_GS;
+
+    let trust = ServerTrust::Pinned { fingerprint: target.node_fp };
+    let conn = target.endpoint.connect_candidates(&target.candidates, ALPN_GS, &trust)?;
+    let binding = conn.channel_binding()?;
+    let stream = d2_transport::PeerStream::from(conn.open_bi_timeout(timeout)?);
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.set_nodelay(true)?;
+    Ok((stream, binding))
+}
+
+/// Joins a realm game over QUIC: classic 1.14d when `base_native` is `None`, otherwise the native profile (or the
+/// shared-stash profile with `stash`). The proof runs on the startup-prepared login unless `--no-realm-proof`; `mode`
+/// is the explicit `--realm-proof-profile`, checked against the base before any dial.
+#[cfg(feature = "quic")]
+pub fn connect_realm_quic(
+    target: &QuicTarget,
+    logon: &GameLogon<'_>,
+    timeout: Duration,
+    mode: Option<RealmProofProfileMode>,
+    base_native: Option<Profile>,
+    stash: bool,
+    installed_mods: &[ClientModEntry],
+) -> Result<Session, ModNegotiationError> {
+    wire_profile(mode, base_native, stash)?;
+    if super::is_disabled() {
+        return connect_without_proof(target, logon, timeout, base_native, stash, installed_mods);
+    }
+    let ready = super::prepared_login().ok_or_else(|| {
+        io::Error::new(ErrorKind::PermissionDenied, "realm proof requires the startup Battle.net login check to run first")
+    })?;
+    let mut build = |challenge: &ProofChallenge, binding: &[u8; 32]| prepared_presentation(ready, challenge, binding);
+    connect_realm_quic_with(target, logon, timeout, mode, base_native, stash, installed_mods, &mut build)
+}
+
+/// [`connect_realm_quic`] with the caller's presentation, bound to the exporter of the game connection itself.
+#[cfg(feature = "quic")]
+#[allow(clippy::too_many_arguments)]
+pub fn connect_realm_quic_with(
+    target: &QuicTarget,
+    logon: &GameLogon<'_>,
+    timeout: Duration,
+    mode: Option<RealmProofProfileMode>,
+    base_native: Option<Profile>,
+    stash: bool,
+    installed_mods: &[ClientModEntry],
+    build: BuildPresentation<'_>,
+) -> Result<Session, ModNegotiationError> {
+    let wire = wire_profile(mode, base_native, stash)?;
+    let (stream, binding) = open_game_stream(target, timeout)?;
+    join_over_stream(stream, binding, target.ticket.as_deref(), logon, wire, base_native, installed_mods, build)
+}
+
+/// The `--no-realm-proof` join: the preface goes out inside the session's own `_over` entry, so a ticket cannot ride it.
+#[cfg(feature = "quic")]
+fn connect_without_proof(
+    target: &QuicTarget,
+    logon: &GameLogon<'_>,
+    timeout: Duration,
+    base_native: Option<Profile>,
+    stash: bool,
+    installed_mods: &[ClientModEntry],
+) -> Result<Session, ModNegotiationError> {
+    if target.ticket.is_some() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "a join ticket needs the realm proof; drop --no-realm-proof").into());
+    }
+    let (stream, _) = open_game_stream(target, timeout)?;
+    match (base_native, stash) {
+        (None, _) => Session::connect_over(stream, logon, timeout).map_err(ModNegotiationError::Io),
+        (Some(profile), false) => Session::connect_realm_d2r_with_mods_over(stream, logon, timeout, profile, installed_mods),
+        (Some(profile), true) => Session::connect_realm_stash_d2r_with_mods_over(stream, logon, timeout, profile, installed_mods),
+    }
+}
+
+/// After `Command::Leave` on a graceful exit: a QUIC game stream finishes and drains within [`EXIT_DRAIN`], so the
+/// peer reads the `0x69` before the stream closes. Other transports, and a peer that never answers, change nothing.
+pub fn finish_quic_leave(session: &mut Session) {
+    if session.is_quic() {
+        let _ = session.finish_and_drain(EXIT_DRAIN);
+    }
+}
+
+/// The same for a short gateway session whose last command (`SID_SETEMAIL`, `SID_RESETPASSWORD`, ...) must arrive.
+pub fn finish_quic_bncs(bncs: &mut BncsSession) {
+    if bncs.is_quic() {
+        let _ = bncs.finish_and_drain(EXIT_DRAIN);
+    }
+}
+
+fn require_tcp_proof_when_profile_requested(proof: Option<&super::RealmProofClientConfig>) -> io::Result<()> {
+    if proof.is_none() && settings().proof_profile.is_some() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "realm proof profile requires --realm-proof-ca / D2R_REALM_PROOF_CA on a TCP route (or a QUIC join target)",
+        ));
+    }
+    Ok(())
+}
+
+/// A classic 1.14d realm join routed by `policy`: over QUIC when there is a target, else the TCP join. A QUIC-only
+/// policy without a target fails before any socket exists.
+pub fn connect_realm_classic_routed(
+    policy: TransportPolicy,
+    address: SocketAddr,
+    logon: &GameLogon<'_>,
+    timeout: Duration,
+    proof: Option<&super::RealmProofClientConfig>,
+    target: Option<&QuicTarget>,
+) -> io::Result<Session> {
+    match realm_dial(policy, target)? {
+        RealmDial::Quic(target) => {
+            let mode = proof.and_then(|config| config.profile_mode).or_else(|| settings().proof_profile);
+            connect_realm_quic(target, logon, timeout, mode, None, false, &[])
+                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)
+        }
+        RealmDial::Tcp => {
+            require_tcp_proof_when_profile_requested(proof)?;
+            super::connect_realm_classic(address, logon, timeout, proof)
+        }
+    }
+}
+
+/// A native realm join routed like [`connect_realm_classic_routed`]; `stash` selects the shared-stash profile.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_realm_d2r_routed(
+    policy: TransportPolicy,
+    address: SocketAddr,
+    logon: &GameLogon<'_>,
+    timeout: Duration,
+    profile: Profile,
+    stash: bool,
+    installed_mods: &[ClientModEntry],
+    proof: Option<&super::RealmProofClientConfig>,
+    target: Option<&QuicTarget>,
+) -> Result<Session, ModNegotiationError> {
+    match realm_dial(policy, target)? {
+        RealmDial::Quic(target) => {
+            let mode = proof.and_then(|config| config.profile_mode).or_else(|| settings().proof_profile);
+            connect_realm_quic(target, logon, timeout, mode, Some(profile), stash, installed_mods)
+        }
+        RealmDial::Tcp => {
+            require_tcp_proof_when_profile_requested(proof)?;
+            if stash {
+                super::connect_realm_stash_d2r_with_mods(address, logon, timeout, profile, installed_mods, proof)
+            } else {
+                super::connect_realm_d2r_with_mods(address, logon, timeout, profile, installed_mods, proof)
+            }
+        }
+    }
+}
+
+/// Without the `quic` feature a join target cannot exist.
+#[cfg(not(feature = "quic"))]
+pub fn connect_realm_quic(
+    target: &QuicTarget,
+    _: &GameLogon<'_>,
+    _: Duration,
+    _: Option<RealmProofProfileMode>,
+    _: Option<Profile>,
+    _: bool,
+    _: &[ClientModEntry],
+) -> Result<Session, ModNegotiationError> {
+    match *target {}
+}
+
+#[cfg(test)]
+mod tests;

@@ -90,7 +90,7 @@ use d2r_ui::frontend::{CharacterRow, Layouts};
 use d2r_ui::options::store::Shared as Settings;
 use d2r_ui::overlay::{Overlay, Screen as OverlayScreen, VK_ESCAPE};
 use d2r_ui::ui::{Input, Ui};
-use d2_bnet::session::{BncsSession, ClassicAuth, Config, GameTicket};
+use d2_bnet::session::{ClassicAuth, GameTicket};
 
 use crate::presentation::Wake;
 use winit::application::ApplicationHandler;
@@ -1243,9 +1243,17 @@ pub(super) struct Options {
 
 impl Options {
     /// The TCP/IP game: no --server, no --check and no piped sign-in.
-    fn tcpip_game(&self) -> bool {
+    pub(super) fn tcpip_game(&self) -> bool {
         !self.server_given && self.check.is_none() && !self.credentials_stdin
     }
+
+    pub(super) fn server(&self) -> &str {
+        &self.server
+    }
+}
+
+pub(super) fn classic_realm_options(args: &[String]) -> Result<Options, String> {
+    options(args)
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
@@ -1413,6 +1421,9 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     } else {
         prepare_classic_itemstatcost();
     }
+    if !o.tcpip_game() {
+        crate::realm_proof::activate_online_quic(Some(&o.server))?;
+    }
     #[cfg(d2r_world_host)]
     let witness = if o.check.is_none() { native_lifecycle::Trace::open()? } else { None };
     crate::play::open_assets()?;
@@ -1552,9 +1563,11 @@ impl GameProcess {
         }
         let args = game.ticket.client_args(false).ok_or("no character chosen")?;
         let proof_args = crate::realm_proof::child_process_args();
+        let quic_args = crate::realm_proof::quic_child_args(worker::take_quic_target(game.generation).as_ref());
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = without_launcher_env(&mut Command::new(exe))
             .args(&proof_args)
+            .args(&quic_args)
             .args(&args)
             .stdout(Stdio::piped())
             .stdin(Stdio::piped()) // The game link (`crate::realm_link`)
@@ -3073,10 +3086,7 @@ impl Check<'_> {
         let name = format!("rf{}", letters(seed, 10).to_lowercase());
         let password = letters(seed, 16);
         let (server, classic) = &self.friend_auth;
-        let mut config = Config::resolve(server).map_err(|e| format!("friend account: {e}"))?;
-        config.classic = classic.clone();
-        let mut bncs = BncsSession::connect(config).map_err(|e| format!("friend account: {e}"))?;
-        bncs.create_account(&name, &password).map_err(|e| format!("friend account: {e}"))?;
+        create_disposable_account(server, classic.clone(), &name, &password).map_err(|e| format!("friend account: {e}"))?;
         Ok(name)
     }
 
@@ -3149,7 +3159,8 @@ impl Check<'_> {
         self.log.push(format!("joined {}", ticket.game_name));
         // the join modal waits for the game's D2GS logon
         self.shot("realm-join-wait.png")?;
-        let mut game_client = GameClient::enter(&ticket)?;
+        let quic_args = crate::realm_proof::quic_child_args(worker::take_quic_target(joined.generation).as_ref());
+        let mut game_client = GameClient::enter(&ticket, &quic_args)?;
         self.front.game_connected();
         self.log.push("console client: D2GS world loaded".into());
         self.front.lobby = Lobby::open(TAB_JOIN);
@@ -3195,7 +3206,7 @@ struct GameClient {
 }
 
 impl GameClient {
-    fn enter(ticket: &GameTicket) -> Result<Self, String> {
+    fn enter(ticket: &GameTicket, quic_args: &[String]) -> Result<Self, String> {
         if crate::ruleset::d2r() {
             return Err("--d2r cannot launch a realm check client".into());
         }
@@ -3204,6 +3215,7 @@ impl GameClient {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = without_launcher_env(&mut Command::new(exe))
             .args(&proof_args)
+            .args(quic_args)
             .args(&args)
             .env("D2R_WIRE_CONSOLE", "1") // The wire console (`say` sends 0x15, `W log` shows 0x26)
             .stdin(Stdio::piped())
@@ -3299,6 +3311,14 @@ fn describe_reply(r: &Reply) -> String {
         ),
         other => format!("{other:?}"),
     }
+}
+
+/// A disposable account on its own short gateway session, over the transport the process policy allows.
+fn create_disposable_account(server: &str, classic: ClassicAuth, name: &str, password: &str) -> Result<(), d2_bnet::session::RealmError> {
+    let mut bncs = worker::connect_gateway(server, classic)?;
+    bncs.create_account(name, password)?;
+    crate::realm_proof::finish_quic_bncs(&mut bncs);
+    Ok(())
 }
 
 fn check(dir: &Path, overlay: Overlay, layouts: &Layouts, worker: Worker, friend_auth: (String, ClassicAuth), login: Option<login::LoginStage>, refusals: Option<usize>) -> Result<(), Box<dyn std::error::Error>> {

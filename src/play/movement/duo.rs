@@ -805,6 +805,7 @@ pub fn run(mut session: Session, mut world: ClientWorld, plan_text: &str) -> Res
         }
         if t >= seconds * 1000 {
             session.send(Command::Leave)?;
+            crate::realm_proof::finish_quic_leave(&mut session);
             let passed = match role {
                 Role::Watch => walked && ran && stood_after_travel && off_segment == 0,
                 Role::Past => leg >= LEGS.len() && (!plan.die || (died_at.is_some() && revived.is_some())),

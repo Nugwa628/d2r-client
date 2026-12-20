@@ -18,7 +18,9 @@ use d2r_ui::frontend::CharacterRow;
 use d2_bnet::bncs_server::{self as bs, chat_event as ev};
 use d2_bnet::mcp_client as mc;
 use d2_bnet::mcp_server as ms;
-use d2_bnet::session::{BncsSession, BncsState, Character, ClassicAuth, Config, GameTicket, McpSession, McpState, NewGame, RealmError, RealmResult, random_u32};
+use d2_bnet::session::{BncsSession, BncsState, Character, ClassicAuth, Config, GameTicket, McpSession, McpState, NewGame, RealmError, RealmResult, RealmTicket, random_u32};
+
+use crate::realm_proof::QuicTarget;
 
 #[path = "worker_game_return.rs"]
 mod game_return;
@@ -66,6 +68,81 @@ fn keep_alive_due(since: Duration) -> bool {
 fn keep_alive_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_REALM_KEEPALIVE").map(|v| v.trim() != "0").unwrap_or(true))
+}
+
+/// The QUIC join targets of handed-off games. `GameTicket` and `JoinedGame` stay as LAN and the TCP/IP worker build
+/// them, so the target travels beside them, keyed by the game's generation.
+#[cfg(feature = "quic")]
+static QUIC_TARGETS: std::sync::Mutex<Vec<(GameGeneration, QuicTarget)>> = std::sync::Mutex::new(Vec::new());
+/// Older handoffs a window never started are dropped past this many.
+#[cfg(feature = "quic")]
+const QUIC_TARGETS_KEPT: usize = 4;
+
+#[cfg(feature = "quic")]
+fn quic_targets() -> std::sync::MutexGuard<'static, Vec<(GameGeneration, QuicTarget)>> {
+    QUIC_TARGETS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(feature = "quic")]
+fn stash_quic_target(generation: GameGeneration, target: QuicTarget) {
+    let mut targets = quic_targets();
+    targets.retain(|(kept, _)| *kept != generation);
+    targets.push((generation, target));
+    let surplus = targets.len().saturating_sub(QUIC_TARGETS_KEPT);
+    targets.drain(..surplus);
+}
+
+/// The QUIC join target of the handoff `generation`, once: `None` for TCP, LAN and TCP/IP games.
+#[cfg(feature = "quic")]
+pub(super) fn take_quic_target(generation: GameGeneration) -> Option<QuicTarget> {
+    let mut targets = quic_targets();
+    let index = targets.iter().position(|(kept, _)| *kept == generation)?;
+    Some(targets.remove(index).1)
+}
+
+/// Without the `quic` feature no handoff carries a target.
+#[cfg(not(feature = "quic"))]
+pub(super) fn take_quic_target(_: GameGeneration) -> Option<QuicTarget> {
+    None
+}
+
+/// MCP_JOINGAME with the QUIC endpoint beside the unchanged ticket; a QUIC-only session requires the endpoint.
+#[cfg(feature = "quic")]
+fn join_with_target(mcp: &mut McpSession, name: &str, password: &str) -> RealmResult<(GameTicket, Option<QuicTarget>)> {
+    mcp.join_game_ex(name, password)
+}
+
+#[cfg(not(feature = "quic"))]
+fn join_with_target(mcp: &mut McpSession, name: &str, password: &str) -> RealmResult<(GameTicket, Option<QuicTarget>)> {
+    mcp.join_game(name, password).map(|ticket| (ticket, None))
+}
+
+/// The gateway address (canonical, fixed per QUIC connection) keying the roster act cache, else the ticket address.
+#[cfg(feature = "quic")]
+fn session_endpoint(bncs: &BncsSession, ticket: &RealmTicket) -> SocketAddr {
+    bncs.quic_conn().map_or(ticket.address, |conn| {
+        let peer = conn.remote_address();
+        SocketAddr::new(peer.ip().to_canonical(), peer.port())
+    })
+}
+
+#[cfg(not(feature = "quic"))]
+fn session_endpoint(_: &BncsSession, ticket: &RealmTicket) -> SocketAddr {
+    ticket.address
+}
+
+/// The gateway session `Config` of `server`: its address, the classic auth and the process QUIC policy. Every BNCS
+/// session starts here, so no sign-in or account path can dial TCP under a QUIC-only policy.
+pub(super) fn gateway_config(server: &str, classic: ClassicAuth) -> RealmResult<Config> {
+    let mut config = Config::resolve(server)?;
+    config.classic = classic;
+    crate::realm_proof::configure_quic_gateway(&mut config, server)?;
+    Ok(config)
+}
+
+/// A short gateway session for one account request, on the transport the process policy allows.
+pub(super) fn connect_gateway(server: &str, classic: ClassicAuth) -> RealmResult<BncsSession> {
+    BncsSession::connect(gateway_config(server, classic)?)
 }
 
 fn session_lost(error: &RealmError) -> bool {
@@ -799,8 +876,22 @@ impl Realm {
                 return Err(RealmError::Protocol("e-mail address is invalid".into()));
             }
         }
-        let mut config = Config::resolve(server)?;
-        config.classic = classic;
+        let config = gateway_config(server, classic)?;
+        Self::connect_with_config(config, server, account, password, create_account, require_email, initial_email, rx, tx)
+    }
+
+    /// The sign-in over `config`: the transport (TCP, or the QUIC gateway session) is already chosen.
+    fn connect_with_config(
+        config: Config,
+        server: &str,
+        account: &str,
+        password: String,
+        create_account: bool,
+        require_email: bool,
+        initial_email: Option<&str>,
+        rx: &Receiver<Cmd>,
+        tx: &Sender<Reply>,
+    ) -> RealmResult<Self> {
         let _ = tx.send(Reply::Status(format!("Connecting to {server}")));
         let mut bncs = BncsSession::connect(config.clone())?;
         let created = if create_account { bncs.create_account(account, &password).map(|_| ()) } else { Ok(()) };
@@ -826,6 +917,7 @@ impl Realm {
         Ok(Self { config, bncs, mcp: Some(mcp), roster: Vec::new(), zones: Vec::new(), chosen: None, game_returns: Default::default(), realm, preview_acts, channel: None, users: Vec::new(), friends_watch: false, lobby: Default::default(), mcp_dropped: false }) // Lobby
     }
 
+    #[cfg_attr(not(d2r_private_overlay), allow(unused_variables))] // the overlay hook reads `config`
     fn realm_logon(
         bncs: &mut BncsSession,
         config: &Config,
@@ -847,7 +939,9 @@ impl Realm {
         )?;
         #[cfg(d2r_private_overlay)]
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/worker/_hook_worker_stmt.rs"));
-        Ok((McpSession::connect(&ticket, config)?, realm, ticket.address))
+        // Stream IDs 4, 8, 12... of the gateway's QUIC connection, or the ticket's TCP address.
+        let endpoint = session_endpoint(bncs, &ticket);
+        Ok((McpSession::connect_via(bncs, &ticket)?, realm, endpoint))
     }
 
     fn select_again(&mut self, rx: &Receiver<Cmd>, later: &mut Vec<Cmd>) -> RealmResult<Reply> {
@@ -918,6 +1012,12 @@ impl Realm {
     /// One idle step of the worker: Battle.net and MCP traffic. realm-classic: an MCP close while a game is
     /// active is noted for [`Self::mcp_after_game`]; the session goes on (the window stays in the game).
     fn idle_pump(&mut self) -> RealmResult<()> {
+        if crate::realm_proof::gateway_endpoint_lost(&self.config) {
+            // The shared QUIC endpoint's driver is gone: recreate it for the next sign-in and end this session.
+            crate::realm_proof::recover_gateway_endpoint(&mut self.config)?;
+            eprintln!("realm: the QUIC endpoint stopped; the realm session closes and the next sign-in dials a new one");
+            return Err(RealmError::Closed);
+        }
         self.bncs.pump(Duration::from_millis(20))?;
         if self.mcp_dropped {
             return Ok(());
@@ -1199,7 +1299,7 @@ impl Realm {
     fn join_game(&mut self, name: &str, password: &str, destination: ReturnTo, timing: Option<Commit>) -> RealmResult<Reply> {
         let (character, class) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("game join requires a selected character".into()))?;
         let game = self.game_returns.reserve(destination).ok_or_else(|| RealmError::Protocol("game handoff is unavailable".into()))?;
-        let mut ticket = self.mcp_mut()?.join_game(name, password)?;
+        let (mut ticket, quic) = join_with_target(self.mcp_mut()?, name, password)?;
         let timing = timing.map(Commit::mcp_accepted);
         // HYPOTHESIS: the client leaves chat before SID_NOTIFYJOIN and enters it again after the game
         if let Err(e) = self.leave_chat().and_then(|()| self.bncs.notify_join(name, password)) {
@@ -1213,6 +1313,14 @@ impl Realm {
         }
         ticket.character = Some((character, class));
         let generation = self.game_returns.handoff(game);
+        #[cfg(feature = "quic")]
+        if let Some(target) = quic {
+            stash_quic_target(generation, target);
+        }
+        #[cfg(not(feature = "quic"))]
+        if let Some(target) = quic {
+            match target {}
+        }
         Ok(Reply::Joined(JoinedGame { generation, destination, ticket, timing,
             #[cfg(d2r_world_host)]
             direct_named_join: false,
@@ -1746,6 +1854,11 @@ fn run(
 
 #[cfg(test)]
 mod pvpgn_tests;
+
+#[cfg(all(test, feature = "quic"))]
+mod quic_tests;
+#[cfg(test)]
+mod gateway_tests;
 
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/worker/_hook_worker.rs"));

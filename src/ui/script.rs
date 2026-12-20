@@ -181,7 +181,9 @@ pub fn run(session: Session, world: ClientWorld, plan: &str) -> Result<(), Box<d
     if quit {
         run.session.send(Command::Leave)?;
         println!("UI {} sent the game exit", run.ms());
-        run.pump(Duration::from_secs(5))?;
+        let pumped = run.pump(Duration::from_secs(5));
+        crate::realm_proof::finish_quic_leave(&mut run.session);
+        pumped?;
     }
     let failed = verdicts.iter().filter(|v| !v.1).count();
     println!("UI CLOSED {} checks {} failed {failed} ({})", run.ms(), verdicts.len(), run.closed.as_deref().unwrap_or("left, no server close within 5 s"));
