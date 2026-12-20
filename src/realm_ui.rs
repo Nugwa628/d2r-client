@@ -1552,9 +1552,11 @@ impl GameProcess {
         }
         let args = game.ticket.client_args(false).ok_or("no character chosen")?;
         let proof_args = crate::realm_proof::child_process_args();
+        let quic_args = crate::realm_proof::quic_child_args(worker::take_quic_target(game.generation).as_ref());
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = without_launcher_env(&mut Command::new(exe))
             .args(&proof_args)
+            .args(&quic_args)
             .args(&args)
             .stdout(Stdio::piped())
             .stdin(Stdio::piped()) // The game link (`crate::realm_link`)
@@ -3122,7 +3124,8 @@ impl Check<'_> {
         self.log.push(format!("joined {}", ticket.game_name));
         // the join modal waits for the game's D2GS logon
         self.shot("realm-join-wait.png")?;
-        let mut game_client = GameClient::enter(&ticket)?;
+        let quic_args = crate::realm_proof::quic_child_args(worker::take_quic_target(joined.generation).as_ref());
+        let mut game_client = GameClient::enter(&ticket, &quic_args)?;
         self.front.game_connected();
         self.log.push("console client: D2GS world loaded".into());
         self.front.lobby = Lobby::open(TAB_JOIN);
@@ -3168,7 +3171,7 @@ struct GameClient {
 }
 
 impl GameClient {
-    fn enter(ticket: &GameTicket) -> Result<Self, String> {
+    fn enter(ticket: &GameTicket, quic_args: &[String]) -> Result<Self, String> {
         if crate::ruleset::d2r() {
             return Err("--d2r cannot launch a realm check client".into());
         }
@@ -3177,6 +3180,7 @@ impl GameClient {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = without_launcher_env(&mut Command::new(exe))
             .args(&proof_args)
+            .args(quic_args)
             .args(&args)
             .env("D2R_WIRE_CONSOLE", "1") // The wire console (`say` sends 0x15, `W log` shows 0x26)
             .stdin(Stdio::piped())

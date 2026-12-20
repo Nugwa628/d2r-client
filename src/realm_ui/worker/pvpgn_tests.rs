@@ -10,7 +10,7 @@
 
 use super::*;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,14 +25,14 @@ const CHALLENGE: &[u8] = b"AQIDBHJlc3Q=";
 const OWN: &str = "PleaseWork*loopacc";
 const OTHER: &str = "Pala*friend";
 
-struct Peer {
-    stream: TcpStream,
-    buffer: Vec<u8>,
-    mcp: bool,
+pub(super) struct Peer {
+    pub(super) stream: d2_transport::PeerStream,
+    pub(super) buffer: Vec<u8>,
+    pub(super) mcp: bool,
 }
 
 impl Peer {
-    fn fill(&mut self) -> bool {
+    pub(super) fn fill(&mut self) -> bool {
         let mut chunk = [0u8; 4096];
         match self.stream.read(&mut chunk) {
             Ok(0) | Err(_) => false,
@@ -43,7 +43,7 @@ impl Peer {
         }
     }
 
-    fn next(&mut self) -> Option<(u8, Vec<u8>)> {
+    pub(super) fn next(&mut self) -> Option<(u8, Vec<u8>)> {
         loop {
             let frame = if self.mcp { split_mcp(&self.buffer).unwrap() } else { split_bncs(&self.buffer).unwrap() };
             if let Some(frame) = frame {
@@ -58,12 +58,12 @@ impl Peer {
         }
     }
 
-    fn send_bncs(&mut self, message: BncsServer) {
+    pub(super) fn send_bncs(&mut self, message: BncsServer) {
         let bytes = bncs_frame(message.id(), &message.encode_body().unwrap()).unwrap();
         self.stream.write_all(&bytes).unwrap();
     }
 
-    fn send_mcp(&mut self, message: McpServer) {
+    pub(super) fn send_mcp(&mut self, message: McpServer) {
         let bytes = mcp_frame(message.id(), &message.encode_body().unwrap()).unwrap();
         self.stream.write_all(&bytes).unwrap();
     }
@@ -82,7 +82,7 @@ fn event(event_id: u32, username: &str, text: &[u8]) -> BncsServer {
     srv::ChatEvent { event_id, flags: 0, ping: 0, ip_address: 0, account_number: 0, registration_authority: 0, username: username.into(), text: CBytes(text.to_vec()) }.into()
 }
 
-fn serve_bncs(mut peer: Peer, mcp_port: u16, log: Arc<Mutex<Vec<String>>>, logon_status: u32) {
+pub(super) fn serve_bncs(mut peer: Peer, mcp_port: u16, log: Arc<Mutex<Vec<String>>>, logon_status: u32) {
     while let Some((id, body)) = peer.next() {
         let message = BncsClient::decode(id, &body).unwrap();
         log.lock().unwrap().push(message.name().to_string());
@@ -124,7 +124,17 @@ fn serve_bncs(mut peer: Peer, mcp_port: u16, log: Arc<Mutex<Vec<String>>>, logon
     }
 }
 
-fn serve_mcp(mut peer: Peer, connection: usize, log: Arc<Mutex<Vec<String>>>) {
+fn serve_mcp(peer: Peer, connection: usize, log: Arc<Mutex<Vec<String>>>) {
+    serve_mcp_with_endpoint(peer, connection, log, None)
+}
+
+/// `endpoint` (candidates, node fingerprint) is the `0xE4` the realm sends before each join answer, as the QUIC gateway does.
+pub(super) fn serve_mcp_with_endpoint(
+    mut peer: Peer,
+    connection: usize,
+    log: Arc<Mutex<Vec<String>>>,
+    endpoint: Option<(Vec<std::net::SocketAddr>, [u8; 32])>,
+) {
     while let Some((id, body)) = peer.next() {
         let message = McpClient::decode(id, &body).unwrap();
         log.lock().unwrap().push(format!("{connection}:{}", message.name()));
@@ -136,6 +146,9 @@ fn serve_mcp(mut peer: Peer, connection: usize, log: Arc<Mutex<Vec<String>>>) {
             McpClient::CharLogon(_) => peer.send_mcp(msrv::CharLogon { result: 0 }.into()),
             McpClient::Motd(_) => peer.send_mcp(msrv::Motd { unknown: 0, text: "madloop motd".into() }.into()),
             McpClient::JoinGame(m) => {
+                if let Some((candidates, fingerprint)) = &endpoint {
+                    peer.send_mcp(msrv::JoinGameEndpoint::new(m.request_id, candidates.clone(), *fingerprint, d2_transport::JoinReach::Direct).into());
+                }
                 peer.send_mcp(msrv::JoinGame { request_id: m.request_id, game_token: 0x21, unknown: 0, game_server_ip: Ipv4([127, 0, 0, 1]), game_hash: 0x0bad_cafe, result: 0 }.into());
                 if connection == 1 {
                     // The PvPGN realm closes the MCP connection while the character is in the game.
@@ -163,7 +176,7 @@ fn madloop_realm() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>, Arc<Mutex<
             if stream.read_exact(&mut protocol).is_err() {
                 continue;
             }
-            let mut peer = Peer { stream, buffer: Vec::new(), mcp: false };
+            let mut peer = Peer { stream: stream.into(), buffer: Vec::new(), mcp: false };
             if !peer.fill() {
                 continue;
             }
@@ -215,7 +228,7 @@ fn rejected_loopback_login_stays_on_sign_in_without_roster_or_mcp() {
     let mut protocol = [0u8; 1];
     stream.read_exact(&mut protocol).unwrap();
     assert_eq!(protocol, [1]);
-    let peer = Peer { stream, buffer: Vec::new(), mcp: false };
+    let peer = Peer { stream: stream.into(), buffer: Vec::new(), mcp: false };
     let log = Arc::new(Mutex::new(Vec::new()));
     serve_bncs(peer, address.port(), log.clone(), srv::logon::WRONG_PASSWORD);
 
@@ -317,7 +330,7 @@ fn busy_gateway_realm(
             if stream.read_exact(&mut protocol).is_err() {
                 continue;
             }
-            let mut peer = Peer { stream, buffer: Vec::new(), mcp: false };
+            let mut peer = Peer { stream: stream.into(), buffer: Vec::new(), mcp: false };
             if !peer.fill() {
                 continue;
             }

@@ -17,10 +17,12 @@ use std::time::Duration;
 use d2_bnet::session::GameTicket;
 use d2_gs::d2gs::{GameLogon, Session};
 use d2_gs::d2r::Profile;
+use d2_transport::TransportPolicy;
 use winit::event_loop::EventLoopProxy;
 
 use crate::open_game::{NativeAdmission, OpenGame};
 use crate::presentation::{Config, Presenter, Wake};
+use crate::realm_proof::QuicTarget;
 use crate::world::{ClientWorld, SessionMode};
 
 use super::PlayNetwork;
@@ -127,8 +129,9 @@ impl<G, K> Default for AttachedNetwork<G, K> {
 }
 
 impl<G: Copy + Ord> AttachedNetwork<G> {
-    pub(crate) fn start(&mut self, id: G, ticket: GameTicket, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> io::Result<()> {
-        self.spawn(id, ticket, proxy, witness_fault).map_err(|error| match error {
+    /// `quic` is the realm join's QUIC target beside the unchanged `GameTicket`; `None` joins over TCP.
+    pub(crate) fn start(&mut self, id: G, ticket: GameTicket, quic: Option<QuicTarget>, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> io::Result<()> {
+        self.spawn(id, ticket, quic, proxy, witness_fault).map_err(|error| match error {
             StartError::Rejected(error) | StartError::NoWorker { error, .. } => error,
         })
     }
@@ -154,9 +157,9 @@ impl<G: Copy + Ord> AttachedNetwork<G> {
 }
 
 impl<G: Copy + Ord, K: Copy + Eq> AttachedNetwork<G, K> {
-    pub(crate) fn start_checked(&mut self, id: G, owner: K, ticket: GameTicket, proxy: EventLoopProxy<Wake>, witness_fault: bool)
+    pub(crate) fn start_checked(&mut self, id: G, owner: K, ticket: GameTicket, quic: Option<QuicTarget>, proxy: EventLoopProxy<Wake>, witness_fault: bool)
         -> Result<(), CheckedNetworkStartError<G, K>> {
-        match self.spawn(id, ticket, proxy, witness_fault) {
+        match self.spawn(id, ticket, quic, proxy, witness_fault) {
             Ok(()) => {
                 self.binding = Some((id, owner));
                 self.startup_seen = false;
@@ -214,13 +217,13 @@ impl<G: Copy + Ord, K: Copy + Eq> AttachedNetwork<G, K> {
 impl<G: Copy + Ord, K> AttachedNetwork<G, K> {
     pub(crate) fn is_active(&self) -> bool { self.slot.is_active() }
 
-    fn spawn(&mut self, id: G, ticket: GameTicket, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> Result<(), StartError<G>> {
+    fn spawn(&mut self, id: G, ticket: GameTicket, quic: Option<QuicTarget>, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> Result<(), StartError<G>> {
         if self.poisoned {
             return Err(StartError::Rejected(io::Error::other("attached network cleanup was not verified")));
         }
-        self.slot.start(id, ticket, move || { let _ = proxy.send_event(Wake); }, move |ticket, control| {
+        self.slot.start(id, (ticket, quic), move || { let _ = proxy.send_event(Wake); }, move |(ticket, quic), control| {
             let mut report = WorkerReport { attempts: 0, startup_sent: false, cleanup: Cleanup::Complete };
-            let outcome = run_attached(ticket, control, witness_fault, &mut report);
+            let outcome = run_attached(ticket, quic, control, witness_fault, &mut report);
             (outcome, report)
         })
     }
@@ -400,6 +403,7 @@ enum StashRoute<'a> {
     Upload(&'a [u8]),
 }
 
+#[cfg(test)]
 fn connect_game(
     route: &LogonRoute<'_>,
     address: SocketAddr,
@@ -410,6 +414,7 @@ fn connect_game(
     connect_profile(route, address, logon, installed, caps, StashRoute::Disabled)
 }
 
+#[cfg(test)]
 fn connect_profile(
     route: &LogonRoute<'_>,
     address: SocketAddr,
@@ -417,6 +422,21 @@ fn connect_profile(
     installed: impl FnOnce() -> Profile,
     caps: &SessionCaps<impl Fn(u32)>,
     shared: StashRoute<'_>,
+) -> io::Result<Session> {
+    connect_with_target(crate::realm_proof::transport_policy(), route, address, logon, installed, caps, shared, None)
+}
+
+/// Joins by route. Realm routes follow the transport policy: the QUIC `quic` target, or TCP only when the policy
+/// allows it, so a QUIC-only join without a target fails before any socket exists. Local games stay on TCP.
+fn connect_with_target(
+    policy: TransportPolicy,
+    route: &LogonRoute<'_>,
+    address: SocketAddr,
+    logon: &GameLogon<'_>,
+    installed: impl FnOnce() -> Profile,
+    caps: &SessionCaps<impl Fn(u32)>,
+    shared: StashRoute<'_>,
+    quic: Option<&QuicTarget>,
 ) -> io::Result<Session> {
     let timeout = Duration::from_secs(10);
     // Private realm joins require CA validation (`active_config`); TCP/IP joins also allow
@@ -429,12 +449,17 @@ fn connect_profile(
     };
     let save = match route {
         LogonRoute::Realm => {
-            return crate::realm_proof::connect_realm_classic(
+            return crate::realm_proof::connect_realm_classic_routed(
+                policy,
                 address,
                 logon,
                 Duration::from_secs(5),
                 proof_cfg.as_deref(),
+                quic,
             );
+        }
+        LogonRoute::ClassicOpen(_) | LogonRoute::NativeOpen(_) if quic.is_some() => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a QUIC join target cannot carry a local game"));
         }
         LogonRoute::ClassicOpen(save) => {
             return crate::realm_proof::connect_open_classic(
@@ -452,13 +477,16 @@ fn connect_profile(
     let installed_mods = crate::mods::installed_mod_entries();
     let session = match (save, shared) {
         (None, StashRoute::Realm) => {
-            crate::realm_proof::connect_realm_stash_d2r_with_mods(
+            crate::realm_proof::connect_realm_d2r_routed(
+                policy,
                 address,
                 logon,
                 timeout,
                 expected,
+                true,
                 &installed_mods,
                 proof_cfg.as_deref(),
+                quic,
             )
             .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
         }
@@ -481,13 +509,16 @@ fn connect_profile(
         }
         // MCP supplies the hash and token unchanged. D2RX precedes the greeting on this same socket.
         (None, StashRoute::Disabled) => {
-            crate::realm_proof::connect_realm_d2r_with_mods(
+            crate::realm_proof::connect_realm_d2r_routed(
+                policy,
                 address,
                 logon,
                 timeout,
                 expected,
+                false,
                 &installed_mods,
                 proof_cfg.as_deref(),
+                quic,
             )
             .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)?
         }
@@ -508,11 +539,12 @@ fn connect_profile(
     Ok(session)
 }
 
-fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config)>, witness_fault: bool, report: &mut WorkerReport) -> AttachedNetworkOutcome {
+fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Control<'_, (Presenter, Config)>, witness_fault: bool, report: &mut WorkerReport) -> AttachedNetworkOutcome {
     use AttachedNetworkOutcome::{CancelledBeforeLogon, Ended, Failed};
     use AttachedNetworkPhase::{Logon, Session as Playing};
 
     let caps = SessionCaps::new(crate::ruleset::set_negotiated_caps);
+    let policy = crate::realm_proof::transport_policy();
     if control.stopped() {
         return CancelledBeforeLogon;
     }
@@ -534,9 +566,9 @@ fn run_attached(ticket: GameTicket, control: &mut Control<'_, (Presenter, Config
     let address = SocketAddr::from((address, port));
     let connected = if let Some(profile) = shared {
         let stash = upload.as_deref().map_or(StashRoute::Realm, StashRoute::Upload);
-        connect_profile(&route, address, &logon, || profile, &caps, stash)
+        connect_with_target(policy, &route, address, &logon, || profile, &caps, stash, quic.as_ref())
     } else {
-        connect_game(&route, address, &logon, crate::ruleset::game_profile, &caps)
+        connect_with_target(policy, &route, address, &logon, crate::ruleset::game_profile, &caps, StashRoute::Disabled, quic.as_ref())
     };
     drop(upload);
     let _save_directories = admission.map(NativeAdmission::into_writeback);
@@ -627,6 +659,24 @@ mod tests {
         assert!(matches!(ready, (LogonRoute::NativeRealm, None, None)));
         assert_eq!(report.attempts, 1);
         assert_eq!(negotiated_caps(profile, Some(profile)).unwrap(), d2_gs::d2r::STASH_CAPABILITIES);
+    }
+
+    #[test]
+    fn a_quic_only_realm_join_without_a_target_never_dials_tcp() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let logon = GameLogon { game_hash: 1, game_token: 2, character_class: 1, locale: 0, character_name: "Quic" };
+        let caps = SessionCaps::new(|_| {});
+        for (route, shared) in [
+            (LogonRoute::Realm, StashRoute::Disabled),
+            (LogonRoute::NativeRealm, StashRoute::Disabled),
+            (LogonRoute::NativeRealm, StashRoute::Realm),
+        ] {
+            let result = connect_with_target(TransportPolicy::QuicOnly, &route, address, &logon, || Profile::new(95032, d2_gs::d2r::ALL_CAPABILITIES), &caps, shared, None);
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::NotConnected);
+        }
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock), "a TCP game dial happened");
     }
 
     #[test]

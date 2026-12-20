@@ -204,8 +204,9 @@ impl Check<'_> {
             self.log.push("verdict: duplicate game create: not reachable, the first create queued (no game server) and was cancelled".into());
             return Ok(());
         };
+        let quic_args = crate::realm_proof::quic_child_args(super::worker::take_quic_target(joined.generation).as_ref());
         let ticket = joined.ticket;
-        let mut game_client = GameClient::enter(&ticket)?;
+        let mut game_client = GameClient::enter(&ticket, &quic_args)?;
         self.front.game_connected();
         self.front.screen = Screen::Lobby;
         self.log.push(format!("console client: in {}", ticket.game_name));

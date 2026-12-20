@@ -228,6 +228,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("       Optional: --realm-proof-ca PATH");
         println!("                 [--realm-proof-server-name HOST] [--realm-proof-profile extended-114d|d2r]");
         println!("                 (explicit opt-in TLS 1.3 + session-bound realm eligibility proof on D2GS game joins)");
+        println!("       QUIC realm (build with --features quic): [--quic-only] [--realm-ca-cert PATH]... [--realm-spki-pin HEX]...");
+        println!("                 (D2R_REALM_TRANSPORT=quic-only, D2R_REALM_CA_CERT=PATH; gateway trust is the realm CA root)");
+        println!("                 play/attach: [--quic-only] --node-fp HEX --node IP:PORT... (own QUIC endpoint, pinned game node)");
         println!("       Player entries verify the Battle.net Diablo II: Resurrected ClientSdk cookie (login check).");
         println!("                 Windows: reads cookie.bin, MachineGuid and the game drive volume serial automatically.");
         println!("                 Linux/macOS: pass --cookie-path PATH, --machine-guid GUID and --volume-serial HEX.");
@@ -256,7 +259,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     let checked_run = test_drivers || args.iter().any(|arg| arg == "--check");
     let player_entry = matches!(args.first().map(String::as_str), Some("realm" | "cinema" | "--ui-preview"));
     let proof_ticket_entry = matches!(args.first().map(String::as_str), Some("play" | "attach"))
-        && realm_proof::active_config().is_some();
+        && (realm_proof::active_config().is_some() || realm_proof::quic_proof_wanted());
     if (player_entry && !checked_run) || proof_ticket_entry {
         // Default: verify the Battle.net Diablo II: Resurrected ClientSdk cookie via `prepare_cookie`
         // (fail-closed, does not start without a valid cookie). The legacy ACCOUNT_TS / Steam
@@ -337,22 +340,29 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     // (`D2R_CONNECT_OVERLAP=0`: legacy serial order).
     let connect_overlap = std::env::var("D2R_CONNECT_OVERLAP").map_or(true, |v| v.trim() != "0");
     let proof_cfg = realm_proof::active_config();
+    // A launch with --node-fp and --node dials the node over QUIC from its own endpoint; the address argument is then unused.
+    let quic_target = realm_proof::quic_startup_target()?;
+    let policy = realm_proof::transport_policy();
     let (mut world, mut session) = if connect_overlap {
-        let session = realm_proof::connect_realm_classic(
+        let session = realm_proof::connect_realm_classic_routed(
+            policy,
             address.parse::<SocketAddr>()?,
             &logon,
             Duration::from_secs(5),
             proof_cfg.as_deref(),
+            quic_target.as_ref(),
         )?;
         let world = world::ClientWorld::new(character);
         (world, session)
     } else {
         let world = world::ClientWorld::new(character);
-        let session = realm_proof::connect_realm_classic(
+        let session = realm_proof::connect_realm_classic_routed(
+            policy,
             address.parse::<SocketAddr>()?,
             &logon,
             Duration::from_secs(5),
             proof_cfg.as_deref(),
+            quic_target.as_ref(),
         )?;
         (world, session)
     };
