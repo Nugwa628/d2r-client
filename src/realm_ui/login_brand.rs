@@ -6,6 +6,8 @@
 //! the reserved layout sprite names `mod-brand/<id>/{backdrop,logo}`; every other path goes to the wrapped reader.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -16,6 +18,8 @@ use serde_json::{Map, Value};
 
 /// A sprite file larger than this is refused unread.
 const MAX_SPRITE_BYTES: u64 = 16 * 1024 * 1024;
+/// A `client.json` larger than this is refused unread.
+const MAX_CLIENT_JSON_BYTES: u64 = 1024 * 1024;
 /// A layer whose frame is wider or taller than this is dropped (the realm device allows 8192).
 const MAX_DIM: u32 = 4096;
 const SCHEMA_VERSION: u64 = 1;
@@ -34,7 +38,7 @@ pub struct ModDir {
 #[derive(Clone, Debug)]
 struct BrandFileEntry {
     mod_root: PathBuf,
-    path: PathBuf,
+    rel_path: PathBuf,
 }
 
 /// The winning mod's configured brand, before its sprites are checked: the layers and the files behind them.
@@ -54,7 +58,7 @@ struct BrandFiles {
 impl Files for BrandFiles {
     fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
         match self.map.get(rel) {
-            Some(entry) => read_entry(entry).map_err(|e| format!("{rel}: {e}")),
+            Some(entry) => read_confined_bytes(&entry.mod_root, &entry.rel_path, MAX_SPRITE_BYTES).map_err(|e| format!("{rel}: {e}")),
             None => self.inner.read(rel),
         }
     }
@@ -64,63 +68,111 @@ impl Files for BrandFiles {
     }
 }
 
-/// Regular file, not a symlink, within the size limit and inside `root` once canonicalized.
-fn validate_file(root: &Path, path: &Path) -> Result<(), String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("{} is a symlink", path.display()));
+/// The components of a relative path that is only `Normal` names (no `..`, `.`, root, drive or empty path).
+fn normal_components(rel_path: &Path) -> Result<Vec<&OsStr>, String> {
+    let names: Vec<&OsStr> = rel_path
+        .components()
+        .map(|c| match c {
+            Component::Normal(n) => Ok(n),
+            _ => Err(format!("{} must be relative with no `..`, `.` or root", rel_path.display())),
+        })
+        .collect::<Result<_, _>>()?;
+    if names.is_empty() {
+        return Err(format!("{:?} is an empty path", rel_path.display().to_string()));
     }
+    Ok(names)
+}
+
+/// Regular-file check on an opened descriptor: no FIFO, directory, device or socket, and within `max_bytes`.
+fn check_regular(file: &File, shown: &Path, max_bytes: u64) -> Result<(), String> {
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", shown.display()))?;
     if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
+        return Err(format!("{} is not a regular file", shown.display()));
     }
-    if meta.len() > MAX_SPRITE_BYTES {
-        return Err(format!("{} is {} bytes, over the {MAX_SPRITE_BYTES} byte limit", path.display(), meta.len()));
-    }
-    let canon_root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
-    let canon_path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
-    if !canon_path.starts_with(&canon_root) {
-        return Err(format!("{} leaves the mod folder {}", path.display(), root.display()));
+    if meta.len() > max_bytes {
+        return Err(format!("{} is {} bytes, over the {max_bytes} byte limit", shown.display(), meta.len()));
     }
     Ok(())
 }
 
-fn read_entry(entry: &BrandFileEntry) -> Result<Vec<u8>, String> {
-    validate_file(&entry.mod_root, &entry.path)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-    let file = options.open(&entry.path).map_err(|e| format!("{}: {e}", entry.path.display()))?;
-    let meta = file.metadata().map_err(|e| format!("{}: {e}", entry.path.display()))?;
-    if !meta.is_file() || meta.len() > MAX_SPRITE_BYTES {
-        return Err(format!("{} is not a regular file within {MAX_SPRITE_BYTES} bytes", entry.path.display()));
+/// Opens `rel_path` below `mod_root` one `openat` at a time, so no parent directory or final file may be a symlink.
+#[cfg(unix)]
+fn open_confined_regular(mod_root: &Path, rel_path: &Path, max_bytes: u64) -> Result<File, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let shown = mod_root.join(rel_path);
+    let names = normal_components(rel_path)?;
+    let own = |fd: libc::c_int| -> Result<OwnedFd, String> {
+        // SAFETY: a non-negative `fd` was just returned by open/openat and nothing else owns it.
+        if fd < 0 { Err(format!("{}: {}", shown.display(), std::io::Error::last_os_error())) } else { Ok(unsafe { OwnedFd::from_raw_fd(fd) }) }
+    };
+    let c_name = |n: &OsStr| CString::new(n.as_bytes()).map_err(|_| format!("{} contains a NUL byte", shown.display()));
+    let root = c_name(mod_root.as_os_str())?;
+    // SAFETY: `root` is a valid NUL-terminated path.
+    let mut dir = own(unsafe { libc::open(root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })?;
+    let (last, parents) = names.split_last().ok_or_else(|| format!("{} is an empty path", shown.display()))?;
+    for name in parents {
+        let name = c_name(name)?;
+        // SAFETY: `dir` is an open directory descriptor and `name` a valid NUL-terminated single component.
+        dir = own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) })?;
     }
+    let name = c_name(last)?;
+    // SAFETY: as above; O_NONBLOCK keeps a FIFO from blocking the open, the regular-file check then refuses it.
+    let fd = own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK) })?;
+    let file = File::from(fd);
+    check_regular(&file, &shown, max_bytes)?;
+    Ok(file)
+}
+
+/// No `openat` here: the path must be plain, no link on the way, inside `mod_root` once canonicalized, then opened and re-checked.
+#[cfg(not(unix))]
+fn open_confined_regular(mod_root: &Path, rel_path: &Path, max_bytes: u64) -> Result<File, String> {
+    let names = normal_components(rel_path)?;
+    let mut path = mod_root.to_owned();
+    for name in &names {
+        path.push(name);
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("{} is a symlink", path.display()));
+        }
+    }
+    let canon_root = mod_root.canonicalize().map_err(|e| format!("{}: {e}", mod_root.display()))?;
+    let canon_path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(format!("{} leaves the mod folder {}", path.display(), mod_root.display()));
+    }
+    let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    check_regular(&file, &path, max_bytes)?;
+    Ok(file)
+}
+
+/// The whole confined regular file at `rel_path` below `mod_root`, read through one descriptor and bounded by `max_bytes`.
+fn read_confined_bytes(mod_root: &Path, rel_path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = open_confined_regular(mod_root, rel_path, max_bytes)?;
     let mut bytes = Vec::new();
-    file.take(MAX_SPRITE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", entry.path.display()))?;
-    if bytes.len() as u64 > MAX_SPRITE_BYTES {
-        return Err(format!("{} grew past the {MAX_SPRITE_BYTES} byte limit", entry.path.display()));
+    file.take(max_bytes + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", mod_root.join(rel_path).display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{} grew past the {max_bytes} byte limit", mod_root.join(rel_path).display()));
     }
     Ok(bytes)
 }
 
-/// A mod file named by `client.json`: relative, `.sprite`, no `..`, no root or drive, not a symlink, inside the mod.
-fn resolve_mod_file(root: &Path, rel: &str) -> Result<PathBuf, String> {
+/// A mod file named by `client.json`: relative, `.sprite`, no `..`, no root or drive. Whether it exists is checked on read.
+fn resolve_mod_file(rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
         return Err(format!("sprite path {rel:?} is not a relative path with forward slashes"));
     }
     let relative = Path::new(rel);
-    if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
-        return Err(format!("sprite path {rel:?} must be relative with no `..`, `.` or root"));
-    }
+    normal_components(relative).map_err(|_| format!("sprite path {rel:?} must be relative with no `..`, `.` or root"))?;
     let extension = relative.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     match extension.as_deref() {
         Some("sprite") => {}
         Some("png") => return Err(format!("sprite path {rel:?}: PNG is not supported, ship a SpA1 .sprite")),
         _ => return Err(format!("sprite path {rel:?} must end in .sprite")),
     }
-    let path = root.join(relative);
-    validate_file(root, &path)?;
-    Ok(path)
+    Ok(relative.to_owned())
 }
 
 fn only_keys(obj: &Map<String, Value>, allowed: &[&str], what: &str) -> Result<(), String> {
@@ -157,9 +209,9 @@ fn fit_of(obj: &Map<String, Value>, what: &str) -> Result<Option<BackdropFit>, S
     }
 }
 
-fn sprite_of(obj: &Map<String, Value>, root: &Path, what: &str) -> Result<PathBuf, String> {
+fn sprite_of(obj: &Map<String, Value>, what: &str) -> Result<PathBuf, String> {
     let rel = obj.get("sprite").and_then(Value::as_str).ok_or_else(|| format!("{what}.sprite must be a string"))?;
-    resolve_mod_file(root, rel).map_err(|e| format!("{what}: {e}"))
+    resolve_mod_file(rel).map_err(|e| format!("{what}: {e}"))
 }
 
 /// The mod id as a layout sprite name part: no separators, no `..`, so the key cannot leave `mod-brand/<id>/`.
@@ -184,7 +236,7 @@ fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candida
     if let Some(v) = login.get("backdrop") {
         let o = object(v, "login.backdrop")?;
         only_keys(o, &["sprite", "frame", "fit"], "login.backdrop")?;
-        let path = sprite_of(o, root, "login.backdrop")?;
+        let rel_path = sprite_of(o, "login.backdrop")?;
         let sheet = format!("mod-brand/{mod_id}/backdrop");
         let mut b = Backdrop::new(&sheet);
         if let Some(f) = frame_of(o, "login.backdrop")? {
@@ -193,13 +245,13 @@ fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candida
         if let Some(fit) = fit_of(o, "login.backdrop")? {
             b = b.with_fit(fit);
         }
-        c.files.insert(sprite_path(&sheet), BrandFileEntry { mod_root: root.to_owned(), path });
+        c.files.insert(sprite_path(&sheet), BrandFileEntry { mod_root: root.to_owned(), rel_path });
         c.brand = c.brand.with_backdrop(b);
     }
     if let Some(v) = login.get("logo") {
         let o = object(v, "login.logo")?;
         only_keys(o, &["sprite", "frame", "anchor", "pivot", "offset", "scale"], "login.logo")?;
-        let path = sprite_of(o, root, "login.logo")?;
+        let rel_path = sprite_of(o, "login.logo")?;
         let sheet = format!("mod-brand/{mod_id}/logo");
         let d = Logo::new(&sheet);
         let mut l = d.clone().with_placement(
@@ -214,10 +266,15 @@ fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candida
             let scale = v.as_f64().map(|s| s as f32).filter(|s| s.is_finite() && *s > 0.).ok_or("login.logo.scale must be a positive finite number")?;
             l = l.with_scale(scale);
         }
-        c.files.insert(sprite_path(&sheet), BrandFileEntry { mod_root: root.to_owned(), path });
+        c.files.insert(sprite_path(&sheet), BrandFileEntry { mod_root: root.to_owned(), rel_path });
         c.brand = c.brand.with_logo(l);
     }
     Ok(Some(c))
+}
+
+fn selection_log(id: &str, load_order: i32, shadowed: &[&str]) -> String {
+    let shadow = if shadowed.is_empty() { String::new() } else { format!("; shadowed: {}", shadowed.join(", ")) };
+    format!("login brand: selected mod '{id}' (load order {load_order}){shadow}")
 }
 
 /// The brand of the mod with the highest `load_order` (ties: id ascending) among those with a `"login"` section.
@@ -225,16 +282,19 @@ fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candida
 pub fn candidate_from_dirs(mods: &[ModDir]) -> Candidate {
     let mut with_login: Vec<(&ModDir, Result<Candidate, String>)> = Vec::new();
     for m in mods {
-        let path = m.dir.join("client.json");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        let config = Path::new("client.json");
+        let path = m.dir.join(config);
+        if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        let bytes = match read_confined_bytes(&m.dir, config, MAX_CLIENT_JSON_BYTES) {
+            Ok(b) => b,
             Err(e) => {
-                eprintln!("login brand: {}: {}: {e}", m.id, path.display());
+                eprintln!("login brand: {}: {e}", m.id);
                 continue;
             }
         };
-        match serde_json::from_str::<Value>(&text) {
+        match serde_json::from_slice::<Value>(&bytes) {
             Ok(json) => match parse_login(&m.id, &m.dir, &json) {
                 Ok(Some(c)) => with_login.push((m, Ok(c))),
                 Ok(None) => {}
@@ -247,10 +307,8 @@ pub fn candidate_from_dirs(mods: &[ModDir]) -> Candidate {
     with_login.sort_by(|a, b| b.0.load_order.cmp(&a.0.load_order).then_with(|| a.0.id.cmp(&b.0.id)));
     let mut sorted = with_login.into_iter();
     let Some((winner, result)) = sorted.next() else { return Candidate::default() };
-    let shadowed: Vec<String> = sorted.map(|(m, _)| m.id.clone()).collect();
-    if !shadowed.is_empty() {
-        eprintln!("login brand: {} wins (load order {}); shadowed: {}", winner.id, winner.load_order, shadowed.join(", "));
-    }
+    let shadowed: Vec<&str> = sorted.map(|(m, _)| m.id.as_str()).collect();
+    eprintln!("{}", selection_log(&winner.id, winner.load_order, &shadowed));
     match result {
         Ok(c) => c,
         Err(e) => {
@@ -387,7 +445,7 @@ mod tests {
     }
 
     fn entry(root: &Path, rel: &str) -> BrandFileEntry {
-        BrandFileEntry { mod_root: root.to_owned(), path: root.join(rel) }
+        BrandFileEntry { mod_root: root.to_owned(), rel_path: PathBuf::from(rel) }
     }
 
     fn files_with(dir: &TempDir, rel: &str) -> BrandFiles {
@@ -443,12 +501,11 @@ mod tests {
     }
 
     #[test]
-    fn paths_that_leave_the_mod_folder_are_refused() {
-        let dir = TempDir::new();
-        dir.write("art/ok.sprite", &sprite(4, 4));
-        assert!(resolve_mod_file(&dir.0, "art/ok.sprite").is_ok());
-        for bad in ["../outside.sprite", "art/../../outside.sprite", "/etc/passwd.sprite", "C:\\x.sprite", "art\\ok.sprite", "./art/ok.sprite", "", "art/missing.sprite"] {
-            assert!(resolve_mod_file(&dir.0, bad).is_err(), "{bad:?}");
+    fn paths_that_leave_the_mod_folder_are_refused_by_syntax_alone() {
+        assert_eq!(resolve_mod_file("art/ok.sprite").unwrap(), Path::new("art/ok.sprite"));
+        assert!(resolve_mod_file("art/not-on-disk-yet.sprite").is_ok(), "existence is checked on read, not in the schema");
+        for bad in ["../outside.sprite", "art/../../outside.sprite", "/etc/passwd.sprite", "C:\\x.sprite", "art\\ok.sprite", "./art/ok.sprite", "", "art/\0.sprite"] {
+            assert!(resolve_mod_file(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -461,10 +518,6 @@ mod tests {
         dir.write("art/ok.sprite", &sprite(4, 4));
         std::os::unix::fs::symlink(outside.0.join("secret.sprite"), dir.0.join("art/link.sprite")).unwrap();
         std::os::unix::fs::symlink(&outside.0, dir.0.join("linked")).unwrap();
-        for bad in ["art/link.sprite", "linked/secret.sprite"] {
-            assert!(resolve_mod_file(&dir.0, bad).is_err(), "{bad}");
-        }
-        // a link swapped in after the config was resolved is refused at read time
         let files = files_with(&dir, "art/link.sprite");
         assert!(files.read("data/hd/global/ui/mod-brand/example-mod/backdrop.sprite").is_err());
         let escaped = files_with(&dir, "linked/secret.sprite");
@@ -480,7 +533,6 @@ mod tests {
         assert_eq!(files_with(&dir, "art/big.sprite").read(key).unwrap().len() as u64, MAX_SPRITE_BYTES);
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_SPRITE_BYTES + 1).unwrap();
         assert!(files_with(&dir, "art/big.sprite").read(key).unwrap_err().contains("limit"));
-        assert!(resolve_mod_file(&dir.0, "art/big.sprite").unwrap_err().contains("limit"));
     }
 
     #[test]
@@ -493,7 +545,7 @@ mod tests {
             let err = parse(&dir, &json).unwrap_err();
             assert!(err.contains(".sprite"), "{rel}: {err}");
         }
-        assert!(resolve_mod_file(&dir.0, "art/login.png").unwrap_err().contains("PNG"));
+        assert!(resolve_mod_file("art/login.png").unwrap_err().contains("PNG"));
     }
 
     #[test]
@@ -656,5 +708,110 @@ mod tests {
         let kept = finalize_brand(candidate(both()), &a);
         assert!(kept.backdrop.is_some() && kept.logo.is_none());
         assert!(a.sheet("mod-brand/example-mod/backdrop").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_parent_directory_is_refused_by_the_descriptor_walk() {
+        let outside = TempDir::new();
+        outside.write("secret.sprite", &sprite(4, 4));
+        let dir = TempDir::new();
+        dir.write("real/ok.sprite", &sprite(4, 4));
+        dir.write("real/deep/ok.sprite", &sprite(4, 4));
+        std::os::unix::fs::symlink(&outside.0, dir.0.join("art")).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("real"), dir.0.join("alias")).unwrap();
+        for rel in ["art/secret.sprite", "alias/ok.sprite", "alias/deep/ok.sprite", "real/deep/../ok.sprite", "../x.sprite", "/x.sprite", ""] {
+            assert!(open_confined_regular(&dir.0, Path::new(rel), MAX_SPRITE_BYTES).is_err(), "{rel:?}");
+        }
+        for rel in ["real/ok.sprite", "real/deep/ok.sprite"] {
+            assert_eq!(read_confined_bytes(&dir.0, Path::new(rel), MAX_SPRITE_BYTES).unwrap(), sprite(4, 4), "{rel}");
+        }
+        let err = files_with(&dir, "art/secret.sprite").read("data/hd/global/ui/mod-brand/example-mod/backdrop.sprite").unwrap_err();
+        assert!(err.contains("art/secret.sprite"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_directory_is_refused_without_blocking() {
+        let dir = TempDir::new();
+        dir.write("art/real.sprite", &sprite(4, 4));
+        let fifo = std::ffi::CString::new(dir.0.join("art/fifo.sprite").to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a valid NUL-terminated path in a fresh temp folder.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::fs::create_dir(dir.0.join("art/folder.sprite")).unwrap();
+        for rel in ["art/fifo.sprite", "art/folder.sprite"] {
+            assert!(open_confined_regular(&dir.0, Path::new(rel), MAX_SPRITE_BYTES).unwrap_err().contains("not a regular file"), "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_oversized_logo_keeps_the_valid_backdrop_and_drops_only_the_logo() {
+        let config = login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}, "logo": {"sprite": "art/login-logo.sprite"}}));
+        for oversized in [false, true] {
+            let dir = TempDir::new();
+            let m = example_mod(&dir, &config);
+            let logo = dir.0.join("art/login-logo.sprite");
+            if oversized {
+                std::fs::OpenOptions::new().write(true).open(&logo).unwrap().set_len(MAX_SPRITE_BYTES + 1).unwrap();
+            } else {
+                std::fs::remove_file(&logo).unwrap();
+            }
+            let (files, candidate) = wrap_files_from_dirs(game(), &[m]);
+            assert!(candidate.brand.backdrop.is_some() && candidate.brand.logo.is_some(), "the schema alone does not touch the files");
+            let a = assets();
+            load_sheets(&a, &*files, &candidate);
+            let kept = finalize_brand(candidate, &a);
+            assert!(kept.backdrop.is_some(), "oversized={oversized}");
+            assert!(kept.logo.is_none(), "oversized={oversized}");
+            assert!(a.sheet("mod-brand/example-mod/logo").is_none());
+            assert!(kept.check(&a).is_ok());
+        }
+    }
+
+    /// Mirrors `Assets::sheet`: decode what the wrapped reader serves and cache it, or leave the sheet absent.
+    fn load_sheets(assets: &Assets, files: &dyn Files, candidate: &Candidate) {
+        for key in candidate.files.keys() {
+            let name = key.strip_prefix("data/hd/global/ui/").and_then(|k| k.strip_suffix(".sprite")).unwrap();
+            if let Ok(sheet) = files.read(key).and_then(|b| Sheet::decode(name, &b)) {
+                assets.insert_sheet(name, sheet);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_client_json_is_refused_and_gives_no_brand() {
+        let outside = TempDir::new();
+        let login = login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}}));
+        outside.write("client.json", login.to_string().as_bytes());
+        let dir = TempDir::new();
+        dir.write("art/login-backdrop.sprite", &sprite(8, 8));
+        std::os::unix::fs::symlink(outside.0.join("client.json"), dir.0.join("client.json")).unwrap();
+        let m = ModDir { id: "example-mod".into(), load_order: 0, dir: dir.0.clone() };
+        let c = candidate_from_dirs(&[m]);
+        assert!(c.brand.is_empty() && c.files.is_empty());
+        assert!(read_confined_bytes(&dir.0, Path::new("client.json"), MAX_CLIENT_JSON_BYTES).is_err());
+    }
+
+    #[test]
+    fn an_oversized_client_json_is_refused_and_one_at_the_limit_is_read() {
+        let dir = TempDir::new();
+        let mut text = login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}})).to_string();
+        dir.write("art/login-backdrop.sprite", &sprite(8, 8));
+        text.push_str(&" ".repeat(MAX_CLIENT_JSON_BYTES as usize - text.len()));
+        dir.write("client.json", text.as_bytes());
+        let m = ModDir { id: "example-mod".into(), load_order: 0, dir: dir.0.clone() };
+        assert!(candidate_from_dirs(&[m.clone()]).brand.backdrop.is_some());
+        text.push(' ');
+        dir.write("client.json", text.as_bytes());
+        assert!(read_confined_bytes(&dir.0, Path::new("client.json"), MAX_CLIENT_JSON_BYTES).unwrap_err().contains("limit"));
+        let c = candidate_from_dirs(&[m]);
+        assert!(c.brand.is_empty() && c.files.is_empty());
+    }
+
+    #[test]
+    fn the_selection_log_names_a_sole_winner_and_the_shadowed_mods() {
+        assert_eq!(selection_log("solo", 3, &[]), "login brand: selected mod 'solo' (load order 3)");
+        assert_eq!(selection_log("top", 9, &["a", "b"]), "login brand: selected mod 'top' (load order 9); shadowed: a, b");
     }
 }

@@ -208,6 +208,7 @@ mod startup_quic_tests {
             env_ca_cert: None,
             env_spki_pins: None,
             proof_profile: None,
+            proof_profile_env_invalid: false,
         };
         let err = missing_ca.activate(gateway_server).unwrap_err();
         if cfg!(feature = "quic") {
@@ -222,6 +223,7 @@ mod startup_quic_tests {
             env_ca_cert: None,
             env_spki_pins: None,
             proof_profile: None,
+            proof_profile_env_invalid: false,
         };
         let err = no_ca.activate(gateway_server).unwrap_err();
         if cfg!(feature = "quic") {
@@ -264,6 +266,7 @@ mod startup_quic_tests {
             env_ca_cert: None,
             env_spki_pins: None,
             proof_profile: profile,
+            proof_profile_env_invalid: false,
         };
         match pending.activate(target) {
             Ok(settings) => {

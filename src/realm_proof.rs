@@ -64,12 +64,12 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 mod quic;
 pub use quic::{
-    ENV_CA_CERT, ENV_SPKI_PINS, ENV_TRANSPORT, MAX_NODE_CANDIDATES, MAX_SPKI_PINS, PendingQuic, QuicCliOptions, QuicEnv, QuicPresetDefaults,
+    ENV_CA_CERT, ENV_SPKI_PINS, ENV_TRANSPORT, EnvVar, HandoffQuicPlan, MAX_NODE_CANDIDATES, MAX_SPKI_PINS, PendingQuic, QuicCliOptions, QuicEnv, QuicPresetDefaults,
     QuicSettings, QuicTarget, RealmDial, activate_online as activate_online_quic,
     activate_online_with_preset as activate_online_quic_with_preset, child_args as quic_child_args,
     configure_gateway as configure_quic_gateway, connect_realm_classic_routed, connect_realm_d2r_routed,
     connect_realm_quic, finish_quic_bncs, finish_quic_leave, gateway_endpoint_lost, preflight_gateway,
-    preflight_gateway_with_preset, same_realm,
+    plan_handoff_quic, preflight_gateway_with_preset, same_realm,
     proof_wanted as quic_proof_wanted, realm_dial, recover_gateway_endpoint, settings as quic_settings,
     startup_target as quic_startup_target, transport_policy, with_settings_for_test,
 };
@@ -583,15 +583,20 @@ impl RealmProofClientConfig {
         }
         let env_ca = std::env::var(ENV_CA).ok();
         let env_sn = std::env::var(ENV_SERVER_NAME).ok();
-        let env_profile = std::env::var(ENV_PROFILE).ok();
-        let env_transport = std::env::var(ENV_TRANSPORT).ok();
-        let env_ca_cert = std::env::var(ENV_CA_CERT).ok();
+        let env_profile = EnvVar::from_os(ENV_PROFILE);
+        let env_transport = EnvVar::from_os(ENV_TRANSPORT);
+        let env_ca_cert = EnvVar::from_os(ENV_CA_CERT);
+        // A non-Unicode QUIC variable is refused on online entry; here it must not demand a TCP CA or read as TCP-only.
+        let transport_text = match &env_transport {
+            Some(EnvVar::InvalidUtf8) => Some("dual"),
+            other => other.as_ref().and_then(EnvVar::text),
+        };
         let Some(resolved) = cli.resolve_paths_with_env(
             env_ca.as_deref(),
             env_sn.as_deref(),
-            env_profile.as_deref(),
-            env_transport.as_deref(),
-            env_ca_cert.as_deref(),
+            env_profile.as_ref().and_then(EnvVar::text),
+            transport_text,
+            env_ca_cert.as_ref().and_then(EnvVar::text),
         )?
         else {
             return Ok(None);
@@ -678,14 +683,17 @@ pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
             .map_err(|_| "login device args lock poisoned".to_owned())?;
         *login_guard = normalized_cli.login.clone();
     }
-    let env_transport = std::env::var(ENV_TRANSPORT).ok();
-    let env_ca_cert = std::env::var(ENV_CA_CERT).ok();
-    let env_spki_pins = std::env::var(ENV_SPKI_PINS).ok();
-    let env_profile = std::env::var(ENV_PROFILE).ok();
+    let env_transport = EnvVar::from_os(ENV_TRANSPORT);
+    let env_ca_cert = EnvVar::from_os(ENV_CA_CERT);
+    let env_spki_pins = EnvVar::from_os(ENV_SPKI_PINS);
+    let env_profile = EnvVar::from_os(ENV_PROFILE);
+    let proof_profile_env_invalid = !normalized_cli.disabled
+        && normalized_cli.profile_mode.is_none()
+        && matches!(env_profile, Some(EnvVar::InvalidUtf8));
     let proof_profile = if normalized_cli.disabled {
         None
     } else {
-        normalized_cli.resolve_profile_mode(env_profile.as_deref())?
+        normalized_cli.resolve_profile_mode(env_profile.as_ref().and_then(EnvVar::text))?
     };
     // Defer QUIC feature/CA validation until online realm entry so SP/LAN ignores QUIC config.
     quic::stage_pending(PendingQuic {
@@ -694,6 +702,7 @@ pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
         env_ca_cert,
         env_spki_pins,
         proof_profile,
+        proof_profile_env_invalid,
     })?;
     let loaded = RealmProofClientConfig::from_cli_and_env(&normalized_cli)?.map(Arc::new);
     let enabled = loaded.is_some();
@@ -1029,6 +1038,16 @@ pub fn login_device_args() -> LoginDeviceArgs {
 /// The realm-proof flags a spawned child needs to inherit this process's proof setup, without the login device flags:
 /// `--no-realm-proof`, the TCP proof trust, or only the QUIC `--realm-proof-profile`.
 pub fn child_proof_args() -> Vec<String> {
+    proof_args_with(quic::settings().proof_profile)
+}
+
+/// [`child_proof_args`] for a hand-off from offline play, where the QUIC settings are not activated yet: a CLI or
+/// environment `--realm-proof-profile` still sits in the staged startup inputs.
+pub fn pending_child_proof_args() -> Vec<String> {
+    proof_args_with(quic::pending_proof_profile())
+}
+
+fn proof_args_with(profile: Option<RealmProofProfileMode>) -> Vec<String> {
     if PROOF_DISABLED.load(Ordering::SeqCst) {
         return vec!["--no-realm-proof".to_owned()];
     }
@@ -1036,7 +1055,7 @@ pub fn child_proof_args() -> Vec<String> {
         return paths;
     }
     let mut out = Vec::new();
-    if let Some(mode) = quic::settings().proof_profile {
+    if let Some(mode) = profile {
         out.push("--realm-proof-profile".to_owned());
         out.push(mode.as_cli_value().to_owned());
     }

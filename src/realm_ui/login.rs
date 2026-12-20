@@ -41,6 +41,7 @@ use std::sync::Arc;
 
 use d2r_ui::assets::Assets;
 use d2r_ui::frontend::login::{self, Login, LoginEvent, Message};
+use d2r_ui::frontend::modal::Modal;
 use d2r_ui::frontend::text_input::TextKey;
 use d2r_ui::frontend::tree::Tree;
 use d2r_ui::draw::Rect;
@@ -398,6 +399,7 @@ pub(super) fn reply(front: &mut Frontend, r: Reply) -> Option<Reply> {
                     eprintln!("realm: sign-in saved to {} (password {})", path.display(), if saved { PASSWORD_BACKEND } else { "not saved" });
                     if let Some(why) = note {
                         eprintln!("realm: the password was not saved ({why}); the account name was");
+                        front.notice = Some(Modal::message(format!("The account name was saved, but the password could not be saved: {why}")));
                     }
                 }
                 Ok(None) => {}
@@ -753,6 +755,43 @@ mod tests {
         store(&dir, "realm.test", "acc", None).expect("store");
         assert_eq!(load(&dir, "realm.test"), Some(Saved { account: "acc".into(), password: None }));
         assert!(!dir.join("realm-login1300.key").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_seal_failure_after_the_account_reply_shows_a_notice() {
+        use super::super::Frontend;
+        let dir = temp("seal-notice");
+        std::fs::create_dir_all(dir.join("realm-login1300.key")).unwrap();
+        let mut f = Frontend { login: Some(bare_login("realm.test")), ..Frontend::default() };
+        {
+            let st = f.login.as_mut().unwrap();
+            st.save_dir = Some(dir.clone());
+            st.form.account.set_text("acc");
+            st.form.set_password("pw");
+            st.form.save_password = true;
+            st.signing_in = Some("acc".into());
+        }
+        f.reply(Reply::Account("acc".into()));
+        assert!(f.login.is_none());
+        let notice = f.notice.as_ref().expect("a visible notice when the password could not be sealed");
+        assert!(notice.prompt.starts_with("The account name was saved, but the password could not be saved: "), "{}", notice.prompt);
+        assert_eq!(load(&dir, "realm.test"), Some(Saved { account: "acc".into(), password: None }));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // no password requested: no notice
+        let dir = temp("seal-quiet");
+        let mut f = Frontend { login: Some(bare_login("realm.test")), ..Frontend::default() };
+        {
+            let st = f.login.as_mut().unwrap();
+            st.save_dir = Some(dir.clone());
+            st.form.account.set_text("acc");
+            st.form.save_password = false;
+            st.signing_in = Some("acc".into());
+        }
+        f.reply(Reply::Account("acc".into()));
+        assert!(f.notice.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

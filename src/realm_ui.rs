@@ -2134,10 +2134,13 @@ impl App {
             SelectEvent::GameSettings => crate::ui::menu::open_online_game_settings(&mut self.overlay),
             SelectEvent::Roster(RosterTab::Online) if self.front.select.tcpip.is_some() => match online_preset::current() {
                 Some(online_preset::PresetState::Refused(err)) => self.front.notice = Some(Modal::message(err.clone())),
-                Some(online_preset::PresetState::Valid(preset)) => {
-                    online_handoff::arm(online_handoff::args(preset, &online_handoff::HandoffContext::from_process()));
-                    self.front.exit = true;
-                }
+                Some(online_preset::PresetState::Valid(preset)) => match online_handoff::prepare(preset) {
+                    Ok(launch) => {
+                        online_handoff::arm(launch);
+                        self.front.exit = true;
+                    }
+                    Err(err) => self.front.notice = Some(Modal::message(err)),
+                },
                 None => {}
             },
             SelectEvent::Cinematics | SelectEvent::Credits if cinema::available(&self.front) && !self.intro.active() => {

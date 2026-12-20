@@ -1,9 +1,15 @@
 //! The unix sealed store of the saved sign-in password: ChaCha20-Poly1305 keyed to the Linux user and machine (`login.rs` module note).
+//! One transaction (read, seal, commit, key cleanup) runs under an exclusive `flock` of `realm-login1300.lock`; a load holds it shared.
+//! The settings folder is opened and checked once; every later file operation is relative to that descriptor.
 
-use std::fs::{File, OpenOptions};
+use std::ffi::CString;
+use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -15,6 +21,8 @@ use super::{from_hex, path, to_hex, Saved};
 
 /// The salt file next to [`super::SAVE_FILE`].
 const KEY_FILE: &str = "realm-login1300.key";
+/// The interprocess lock next to [`super::SAVE_FILE`]; never removed, so every process locks the same file.
+const LOCK_FILE: &str = "realm-login1300.lock";
 const ALG: &str = "chacha20poly1305";
 const FORMAT: u64 = 1;
 const DOMAIN: &[u8] = b"d2r realm login1300 v1";
@@ -22,6 +30,8 @@ const SALT_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 /// No saved-sign-in file is larger than this.
 const MAX_FILE: u64 = 1 << 20;
+/// Temporary names tried before a write gives up.
+const TEMP_TRIES: usize = 64;
 const MACHINE_ID_FILES: [&str; 2] = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
 
 /// What the key is bound to; injected by the tests.
@@ -50,6 +60,198 @@ fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Runs a libc call that returns `-1` on error, again after `EINTR`.
+fn cvt(mut call: impl FnMut() -> libc::c_int) -> io::Result<libc::c_int> {
+    loop {
+        let r = call();
+        if r >= 0 {
+            return Ok(r);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+fn c_str(bytes: &[u8]) -> io::Result<CString> {
+    CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn fail(what: &Path, e: io::Error) -> String {
+    match e.raw_os_error() {
+        Some(libc::ELOOP) => format!("{} is a symbolic link", what.display()),
+        _ => format!("{}: {e}", what.display()),
+    }
+}
+
+/// Opens `name` relative to `dirfd`; the descriptor closes with the returned file.
+fn open_at(dirfd: RawFd, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<File> {
+    let name = c_str(name.as_bytes())?;
+    // SAFETY: `name` is a NUL-terminated string that outlives the call.
+    let fd = cvt(|| unsafe { libc::openat(dirfd, name.as_ptr(), flags, libc::c_uint::from(mode)) })?;
+    // SAFETY: openat returned a new descriptor that nothing else owns.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Temporary names for `name`: this process and a counter, with no random numbers.
+fn temp_names(name: &str) -> impl Iterator<Item = String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = name.to_string();
+    std::iter::repeat_with(move || format!("{name}.tmp.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// The settings folder, held by descriptor (opened without following a link, checked once).
+struct Dir {
+    file: File,
+    path: PathBuf,
+}
+
+impl Dir {
+    fn open(path: &Path) -> io::Result<Dir> {
+        let c = c_str(path.as_os_str().as_bytes())?;
+        // SAFETY: `c` is a NUL-terminated string that outlives the call.
+        let fd = cvt(|| unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) })?;
+        // SAFETY: open returned a new descriptor that nothing else owns.
+        Ok(Dir { file: File::from(unsafe { OwnedFd::from_raw_fd(fd) }), path: path.to_path_buf() })
+    }
+
+    /// The folder for a store: created, a real directory of ours, made `0700`.
+    fn create(path: &Path) -> Result<Dir, String> {
+        std::fs::create_dir_all(path).map_err(|e| fail(path, e))?;
+        let dir = Dir::open(path).map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => format!("{} is not a directory", path.display()),
+            _ => fail(path, e),
+        })?;
+        let meta = dir.file.metadata().map_err(|e| fail(path, e))?;
+        if !meta.file_type().is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+        if meta.uid() != euid() {
+            return Err(format!("{} is owned by another user", path.display()));
+        }
+        if meta.mode() & 0o077 != 0 {
+            dir.file.set_permissions(std::fs::Permissions::from_mode(0o700)).map_err(|e| fail(path, e))?;
+        }
+        Ok(dir)
+    }
+
+    /// The folder for a load; `Ok(None)`: there is none.
+    fn existing(path: &Path) -> Result<Option<Dir>, String> {
+        match Dir::open(path) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail(path, e)),
+        }
+    }
+
+    fn raw(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+
+    fn shown(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    /// Takes the lock of this folder until the returned file is dropped. A shared lock (a load) needs the lock file to exist: `Ok(None)` without it.
+    fn lock(&self, exclusive: bool) -> Result<Option<File>, String> {
+        let shown = self.shown(LOCK_FILE);
+        let common = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let opened = if exclusive {
+            open_at(self.raw(), LOCK_FILE, libc::O_RDWR | libc::O_CREAT | common, 0o600)
+        } else {
+            match open_at(self.raw(), LOCK_FILE, libc::O_RDONLY | common, 0) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                other => other,
+            }
+        };
+        let file = opened.map_err(|e| fail(&shown, e))?;
+        let meta = file.metadata().map_err(|e| fail(&shown, e))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{} is not a regular file", shown.display()));
+        }
+        if meta.uid() != euid() {
+            return Err(format!("{} is owned by another user", shown.display()));
+        }
+        if exclusive && meta.mode() & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|e| fail(&shown, e))?;
+        }
+        let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+        // SAFETY: the descriptor is open for the whole call.
+        cvt(|| unsafe { libc::flock(file.as_raw_fd(), op) }).map_err(|e| fail(&shown, e))?;
+        Ok(Some(file))
+    }
+
+    /// Reads a regular file of ours opened with `O_NOFOLLOW | O_NONBLOCK` (the caller judges the mode); `Ok(None)`: no such file.
+    fn read_private(&self, name: &str) -> Result<Option<(Zeroizing<Vec<u8>>, u32)>, String> {
+        let shown = self.shown(name);
+        let mut f = match open_at(self.raw(), name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK, 0) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(fail(&shown, e)),
+        };
+        let meta = f.metadata().map_err(|e| fail(&shown, e))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{} is not a regular file", shown.display()));
+        }
+        if meta.uid() != euid() {
+            return Err(format!("{} is owned by another user", shown.display()));
+        }
+        if meta.len() > MAX_FILE {
+            return Err(format!("{} is too large", shown.display()));
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize + 1));
+        Read::by_ref(&mut f).take(MAX_FILE).read_to_end(&mut bytes).map_err(|e| fail(&shown, e))?;
+        Ok(Some((bytes, meta.mode())))
+    }
+
+    fn unlink(&self, name: &str) -> io::Result<()> {
+        let c = c_str(name.as_bytes())?;
+        // SAFETY: `c` is a NUL-terminated string that outlives the call.
+        cvt(|| unsafe { libc::unlinkat(self.raw(), c.as_ptr(), 0) }).map(drop)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        let (from, to) = (c_str(from.as_bytes())?, c_str(to.as_bytes())?);
+        // SAFETY: both are NUL-terminated strings that outlive the call.
+        cvt(|| unsafe { libc::renameat(self.raw(), from.as_ptr(), self.raw(), to.as_ptr()) }).map(drop)
+    }
+
+    /// Writes `name` as `0600` through a temporary file and `renameat`.
+    fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        self.write_atomic_via(name, |f| f.write_all(bytes))
+    }
+
+    fn write_atomic_via(&self, name: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<PathBuf, String> {
+        self.write_atomic_with(name, temp_names(name), write)
+    }
+
+    /// `candidates` are the temporary names to try: one that exists is skipped (`O_EXCL`).
+    fn write_atomic_with(&self, name: &str, candidates: impl Iterator<Item = String>, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<PathBuf, String> {
+        let target = self.shown(name);
+        let mut created = None;
+        for tmp in candidates.take(TEMP_TRIES) {
+            match open_at(self.raw(), &tmp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600) {
+                Ok(f) => {
+                    created = Some((tmp, f));
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(e) => return Err(fail(&self.shown(&tmp), e)),
+            }
+        }
+        let Some((tmp, mut f)) = created else { return Err(format!("{}: no free temporary file name", target.display())) };
+        let done = write(&mut f).and_then(|()| f.sync_all()).and_then(|()| self.rename(&tmp, name));
+        if let Err(e) = done {
+            drop(f);
+            let _ = self.unlink(&tmp);
+            return Err(fail(&target, e));
+        }
+        self.file.sync_all().map_err(|e| fail(&self.path, e))?;
+        Ok(target)
+    }
+}
+
 /// The saved sign-in for `server`; the password is dropped, with a message, when it cannot be trusted or opened.
 pub(super) fn load(dir: &Path, server: &str) -> Option<Saved> {
     load_with(&Binding::current(), dir, server)
@@ -61,14 +263,23 @@ pub(super) fn store(dir: &Path, server: &str, account: &str, password: Option<&s
 }
 
 fn load_with(binding: &Binding, dir: &Path, server: &str) -> Option<Saved> {
-    let file = path(dir);
-    let (bytes, mode) = match read_private(&file) {
+    let refused = |e: String| {
+        eprintln!("realm: the saved sign-in {e}; type it again");
+        None
+    };
+    let dir = match Dir::existing(dir) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return None,
+        Err(e) => return refused(e),
+    };
+    let _lock = match dir.lock(false) {
+        Ok(lock) => lock,
+        Err(e) => return refused(e),
+    };
+    let (bytes, mode) = match dir.read_private(super::SAVE_FILE) {
         Ok(Some(read)) => read,
         Ok(None) => return None,
-        Err(e) => {
-            eprintln!("realm: the saved sign-in {e}; type it again");
-            return None;
-        }
+        Err(e) => return refused(e),
     };
     let v: Value = serde_json::from_slice(&bytes).ok()?;
     let entry = v.get("servers")?.get(server)?;
@@ -78,7 +289,7 @@ fn load_with(binding: &Binding, dir: &Path, server: &str) -> Option<Saved> {
             eprintln!("realm: saved sign-in has unsafe permissions (mode {:04o}); type it again", mode & 0o7777);
             None
         } else {
-            match open_password(binding, dir, server, &account, sealed) {
+            match open_password(binding, &dir, server, &account, sealed) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     eprintln!("realm: the saved password was dropped ({e}); type it again");
@@ -96,8 +307,9 @@ fn load_with(binding: &Binding, dir: &Path, server: &str) -> Option<Saved> {
 }
 
 fn store_with(binding: &Binding, dir: &Path, server: &str, account: &str, password: Option<&str>) -> Result<(PathBuf, Option<String>), String> {
-    let file = path(dir);
-    let mut v: Value = match read_private(&file) {
+    let dir = Dir::create(dir)?;
+    let _lock = dir.lock(true)?;
+    let mut v: Value = match dir.read_private(super::SAVE_FILE) {
         Ok(Some((bytes, _))) => serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
         Ok(None) => json!({}),
         Err(e) => {
@@ -105,39 +317,42 @@ fn store_with(binding: &Binding, dir: &Path, server: &str, account: &str, passwo
             json!({})
         }
     };
+    if !v.is_object() {
+        v = json!({});
+    }
     if !v.get("servers").is_some_and(Value::is_object) {
         v["servers"] = json!({});
     }
     let mut entry = json!({ "account": account });
     let mut note = None;
     if let Some(p) = password {
-        match seal_password(binding, dir, server, account, p) {
+        match seal_password(binding, &dir, server, account, p) {
             Ok(sealed) => entry["password_sealed"] = sealed,
             Err(e) => note = Some(e),
         }
     }
     v["servers"][server] = entry;
     let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    write_private_atomic(dir, super::SAVE_FILE, text.as_bytes())?;
+    dir.write_atomic(super::SAVE_FILE, text.as_bytes())?;
     let any_sealed = v["servers"].as_object().is_some_and(|s| s.values().any(|e| e.get("password_sealed").is_some()));
     if !any_sealed {
-        match std::fs::remove_file(dir.join(KEY_FILE)) {
+        match dir.unlink(KEY_FILE) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("realm: {}: {e}", dir.join(KEY_FILE).display()),
+            Err(e) => eprintln!("realm: {}: {e}", dir.shown(KEY_FILE).display()),
         }
     }
-    Ok((file, note))
+    Ok((path(&dir.path), note))
 }
 
-fn seal_password(binding: &Binding, dir: &Path, server: &str, account: &str, password: &str) -> Result<Value, String> {
+fn seal_password(binding: &Binding, dir: &Dir, server: &str, account: &str, password: &str) -> Result<Value, String> {
     let machine_id = binding.machine_id()?;
     let salt = salt_for_seal(dir)?;
     let key = derive_key(machine_id, binding.uid, &salt);
     seal(&key, server, account, password.as_bytes())
 }
 
-fn open_password(binding: &Binding, dir: &Path, server: &str, account: &str, sealed: &Value) -> Result<String, String> {
+fn open_password(binding: &Binding, dir: &Dir, server: &str, account: &str, sealed: &Value) -> Result<String, String> {
     if sealed.get("v").and_then(Value::as_u64) != Some(FORMAT) {
         return Err(format!("unknown sealed format {}", sealed.get("v").map_or("(none)".into(), Value::to_string)));
     }
@@ -194,10 +409,11 @@ fn unseal(key: &[u8; 32], server: &str, account: &str, sealed: &Value) -> Result
     Ok(Zeroizing::new(plain))
 }
 
+
 /// The salt of an existing key file; refuses an untrusted one.
-fn salt_for_open(dir: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let file = dir.join(KEY_FILE);
-    match read_private(&file) {
+fn salt_for_open(dir: &Dir) -> Result<Zeroizing<Vec<u8>>, String> {
+    let file = dir.shown(KEY_FILE);
+    match dir.read_private(KEY_FILE) {
         Ok(Some((salt, mode))) => check_salt(&file, salt, mode),
         Ok(None) => Err(format!("{} is missing", file.display())),
         Err(e) => Err(format!("the key file {e}")),
@@ -205,14 +421,14 @@ fn salt_for_open(dir: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 }
 
 /// The salt for sealing: the existing key file, else a new one. An untrusted key file is refused, not replaced.
-fn salt_for_seal(dir: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let file = dir.join(KEY_FILE);
-    match read_private(&file) {
+fn salt_for_seal(dir: &Dir) -> Result<Zeroizing<Vec<u8>>, String> {
+    let file = dir.shown(KEY_FILE);
+    match dir.read_private(KEY_FILE) {
         Ok(Some((salt, mode))) => check_salt(&file, salt, mode),
         Ok(None) => {
             let mut salt = Zeroizing::new(vec![0u8; SALT_LEN]);
             getrandom::fill(&mut salt).map_err(|e| format!("no random numbers ({e})"))?;
-            write_private_atomic(dir, KEY_FILE, &salt)?;
+            dir.write_atomic(KEY_FILE, &salt)?;
             Ok(salt)
         }
         Err(e) => Err(format!("the key file {e}; delete it to seal a new password")),
@@ -227,62 +443,6 @@ fn check_salt(file: &Path, salt: Zeroizing<Vec<u8>>, mode: u32) -> Result<Zeroiz
         return Err(format!("the key file {} is malformed; delete it to seal a new password", file.display()));
     }
     Ok(salt)
-}
-
-/// Reads a regular file of ours opened with `O_NOFOLLOW` (the caller judges the mode); `Ok(None)`: no such file.
-fn read_private(file: &Path) -> Result<Option<(Zeroizing<Vec<u8>>, u32)>, String> {
-    let mut f = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(file) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(format!("{} is a symbolic link", file.display())),
-        Err(e) => return Err(format!("{}: {e}", file.display())),
-    };
-    let meta = f.metadata().map_err(|e| format!("{}: {e}", file.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", file.display()));
-    }
-    if meta.uid() != euid() {
-        return Err(format!("{} is owned by another user", file.display()));
-    }
-    if meta.len() > MAX_FILE {
-        return Err(format!("{} is too large", file.display()));
-    }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize + 1));
-    Read::by_ref(&mut f).take(MAX_FILE).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-    Ok(Some((bytes, meta.mode())))
-}
-
-/// Writes `dir/name` as `0600` through a temp file and `rename`; the folder is a real directory of ours, `0700`.
-fn write_private_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    write_private_atomic_via(dir, name, |f| f.write_all(bytes))
-}
-
-fn write_private_atomic_via(dir: &Path, name: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<PathBuf, String> {
-    let fail = |what: &Path, e: io::Error| format!("{}: {e}", what.display());
-    std::fs::create_dir_all(dir).map_err(|e| fail(dir, e))?;
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| fail(dir, e))?;
-    if !meta.file_type().is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    if meta.uid() != euid() {
-        return Err(format!("{} is owned by another user", dir.display()));
-    }
-    if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| fail(dir, e))?;
-    }
-    let mut rand = [0u8; 8];
-    getrandom::fill(&mut rand).map_err(|e| format!("no random numbers ({e})"))?;
-    let tmp = dir.join(format!("{name}.tmp.{}.{}", std::process::id(), to_hex(&rand)));
-    let target = dir.join(name);
-    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&tmp).map_err(|e| fail(&tmp, e))?;
-    let done = write(&mut f).and_then(|()| f.sync_all()).and_then(|()| std::fs::rename(&tmp, &target));
-    if let Err(e) = done {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(fail(&target, e));
-    }
-    File::open(dir).and_then(|d| d.sync_all()).map_err(|e| fail(dir, e))?;
-    Ok(target)
 }
 
 #[cfg(test)]
@@ -487,7 +647,8 @@ mod tests {
         store_with(&b, &dir, "realm.test", "acc", Some(PHRASE)).unwrap();
         let file = dir.join(super::super::SAVE_FILE);
         let before = std::fs::read(&file).unwrap();
-        let err = write_private_atomic_via(&dir, super::super::SAVE_FILE, |f| {
+        let held = Dir::create(&dir).unwrap();
+        let err = held.write_atomic_via(super::super::SAVE_FILE, |f| {
             f.write_all(b"partial")?;
             Err(io::Error::other("injected"))
         });
@@ -497,7 +658,7 @@ mod tests {
         // a failure at the rename (the target is a non-empty directory) cleans up too
         let blocked = dir.join("blocked");
         std::fs::create_dir_all(blocked.join("inner")).unwrap();
-        assert!(write_private_atomic(&dir, "blocked", b"x").is_err());
+        assert!(held.write_atomic("blocked", b"x").is_err());
         assert!(tmp_files(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -526,6 +687,137 @@ mod tests {
         assert!(!dir.join(KEY_FILE).exists());
         assert_eq!(load_with(&no_id, &dir, "realm.test"), Some(Saved { account: "acc".into(), password: None }));
         assert_eq!(load_with(&here(), &dir, "realm.test"), Some(Saved { account: "acc".into(), password: None }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_stores_for_different_servers_lose_nothing_and_share_one_salt() {
+        let dir = temp("concurrent");
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    for round in 0..4 {
+                        let (server, pw) = (format!("server{t}"), format!("pw{t}-{round}"));
+                        store_with(&here(), &dir, &server, &format!("acc{t}"), Some(&pw)).unwrap();
+                        let seen = load_with(&here(), &dir, &server).unwrap();
+                        assert_eq!(seen.password.as_deref(), Some(pw.as_str()), "{server} round {round}");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut sealed = sealed_entries(&dir);
+        sealed.sort();
+        assert_eq!(sealed, (0..8).map(|t| format!("server{t}")).collect::<Vec<_>>());
+        for t in 0..8 {
+            assert_eq!(load_with(&here(), &dir, &format!("server{t}")).unwrap().password, Some(format!("pw{t}-3")), "server{t} keeps its password under the one salt");
+        }
+        assert_eq!(mode(&dir.join(LOCK_FILE)), 0o600);
+        assert!(tmp_files(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_held_exclusive_lock_blocks_a_store_and_a_load_until_released() {
+        let dir = temp("lock-blocks");
+        store_with(&here(), &dir, "realm.test", "acc", Some(PHRASE)).unwrap();
+        let held = Dir::create(&dir).unwrap();
+        let lock = held.lock(true).unwrap();
+        let (done, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let (dir, done) = (dir.clone(), done.clone());
+            std::thread::spawn(move || {
+                let loaded = load_with(&here(), &dir, "realm.test");
+                done.send("load").unwrap();
+                loaded
+            })
+        };
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "a load ran under the exclusive lock");
+        drop(lock);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "load");
+        assert_eq!(worker.join().unwrap().unwrap().password.as_deref(), Some(PHRASE));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_symlinked_lock_file_is_refused() {
+        let dir = temp("lock-link");
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        symlink(&victim, dir.join(LOCK_FILE)).unwrap();
+        assert!(store_with(&here(), &dir, "realm.test", "acc", None).is_err_and(|e| e.contains("symbolic link")));
+        assert_eq!(load_with(&here(), &dir, "realm.test"), None);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_non_object_json_root_is_replaced_not_a_panic() {
+        for (i, root) in ["[]", "123", "\"hi\"", "null", "true", "[{\"servers\":1}]"].into_iter().enumerate() {
+            let dir = temp(&format!("root{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(super::super::SAVE_FILE);
+            std::fs::write(&file, root).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(load_with(&here(), &dir, "realm.test"), None, "{root}");
+            store_with(&here(), &dir, "realm.test", "acc", Some(PHRASE)).unwrap();
+            assert_eq!(json_of(&dir)["servers"]["realm.test"]["account"], "acc", "{root}");
+            assert_eq!(load_with(&here(), &dir, "realm.test").unwrap().password.as_deref(), Some(PHRASE), "{root}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_the_files_is_refused_without_blocking() {
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let dir = temp("fifo");
+            std::fs::create_dir_all(&dir).unwrap();
+            let fifo = |name: &str| {
+                let c = CString::new(dir.join(name).as_os_str().as_bytes()).unwrap();
+                // SAFETY: `c` is a NUL-terminated path that outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            };
+            fifo(super::super::SAVE_FILE);
+            fifo(KEY_FILE);
+            let held = Dir::existing(&dir).unwrap().unwrap();
+            assert!(held.read_private(super::super::SAVE_FILE).is_err_and(|e| e.contains("not a regular file")));
+            assert!(held.read_private(KEY_FILE).is_err_and(|e| e.contains("not a regular file")));
+            assert_eq!(load_with(&here(), &dir, "realm.test"), None);
+            let (_, note) = store_with(&here(), &dir, "realm.test", "acc", Some(PHRASE)).unwrap();
+            assert!(note.is_some_and(|n| n.contains("not a regular file")), "the key FIFO is refused");
+            assert!(std::fs::metadata(dir.join(super::super::SAVE_FILE)).unwrap().file_type().is_file(), "the JSON FIFO is replaced");
+            let _ = std::fs::remove_dir_all(&dir);
+            done.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("opening a FIFO blocked");
+    }
+
+    #[test]
+    fn a_taken_temporary_name_is_skipped_and_no_random_numbers_are_needed() {
+        let dir = temp("tmpnames");
+        let held = Dir::create(&dir).unwrap();
+        let (a, b) = (dir.join("x.tmp.taken.0"), dir.join("x.tmp.taken.1"));
+        std::fs::write(&a, "mine").unwrap();
+        symlink("/nonexistent-target", &b).unwrap();
+        let names = ["x.tmp.taken.0", "x.tmp.taken.1", "x.tmp.taken.2"].map(String::from);
+        let target = held.write_atomic_with("x", names.into_iter(), |f| f.write_all(b"payload")).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine", "a name that exists is never written");
+        assert!(std::fs::symlink_metadata(&b).unwrap().file_type().is_symlink());
+        assert!(!dir.join("x.tmp.taken.2").exists());
+        // every candidate taken: refused, nothing written
+        let all_taken = std::iter::repeat("x.tmp.taken.0".to_string());
+        assert!(held.write_atomic_with("y", all_taken, |f| f.write_all(b"z")).is_err_and(|e| e.contains("no free temporary")));
+        assert!(!dir.join("y").exists());
+        // the production names are distinct per call
+        let mut seen: Vec<String> = temp_names("n").take(5).collect();
+        seen.dedup();
+        assert_eq!(seen.len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

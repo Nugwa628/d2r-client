@@ -103,7 +103,7 @@ fn malformed_quic_flags_fail_closed() {
 }
 
 fn env<'a>(transport: Option<&'a str>, ca_cert: Option<&'a str>, spki_pins: Option<&'a str>) -> QuicEnv<'a> {
-    QuicEnv { transport, ca_cert, spki_pins }
+    QuicEnv { transport: transport.map(EnvRef::Value), ca_cert: ca_cert.map(EnvRef::Value), spki_pins: spki_pins.map(EnvRef::Value) }
 }
 
 fn resolve(cli: &QuicCliOptions, env: QuicEnv<'_>, preset: Option<&QuicPresetDefaults>) -> Result<QuicSettings, String> {
@@ -577,13 +577,7 @@ fn pure_quic_proof_profile_does_not_require_legacy_tcp_ca() {
     assert_eq!(cli.resolve_paths_with(None, None, None).unwrap(), None);
 
     let proof_profile = cli.resolve_profile_mode(None).unwrap();
-    let pending = PendingQuic {
-        cli: cli.quic,
-        env_transport: None,
-        env_ca_cert: None,
-        env_spki_pins: None,
-        proof_profile,
-    };
+    let pending = PendingQuic { cli: cli.quic, proof_profile, ..Default::default() };
     if let Some(settings) = expect_policy(pending.activate(Some("realm.example")), TransportPolicy::QuicOnly) {
         assert_eq!(settings.proof_profile, Some(RealmProofProfileMode::D2r));
         assert!(!settings.realm_roots_der.is_empty());
@@ -593,6 +587,173 @@ fn pure_quic_proof_profile_does_not_require_legacy_tcp_ca() {
     let mut orphan = args(&["--realm-proof-profile", "d2r", "realm"]);
     let orphan_cli = take_startup_flags(&mut orphan).unwrap();
     assert!(orphan_cli.resolve_paths_with(None, None, None).is_err());
+}
+
+const INVALID: Option<EnvRef<'static>> = Some(EnvRef::InvalidUtf8);
+
+fn invalid_env(transport: Option<&'static str>, ca_cert: bool, spki_pins: bool) -> QuicEnv<'static> {
+    QuicEnv {
+        transport: transport.map(EnvRef::Value),
+        ca_cert: ca_cert.then_some(EnvRef::InvalidUtf8),
+        spki_pins: spki_pins.then_some(EnvRef::InvalidUtf8),
+    }
+}
+
+fn cli_quic_only() -> QuicCliOptions {
+    QuicCliOptions { transport: Some(TransportPolicy::QuicOnly), ..Default::default() }
+}
+
+#[test]
+fn env_vars_keep_non_unicode_values_and_convert_from_text() {
+    assert_eq!(EnvVar::from("x"), EnvVar::Value("x".into()));
+    assert_eq!(EnvVar::InvalidUtf8.text(), None);
+    assert_eq!(EnvVar::Value("x".into()).text(), Some("x"));
+    assert_eq!(EnvVar::from_os("D2R_REALM_TEST_VAR_THAT_IS_NEVER_SET"), None);
+    assert_eq!(EnvRef::InvalidUtf8.text(ENV_CA_CERT).unwrap_err(), "D2R_REALM_CA_CERT is not valid UTF-8");
+}
+
+#[cfg(unix)]
+#[test]
+fn from_os_reports_a_non_unicode_process_variable() {
+    use std::os::unix::ffi::OsStringExt;
+    let name = "D2R_REALM_TEST_NON_UNICODE_VAR";
+    // SAFETY: the variable is private to this test and no other test reads it.
+    unsafe { std::env::set_var(name, std::ffi::OsString::from_vec(vec![0x66, 0xff, 0x6f])) };
+    assert_eq!(EnvVar::from_os(name), Some(EnvVar::InvalidUtf8));
+    unsafe { std::env::remove_var(name) };
+}
+
+#[test]
+fn a_winning_non_unicode_transport_fails_closed_and_a_cli_transport_never_reads_it() {
+    let none = QuicCliOptions::default();
+    let env = QuicEnv { transport: INVALID, ..Default::default() };
+    assert_eq!(resolve(&none, env, None).unwrap_err(), "D2R_REALM_TRANSPORT is not valid UTF-8");
+    assert_eq!(QuicSettings::plan_handoff(&none, env, None).unwrap_err(), "D2R_REALM_TRANSPORT is not valid UTF-8");
+    let tcp = QuicCliOptions { transport: Some(TransportPolicy::Tcp), ..Default::default() };
+    expect_policy(resolve(&tcp, env, None), TransportPolicy::Tcp).unwrap();
+    // The preset is the lowest layer, so an invalid env transport still wins over it.
+    let quic_preset = preset(true, None, &[]);
+    assert!(resolve(&none, env, Some(&quic_preset)).unwrap_err().contains("not valid UTF-8"));
+}
+
+#[test]
+fn non_unicode_ca_and_pins_are_ignored_with_the_warning_under_tcp() {
+    let none = QuicCliOptions::default();
+    for env in [invalid_env(None, true, true), invalid_env(Some("tcp"), true, true)] {
+        let settings = resolve(&none, env, None).unwrap();
+        assert_eq!(settings.policy, TransportPolicy::Tcp);
+        assert!(settings.realm_roots_der.is_empty() && settings.spki_pins.is_empty());
+        assert_eq!(env_ignored_under_tcp(&none, env), [ENV_SPKI_PINS, ENV_CA_CERT]);
+        let plan = QuicSettings::plan_handoff(&none, env, None).unwrap();
+        assert_eq!(plan, HandoffQuicPlan { policy: TransportPolicy::Tcp, ca_certs: Vec::new(), spki_pins_hex: Vec::new() });
+    }
+    // A CLI pin still fails closed under tcp whatever the env holds.
+    let cli_pin = QuicCliOptions { spki_pins: vec![fp(1)], ..Default::default() };
+    assert!(resolve(&cli_pin, invalid_env(None, true, true), None).unwrap_err().contains("--realm-spki-pin requires"));
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn winning_non_unicode_ca_or_pins_fail_closed_under_a_quic_policy_and_cli_layers_override_them() {
+    let files = EphemeralHostCertFiles::generate().unwrap();
+    let quic_env = |ca: bool, pins: bool| invalid_env(Some("quic-only"), ca, pins);
+    let none = QuicCliOptions::default();
+    assert_eq!(resolve(&none, quic_env(true, false), None).unwrap_err(), "D2R_REALM_CA_CERT is not valid UTF-8");
+    let with_ca = QuicCliOptions { realm_ca_certs: vec![files.cert_path().to_owned()], ..Default::default() };
+    assert_eq!(resolve(&with_ca, quic_env(false, true), None).unwrap_err(), "D2R_REALM_SPKI_PINS is not valid UTF-8");
+    assert_eq!(QuicSettings::plan_handoff(&with_ca, quic_env(false, true), None).unwrap_err(), "D2R_REALM_SPKI_PINS is not valid UTF-8");
+    // The CLI CA root and the CLI pins each override their own invalid env twin.
+    let cli_pin = QuicCliOptions { spki_pins: vec![fp(1)], ..with_ca };
+    let settings = resolve(&cli_pin, quic_env(true, true), None).unwrap();
+    assert_eq!((settings.realm_roots_der, settings.spki_pins), (ca_der(&files), vec![fp(1)]));
+    // CLI --quic-only overrides an invalid env transport, and the other CLI layers still hide the invalid env twins.
+    let cli = QuicCliOptions { transport: Some(TransportPolicy::QuicOnly), ..cli_pin };
+    let invalid_all = QuicEnv { transport: INVALID, ca_cert: INVALID, spki_pins: INVALID };
+    assert_eq!(resolve(&cli, invalid_all, None).unwrap().policy, TransportPolicy::QuicOnly);
+    // A preset CA is the lowest layer: an invalid env twin still wins over it.
+    let quic_preset = preset(true, Some(files.cert_path()), &[fp(4)]);
+    assert!(resolve(&none, invalid_env(None, true, false), Some(&quic_preset)).unwrap_err().contains("D2R_REALM_CA_CERT"));
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn plan_handoff_follows_cli_then_env_then_preset_and_keeps_paths_and_lowercase_pins() {
+    let files = EphemeralHostCertFiles::generate().unwrap();
+    let other = EphemeralHostCertFiles::generate().unwrap();
+    let tcp_preset = preset(false, None, &[]);
+    let cli = QuicCliOptions { realm_ca_certs: vec![files.cert_path().to_owned()], ..cli_quic_only() };
+    let plan = QuicSettings::plan_handoff(&cli, QuicEnv::default(), Some(&tcp_preset)).unwrap();
+    assert_eq!(plan, HandoffQuicPlan { policy: TransportPolicy::QuicOnly, ca_certs: vec![files.cert_path().to_owned()], spki_pins_hex: Vec::new() });
+
+    // CLI pins replace env and preset pins, env pins replace preset pins, and the output is lowercase hex.
+    let quic_preset = preset(true, Some(other.cert_path()), &[fp(4)]);
+    let preset_plan = QuicSettings::plan_handoff(&QuicCliOptions::default(), QuicEnv::default(), Some(&quic_preset)).unwrap();
+    assert_eq!(preset_plan.ca_certs, vec![other.cert_path().to_owned()]);
+    assert_eq!(preset_plan.spki_pins_hex, [hex(4)]);
+    let env_pins = format!("{}, {}", hex(5).to_uppercase(), hex(6));
+    let env_plan = QuicSettings::plan_handoff(&QuicCliOptions::default(), env(None, None, Some(&env_pins)), Some(&quic_preset)).unwrap();
+    assert_eq!(env_plan.spki_pins_hex, [hex(5), hex(6)]);
+    let cli_pins = QuicCliOptions { spki_pins: vec![fp(7)], ..Default::default() };
+    let cli_plan = QuicSettings::plan_handoff(&cli_pins, env(None, None, Some(&env_pins)), Some(&quic_preset)).unwrap();
+    assert_eq!((cli_plan.policy, cli_plan.spki_pins_hex), (TransportPolicy::QuicOnly, vec![hex(7)]));
+
+    // The env CA path wins over the preset CA; the env transport can turn a quic-only preset into dual or tcp.
+    let env_ca = files.cert_path().to_str().unwrap();
+    let dual = QuicSettings::plan_handoff(&QuicCliOptions::default(), env(Some("dual"), Some(env_ca), None), Some(&quic_preset)).unwrap();
+    assert_eq!((dual.policy, dual.ca_certs), (TransportPolicy::Dual, vec![PathBuf::from(env_ca)]));
+    let tcp = QuicSettings::plan_handoff(&QuicCliOptions::default(), env(Some("tcp"), None, None), Some(&quic_preset)).unwrap();
+    assert_eq!(tcp, HandoffQuicPlan { policy: TransportPolicy::Tcp, ca_certs: Vec::new(), spki_pins_hex: Vec::new() });
+}
+
+#[test]
+fn plan_handoff_rejects_what_activation_rejects() {
+    let pin = QuicCliOptions { spki_pins: vec![fp(1)], ..Default::default() };
+    assert_eq!(
+        QuicSettings::plan_handoff(&pin, QuicEnv::default(), None).unwrap_err(),
+        "--realm-spki-pin requires --quic-only (or D2R_REALM_TRANSPORT=dual|quic-only)"
+    );
+    let root = QuicCliOptions { realm_ca_certs: vec![PathBuf::from("root-cert.pem")], ..Default::default() };
+    assert!(QuicSettings::plan_handoff(&root, QuicEnv::default(), None).unwrap_err().contains("--realm-ca-cert requires"));
+    let err = QuicSettings::plan_handoff(&cli_quic_only(), QuicEnv::default(), None).unwrap_err();
+    assert!(err.contains("realm CA root") || err.contains("quic feature"), "{err}");
+    let missing = QuicCliOptions { realm_ca_certs: vec![PathBuf::from("/nonexistent/root-cert.pem")], ..cli_quic_only() };
+    let err = QuicSettings::plan_handoff(&missing, QuicEnv::default(), None).unwrap_err();
+    assert!(err.contains("--realm-ca-cert") || err.contains("quic feature"), "{err}");
+    let too_many = QuicCliOptions { spki_pins: (1..=5).map(fp).collect(), ..cli_quic_only() };
+    assert!(QuicSettings::plan_handoff(&too_many, QuicEnv::default(), None).is_err());
+    let lone_fp = QuicCliOptions { node_fp: Some(fp(1)), ..Default::default() };
+    assert!(QuicSettings::plan_handoff(&lone_fp, QuicEnv::default(), None).unwrap_err().contains("together"));
+}
+
+#[test]
+fn a_pending_non_unicode_proof_profile_blocks_activation_and_the_hand_off_plan() {
+    let pending = PendingQuic { proof_profile_env_invalid: true, ..Default::default() };
+    let expected = "D2R_REALM_PROOF_PROFILE is not valid UTF-8";
+    assert_eq!(pending.activate(Some("realm.example")).unwrap_err(), expected);
+    assert_eq!(pending.plan_handoff(None).unwrap_err(), expected);
+    // Offline play never activates, so a staged valid profile alone breaks nothing.
+    let staged = PendingQuic { proof_profile: Some(RealmProofProfileMode::D2r), ..Default::default() };
+    assert_eq!(staged.plan_handoff(None).unwrap().policy, TransportPolicy::Tcp);
+}
+
+#[test]
+fn pending_child_proof_args_read_the_staged_profile_until_the_settings_are_active() {
+    let staged = PendingQuic { proof_profile: Some(RealmProofProfileMode::D2r), ..Default::default() };
+    assert_eq!(effective_proof_profile(None, Some(&staged)), Some(RealmProofProfileMode::D2r));
+    assert_eq!(effective_proof_profile(None, None), None);
+    let active = QuicSettings { proof_profile: Some(RealmProofProfileMode::Extended114d), ..Default::default() };
+    assert_eq!(effective_proof_profile(Some(&active), Some(&staged)), Some(RealmProofProfileMode::Extended114d));
+    assert_eq!(effective_proof_profile(Some(&QuicSettings::default()), Some(&staged)), None);
+
+    let flags = |mode: RealmProofProfileMode| vec!["--realm-proof-profile".to_owned(), mode.as_cli_value().to_owned()];
+    assert_eq!(crate::realm_proof::proof_args_with(Some(RealmProofProfileMode::D2r)), flags(RealmProofProfileMode::D2r));
+    assert!(crate::realm_proof::proof_args_with(None).is_empty());
+    // The scoped active settings win over the staged inputs, as the thread-local slot does for `settings()`.
+    with_settings_for_test(active, || {
+        assert_eq!(crate::realm_proof::pending_child_proof_args(), flags(RealmProofProfileMode::Extended114d));
+        assert_eq!(crate::realm_proof::child_proof_args(), flags(RealmProofProfileMode::Extended114d));
+    });
+    with_settings_for_test(QuicSettings::default(), || assert!(crate::realm_proof::pending_child_proof_args().is_empty()));
 }
 
 #[test]

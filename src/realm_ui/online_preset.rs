@@ -1,6 +1,7 @@
 //! The realm preset a window was opened from (`--realm-preset` / `D2R_REALM_PRESET` / a mod's `client.json`).
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -21,6 +22,7 @@ const REALM_KEYS: &[&str] =
 const SIDECAR_KEYS: &[&str] = &["schemaVersion", "login", "realm"];
 
 static PRESET: OnceLock<Option<PresetState>> = OnceLock::new();
+static SOURCE_FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,8 +77,8 @@ pub fn take_startup_flag(args: &mut Vec<String>) -> Result<Option<PathBuf>, Stri
             let Some(next) = args.get(i + 1) else {
                 return Err(format!("{PRESET_FLAG} requires a file path"));
             };
-            if crate::realm_proof::is_recognized_cli_flag(next) || next == PRESET_FLAG || next.starts_with(&eq_prefix) {
-                return Err(format!("{PRESET_FLAG} requires a file path, got flag '{next}'"));
+            if next.starts_with("--") || crate::realm_proof::is_recognized_cli_flag(next) {
+                return Err(format!("{PRESET_FLAG} requires a file path, got '{next}'"));
             }
             let value = args.remove(i + 1);
             args.remove(i);
@@ -102,17 +104,30 @@ pub fn take_startup_flag(args: &mut Vec<String>) -> Result<Option<PathBuf>, Stri
 /// Resolves the start-up preset once, from the flag path, `D2R_REALM_PRESET` or an enabled mod's `client.json`.
 #[allow(dead_code)]
 pub fn initialize(cli_path: Option<PathBuf>) -> Result<(), String> {
-    let env_val = match std::env::var_os(PRESET_ENV) {
-        None => None,
-        Some(v) => Some(v.into_string().map_err(|_| format!("{PRESET_ENV} is not valid unicode"))?),
-    };
+    let env_val = env_preset_value(cli_path.as_deref(), || std::env::var_os(PRESET_ENV))?;
     let enabled = crate::mods::enabled_mod_dirs();
     let state = resolve(cli_path.as_deref(), env_val.as_deref(), &enabled, cfg!(feature = "quic"))?;
     if let Some(PresetState::Refused(err)) = &state {
         eprintln!("d2r-client: realm preset refused: {err}");
     }
+    let source = winning_source_file(cli_path.as_deref(), env_val.as_deref());
+    let _ = SOURCE_FILE.set(source);
     let _ = PRESET.set(state);
     Ok(())
+}
+
+/// `D2R_REALM_PRESET`, read only when no `--realm-preset` path exists; a non-Unicode value then fails closed.
+fn env_preset_value(cli_path: Option<&Path>, read_env: impl FnOnce() -> Option<OsString>) -> Result<Option<String>, String> {
+    if cli_path.is_some() {
+        return Ok(None);
+    }
+    read_env().map(|v| v.into_string().map_err(|_| format!("{PRESET_ENV} is not valid unicode"))).transpose()
+}
+
+/// The absolute preset file of a winning `--realm-preset` or `D2R_REALM_PRESET`; mod sidecars have none.
+fn winning_source_file(cli_path: Option<&Path>, env_val: Option<&str>) -> Option<PathBuf> {
+    let path = cli_path.or(env_val.map(Path::new))?;
+    std::fs::canonicalize(path).or_else(|_| std::path::absolute(path)).ok()
 }
 
 pub fn current() -> Option<&'static PresetState> {
@@ -125,6 +140,11 @@ pub fn active_preset() -> Option<&'static RealmPreset> {
         PresetState::Valid(p) => Some(p),
         PresetState::Refused(_) => None,
     }
+}
+
+/// The file the active preset was loaded from (`--realm-preset` or `D2R_REALM_PRESET`), `None` for a mod sidecar.
+pub fn active_source_file() -> Option<&'static Path> {
+    SOURCE_FILE.get()?.as_deref()
 }
 
 /// The sign-in label when `server` is the active preset's realm.
@@ -142,7 +162,7 @@ fn server_matches(preset_server: &str, server: &str) -> bool {
 }
 
 /// First match wins, never merged: CLI, then env, then the single enabled mod that declares a realm.
-fn resolve(
+pub(super) fn resolve(
     cli_path: Option<&Path>,
     env_val: Option<&str>,
     enabled_mods: &[EnabledModDir],
@@ -172,6 +192,7 @@ pub(super) fn load_preset_file(path: &Path, quic_compiled: bool) -> Result<Realm
     let shown = path.display();
     let canonical = std::fs::canonicalize(path).map_err(|e| format!("realm preset {shown}: cannot open: {e}"))?;
     let text = std::fs::read_to_string(&canonical).map_err(|e| format!("realm preset {shown}: cannot read: {e}"))?;
+    reject_duplicate_json_keys(&text).map_err(|e| format!("realm preset {shown}: {e}"))?;
     let value: Value = serde_json::from_str(&text).map_err(|e| format!("realm preset {shown}: invalid JSON: {e}"))?;
     let dir = canonical.parent().unwrap_or(Path::new("."));
     parse_realm(&value, &CaRule::PresetFile { dir }, quic_compiled).map_err(|e| format!("realm preset {shown}: {e}"))
@@ -187,6 +208,10 @@ fn resolve_mod_sidecars(enabled_mods: &[EnabledModDir], quic_compiled: bool) -> 
     for m in enabled_mods {
         let file = m.dir.join(SIDECAR_FILE);
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        if let Err(e) = reject_duplicate_json_keys(&text) {
+            declared.push(SidecarRealm { id: m.id.clone(), outcome: Err(format!("mod '{}' {}: {e}", m.id, file.display())) });
+            continue;
+        }
         let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
             eprintln!("d2r-client: mod '{}': {} is not a JSON object; ignored for the realm preset", m.id, file.display());
             continue;
@@ -210,6 +235,178 @@ fn resolve_mod_sidecars(enabled_mods: &[EnabledModDir], quic_compiled: bool) -> 
                 "more than one enabled mod declares a realm ({}); enable only one",
                 ids.join(", ")
             )))
+        }
+    }
+}
+
+/// Refuses a JSON object that repeats a key (after escapes are decoded), at any depth. Syntax errors are left to the
+/// JSON parser, so a malformed text passes here and fails there.
+fn reject_duplicate_json_keys(src: &str) -> Result<(), String> {
+    let mut scan = KeyScan { bytes: src.as_bytes(), at: 0 };
+    match scan.value(0) {
+        Err(Scan::Duplicate(key)) => Err(format!("duplicate JSON key '{key}'")),
+        Ok(()) | Err(Scan::Malformed) => Ok(()),
+    }
+}
+
+enum Scan {
+    Duplicate(String),
+    Malformed,
+}
+
+struct KeyScan<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl KeyScan<'_> {
+    /// The parser's own nesting limit; deeper text is malformed.
+    const MAX_DEPTH: usize = 128;
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.at).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.at += 1;
+        }
+    }
+
+    fn expect(&mut self, byte: u8) -> Result<(), Scan> {
+        if self.peek() == Some(byte) {
+            self.at += 1;
+            Ok(())
+        } else {
+            Err(Scan::Malformed)
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<(), Scan> {
+        if depth > Self::MAX_DEPTH {
+            return Err(Scan::Malformed);
+        }
+        self.skip_ws();
+        match self.peek().ok_or(Scan::Malformed)? {
+            b'{' => self.object(depth),
+            b'[' => self.array(depth),
+            b'"' => self.string().map(drop),
+            _ => {
+                let start = self.at;
+                while !matches!(self.peek(), None | Some(b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')) {
+                    self.at += 1;
+                }
+                if self.at == start { Err(Scan::Malformed) } else { Ok(()) }
+            }
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Result<(), Scan> {
+        self.expect(b'{')?;
+        let mut keys = HashSet::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.at += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            let key = self.string()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            self.value(depth + 1)?;
+            if !keys.insert(key.clone()) {
+                return Err(Scan::Duplicate(key));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b'}') => {
+                    self.at += 1;
+                    return Ok(());
+                }
+                _ => return Err(Scan::Malformed),
+            }
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Result<(), Scan> {
+        self.expect(b'[')?;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            return Ok(());
+        }
+        loop {
+            self.value(depth + 1)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.at += 1,
+                Some(b']') => {
+                    self.at += 1;
+                    return Ok(());
+                }
+                _ => return Err(Scan::Malformed),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, Scan> {
+        let digits = self.bytes.get(self.at..self.at + 4).ok_or(Scan::Malformed)?;
+        let text = std::str::from_utf8(digits).map_err(|_| Scan::Malformed)?;
+        if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Scan::Malformed);
+        }
+        self.at += 4;
+        u32::from_str_radix(text, 16).map_err(|_| Scan::Malformed)
+    }
+
+    /// A string token with its escapes decoded.
+    fn string(&mut self) -> Result<String, Scan> {
+        self.expect(b'"')?;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let byte = self.peek().ok_or(Scan::Malformed)?;
+            self.at += 1;
+            match byte {
+                b'"' => return String::from_utf8(out).map_err(|_| Scan::Malformed),
+                0..=0x1f => return Err(Scan::Malformed),
+                b'\\' => {
+                    let esc = self.peek().ok_or(Scan::Malformed)?;
+                    self.at += 1;
+                    let ch = match esc {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let first = self.hex4()?;
+                            let code = match first {
+                                0xD800..=0xDBFF => {
+                                    self.expect(b'\\')?;
+                                    self.expect(b'u')?;
+                                    let low = self.hex4()?;
+                                    if !(0xDC00..=0xDFFF).contains(&low) {
+                                        return Err(Scan::Malformed);
+                                    }
+                                    0x10000 + ((first - 0xD800) << 10) + (low - 0xDC00)
+                                }
+                                0xDC00..=0xDFFF => return Err(Scan::Malformed),
+                                other => other,
+                            };
+                            char::from_u32(code).ok_or(Scan::Malformed)?
+                        }
+                        _ => return Err(Scan::Malformed),
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                other => out.push(other),
+            }
         }
     }
 }
@@ -732,9 +929,19 @@ mod tests {
             argv(&["--realm-preset", "a", "--realm-preset", "b"]),
             argv(&["--realm-preset=a", "--realm-preset=b"]),
             argv(&["--realm-preset", "a", "--realm-preset=a"]),
+            argv(&["--realm-preset", "--", "realm"]),
+            argv(&["--realm-preset", "--no-mods", "realm"]),
         ] {
             assert!(take_startup_flag(&mut bad.clone()).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn realm_preset_before_double_dash_is_a_missing_value_and_leaves_the_argv_alone() {
+        let mut a = argv(&["--realm-preset", "--", "realm"]);
+        let err = take_startup_flag(&mut a).unwrap_err();
+        assert!(err.contains("requires a file path"), "{err}");
+        assert_eq!(a, argv(&["--realm-preset", "--", "realm"]));
     }
 
     #[test]
@@ -777,5 +984,113 @@ mod tests {
     #[test]
     fn no_active_preset_gives_no_label() {
         assert_eq!(realm_label_for_server("realm.example.invalid"), None);
+    }
+
+    #[test]
+    fn duplicate_json_keys_are_rejected_at_any_depth_and_after_escape_decoding() {
+        for text in [
+            r#"{"host":"a","host":"b"}"#,
+            r#"{"host":"a","h\u006fst":"b"}"#,
+            r#"{"a":{"x":1,"x":2}}"#,
+            r#"{"a":[{"x":1},{"y":1,"y":2}]}"#,
+            r#"{"q\"":1,"q\u0022":2}"#,
+            r#"{"\ud83d\ude00":1,"\ud83d\ude00":2}"#,
+            r#"  {"a" : 1 , "a" : null}  "#,
+        ] {
+            let err = reject_duplicate_json_keys(text).expect_err(text);
+            assert!(err.contains("duplicate JSON key"), "{text}: {err}");
+        }
+        assert!(reject_duplicate_json_keys(r#"{"host":"a","host":"b"}"#).unwrap_err().contains("'host'"));
+    }
+
+    #[test]
+    fn distinct_and_nested_json_keys_pass_the_duplicate_check() {
+        for text in [
+            r#"{"a":{"x":1},"b":{"x":2},"c":[{"x":1},{"x":2}]}"#,
+            r#"{"a\\":1,"a":2,"a\"":3,"a\n":4}"#,
+            r#"{"s":"a\"b\\c\u0041 {\"x\":1,\"x\":2}","t":[1,2.5e3,true,false,null,"x"]}"#,
+            r#"{"k":"\ud83d\ude00","\ud83d\ude01":1}"#,
+            "{}",
+            "[]",
+            r#"[{"a":1},{"a":2}]"#,
+            "  7 ",
+        ] {
+            assert_eq!(reject_duplicate_json_keys(text), Ok(()), "{text}");
+        }
+    }
+
+    #[test]
+    fn malformed_json_is_left_to_the_parser() {
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        for text in ["", "{", r#"{"a":1,"a"}"#, r#"{"a":1,}"#, r#"{"a":"\ud800"}"#, r#"{"a":"\x"}"#, "{\"a\":\"x\ny\"}", deep.as_str()] {
+            assert_eq!(reject_duplicate_json_keys(text), Ok(()), "{text:.40}");
+            assert!(serde_json::from_str::<Value>(text).is_err(), "{text:.40}");
+        }
+    }
+
+    #[test]
+    fn a_standalone_preset_with_duplicate_keys_is_rejected() {
+        for text in [
+            r#"{"host":"realm.example.invalid","host":"other.example.invalid"}"#,
+            r#"{"host":"realm.example.invalid","port":6112,"port":7000}"#,
+            r#"{"host":"realm.example.invalid","h\u006fst":"other.example.invalid"}"#,
+        ] {
+            let err = parse_preset(text, true).expect_err(text);
+            assert!(err.contains("duplicate JSON key"), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_sidecar_with_duplicate_keys_is_refused_at_the_top_level_and_inside_realm() {
+        for text in [
+            r#"{"schemaVersion":1,"realm":{"host":"a.example.invalid"},"realm":{"host":"b.example.invalid"}}"#,
+            r#"{"realm":{"host":"a.example.invalid","host":"b.example.invalid"}}"#,
+            r#"{"login":{"x":1,"x":2},"realm":{"host":"a.example.invalid"}}"#,
+        ] {
+            match sidecar_state("example-mod", text, |_| {}) {
+                Some(PresetState::Refused(e)) => assert!(e.contains("example-mod") && e.contains("duplicate JSON key"), "{text}: {e}"),
+                other => panic!("{text}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_cli_preset_path_never_reads_the_environment_value() {
+        let touched = std::cell::Cell::new(false);
+        let read = || {
+            touched.set(true);
+            Some(invalid_unicode())
+        };
+        assert_eq!(env_preset_value(Some(Path::new("/p/realm.json")), read), Ok(None));
+        assert!(!touched.get());
+        assert!(env_preset_value(None, read).unwrap_err().contains(PRESET_ENV));
+        assert!(touched.get());
+        assert_eq!(env_preset_value(None, || None), Ok(None));
+        assert_eq!(env_preset_value(None, || Some("/p/env.json".into())), Ok(Some("/p/env.json".to_owned())));
+    }
+
+    #[cfg(unix)]
+    fn invalid_unicode() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0x66, 0xff, 0x6f])
+    }
+
+    #[cfg(windows)]
+    fn invalid_unicode() -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0x66, 0xD800, 0x6f])
+    }
+
+    #[test]
+    fn the_winning_source_file_is_the_cli_or_env_preset_and_never_a_sidecar() {
+        let dir = TempDir::new("source");
+        let cli = dir.write("cli.json", r#"{"host":"cli.example.invalid"}"#);
+        let env = dir.write("env.json", r#"{"host":"env.example.invalid"}"#);
+        let canonical = |p: &Path| fs::canonicalize(p).unwrap();
+        assert_eq!(winning_source_file(Some(&cli), Some(env.to_str().unwrap())), Some(canonical(&cli)));
+        assert_eq!(winning_source_file(None, Some(env.to_str().unwrap())), Some(canonical(&env)));
+        assert_eq!(winning_source_file(None, None), None);
+        assert!(winning_source_file(Some(&cli), None).unwrap().is_absolute());
+        assert_eq!(active_source_file(), None);
     }
 }
