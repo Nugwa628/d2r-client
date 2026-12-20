@@ -1,5 +1,5 @@
 use super::*;
-use crate::realm_proof::{EphemeralHostCertFiles, take_startup_flags};
+use crate::realm_proof::{EphemeralHostCertFiles, RealmProofClientConfig, take_startup_flags};
 use d2_gs::d2gs_compression::Codebook;
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
 use d2_gs::d2r::{self, MACHINE_HASH_SIZE, ModManifest, PROOF_SIZE, ProofResult, ProofStatus};
@@ -195,15 +195,51 @@ fn child_processes_get_the_policy_and_the_node_target() {
 
 #[test]
 fn quic_wire_profiles_mirror_the_tcp_joins() {
-    assert_eq!(wire_profile(None, false).unwrap(), Profile::extended_114d_proof());
-    assert_eq!(wire_profile(Some(native()), false).unwrap(), native().with_realm_proof());
+    assert_eq!(wire_profile(None, None, false).unwrap(), Profile::extended_114d_proof());
+    assert_eq!(wire_profile(None, Some(native()), false).unwrap(), native().with_realm_proof());
     let stash = Profile::new(95032, d2_gs::d2r::STASH_CAPABILITIES);
-    assert_eq!(wire_profile(Some(stash), true).unwrap(), stash.with_realm_proof());
+    assert_eq!(wire_profile(None, Some(stash), true).unwrap(), stash.with_realm_proof());
     // The stash route needs the stash profile and the plain realm route the full native one.
-    assert_eq!(wire_profile(Some(native()), true).unwrap_err().kind(), ErrorKind::InvalidInput);
-    assert_eq!(wire_profile(Some(stash), false).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(wire_profile(None, Some(native()), true).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(wire_profile(None, Some(stash), false).unwrap_err().kind(), ErrorKind::InvalidInput);
     let partial = Profile::new(95032, d2_gs::d2r::REQUIRED_CAPABILITIES);
-    assert_eq!(wire_profile(Some(partial), false).unwrap_err().kind(), ErrorKind::InvalidInput);
+    assert_eq!(wire_profile(None, Some(partial), false).unwrap_err().kind(), ErrorKind::InvalidInput);
+}
+
+#[test]
+fn an_explicit_proof_profile_that_conflicts_with_the_base_fails_closed() {
+    use RealmProofProfileMode::{D2r, Extended114d};
+    let classic_with_d2r = wire_profile(Some(D2r), None, false).unwrap_err();
+    assert_eq!(classic_with_d2r.kind(), ErrorKind::InvalidInput);
+    assert!(classic_with_d2r.to_string().contains("'d2r' cannot be used on a classic"), "{classic_with_d2r}");
+    for stash in [false, true] {
+        let base = if stash { Profile::new(95032, d2_gs::d2r::STASH_CAPABILITIES) } else { native() };
+        let native_with_114d = wire_profile(Some(Extended114d), Some(base), stash).unwrap_err();
+        assert_eq!(native_with_114d.kind(), ErrorKind::InvalidInput);
+        assert!(native_with_114d.to_string().contains("'extended-114d' conflicts with native"), "{native_with_114d}");
+    }
+    // The agreeing explicit modes resolve exactly as no mode does.
+    assert_eq!(wire_profile(Some(Extended114d), None, false).unwrap(), Profile::extended_114d_proof());
+    assert_eq!(wire_profile(Some(D2r), Some(native()), false).unwrap(), native().with_realm_proof());
+}
+
+#[test]
+fn a_conflicting_proof_profile_never_reaches_a_tcp_dial_on_the_routed_joins() {
+    use RealmProofProfileMode::{D2r, Extended114d};
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let identity = d2_realm_tls::EphemeralServerIdentity::generate("localhost").unwrap();
+    let proof = |mode| RealmProofClientConfig::from_parts(std::slice::from_ref(&identity.cert_der), None, Some(mode)).unwrap();
+    // Without a QUIC target the TCP policy dials TCP, whose own conflict check stays the one that refuses.
+    let error = connect_realm_classic_routed(TransportPolicy::Tcp, address, &logon(), TIMEOUT, Some(&proof(D2r)), None).err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+    let error =
+        connect_realm_d2r_routed(TransportPolicy::Tcp, address, &logon(), TIMEOUT, native(), false, &[], Some(&proof(Extended114d)), None)
+            .err()
+            .unwrap();
+    assert!(matches!(error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput));
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock), "a TCP game dial happened");
 }
 
 fn finish_join(stream: &mut PeerStream) {
@@ -300,6 +336,32 @@ fn a_node_that_negotiates_another_base_profile_is_refused() {
     let _ = node.join();
 }
 
+#[test]
+fn a_graceful_leave_on_a_tcp_stream_is_left_alone() {
+    use d2_gs::d2gs::Command;
+    let wire = Profile::extended_114d_proof();
+    let (client, server) = PeerStream::test_pair().unwrap();
+    server.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let node = thread::spawn(move || {
+        let mut server = server;
+        serve_node(server.try_clone().unwrap(), wire, ProofResult::accepted()).unwrap();
+        let mut leave = [0u8; 1];
+        server.read_exact(&mut leave).unwrap();
+        server.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        (leave, server.read(&mut [0u8; 1]).map_err(|e| e.kind()))
+    });
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+    let mut session = join_over_stream(client, fp(1), None, &logon(), wire, None, &[], &mut build).unwrap();
+    assert!(!session.is_quic());
+    session.send(Command::Leave).unwrap();
+    finish_quic_leave(&mut session);
+    let (leave, next) = node.join().unwrap();
+    assert_eq!(leave, [0x69]);
+    assert!(matches!(next, Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)), "a TCP stream stays open after Leave: {next:?}");
+    drop(session);
+}
+
 #[cfg(feature = "quic")]
 mod over_quic {
     use super::*;
@@ -369,7 +431,7 @@ mod over_quic {
                 bound = Some(*binding);
                 Ok(presentation())
             };
-            let session = connect_realm_quic_with(&target, &logon(), TIMEOUT, None, false, &[], &mut build).unwrap();
+            let session = connect_realm_quic_with(&target, &logon(), TIMEOUT, None, None, false, &[], &mut build).unwrap();
             assert!(session.is_compressed());
             let seen = seen.join().unwrap();
             assert_eq!(seen.preface.ticket, ticket.unwrap_or_default(), "the preface carries the join ticket");
@@ -387,7 +449,7 @@ mod over_quic {
         let target = target(&node, &endpoint, vec![node.addr], None);
         let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
         let session =
-            connect_realm_quic_with(&target, &logon(), TIMEOUT, Some(native()), false, &[], &mut build).unwrap();
+            connect_realm_quic_with(&target, &logon(), TIMEOUT, None, Some(native()), false, &[], &mut build).unwrap();
         assert_eq!(session.d2r_profile(), Some(native()));
         seen.join().unwrap();
     }
@@ -403,12 +465,12 @@ mod over_quic {
         let seen = accept_node(&node, Profile::extended_114d_proof());
         let target = target(&node, &endpoint, vec![dead, node.addr], None);
         let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
-        connect_realm_quic_with(&target, &logon(), TIMEOUT, None, false, &[], &mut build).unwrap();
+        connect_realm_quic_with(&target, &logon(), TIMEOUT, None, None, false, &[], &mut build).unwrap();
         seen.join().unwrap();
 
         let mut wrong = target;
         wrong.node_fp[0] ^= 1;
-        let error = connect_realm_quic_with(&wrong, &logon(), TIMEOUT, None, false, &[], &mut build).err().unwrap();
+        let error = connect_realm_quic_with(&wrong, &logon(), TIMEOUT, None, None, false, &[], &mut build).err().unwrap();
         assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::PermissionDenied), "{error:?}");
     }
 
@@ -427,7 +489,7 @@ mod over_quic {
         });
         let target = target(&node, &endpoint, vec![node.addr], None);
         let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
-        let error = connect_realm_quic_with(&target, &logon(), TIMEOUT, None, false, &[], &mut build).err().unwrap();
+        let error = connect_realm_quic_with(&target, &logon(), TIMEOUT, None, None, false, &[], &mut build).err().unwrap();
         assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::PermissionDenied && e.to_string() == "already joined"), "{error:?}");
         assert!(served.join().unwrap().is_some());
     }
@@ -497,5 +559,101 @@ mod over_quic {
         assert_eq!(realm_dial(TransportPolicy::Tcp, Some(&target)).err().unwrap().kind(), ErrorKind::InvalidInput);
         let args = child_args_for(TransportPolicy::QuicOnly, Some(&target));
         assert_eq!(args, ["--quic-only", "--node-fp", &d2_transport::format_fingerprint_hex(&node.fingerprint), "--node", &node.addr.to_string()]);
+    }
+
+    /// A UDP socket nothing answers on: a QUIC dial of it would show as a received datagram.
+    fn udp_sentinel() -> (std::net::UdpSocket, SocketAddr) {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
+    fn sentinel_is_silent(socket: &std::net::UdpSocket) -> bool {
+        matches!(socket.recv_from(&mut [0u8; 64]), Err(e) if e.kind() == ErrorKind::WouldBlock)
+    }
+
+    #[test]
+    fn a_conflicting_proof_profile_fails_closed_before_any_quic_dial() {
+        use RealmProofProfileMode::{D2r, Extended114d};
+        let node = node();
+        let endpoint = client(Duration::from_secs(1));
+        let (sentinel, addr) = udp_sentinel();
+        let target = target(&node, &endpoint, vec![addr], None);
+        let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+        // A classic 1.14d join with `--realm-proof-profile d2r`.
+        let error = connect_realm_quic_with(&target, &logon(), TIMEOUT, Some(D2r), None, false, &[], &mut build).err().unwrap();
+        assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput), "{error:?}");
+        // A native join with `--realm-proof-profile extended-114d`.
+        let error =
+            connect_realm_quic_with(&target, &logon(), TIMEOUT, Some(Extended114d), Some(native()), false, &[], &mut build).err().unwrap();
+        assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput), "{error:?}");
+        // The prepared-login entry checks the same before it asks for the startup login.
+        for (mode, base) in [(D2r, None), (Extended114d, Some(native()))] {
+            let error = connect_realm_quic(&target, &logon(), TIMEOUT, Some(mode), base, false, &[]).err().unwrap();
+            assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput), "{error:?}");
+        }
+        assert!(sentinel_is_silent(&sentinel), "a QUIC dial happened");
+    }
+
+    #[test]
+    fn the_routed_quic_joins_pass_the_configured_proof_profile_to_the_join() {
+        use RealmProofProfileMode::{D2r, Extended114d};
+        let node = node();
+        let endpoint = client(Duration::from_secs(1));
+        let (sentinel, addr) = udp_sentinel();
+        let target = target(&node, &endpoint, vec![addr], None);
+        let identity = d2_realm_tls::EphemeralServerIdentity::generate("localhost").unwrap();
+        let proof = |mode| RealmProofClientConfig::from_parts(std::slice::from_ref(&identity.cert_der), None, Some(mode)).unwrap();
+        let tcp = sock("127.0.0.1:9");
+        let error =
+            connect_realm_classic_routed(TransportPolicy::QuicOnly, tcp, &logon(), TIMEOUT, Some(&proof(D2r)), Some(&target)).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+        for stash in [false, true] {
+            let base = if stash { Profile::new(95032, d2_gs::d2r::STASH_CAPABILITIES) } else { native() };
+            let error = connect_realm_d2r_routed(
+                TransportPolicy::QuicOnly, tcp, &logon(), TIMEOUT, base, stash, &[], Some(&proof(Extended114d)), Some(&target),
+            )
+            .err()
+            .unwrap();
+            assert!(matches!(error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput));
+        }
+        assert!(sentinel_is_silent(&sentinel), "a QUIC dial happened");
+    }
+
+    /// A joined node that reads the game stream to its end: the bytes after the join and whether the client closed it.
+    fn leave_node(node: &Node) -> JoinHandle<(Vec<u8>, bool)> {
+        let listener = node.listener.try_clone().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            GsPreface::read_from_stream(&mut stream, PREFACE_DEADLINE).unwrap();
+            serve_node(stream.try_clone().unwrap(), Profile::extended_114d_proof(), ProofResult::accepted()).unwrap();
+            let mut after = Vec::new();
+            let closed = stream.read_to_end(&mut after).is_ok();
+            (after, closed)
+        })
+    }
+
+    #[test]
+    fn a_graceful_quic_leave_is_drained_so_the_node_reads_it_before_the_stream_closes() {
+        use d2_gs::d2gs::Command;
+        let node = node();
+        let endpoint = client(Duration::from_secs(5));
+        let served = leave_node(&node);
+        let target = target(&node, &endpoint, vec![node.addr], None);
+        let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+        let mut session = connect_realm_quic_with(&target, &logon(), TIMEOUT, None, None, false, &[], &mut build).unwrap();
+        assert!(session.is_quic());
+        session.send(Command::Leave).unwrap();
+        let started = std::time::Instant::now();
+        finish_quic_leave(&mut session);
+        assert!(started.elapsed() < EXIT_DRAIN, "the node closed its side, so the drain ends before its bound");
+        // The process exit that follows a graceful leave: the endpoint closes at once, so only drained bytes arrive.
+        endpoint.close();
+        drop(session);
+        let (after, closed) = served.join().unwrap();
+        assert_eq!(after, [0x69], "the node reads Command::Leave (0x69), then the end of the stream");
+        assert!(closed);
     }
 }

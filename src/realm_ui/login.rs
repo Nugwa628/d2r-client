@@ -43,7 +43,7 @@ use d2r_ui::frontend::text_input::TextKey;
 use d2r_ui::frontend::tree::Tree;
 use d2r_ui::ui::Ui;
 use d2_bnet::bncs_server::{account_create as ac, logon};
-use d2_bnet::session::{BncsSession, ClassicAuth, Config, RealmError};
+use d2_bnet::session::{ClassicAuth, RealmError};
 
 use super::account::{AccountStage, Then};
 use super::worker::CloseCause;
@@ -412,9 +412,7 @@ pub(super) fn validate_create_account(account: &str, password: &str, email: &str
 pub(super) fn create_account(server: &str, account: &str, password: String, email: &str, classic: ClassicAuth) -> Result<(), String> {
     validate_create_account(account, &password, email)?;
     let run = || -> Result<(), (RealmError, bool)> {
-        let mut config = Config::resolve(server).map_err(|e| (e, false))?;
-        config.classic = classic;
-        let mut bncs = BncsSession::connect(config).map_err(|e| (e, false))?;
+        let mut bncs = super::worker::connect_gateway(server, classic).map_err(|e| (e, false))?;
         let nls = bncs.logon_type() != 0; // 0 selects SID_CREATEACCOUNT2, otherwise SID_AUTH_ACCOUNTCREATE.
         bncs.create_account(account, &password).map(|_| ()).map_err(|e| (e, nls))?;
         // 1.14d BNCS SID_SETEMAIL (0x59) binds an address to the logged-on account only, so log on
@@ -436,6 +434,7 @@ pub(super) fn create_account(server: &str, account: &str, password: String, emai
                     // is harmless because the account is already created.
                     let _ = bncs.pump(std::time::Duration::from_millis(200));
                 }
+                crate::realm_proof::finish_quic_bncs(&mut bncs);
             }
             Err(e) => {
                 eprintln!("realm account: post-create logon skipped SID_SETEMAIL on this session ({e})");
@@ -627,6 +626,7 @@ pub(super) fn bare_login_with_policy(server: &str, policy: LoginPolicy) -> Login
 mod tests {
     use super::*;
     use super::super::worker;
+    use d2_bnet::session::{BncsSession, Config};
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lobby-{name}-{}", std::process::id()));
@@ -637,10 +637,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn dpapi_round_trip_and_the_file_holds_no_plain_password() {
-        let secret = "Pässw0rd-lobby";
-        let blob = dpapi::protect(secret.as_bytes()).expect("protect");
-        assert!(!blob.windows(secret.len()).any(|w| w == secret.as_bytes()));
-        assert_eq!(dpapi::unprotect(&blob).expect("unprotect"), secret.as_bytes());
+        let phrase = "Pässw0rd-lobby";
+        let blob = dpapi::protect(phrase.as_bytes()).expect("protect");
+        assert!(!blob.windows(phrase.len()).any(|w| w == phrase.as_bytes()));
+        assert_eq!(dpapi::unprotect(&blob).expect("unprotect"), phrase.as_bytes());
         // another entropy or a changed blob does not decrypt
         let mut bad = blob.clone();
         let last = bad.len() - 1;
@@ -648,12 +648,12 @@ mod tests {
         assert!(dpapi::unprotect(&bad).is_err());
 
         let dir = temp("save");
-        store(&dir, "realm.test", "acc", Some(secret)).expect("store");
+        store(&dir, "realm.test", "acc", Some(phrase)).expect("store");
         store(&dir, "other", "acc2", None).expect("store");
         let text = std::fs::read_to_string(dir.join(SAVE_FILE)).unwrap();
-        assert!(!text.contains(secret) && !text.contains(&to_hex(secret.as_bytes())), "plain password in the file");
+        assert!(!text.contains(phrase) && !text.contains(&to_hex(phrase.as_bytes())), "plain password in the file");
         assert!(text.contains("\"acc\""));
-        assert_eq!(load(&dir, "realm.test"), Some(Saved { account: "acc".into(), password: Some(secret.into()) }));
+        assert_eq!(load(&dir, "realm.test"), Some(Saved { account: "acc".into(), password: Some(phrase.into()) }));
         assert_eq!(load(&dir, "other"), Some(Saved { account: "acc2".into(), password: None }));
         // unchecking Save password removes it
         store(&dir, "realm.test", "acc", None).expect("store");

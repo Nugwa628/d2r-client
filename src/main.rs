@@ -484,6 +484,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         session.send(command)?;
     }
     session.send(Command::Leave)?;
+    realm_proof::finish_quic_leave(&mut session);
     Ok(false)
 }
 

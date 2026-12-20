@@ -1428,6 +1428,8 @@ pub(crate) trait LeaveSession {
     fn dropped_frames(&self) -> usize {
         0
     }
+    /// A graceful QUIC stream drains its final `Leave`; the other transports have nothing to do.
+    fn finish_quic_leave(&mut self) {}
 }
 
 impl LeaveSession for d2_gs::d2gs::Session {
@@ -1437,6 +1439,10 @@ impl LeaveSession for d2_gs::d2gs::Session {
 
     fn send_leave(&mut self) -> io::Result<()> {
         self.send(d2_gs::d2gs::Command::Leave)
+    }
+
+    fn finish_quic_leave(&mut self) {
+        crate::realm_proof::finish_quic_leave(self);
     }
 
     fn set_drain_timeout(&self) -> io::Result<()> {
@@ -1455,6 +1461,9 @@ pub(crate) fn leave_before_play(session: &mut impl LeaveSession, sink: Option<&S
     let leave = session.send_leave();
     if let Some(sink) = sink {
         drain_to_sink(session, &mut Vec::new(), sink);
+    }
+    if leave.is_ok() {
+        session.finish_quic_leave();
     }
     leave
 }

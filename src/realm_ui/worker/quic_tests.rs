@@ -143,7 +143,7 @@ fn quic_realm_session_signs_in_joins_over_the_shared_endpoint_and_reopens_mcp_on
     let (name, class) = ticket.character.clone().expect("the joined character");
     let logon = GameLogon { game_hash: ticket.game_hash, game_token: ticket.game_token, character_class: class, locale: 0, character_name: &name };
     let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(ProofPresentation::new(vec![0xAB; d2r::PROOF_SIZE], vec![0xCD; 64], [7; d2r::MACHINE_HASH_SIZE]));
-    let session = crate::realm_proof::connect_realm_quic_with(&target, &logon, Duration::from_secs(5), None, false, &[], &mut build)
+    let session = crate::realm_proof::connect_realm_quic_with(&target, &logon, Duration::from_secs(5), None, None, false, &[], &mut build)
         .expect("QUIC game join");
     assert!(session.is_compressed());
     drop(session);

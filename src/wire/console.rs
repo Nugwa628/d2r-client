@@ -459,6 +459,7 @@ pub fn run(mut session: Session, mut world: ClientWorld) -> Result<(), Box<dyn s
                     }
                     if !console.input(&mut session, &world, &line)? {
                         session.send(Command::Leave)?;
+                        crate::realm_proof::finish_quic_leave(&mut session);
                         println!("CLOSED quit");
                         return Ok(());
                     }
@@ -467,6 +468,7 @@ pub fn run(mut session: Session, mut world: ClientWorld) -> Result<(), Box<dyn s
                 // stdin closed: leave as `quit` does.
                 Err(mpsc::TryRecvError::Disconnected) => {
                     session.send(Command::Leave)?;
+                    crate::realm_proof::finish_quic_leave(&mut session);
                     println!("CLOSED stdin");
                     return Ok(());
                 }

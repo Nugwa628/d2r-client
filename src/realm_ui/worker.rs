@@ -131,6 +131,20 @@ fn session_endpoint(_: &BncsSession, ticket: &RealmTicket) -> SocketAddr {
     ticket.address
 }
 
+/// The gateway session `Config` of `server`: its address, the classic auth and the process QUIC policy. Every BNCS
+/// session starts here, so no sign-in or account path can dial TCP under a QUIC-only policy.
+pub(super) fn gateway_config(server: &str, classic: ClassicAuth) -> RealmResult<Config> {
+    let mut config = Config::resolve(server)?;
+    config.classic = classic;
+    crate::realm_proof::configure_quic_gateway(&mut config, server)?;
+    Ok(config)
+}
+
+/// A short gateway session for one account request, on the transport the process policy allows.
+pub(super) fn connect_gateway(server: &str, classic: ClassicAuth) -> RealmResult<BncsSession> {
+    BncsSession::connect(gateway_config(server, classic)?)
+}
+
 fn session_lost(error: &RealmError) -> bool {
     matches!(error, RealmError::Closed | RealmError::Io(_) | RealmError::Wire(_))
 }
@@ -862,9 +876,7 @@ impl Realm {
                 return Err(RealmError::Protocol("e-mail address is invalid".into()));
             }
         }
-        let mut config = Config::resolve(server)?;
-        config.classic = classic;
-        crate::realm_proof::configure_quic_gateway(&mut config, server)?;
+        let config = gateway_config(server, classic)?;
         Self::connect_with_config(config, server, account, password, create_account, require_email, initial_email, rx, tx)
     }
 
@@ -1845,6 +1857,8 @@ mod pvpgn_tests;
 
 #[cfg(all(test, feature = "quic"))]
 mod quic_tests;
+#[cfg(test)]
+mod gateway_tests;
 
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/worker/_hook_worker.rs"));

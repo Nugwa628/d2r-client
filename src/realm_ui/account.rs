@@ -26,7 +26,7 @@ use d2r_ui::frontend::account::{Account, AccountEvent, Form, Request};
 use d2r_ui::frontend::login::Message;
 use d2r_ui::frontend::text_input::TextKey;
 use d2r_ui::ui::Ui;
-use d2_bnet::session::{BncsSession, ClassicAuth, Config, RealmError, RealmResult};
+use d2_bnet::session::{BncsSession, ClassicAuth, RealmError, RealmResult};
 
 use super::{Cmd, Reply};
 
@@ -70,6 +70,7 @@ pub(super) fn email_request(
             Ok(Cmd::Email(Some(address))) => {
                 bncs.set_email(&address)?;
                 bncs.pump(Duration::from_millis(200))?;
+                crate::realm_proof::finish_quic_bncs(bncs);
                 let _ = tx.send(Reply::Email(EmailReply::Registered));
                 return Err(RealmError::Closed);
             }
@@ -89,30 +90,30 @@ pub(super) fn email_request(
 
 /// One Account Settings request on its own short session (module note): Ok with the answer box's text, or None
 /// when the form closes without one.
-fn request(server: &str, classic: ClassicAuth, r: &Request) -> Result<Option<&'static str>, String> {
+pub(super) fn request(server: &str, classic: ClassicAuth, r: &Request) -> Result<Option<&'static str>, String> {
     let run = || -> Result<Option<&'static str>, RealmError> {
-        let mut config = Config::resolve(server)?;
-        config.classic = classic;
-        let mut bncs = BncsSession::connect(config)?;
-        match r {
+        let mut bncs = super::worker::connect_gateway(server, classic)?;
+        let answer = match r {
             Request::ChangePassword { account, old_password, new_password } => {
                 bncs.change_account_password(account, old_password, new_password)?;
-                Ok(None)
+                None
             }
             Request::GetNewPassword { account, email } => {
                 bncs.reset_password(account, email)?;
                 // no answer is expected (1.14d goes on at once): the short pump only lets the server read it, and a
                 // server that closes the connection on it (realmd before a logon, `allowedBeforeLogon`) changes nothing
                 let _ = bncs.pump(Duration::from_millis(200));
-                Ok(Some("@strAccountRecoverDone"))
+                Some("@strAccountRecoverDone")
             }
             Request::ChangeEmail { account, old_email, new_email } => {
                 bncs.change_email(account, old_email, new_email)?;
                 let _ = bncs.pump(Duration::from_millis(200)); // as SID_RESETPASSWORD above
-                Ok(None)
+                None
             }
-            Request::CreateAccount { .. } | Request::Register(_) | Request::Skip => Ok(None),
-        }
+            Request::CreateAccount { .. } | Request::Register(_) | Request::Skip => None,
+        };
+        crate::realm_proof::finish_quic_bncs(&mut bncs);
+        Ok(answer)
     };
     run().map_err(|e| match e {
         RealmError::Io(_) | RealmError::Timeout { .. } | RealmError::Closed => "@strcantconnectserver".into(),

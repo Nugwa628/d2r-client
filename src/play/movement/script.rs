@@ -459,6 +459,7 @@ pub fn run(mut session: Session, mut world: ClientWorld, plan: &str) -> Result<(
         }
         if let Phase::Done { passed } = explorer.phase {
             session.send(Command::Leave)?;
+            crate::realm_proof::finish_quic_leave(&mut session);
             pacing.summary();
             println!(
                 "move: leave sent; reached {:?}, returned {}, local reassigns {local_reassigns}, resyncs {}, classic 0x5F syncs {} (fallbacks {}, verifies kept {}), pings {}, pongs {}, ping average {} ms, checksum module requested {}, passed {passed}",

@@ -90,7 +90,7 @@ use d2r_ui::frontend::{CharacterRow, Layouts};
 use d2r_ui::options::store::Shared as Settings;
 use d2r_ui::overlay::{Overlay, Screen as OverlayScreen, VK_ESCAPE};
 use d2r_ui::ui::{Input, Ui};
-use d2_bnet::session::{BncsSession, ClassicAuth, Config, GameTicket};
+use d2_bnet::session::{ClassicAuth, GameTicket};
 
 use crate::presentation::Wake;
 use winit::application::ApplicationHandler;
@@ -3048,10 +3048,7 @@ impl Check<'_> {
         let name = format!("rf{}", letters(seed, 10).to_lowercase());
         let password = letters(seed, 16);
         let (server, classic) = &self.friend_auth;
-        let mut config = Config::resolve(server).map_err(|e| format!("friend account: {e}"))?;
-        config.classic = classic.clone();
-        let mut bncs = BncsSession::connect(config).map_err(|e| format!("friend account: {e}"))?;
-        bncs.create_account(&name, &password).map_err(|e| format!("friend account: {e}"))?;
+        create_disposable_account(server, classic.clone(), &name, &password).map_err(|e| format!("friend account: {e}"))?;
         Ok(name)
     }
 
@@ -3276,6 +3273,14 @@ fn describe_reply(r: &Reply) -> String {
         ),
         other => format!("{other:?}"),
     }
+}
+
+/// A disposable account on its own short gateway session, over the transport the process policy allows.
+fn create_disposable_account(server: &str, classic: ClassicAuth, name: &str, password: &str) -> Result<(), d2_bnet::session::RealmError> {
+    let mut bncs = worker::connect_gateway(server, classic)?;
+    bncs.create_account(name, password)?;
+    crate::realm_proof::finish_quic_bncs(&mut bncs);
+    Ok(())
 }
 
 fn check(dir: &Path, overlay: Overlay, layouts: &Layouts, worker: Worker, friend_auth: (String, ClassicAuth), login: Option<login::LoginStage>, refusals: Option<usize>) -> Result<(), Box<dyn std::error::Error>> {

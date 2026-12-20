@@ -9,7 +9,8 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use d2_bnet::session::{Config, DEFAULT_BNCS_PORT};
+use d2_bnet::session::{BncsSession, Config, DEFAULT_BNCS_PORT};
+use super::RealmProofProfileMode;
 use d2_gs::d2gs::{GameLogon, Session};
 use d2_gs::d2r::{ClientModEntry, ModNegotiationError, Profile, ProofChallenge, ProofNegotiationError, ProofPresentation};
 use d2_transport::udp::parse_host_port;
@@ -24,6 +25,9 @@ pub const MAX_NODE_CANDIDATES: usize = 4;
 /// How long a failed negotiation may flush its last bytes before its stream is dropped.
 #[cfg(any(feature = "quic", test))]
 const FAILED_JOIN_DRAIN: Duration = Duration::from_secs(2);
+
+/// How long a graceful QUIC exit may wait for the peer to take its final command before the stream is dropped.
+const EXIT_DRAIN: Duration = Duration::from_secs(2);
 
 /// The QUIC join target: the shared endpoint, the node candidates, its pinned fingerprint and the join ticket.
 #[cfg(feature = "quic")]
@@ -168,7 +172,27 @@ pub(super) fn install_settings(settings: QuicSettings) -> Result<(), String> {
 
 /// The process-wide QUIC realm settings; the plain TCP policy until `realm_proof::initialize` installed others.
 pub fn settings() -> Arc<QuicSettings> {
+    if let Some(scoped) = THREAD_SETTINGS.with(|slot| slot.borrow().clone()) {
+        return scoped;
+    }
     SETTINGS.read().ok().and_then(|slot| slot.clone()).unwrap_or_default()
+}
+
+thread_local! {
+    static THREAD_SETTINGS: std::cell::RefCell<Option<Arc<QuicSettings>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `body` with `settings` as this thread's realm settings, so parallel tests never share the process slot.
+#[doc(hidden)]
+pub fn with_settings_for_test<R>(settings: QuicSettings, body: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<QuicSettings>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THREAD_SETTINGS.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(THREAD_SETTINGS.with(|slot| slot.borrow_mut().replace(Arc::new(settings))));
+    body()
 }
 
 pub fn transport_policy() -> TransportPolicy {
@@ -347,19 +371,20 @@ pub(super) fn prepared_presentation(
     Ok(ProofPresentation::new(proof.to_vec(), ready.token().to_vec(), ready.machine_hash()))
 }
 
-/// The wire profile of a QUIC game join: classic 1.14d with the proof, or the native profile with it. `stash`
-/// demands the shared-stash profile, otherwise the full native profile, as the TCP joins do.
+/// The wire profile of a QUIC game join: classic 1.14d with the proof, or the native profile with it. `mode` is the
+/// explicit `--realm-proof-profile`, which fails closed on a conflicting base as it does on the TCP joins. `stash`
+/// demands the shared-stash profile, otherwise the full native profile.
 #[cfg(any(feature = "quic", test))]
-pub(super) fn wire_profile(base_native: Option<Profile>, stash: bool) -> io::Result<Profile> {
+pub(super) fn wire_profile(mode: Option<RealmProofProfileMode>, base_native: Option<Profile>, stash: bool) -> io::Result<Profile> {
     let Some(native) = base_native else {
-        return super::wire_profile_for_mode(None, None);
+        return super::wire_profile_for_mode(mode, None);
     };
     let fits = if stash { native.shared_stash() } else { native.capabilities == d2_gs::d2r::ALL_CAPABILITIES };
     if !fits {
         let wanted = if stash { "shared stash" } else { "native realm" };
         return Err(io::Error::new(ErrorKind::InvalidInput, format!("expected the {wanted} profile")));
     }
-    super::wire_profile_for_mode(None, Some(native))
+    super::wire_profile_for_mode(mode, Some(native))
 }
 
 /// How a QUIC join proves the realm login: the startup-prepared login, or a test's own presentation.
@@ -418,39 +443,43 @@ fn open_game_stream(target: &QuicTarget, timeout: Duration) -> io::Result<(d2_tr
 }
 
 /// Joins a realm game over QUIC: classic 1.14d when `base_native` is `None`, otherwise the native profile (or the
-/// shared-stash profile with `stash`). The proof runs on the startup-prepared login unless `--no-realm-proof`.
+/// shared-stash profile with `stash`). The proof runs on the startup-prepared login unless `--no-realm-proof`; `mode`
+/// is the explicit `--realm-proof-profile`, checked against the base before any dial.
 #[cfg(feature = "quic")]
 pub fn connect_realm_quic(
     target: &QuicTarget,
     logon: &GameLogon<'_>,
     timeout: Duration,
+    mode: Option<RealmProofProfileMode>,
     base_native: Option<Profile>,
     stash: bool,
     installed_mods: &[ClientModEntry],
 ) -> Result<Session, ModNegotiationError> {
+    wire_profile(mode, base_native, stash)?;
     if super::is_disabled() {
-        wire_profile(base_native, stash)?;
         return connect_without_proof(target, logon, timeout, base_native, stash, installed_mods);
     }
     let ready = super::prepared_login().ok_or_else(|| {
         io::Error::new(ErrorKind::PermissionDenied, "realm proof requires the startup Battle.net login check to run first")
     })?;
     let mut build = |challenge: &ProofChallenge, binding: &[u8; 32]| prepared_presentation(ready, challenge, binding);
-    connect_realm_quic_with(target, logon, timeout, base_native, stash, installed_mods, &mut build)
+    connect_realm_quic_with(target, logon, timeout, mode, base_native, stash, installed_mods, &mut build)
 }
 
 /// [`connect_realm_quic`] with the caller's presentation, bound to the exporter of the game connection itself.
 #[cfg(feature = "quic")]
+#[allow(clippy::too_many_arguments)]
 pub fn connect_realm_quic_with(
     target: &QuicTarget,
     logon: &GameLogon<'_>,
     timeout: Duration,
+    mode: Option<RealmProofProfileMode>,
     base_native: Option<Profile>,
     stash: bool,
     installed_mods: &[ClientModEntry],
     build: BuildPresentation<'_>,
 ) -> Result<Session, ModNegotiationError> {
-    let wire = wire_profile(base_native, stash)?;
+    let wire = wire_profile(mode, base_native, stash)?;
     let (stream, binding) = open_game_stream(target, timeout)?;
     join_over_stream(stream, binding, target.ticket.as_deref(), logon, wire, base_native, installed_mods, build)
 }
@@ -476,6 +505,21 @@ fn connect_without_proof(
     }
 }
 
+/// After `Command::Leave` on a graceful exit: a QUIC game stream finishes and drains within [`EXIT_DRAIN`], so the
+/// peer reads the `0x69` before the stream closes. Other transports, and a peer that never answers, change nothing.
+pub fn finish_quic_leave(session: &mut Session) {
+    if session.is_quic() {
+        let _ = session.finish_and_drain(EXIT_DRAIN);
+    }
+}
+
+/// The same for a short gateway session whose last command (`SID_SETEMAIL`, `SID_RESETPASSWORD`, ...) must arrive.
+pub fn finish_quic_bncs(bncs: &mut BncsSession) {
+    if bncs.is_quic() {
+        let _ = bncs.finish_and_drain(EXIT_DRAIN);
+    }
+}
+
 /// A classic 1.14d realm join routed by `policy`: over QUIC when there is a target, else the TCP join. A QUIC-only
 /// policy without a target fails before any socket exists.
 pub fn connect_realm_classic_routed(
@@ -487,8 +531,10 @@ pub fn connect_realm_classic_routed(
     target: Option<&QuicTarget>,
 ) -> io::Result<Session> {
     match realm_dial(policy, target)? {
-        RealmDial::Quic(target) => connect_realm_quic(target, logon, timeout, None, false, &[])
-            .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io),
+        RealmDial::Quic(target) => {
+            connect_realm_quic(target, logon, timeout, proof.and_then(|config| config.profile_mode), None, false, &[])
+                .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)
+        }
         RealmDial::Tcp => super::connect_realm_classic(address, logon, timeout, proof),
     }
 }
@@ -507,7 +553,9 @@ pub fn connect_realm_d2r_routed(
     target: Option<&QuicTarget>,
 ) -> Result<Session, ModNegotiationError> {
     match realm_dial(policy, target)? {
-        RealmDial::Quic(target) => connect_realm_quic(target, logon, timeout, Some(profile), stash, installed_mods),
+        RealmDial::Quic(target) => {
+            connect_realm_quic(target, logon, timeout, proof.and_then(|config| config.profile_mode), Some(profile), stash, installed_mods)
+        }
         RealmDial::Tcp if stash => {
             super::connect_realm_stash_d2r_with_mods(address, logon, timeout, profile, installed_mods, proof)
         }
@@ -521,6 +569,7 @@ pub fn connect_realm_quic(
     target: &QuicTarget,
     _: &GameLogon<'_>,
     _: Duration,
+    _: Option<RealmProofProfileMode>,
     _: Option<Profile>,
     _: bool,
     _: &[ClientModEntry],

@@ -66,9 +66,9 @@ mod quic;
 pub use quic::{
     ENV_CA_CERT, ENV_TRANSPORT, MAX_NODE_CANDIDATES, QuicCliOptions, QuicSettings, QuicTarget, RealmDial,
     child_args as quic_child_args, configure_gateway as configure_quic_gateway, connect_realm_classic_routed,
-    connect_realm_d2r_routed, connect_realm_quic,
+    connect_realm_d2r_routed, connect_realm_quic, finish_quic_bncs, finish_quic_leave,
     gateway_endpoint_lost, proof_wanted as quic_proof_wanted, realm_dial, recover_gateway_endpoint,
-    settings as quic_settings, startup_target as quic_startup_target, transport_policy,
+    settings as quic_settings, startup_target as quic_startup_target, transport_policy, with_settings_for_test,
 };
 #[cfg(feature = "quic")]
 pub use quic::{BuildPresentation, connect_realm_quic_with};
