@@ -10590,7 +10590,7 @@ impl PlayNetwork {
             if !native_realm {
                 crate::open_game::drain_after_leave(&mut net.session, &mut net.wire_frame);
             }
-            if result.is_ok() {
+            if result.is_ok() || sent_leave {
                 crate::realm_proof::finish_quic_leave(&mut net.session);
             }
             result.map(|()| sent_leave)

@@ -6,7 +6,7 @@ use crate::realm_proof::{QuicSettings, with_settings_for_test};
 use d2r_ui::frontend::account::Request;
 use d2_transport::TransportPolicy;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 fn quic_only() -> QuicSettings {
@@ -17,21 +17,27 @@ fn quic_only() -> QuicSettings {
 struct Sentinel {
     server: String,
     accepted: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
     listener: TcpListener,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 fn sentinel() -> Sentinel {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let server = listener.local_addr().unwrap().to_string();
     let accepted = Arc::new(AtomicUsize::new(0));
-    let (count, accepting) = (accepted.clone(), listener.try_clone().unwrap());
-    std::thread::spawn(move || {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (count, stopping, accepting) = (accepted.clone(), stop.clone(), listener.try_clone().unwrap());
+    let thread = std::thread::spawn(move || {
         while let Ok((stream, _)) = accepting.accept() {
+            if stopping.load(Ordering::SeqCst) {
+                break;
+            }
             count.fetch_add(1, Ordering::SeqCst);
             drop(stream);
         }
     });
-    Sentinel { server, accepted, listener }
+    Sentinel { server, accepted, stop, listener, thread: Some(thread) }
 }
 
 impl Sentinel {
@@ -43,8 +49,12 @@ impl Sentinel {
 
 impl Drop for Sentinel {
     fn drop(&mut self) {
-        // Wakes the accept thread so it ends with the test.
+        self.stop.store(true, Ordering::SeqCst);
+        // Wakes the accept thread so it observes the stop flag and exits cleanly.
         let _ = std::net::TcpStream::connect(self.listener.local_addr().unwrap());
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
