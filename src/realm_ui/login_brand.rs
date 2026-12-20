@@ -1,16 +1,660 @@
 //! The mod sign-in backdrop and logo (`FrontendBrand`).
+//!
+//! A directory mod names its brand in `mods/<id>/client.json` under `"login"`:
+//! `{"backdrop": {"sprite", "frame", "fit"}, "logo": {"sprite", "frame", "anchor", "pivot", "offset", "scale"}}`,
+//! with `.sprite` (SpA1) files inside the mod folder. The layers are served to `Assets` through [`BrandFiles`] under
+//! the reserved layout sprite names `mod-brand/<id>/{backdrop,logo}`; every other path goes to the wrapped reader.
 
-use d2r_ui::assets::{Assets, Files};
-use d2r_ui::frontend::brand::FrontendBrand;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
-#[allow(dead_code)]
-pub fn wrap_files(inner: Box<dyn Files>) -> Box<dyn Files> {
-    inner
+use d2r_ui::assets::{sprite_path, Assets, Files};
+use d2r_ui::frontend::brand::{Backdrop, BackdropFit, FrontendBrand, Logo};
+use serde_json::{Map, Value};
+
+/// A sprite file larger than this is refused unread.
+const MAX_SPRITE_BYTES: u64 = 16 * 1024 * 1024;
+/// A layer whose frame is wider or taller than this is dropped (the realm device allows 8192).
+const MAX_DIM: u32 = 4096;
+const SCHEMA_VERSION: u64 = 1;
+
+static CANDIDATE: OnceLock<Candidate> = OnceLock::new();
+static BRAND: OnceLock<FrontendBrand> = OnceLock::new();
+
+/// An enabled directory mod: where its `client.json` and sprites are.
+#[derive(Clone, Debug)]
+pub struct ModDir {
+    pub id: String,
+    pub load_order: i32,
+    pub dir: PathBuf,
 }
 
-#[allow(dead_code)]
-pub fn finalize(_assets: &Assets) {}
+#[derive(Clone, Debug)]
+struct BrandFileEntry {
+    mod_root: PathBuf,
+    path: PathBuf,
+}
+
+/// The winning mod's configured brand, before its sprites are checked: the layers and the files behind them.
+#[derive(Clone, Debug, Default)]
+pub struct Candidate {
+    mod_id: String,
+    brand: FrontendBrand,
+    files: HashMap<String, BrandFileEntry>,
+}
+
+/// Serves the mapped mod sprite files under their exact `sprite_path` keys and everything else from `inner`.
+struct BrandFiles {
+    inner: Box<dyn Files>,
+    map: HashMap<String, BrandFileEntry>,
+}
+
+impl Files for BrandFiles {
+    fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+        match self.map.get(rel) {
+            Some(entry) => read_entry(entry).map_err(|e| format!("{rel}: {e}")),
+            None => self.inner.read(rel),
+        }
+    }
+
+    fn reads_game_files(&self) -> bool {
+        self.inner.reads_game_files()
+    }
+}
+
+/// Regular file, not a symlink, within the size limit and inside `root` once canonicalized.
+fn validate_file(root: &Path, path: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{} is a symlink", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_SPRITE_BYTES {
+        return Err(format!("{} is {} bytes, over the {MAX_SPRITE_BYTES} byte limit", path.display(), meta.len()));
+    }
+    let canon_root = root.canonicalize().map_err(|e| format!("{}: {e}", root.display()))?;
+    let canon_path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(format!("{} leaves the mod folder {}", path.display(), root.display()));
+    }
+    Ok(())
+}
+
+fn read_entry(entry: &BrandFileEntry) -> Result<Vec<u8>, String> {
+    validate_file(&entry.mod_root, &entry.path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let file = options.open(&entry.path).map_err(|e| format!("{}: {e}", entry.path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("{}: {e}", entry.path.display()))?;
+    if !meta.is_file() || meta.len() > MAX_SPRITE_BYTES {
+        return Err(format!("{} is not a regular file within {MAX_SPRITE_BYTES} bytes", entry.path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SPRITE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", entry.path.display()))?;
+    if bytes.len() as u64 > MAX_SPRITE_BYTES {
+        return Err(format!("{} grew past the {MAX_SPRITE_BYTES} byte limit", entry.path.display()));
+    }
+    Ok(bytes)
+}
+
+/// A mod file named by `client.json`: relative, `.sprite`, no `..`, no root or drive, not a symlink, inside the mod.
+fn resolve_mod_file(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return Err(format!("sprite path {rel:?} is not a relative path with forward slashes"));
+    }
+    let relative = Path::new(rel);
+    if !relative.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("sprite path {rel:?} must be relative with no `..`, `.` or root"));
+    }
+    let extension = relative.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("sprite") => {}
+        Some("png") => return Err(format!("sprite path {rel:?}: PNG is not supported, ship a SpA1 .sprite")),
+        _ => return Err(format!("sprite path {rel:?} must end in .sprite")),
+    }
+    let path = root.join(relative);
+    validate_file(root, &path)?;
+    Ok(path)
+}
+
+fn only_keys(obj: &Map<String, Value>, allowed: &[&str], what: &str) -> Result<(), String> {
+    match obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(k) => Err(format!("{what}: unknown key {k:?} (allowed: {})", allowed.join(", "))),
+        None => Ok(()),
+    }
+}
+
+fn object<'a>(v: &'a Value, what: &str) -> Result<&'a Map<String, Value>, String> {
+    v.as_object().ok_or_else(|| format!("{what} must be an object"))
+}
+
+fn frame_of(obj: &Map<String, Value>, what: &str) -> Result<Option<u32>, String> {
+    let Some(v) = obj.get("frame") else { return Ok(None) };
+    v.as_u64().and_then(|n| u32::try_from(n).ok()).map(Some).ok_or_else(|| format!("{what}.frame must be a non-negative integer"))
+}
+
+fn vec2_of(obj: &Map<String, Value>, key: &str, what: &str) -> Result<Option<[f32; 2]>, String> {
+    let Some(v) = obj.get(key) else { return Ok(None) };
+    let bad = || format!("{what}.{key} must be an array of two finite numbers");
+    let [x, y] = v.as_array().map(Vec::as_slice).and_then(|a| <&[Value; 2]>::try_from(a).ok()).ok_or_else(bad)?;
+    let n = |v: &Value| v.as_f64().map(|f| f as f32).filter(|f| f.is_finite());
+    Ok(Some([n(x).ok_or_else(bad)?, n(y).ok_or_else(bad)?]))
+}
+
+fn fit_of(obj: &Map<String, Value>, what: &str) -> Result<Option<BackdropFit>, String> {
+    let Some(v) = obj.get("fit") else { return Ok(None) };
+    match v.as_str() {
+        Some("cover") => Ok(Some(BackdropFit::Cover)),
+        Some("contain") => Ok(Some(BackdropFit::Contain)),
+        Some("stretch") => Ok(Some(BackdropFit::Stretch)),
+        _ => Err(format!("{what}.fit must be \"cover\", \"contain\" or \"stretch\", not {v}")),
+    }
+}
+
+fn sprite_of(obj: &Map<String, Value>, root: &Path, what: &str) -> Result<PathBuf, String> {
+    let rel = obj.get("sprite").and_then(Value::as_str).ok_or_else(|| format!("{what}.sprite must be a string"))?;
+    resolve_mod_file(root, rel).map_err(|e| format!("{what}: {e}"))
+}
+
+/// The mod id as a layout sprite name part: no separators, no `..`, so the key cannot leave `mod-brand/<id>/`.
+fn check_mod_id(id: &str) -> Result<(), String> {
+    let plain = !id.is_empty() && !id.starts_with('.') && !id.contains("..") && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if plain { Ok(()) } else { Err(format!("mod id {id:?} cannot name a login brand sprite (use letters, digits, `-`, `_`, `.`)")) }
+}
+
+/// The `"login"` section of a mod's `client.json`; `None` when it has none.
+fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candidate>, String> {
+    let top = object(json, "client.json")?;
+    if let Some(v) = top.get("schemaVersion") {
+        if v.as_u64() != Some(SCHEMA_VERSION) {
+            return Err(format!("client.json: unsupported schemaVersion {v} (this client reads {SCHEMA_VERSION})"));
+        }
+    }
+    let Some(login) = top.get("login") else { return Ok(None) };
+    let login = object(login, "login")?;
+    only_keys(login, &["backdrop", "logo"], "login")?;
+    check_mod_id(mod_id)?;
+    let mut c = Candidate { mod_id: mod_id.to_owned(), ..Candidate::default() };
+    if let Some(v) = login.get("backdrop") {
+        let o = object(v, "login.backdrop")?;
+        only_keys(o, &["sprite", "frame", "fit"], "login.backdrop")?;
+        let path = sprite_of(o, root, "login.backdrop")?;
+        let sheet = format!("mod-brand/{mod_id}/backdrop");
+        let mut b = Backdrop::new(&sheet);
+        if let Some(f) = frame_of(o, "login.backdrop")? {
+            b = b.with_frame(f);
+        }
+        if let Some(fit) = fit_of(o, "login.backdrop")? {
+            b = b.with_fit(fit);
+        }
+        c.files.insert(sprite_path(&sheet), BrandFileEntry { mod_root: root.to_owned(), path });
+        c.brand = c.brand.with_backdrop(b);
+    }
+    if let Some(v) = login.get("logo") {
+        let o = object(v, "login.logo")?;
+        only_keys(o, &["sprite", "frame", "anchor", "pivot", "offset", "scale"], "login.logo")?;
+        let path = sprite_of(o, root, "login.logo")?;
+        let sheet = format!("mod-brand/{mod_id}/logo");
+        let d = Logo::new(&sheet);
+        let mut l = d.clone().with_placement(
+            vec2_of(o, "anchor", "login.logo")?.unwrap_or(d.anchor),
+            vec2_of(o, "pivot", "login.logo")?.unwrap_or(d.pivot),
+            vec2_of(o, "offset", "login.logo")?.unwrap_or(d.offset),
+        );
+        if let Some(f) = frame_of(o, "login.logo")? {
+            l = l.with_frame(f);
+        }
+        if let Some(v) = o.get("scale") {
+            let scale = v.as_f64().map(|s| s as f32).filter(|s| s.is_finite() && *s > 0.).ok_or("login.logo.scale must be a positive finite number")?;
+            l = l.with_scale(scale);
+        }
+        c.files.insert(sprite_path(&sheet), BrandFileEntry { mod_root: root.to_owned(), path });
+        c.brand = c.brand.with_logo(l);
+    }
+    Ok(Some(c))
+}
+
+/// The brand of the mod with the highest `load_order` (ties: id ascending) among those with a `"login"` section.
+/// A config error of the winner is reported and gives no brand; it never falls back to a lower mod's.
+pub fn candidate_from_dirs(mods: &[ModDir]) -> Candidate {
+    let mut with_login: Vec<(&ModDir, Result<Candidate, String>)> = Vec::new();
+    for m in mods {
+        let path = m.dir.join("client.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("login brand: {}: {}: {e}", m.id, path.display());
+                continue;
+            }
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(json) => match parse_login(&m.id, &m.dir, &json) {
+                Ok(Some(c)) => with_login.push((m, Ok(c))),
+                Ok(None) => {}
+                Err(e) if json.get("login").is_some() => with_login.push((m, Err(e))),
+                Err(e) => eprintln!("login brand: {}: {e}", m.id),
+            },
+            Err(e) => eprintln!("login brand: {}: {}: {e}", m.id, path.display()),
+        }
+    }
+    with_login.sort_by(|a, b| b.0.load_order.cmp(&a.0.load_order).then_with(|| a.0.id.cmp(&b.0.id)));
+    let mut sorted = with_login.into_iter();
+    let Some((winner, result)) = sorted.next() else { return Candidate::default() };
+    let shadowed: Vec<String> = sorted.map(|(m, _)| m.id.clone()).collect();
+    if !shadowed.is_empty() {
+        eprintln!("login brand: {} wins (load order {}); shadowed: {}", winner.id, winner.load_order, shadowed.join(", "));
+    }
+    match result {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("login brand: {}: {e}", winner.id);
+            Candidate::default()
+        }
+    }
+}
+
+fn brand_files(inner: Box<dyn Files>, candidate: &Candidate) -> Box<dyn Files> {
+    if candidate.files.is_empty() {
+        return inner;
+    }
+    Box::new(BrandFiles { inner, map: candidate.files.clone() })
+}
+
+/// [`wrap_files`] for an explicit set of mods (shots and tests); the candidate goes to [`finalize_brand`].
+pub fn wrap_files_from_dirs(inner: Box<dyn Files>, mods: &[ModDir]) -> (Box<dyn Files>, Candidate) {
+    let candidate = candidate_from_dirs(mods);
+    (brand_files(inner, &candidate), candidate)
+}
+
+fn enabled_mod_dirs() -> Vec<ModDir> {
+    let dirs = crate::mods::with_manager(|m| {
+        m.statuses()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .filter_map(|s| match s.source {
+                d2_mod::ModSource::Directory(dir) => Some(ModDir { id: s.id.to_string(), load_order: s.load_order, dir }),
+                _ => None,
+            })
+            .collect()
+    });
+    dirs.unwrap_or_default()
+}
+
+/// Serves the enabled mods' brand sprites in front of `inner` (the realm window's file source).
+pub fn wrap_files(inner: Box<dyn Files>) -> Box<dyn Files> {
+    let candidate = CANDIDATE.get_or_init(|| candidate_from_dirs(&enabled_mod_dirs()));
+    brand_files(inner, candidate)
+}
+
+/// Checks each configured layer alone against `assets`: an unreadable or malformed sprite, or one larger than
+/// [`MAX_DIM`], is reported and dropped (and forgotten by `assets`) without dropping the other layer.
+pub fn finalize_brand(candidate: Candidate, assets: &Assets) -> FrontendBrand {
+    let mod_id = &candidate.mod_id;
+    let keep = |layer: FrontendBrand, sheet: &str| {
+        let too_big = |assets: &Assets| assets.sheet(sheet).filter(|s| s.frame_w > MAX_DIM || s.h > MAX_DIM).map(|s| format!("sprite {sheet}: frame {} x {} is over the {MAX_DIM} x {MAX_DIM} limit", s.frame_w, s.h));
+        match layer.check(assets).err().or_else(|| too_big(assets)) {
+            None => true,
+            Some(err) => {
+                eprintln!("login brand: {mod_id}: {err}");
+                assets.forget_sheet(sheet);
+                false
+            }
+        }
+    };
+    let mut brand = FrontendBrand::default();
+    if let Some(b) = candidate.brand.backdrop.clone() {
+        if keep(FrontendBrand::default().with_backdrop(b.clone()), &b.sheet) {
+            brand = brand.with_backdrop(b);
+        }
+    }
+    if let Some(l) = candidate.brand.logo.clone() {
+        if keep(FrontendBrand::default().with_logo(l.clone()), &l.sheet) {
+            brand = brand.with_logo(l);
+        }
+    }
+    brand
+}
+
+/// Runs the early check for the realm window's `assets` and stores the pruned brand for [`current`].
+pub fn finalize(assets: &Assets) {
+    let candidate = CANDIDATE.get().cloned().unwrap_or_default();
+    BRAND.get_or_init(|| finalize_brand(candidate, assets));
+}
 
 pub fn current() -> FrontendBrand {
-    FrontendBrand::default()
+    BRAND.get().cloned().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use d2r_ui::assets::Sheet;
+    use d2r_ui::jsonc::Profile;
+    use serde_json::json;
+
+    use crate::realm_ui::lobby_shots::fixture_sprite;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("d2r-client-login-brand-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct MemFiles(HashMap<String, Vec<u8>>);
+
+    impl Files for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.0.get(rel).cloned().ok_or_else(|| format!("{rel}: not in the game"))
+        }
+
+        fn reads_game_files(&self) -> bool {
+            true
+        }
+    }
+
+    fn game() -> Box<dyn Files> {
+        Box::new(MemFiles(HashMap::from([("data/hd/global/ui/panel.sprite".to_owned(), b"game".to_vec())])))
+    }
+
+    fn sprite(w: u32, h: u32) -> Vec<u8> {
+        fixture_sprite(w, h, 1, |_, _, _| [10, 20, 30, 255])
+    }
+
+    fn entry(root: &Path, rel: &str) -> BrandFileEntry {
+        BrandFileEntry { mod_root: root.to_owned(), path: root.join(rel) }
+    }
+
+    fn files_with(dir: &TempDir, rel: &str) -> BrandFiles {
+        BrandFiles { inner: game(), map: HashMap::from([(sprite_path("mod-brand/example-mod/backdrop"), entry(&dir.0, rel))]) }
+    }
+
+    /// An `example-mod` folder with a backdrop and a logo sprite.
+    fn example_mod(dir: &TempDir, client_json: &Value) -> ModDir {
+        dir.write("art/login-backdrop.sprite", &sprite(64, 36));
+        dir.write("art/login-logo.sprite", &sprite(32, 16));
+        dir.write("client.json", client_json.to_string().as_bytes());
+        ModDir { id: "example-mod".into(), load_order: 0, dir: dir.0.clone() }
+    }
+
+    fn login_json(login: Value) -> Value {
+        json!({"schemaVersion": 1, "login": login})
+    }
+
+    fn parse(dir: &TempDir, json: &Value) -> Result<Option<Candidate>, String> {
+        parse_login("example-mod", &dir.0, json)
+    }
+
+    #[test]
+    fn brand_files_serve_exact_keys_only_and_delegate_everything_else() {
+        let dir = TempDir::new();
+        dir.write("art/backdrop.sprite", &sprite(8, 4));
+        let files = files_with(&dir, "art/backdrop.sprite");
+        let bytes = files.read("data/hd/global/ui/mod-brand/example-mod/backdrop.sprite").unwrap();
+        assert_eq!(bytes, sprite(8, 4));
+        assert_eq!(Sheet::decode("backdrop", &bytes).unwrap().frame_w, 8);
+        assert_eq!(files.read("data/hd/global/ui/panel.sprite").unwrap(), b"game");
+        for other in ["data/hd/global/ui/mod-brand/example-mod/logo.sprite", "data/hd/global/ui/mod-brand/example-mod/backdrop.sprite/", "data/hd/global/ui/mod-brand/EXAMPLE-MOD/backdrop.sprite", "mod-brand/example-mod/backdrop"] {
+            assert!(files.read(other).unwrap_err().contains("not in the game"), "{other}");
+        }
+        assert!(files.reads_game_files());
+    }
+
+    #[test]
+    fn the_map_key_is_the_path_assets_asks_for() {
+        let dir = TempDir::new();
+        let c = parse(&dir_with_art(&dir), &login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}, "logo": {"sprite": "art/login-logo.sprite"}}))).unwrap().unwrap();
+        let sheets: Vec<String> = [c.brand.backdrop.unwrap().sheet, c.brand.logo.unwrap().sheet].into();
+        assert_eq!(sheets, ["mod-brand/example-mod/backdrop", "mod-brand/example-mod/logo"]);
+        let mut keys: Vec<&String> = c.files.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["data/hd/global/ui/mod-brand/example-mod/backdrop.sprite", "data/hd/global/ui/mod-brand/example-mod/logo.sprite"]);
+    }
+
+    fn dir_with_art(dir: &TempDir) -> &TempDir {
+        dir.write("art/login-backdrop.sprite", &sprite(64, 36));
+        dir.write("art/login-logo.sprite", &sprite(32, 16));
+        dir
+    }
+
+    #[test]
+    fn paths_that_leave_the_mod_folder_are_refused() {
+        let dir = TempDir::new();
+        dir.write("art/ok.sprite", &sprite(4, 4));
+        assert!(resolve_mod_file(&dir.0, "art/ok.sprite").is_ok());
+        for bad in ["../outside.sprite", "art/../../outside.sprite", "/etc/passwd.sprite", "C:\\x.sprite", "art\\ok.sprite", "./art/ok.sprite", "", "art/missing.sprite"] {
+            assert!(resolve_mod_file(&dir.0, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_mod_folder_is_refused() {
+        let outside = TempDir::new();
+        outside.write("secret.sprite", &sprite(4, 4));
+        let dir = TempDir::new();
+        dir.write("art/ok.sprite", &sprite(4, 4));
+        std::os::unix::fs::symlink(outside.0.join("secret.sprite"), dir.0.join("art/link.sprite")).unwrap();
+        std::os::unix::fs::symlink(&outside.0, dir.0.join("linked")).unwrap();
+        for bad in ["art/link.sprite", "linked/secret.sprite"] {
+            assert!(resolve_mod_file(&dir.0, bad).is_err(), "{bad}");
+        }
+        // a link swapped in after the config was resolved is refused at read time
+        let files = files_with(&dir, "art/link.sprite");
+        assert!(files.read("data/hd/global/ui/mod-brand/example-mod/backdrop.sprite").is_err());
+        let escaped = files_with(&dir, "linked/secret.sprite");
+        assert!(escaped.read("data/hd/global/ui/mod-brand/example-mod/backdrop.sprite").is_err());
+    }
+
+    #[test]
+    fn a_file_over_16_mib_is_refused() {
+        let dir = TempDir::new();
+        let path = dir.write("art/big.sprite", &[]);
+        let key = "data/hd/global/ui/mod-brand/example-mod/backdrop.sprite";
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_SPRITE_BYTES).unwrap();
+        assert_eq!(files_with(&dir, "art/big.sprite").read(key).unwrap().len() as u64, MAX_SPRITE_BYTES);
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MAX_SPRITE_BYTES + 1).unwrap();
+        assert!(files_with(&dir, "art/big.sprite").read(key).unwrap_err().contains("limit"));
+        assert!(resolve_mod_file(&dir.0, "art/big.sprite").unwrap_err().contains("limit"));
+    }
+
+    #[test]
+    fn a_png_or_other_non_sprite_path_is_a_config_error() {
+        let dir = TempDir::new();
+        dir.write("art/login.png", b"png");
+        dir.write("art/login.txt", b"txt");
+        for rel in ["art/login.png", "art/login.PNG", "art/login.txt", "art/login"] {
+            let json = login_json(json!({"backdrop": {"sprite": rel}}));
+            let err = parse(&dir, &json).unwrap_err();
+            assert!(err.contains(".sprite"), "{rel}: {err}");
+        }
+        assert!(resolve_mod_file(&dir.0, "art/login.png").unwrap_err().contains("PNG"));
+    }
+
+    #[test]
+    fn client_json_maps_to_a_brand_and_omitted_fields_equal_the_engine_defaults() {
+        let dir = TempDir::new();
+        let m = example_mod(&dir, &Value::Null);
+        let c = parse(&dir, &login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}, "logo": {"sprite": "art/login-logo.sprite"}}))).unwrap().unwrap();
+        assert_eq!(c.mod_id, m.id);
+        assert_eq!(c.brand, FrontendBrand::default().with_backdrop(Backdrop::new("mod-brand/example-mod/backdrop")).with_logo(Logo::new("mod-brand/example-mod/logo")));
+        let full = login_json(json!({
+            "backdrop": {"sprite": "art/login-backdrop.sprite", "frame": 2, "fit": "stretch"},
+            "logo": {"sprite": "art/login-logo.sprite", "frame": 1, "anchor": [1.0, 1.0], "pivot": [1.0, 1.0], "offset": [-10.5, -20.0], "scale": 0.5}
+        }));
+        let c = parse(&dir, &full).unwrap().unwrap();
+        assert_eq!(c.brand.backdrop, Some(Backdrop::new("mod-brand/example-mod/backdrop").with_frame(2).with_fit(BackdropFit::Stretch)));
+        assert_eq!(c.brand.logo, Some(Logo::new("mod-brand/example-mod/logo").with_frame(1).with_placement([1., 1.], [1., 1.], [-10.5, -20.]).with_scale(0.5)));
+        // no login section: no brand; an empty one: a mod with no layers
+        assert!(parse(&dir, &json!({"schemaVersion": 1, "realm": {}})).unwrap().is_none());
+        assert!(parse(&dir, &login_json(json!({}))).unwrap().unwrap().brand.is_empty());
+    }
+
+    #[test]
+    fn strict_fields_and_schema_version_are_enforced() {
+        let dir = TempDir::new();
+        example_mod(&dir, &Value::Null);
+        let bd = |extra: Value| {
+            let mut o = json!({"sprite": "art/login-backdrop.sprite"});
+            o.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            login_json(json!({"backdrop": o}))
+        };
+        let lg = |extra: Value| {
+            let mut o = json!({"sprite": "art/login-logo.sprite"});
+            o.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            login_json(json!({"logo": o}))
+        };
+        for bad in [
+            bd(json!({"colour": 1})),
+            bd(json!({"frame": -1})),
+            bd(json!({"frame": 1.5})),
+            lg(json!({"anchor": [0.5]})),
+            lg(json!({"anchor": [0.5, "x"]})),
+            lg(json!({"offset": [1e60, 0.0]})),
+            lg(json!({"scale": 0.0})),
+            lg(json!({"scale": -2.0})),
+            lg(json!({"scale": "big"})),
+            login_json(json!({"banner": {}})),
+            login_json(json!({"logo": "art/login-logo.sprite"})),
+            login_json(json!(null)),
+            json!({"schemaVersion": 2, "login": {}}),
+            json!({"schemaVersion": "1", "login": {}}),
+            json!([]),
+        ] {
+            assert!(parse(&dir, &bad).is_err(), "{bad}");
+        }
+        assert!(parse(&dir, &json!({"login": {}})).is_ok(), "schemaVersion is optional");
+        assert!(parse_login("../evil", &dir.0, &login_json(json!({}))).is_err());
+        assert!(parse_login("a/b", &dir.0, &login_json(json!({}))).is_err());
+    }
+
+    #[test]
+    fn fit_strings_parse_and_an_unknown_one_is_an_error() {
+        let dir = TempDir::new();
+        example_mod(&dir, &Value::Null);
+        for (text, fit) in [("cover", BackdropFit::Cover), ("contain", BackdropFit::Contain), ("stretch", BackdropFit::Stretch)] {
+            let c = parse(&dir, &login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite", "fit": text}}))).unwrap().unwrap();
+            assert_eq!(c.brand.backdrop.unwrap().fit, fit, "{text}");
+        }
+        for bad in [json!("Cover"), json!("fill"), json!(""), json!(1), json!(null)] {
+            let err = parse(&dir, &login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite", "fit": bad}}))).unwrap_err();
+            assert!(err.contains("fit"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_mod_with_the_highest_load_order_wins_ties_by_id() {
+        let dirs: Vec<TempDir> = (0..4).map(|_| TempDir::new()).collect();
+        let mods: Vec<ModDir> = [("zeta", 5), ("alpha", 5), ("high", 9), ("none", 20)]
+            .iter()
+            .zip(&dirs)
+            .map(|(&(id, load_order), dir)| {
+                dir.write("art/login-backdrop.sprite", &sprite(8, 8));
+                if id != "none" {
+                    dir.write("client.json", login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}})).to_string().as_bytes());
+                }
+                ModDir { id: id.into(), load_order, dir: dir.0.clone() }
+            })
+            .collect();
+        // "none" has no client.json, so it never competes
+        assert_eq!(candidate_from_dirs(&mods).mod_id, "high");
+        assert_eq!(candidate_from_dirs(&[mods[0].clone(), mods[1].clone()]).mod_id, "alpha");
+        assert_eq!(candidate_from_dirs(&[mods[1].clone(), mods[0].clone()]).mod_id, "alpha");
+        assert!(candidate_from_dirs(&[mods[3].clone()]).brand.is_empty());
+        assert!(candidate_from_dirs(&[]).files.is_empty());
+        // a winner with a config error gives no brand and does not fall back to a lower mod
+        dirs[2].write("client.json", br#"{"login": {"backdrop": {"sprite": "art/login.png"}}}"#);
+        let c = candidate_from_dirs(&mods);
+        assert!(c.brand.is_empty() && c.files.is_empty());
+    }
+
+    #[test]
+    fn a_wrapped_mod_serves_its_sprites_to_assets_end_to_end() {
+        let dir = TempDir::new();
+        let m = example_mod(&dir, &login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}, "logo": {"sprite": "art/login-logo.sprite"}})));
+        let (files, candidate) = wrap_files_from_dirs(game(), &[m]);
+        let key = sprite_path("mod-brand/example-mod/backdrop");
+        assert_eq!(Sheet::decode("backdrop", &files.read(&key).unwrap()).unwrap().frame_w, 64);
+        assert_eq!(files.read("data/hd/global/ui/panel.sprite").unwrap(), b"game");
+        assert_eq!(candidate.brand.backdrop.as_ref().unwrap().sheet, "mod-brand/example-mod/backdrop");
+    }
+
+    fn assets() -> Assets {
+        Assets::synthetic(Profile::default(), Vec::new(), Default::default())
+    }
+
+    fn candidate(brand: FrontendBrand) -> Candidate {
+        Candidate { mod_id: "example-mod".into(), brand, files: HashMap::new() }
+    }
+
+    fn both() -> FrontendBrand {
+        FrontendBrand::default().with_backdrop(Backdrop::new("mod-brand/example-mod/backdrop")).with_logo(Logo::new("mod-brand/example-mod/logo"))
+    }
+
+    #[test]
+    fn a_failing_layer_is_pruned_and_the_other_layer_is_kept() {
+        let a = assets();
+        a.insert_sheet("mod-brand/example-mod/backdrop", Sheet::solid("backdrop", 64, 36, 1, [1, 2, 3, 255]));
+        // the logo sprite is absent
+        let kept = finalize_brand(candidate(both()), &a);
+        assert!(kept.logo.is_none());
+        assert_eq!(kept.backdrop, both().backdrop);
+        assert!(kept.check(&a).is_ok());
+        // a logo with a bad placement, the backdrop absent
+        let with_logo = || {
+            let b = assets();
+            b.insert_sheet("mod-brand/example-mod/logo", Sheet::solid("logo", 32, 16, 1, [1, 2, 3, 255]));
+            b
+        };
+        let mut broken = both();
+        broken.logo = broken.logo.map(|l| l.with_scale(0.));
+        assert!(finalize_brand(candidate(broken.clone()), &with_logo()).is_empty());
+        broken.logo = broken.logo.map(|l| l.with_scale(1.));
+        let b = with_logo();
+        let kept = finalize_brand(candidate(broken), &b);
+        assert!(kept.backdrop.is_none() && kept.logo.is_some());
+        assert!(finalize_brand(Candidate::default(), &b).is_empty());
+    }
+
+    #[test]
+    fn a_sheet_over_4096_pixels_is_dropped_and_forgotten() {
+        let a = assets();
+        a.insert_sheet("mod-brand/example-mod/backdrop", Sheet::solid("backdrop", 4097, 2, 1, [1, 2, 3, 255]));
+        a.insert_sheet("mod-brand/example-mod/logo", Sheet::solid("logo", 2, 4097, 1, [1, 2, 3, 255]));
+        assert!(finalize_brand(candidate(both()), &a).is_empty());
+        for name in ["mod-brand/example-mod/backdrop", "mod-brand/example-mod/logo"] {
+            assert!(a.sheet(name).is_none(), "{name} was not forgotten");
+        }
+        let a = assets();
+        a.insert_sheet("mod-brand/example-mod/backdrop", Sheet::solid("backdrop", 4096, 4096, 1, [1, 2, 3, 255]));
+        a.insert_sheet("mod-brand/example-mod/logo", Sheet::solid("logo", 4097, 2, 1, [1, 2, 3, 255]));
+        let kept = finalize_brand(candidate(both()), &a);
+        assert!(kept.backdrop.is_some() && kept.logo.is_none());
+        assert!(a.sheet("mod-brand/example-mod/backdrop").is_some());
+    }
 }

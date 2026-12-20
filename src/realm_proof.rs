@@ -64,10 +64,12 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 mod quic;
 pub use quic::{
-    ENV_CA_CERT, ENV_TRANSPORT, MAX_NODE_CANDIDATES, PendingQuic, QuicCliOptions, QuicSettings, QuicTarget, RealmDial,
-    activate_online as activate_online_quic, child_args as quic_child_args,
+    ENV_CA_CERT, ENV_SPKI_PINS, ENV_TRANSPORT, MAX_NODE_CANDIDATES, MAX_SPKI_PINS, PendingQuic, QuicCliOptions, QuicEnv, QuicPresetDefaults,
+    QuicSettings, QuicTarget, RealmDial, activate_online as activate_online_quic,
+    activate_online_with_preset as activate_online_quic_with_preset, child_args as quic_child_args,
     configure_gateway as configure_quic_gateway, connect_realm_classic_routed, connect_realm_d2r_routed,
-    connect_realm_quic, finish_quic_bncs, finish_quic_leave, gateway_endpoint_lost,
+    connect_realm_quic, finish_quic_bncs, finish_quic_leave, gateway_endpoint_lost, preflight_gateway,
+    preflight_gateway_with_preset, same_realm,
     proof_wanted as quic_proof_wanted, realm_dial, recover_gateway_endpoint, settings as quic_settings,
     startup_target as quic_startup_target, transport_policy, with_settings_for_test,
 };
@@ -378,7 +380,7 @@ pub fn is_recognized_cli_flag(token: &str) -> bool {
         "--help", "--version", "--ui-preview", "--test-drivers",
         "--no-mods", "--mods-dir",
         "--ownership-path", "--realm-proof-test-profile", "--cookie-path",
-        "--no-realm-proof", "--realm-proof-ca", "--realm-proof-server-name", "--realm-proof-profile",
+        "--no-realm-proof", "--realm-proof-ca", "--realm-proof-server-name", "--realm-proof-profile", "--realm-preset",
         "--machine-guid", "--volume-serial",
         "--quic-only", "--realm-ca-cert", "--realm-spki-pin", "--node-fp", "--node",
         "--rust-gateway", "--d2r", "--shared-stash", "--realm-terror-zones",
@@ -389,7 +391,7 @@ pub fn is_recognized_cli_flag(token: &str) -> bool {
     ];
     const VALUE_PREFIXES: &[&str] = &[
         "--mods-dir=", "--ownership-path=", "--cookie-path=",
-        "--realm-proof-ca=", "--realm-proof-server-name=", "--realm-proof-profile=",
+        "--realm-proof-ca=", "--realm-proof-server-name=", "--realm-proof-profile=", "--realm-preset=",
         "--machine-guid=", "--volume-serial=",
         "--realm-ca-cert=", "--realm-spki-pin=", "--node-fp=", "--node=",
     ];
@@ -408,6 +410,13 @@ pub struct ResolvedRealmProofPaths {
 impl ResolvedRealmProofPaths {
     /// Format as CLI arguments for child game processes launched by `d2r-client realm`.
     pub fn to_cli_args(&self) -> Vec<String> {
+        let mut out = self.proof_cli_args();
+        out.extend(self.login.to_cli_args());
+        out
+    }
+
+    /// [`Self::to_cli_args`] without the login device flags, which a caller forwards on its own.
+    pub fn proof_cli_args(&self) -> Vec<String> {
         let mut out = vec![
             "--realm-proof-ca".to_owned(),
             self.ca_path.to_string_lossy().into_owned(),
@@ -420,7 +429,6 @@ impl ResolvedRealmProofPaths {
             out.push("--realm-proof-profile".to_owned());
             out.push(mode.as_cli_value().to_owned());
         }
-        out.extend(self.login.to_cli_args());
         out
     }
 }
@@ -672,6 +680,7 @@ pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
     }
     let env_transport = std::env::var(ENV_TRANSPORT).ok();
     let env_ca_cert = std::env::var(ENV_CA_CERT).ok();
+    let env_spki_pins = std::env::var(ENV_SPKI_PINS).ok();
     let env_profile = std::env::var(ENV_PROFILE).ok();
     let proof_profile = if normalized_cli.disabled {
         None
@@ -683,6 +692,7 @@ pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
         cli: normalized_cli.quic.clone(),
         env_transport,
         env_ca_cert,
+        env_spki_pins,
         proof_profile,
     })?;
     let loaded = RealmProofClientConfig::from_cli_and_env(&normalized_cli)?.map(Arc::new);
@@ -1011,31 +1021,33 @@ impl Drop for EphemeralHostCertFiles {
     }
 }
 
-/// CLI arguments to forward when `d2r-client realm` spawns a child `play` or `attach` process.
-/// Always forwards explicit `--cookie-path`, `--machine-guid`, and `--volume-serial` overrides.
-pub fn child_process_args() -> Vec<String> {
-    let login_args = LOGIN_ARGS
-        .read()
-        .ok()
-        .map(|g| g.to_cli_args())
-        .unwrap_or_default();
+/// The explicit `--cookie-path` / `--machine-guid` / `--volume-serial` overrides of this process.
+pub fn login_device_args() -> LoginDeviceArgs {
+    LOGIN_ARGS.read().map(|guard| guard.clone()).unwrap_or_default()
+}
+
+/// The realm-proof flags a spawned child needs to inherit this process's proof setup, without the login device flags:
+/// `--no-realm-proof`, the TCP proof trust, or only the QUIC `--realm-proof-profile`.
+pub fn child_proof_args() -> Vec<String> {
     if PROOF_DISABLED.load(Ordering::SeqCst) {
-        let mut out = vec!["--no-realm-proof".to_owned()];
-        out.extend(login_args);
-        return out;
+        return vec!["--no-realm-proof".to_owned()];
     }
-    if let Some(cfg) = active_config() {
-        let out = cfg.child_cli_args();
-        if !out.is_empty() {
-            return out;
-        }
+    if let Some(paths) = active_config().and_then(|cfg| cfg.source_paths.as_ref().map(ResolvedRealmProofPaths::proof_cli_args)) {
+        return paths;
     }
     let mut out = Vec::new();
     if let Some(mode) = quic::settings().proof_profile {
         out.push("--realm-proof-profile".to_owned());
         out.push(mode.as_cli_value().to_owned());
     }
-    out.extend(login_args);
+    out
+}
+
+/// CLI arguments to forward when `d2r-client realm` spawns a child `play` or `attach` process: [`child_proof_args`]
+/// followed by the explicit `--cookie-path`, `--machine-guid`, and `--volume-serial` overrides.
+pub fn child_process_args() -> Vec<String> {
+    let mut out = child_proof_args();
+    out.extend(login_device_args().to_cli_args());
     out
 }
 

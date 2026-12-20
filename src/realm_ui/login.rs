@@ -10,9 +10,11 @@
 //!   account (SID_CREATEACCOUNT2 or SID_AUTH_ACCOUNTCREATE), logs on, and immediately sends SID_SETEMAIL with the
 //!   validated non-empty e-mail address before closing. It does not stay signed in.
 //! - **Save password**: after a successful sign-in the account name is stored in plain text and, when checked, the
-//!   password encrypted with Windows DPAPI (`CryptProtectData`, current-user scope, UI forbidden) in the client's
+//!   password encrypted with Windows DPAPI (`CryptProtectData`, current-user scope, UI forbidden), or on unix sealed
+//!   to the Linux user and machine (`login_sealed_unix.rs`, `0600`), in the client's
 //!   settings folder ([`SAVE_FILE`] under `d2r_options::file::settings_dir`). Unchecked, a saved password is
-//!   removed. The password is never logged or printed.
+//!   removed. A password that cannot be saved never stops the account name from being saved. The password is never
+//!   logged or printed.
 //! - `--credentials-stdin` keeps the console launcher prompts.
 //!
 //! Answer texts: installed keys where the game has them, else English.
@@ -58,6 +60,7 @@ use super::{Frontend, Reply, Worker};
 /// The saved sign-in, in the settings folder (module note).
 pub const SAVE_FILE: &str = "realm-login1300.json";
 /// DPAPI optional entropy: ties the blob to this use (a blob from another program does not decrypt here).
+#[cfg(not(unix))]
 const ENTROPY: &[u8] = b"d2rvs realm login1300";
 
 /// Realm sign-in policies supplied by CLI flags and preserved across reconnect recovery.
@@ -299,11 +302,14 @@ impl LoginStage {
         }
     }
 
-    /// After `Reply::Account`: the account in plain text, the password with DPAPI or removed (module note).
-    fn save(&self) -> Result<Option<PathBuf>, String> {
+    /// After `Reply::Account` (module note); the second value says why a requested password was not kept.
+    fn save(&self) -> Result<Option<(PathBuf, Option<String>)>, String> {
         let Some(dir) = &self.save_dir else { return Ok(None) };
-        let password = if self.form.save_password { Some(self.form.take_password()) } else { None };
-        store(dir, &self.server, self.form.account.text(), password.as_deref()).map(Some)
+        #[cfg(unix)]
+        let password = self.form.save_password.then(|| zeroize::Zeroizing::new(self.form.take_password()));
+        #[cfg(not(unix))]
+        let password = self.form.save_password.then(|| self.form.take_password());
+        store_noted(dir, &self.server, self.form.account.text(), password.as_ref().map(|p| p.as_str())).map(Some)
     }
 }
 
@@ -387,7 +393,13 @@ pub(super) fn reply(front: &mut Frontend, r: Reply) -> Option<Reply> {
         }
         Reply::Account(a) => {
             match stage.save() {
-                Ok(Some(path)) => eprintln!("realm: sign-in saved to {} (password {})", path.display(), if stage.form.save_password { "encrypted with DPAPI" } else { "not saved" }),
+                Ok(Some((path, note))) => {
+                    let saved = stage.form.save_password && note.is_none();
+                    eprintln!("realm: sign-in saved to {} (password {})", path.display(), if saved { PASSWORD_BACKEND } else { "not saved" });
+                    if let Some(why) = note {
+                        eprintln!("realm: the password was not saved ({why}); the account name was");
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => eprintln!("realm: the sign-in was not saved: {e}"),
             }
@@ -516,7 +528,20 @@ fn path(dir: &Path) -> PathBuf {
     dir.join(SAVE_FILE)
 }
 
+/// How the saved password is protected, for the log line.
+#[cfg(unix)]
+pub(super) const PASSWORD_BACKEND: &str = "sealed to this Linux user and machine (0600)";
+#[cfg(not(unix))]
+pub(super) const PASSWORD_BACKEND: &str = "encrypted with DPAPI";
+
 /// The saved sign-in for `server`; a password that does not decrypt (another user, another machine) is dropped.
+#[cfg(unix)]
+pub fn load(dir: &Path, server: &str) -> Option<Saved> {
+    sealed::load(dir, server)
+}
+
+/// The saved sign-in for `server`; a password that does not decrypt (another user, another machine) is dropped.
+#[cfg(not(unix))]
 pub fn load(dir: &Path, server: &str) -> Option<Saved> {
     let text = std::fs::read_to_string(path(dir)).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -535,7 +560,31 @@ pub fn load(dir: &Path, server: &str) -> Option<Saved> {
     Some(Saved { account, password })
 }
 
+/// Stores `server`'s sign-in (module note) and returns the file, with why a requested password was not kept.
+#[cfg(unix)]
+fn store_noted(dir: &Path, server: &str, account: &str, password: Option<&str>) -> Result<(PathBuf, Option<String>), String> {
+    sealed::store(dir, server, account, password)
+}
+
+/// Stores `server`'s sign-in (module note) and returns the file, with why a requested password was not kept.
+#[cfg(not(unix))]
+fn store_noted(dir: &Path, server: &str, account: &str, password: Option<&str>) -> Result<(PathBuf, Option<String>), String> {
+    store(dir, server, account, password).map(|file| (file, None))
+}
+
+/// Stores `server`'s sign-in (module note) and returns the file; a password that cannot be sealed is reported on stderr.
+#[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn store(dir: &Path, server: &str, account: &str, password: Option<&str>) -> Result<PathBuf, String> {
+    let (file, note) = store_noted(dir, server, account, password)?;
+    if let Some(why) = note {
+        eprintln!("realm: the password was not saved ({why}); the account name was");
+    }
+    Ok(file)
+}
+
 /// Stores `server`'s sign-in (module note) and returns the file.
+#[cfg(not(unix))]
 pub fn store(dir: &Path, server: &str, account: &str, password: Option<&str>) -> Result<PathBuf, String> {
     let file = path(dir);
     let mut v: serde_json::Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
@@ -565,6 +614,7 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Windows DPAPI, current-user scope (module note).
+#[cfg(not(unix))]
 pub mod dpapi {
     #[cfg(windows)]
     use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
@@ -683,6 +733,26 @@ mod tests {
         store(&dir, "realm.test", "acc", None).expect("store");
         assert_eq!(load(&dir, "realm.test"), Some(Saved { account: "acc".into(), password: None }));
         assert_eq!(load(&dir, "missing"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_store_and_load_keep_the_account_and_seal_the_password() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp("unix-save");
+        let phrase = "Pässw0rd-lobby";
+        let file = store(&dir, "realm.test", "acc", Some(phrase)).expect("store");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains(phrase) && !text.contains(&to_hex(phrase.as_bytes())), "plain password in the file");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o7777, 0o600);
+        let back = load(&dir, "realm.test").expect("account");
+        assert_eq!(back.account, "acc");
+        // a host without a machine-id seals nothing: the account is still saved
+        assert_eq!(back.password.is_some(), text.contains("password_sealed"));
+        store(&dir, "realm.test", "acc", None).expect("store");
+        assert_eq!(load(&dir, "realm.test"), Some(Saved { account: "acc".into(), password: None }));
+        assert!(!dir.join("realm-login1300.key").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,6 +6,7 @@ use d2_gs::d2r::{self, MACHINE_HASH_SIZE, ModManifest, PROOF_SIZE, ProofResult, 
 use d2_gs::open_game;
 use d2_transport::PeerStream;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::thread::{self, JoinHandle};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -101,40 +102,262 @@ fn malformed_quic_flags_fail_closed() {
     }
 }
 
+fn env<'a>(transport: Option<&'a str>, ca_cert: Option<&'a str>, spki_pins: Option<&'a str>) -> QuicEnv<'a> {
+    QuicEnv { transport, ca_cert, spki_pins }
+}
+
+fn resolve(cli: &QuicCliOptions, env: QuicEnv<'_>, preset: Option<&QuicPresetDefaults>) -> Result<QuicSettings, String> {
+    QuicSettings::resolve_with_preset(cli, env, preset, None)
+}
+
+fn preset(quic_only: bool, ca_cert: Option<&Path>, pins: &[[u8; 32]]) -> QuicPresetDefaults {
+    QuicPresetDefaults {
+        quic_only,
+        ca_cert: ca_cert.map(Path::to_owned),
+        spki_pins: pins.to_vec(),
+    }
+}
+
+#[cfg(feature = "quic")]
+fn ca_der(files: &EphemeralHostCertFiles) -> Vec<Vec<u8>> {
+    d2_realm_tls::load_pem_certs(files.cert_path()).unwrap().iter().map(|cert| cert.as_ref().to_vec()).collect()
+}
+
 #[test]
 fn settings_resolve_with_cli_over_env_and_pair_the_node_flags() {
     let none = QuicCliOptions::default();
-    expect_policy(QuicSettings::resolve(&none, None, None), TransportPolicy::Tcp).unwrap();
-    let from_env = QuicSettings::resolve(&none, Some("quic-only"), None);
+    expect_policy(resolve(&none, QuicEnv::default(), None), TransportPolicy::Tcp).unwrap();
+    let from_env = resolve(&none, env(Some("quic-only"), None, None), None);
     expect_policy(from_env, TransportPolicy::QuicOnly);
     let cli = QuicCliOptions { transport: Some(TransportPolicy::Tcp), ..Default::default() };
-    expect_policy(QuicSettings::resolve(&cli, Some("quic-only"), None), TransportPolicy::Tcp).unwrap();
-    assert!(QuicSettings::resolve(&none, Some("quic"), None).unwrap_err().contains(ENV_TRANSPORT));
+    expect_policy(resolve(&cli, env(Some("quic-only"), None, None), None), TransportPolicy::Tcp).unwrap();
+    assert!(resolve(&none, env(Some("quic"), None, None), None).unwrap_err().contains(ENV_TRANSPORT));
 
     let node = QuicCliOptions { node_fp: Some(fp(3)), nodes: vec![sock("127.0.0.1:4000")], ..Default::default() };
     // A node target lifts the default policy so the child dials QUIC without a `--quic-only`.
-    if let Some(settings) = expect_policy(QuicSettings::resolve(&node, None, None), TransportPolicy::Dual) {
+    if let Some(settings) = expect_policy(resolve(&node, QuicEnv::default(), None), TransportPolicy::Dual) {
         assert_eq!((settings.node_fp, settings.nodes.len()), (Some(fp(3)), 1));
     }
     let only_fp = QuicCliOptions { node_fp: Some(fp(3)), ..Default::default() };
-    assert!(QuicSettings::resolve(&only_fp, None, None).unwrap_err().contains("together"));
+    assert!(resolve(&only_fp, QuicEnv::default(), None).unwrap_err().contains("together"));
     let only_nodes = QuicCliOptions { nodes: vec![sock("127.0.0.1:4000")], ..Default::default() };
-    assert!(QuicSettings::resolve(&only_nodes, None, None).unwrap_err().contains("together"));
+    assert!(resolve(&only_nodes, QuicEnv::default(), None).unwrap_err().contains("together"));
 }
 
+#[test]
+fn transport_policy_follows_cli_then_env_then_preset_then_tcp() {
+    let none = QuicCliOptions::default();
+    let quic_preset = preset(true, None, &[]);
+    let tcp_preset = preset(false, None, &[]);
+    expect_policy(resolve(&none, QuicEnv::default(), Some(&quic_preset)), TransportPolicy::QuicOnly);
+    expect_policy(resolve(&none, QuicEnv::default(), Some(&tcp_preset)), TransportPolicy::Tcp).unwrap();
+    expect_policy(resolve(&none, QuicEnv::default(), None), TransportPolicy::Tcp).unwrap();
+    // The environment beats the preset, in both directions.
+    expect_policy(resolve(&none, env(Some("tcp"), None, None), Some(&quic_preset)), TransportPolicy::Tcp).unwrap();
+    expect_policy(resolve(&none, env(Some("dual"), None, None), Some(&tcp_preset)), TransportPolicy::Dual);
+    // The command line beats the environment and the preset.
+    let cli_tcp = QuicCliOptions { transport: Some(TransportPolicy::Tcp), ..Default::default() };
+    expect_policy(resolve(&cli_tcp, env(Some("quic-only"), None, None), Some(&quic_preset)), TransportPolicy::Tcp).unwrap();
+    let cli_quic = QuicCliOptions { transport: Some(TransportPolicy::QuicOnly), ..Default::default() };
+    expect_policy(resolve(&cli_quic, env(Some("tcp"), None, None), Some(&tcp_preset)), TransportPolicy::QuicOnly);
+}
+
+#[test]
+fn spki_pins_env_parses_a_trimmed_comma_list_and_fails_closed() {
+    assert_eq!(parse_env_spki_pins(&hex(1)).unwrap(), [fp(1)]);
+    assert_eq!(parse_env_spki_pins(&format!("  {} ,\t{}  ", hex(1), hex(2).to_uppercase())).unwrap(), [fp(1), fp(2)]);
+    let four = (1..=4).map(hex).collect::<Vec<_>>().join(",");
+    assert_eq!(parse_env_spki_pins(&four).unwrap().len(), MAX_SPKI_PINS);
+
+    let five = (1..=5).map(hex).collect::<Vec<_>>().join(",");
+    for bad in [
+        String::new(),
+        "   ".into(),
+        ",".into(),
+        format!("{},", hex(1)),
+        format!(",{}", hex(1)),
+        format!("{}, ,{}", hex(1), hex(2)),
+        "abcd".into(),
+        "zz".repeat(32),
+        hex(1)[..62].to_owned(),
+        format!("{}{}", hex(1), hex(2)),
+        format!("{} {}", hex(1), hex(2)),
+        format!("{},{}", hex(1), hex(1)),
+        five,
+    ] {
+        let why = parse_env_spki_pins(&bad).unwrap_err();
+        assert!(why.contains(ENV_SPKI_PINS), "{bad:?}: {why}");
+    }
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn realm_ca_roots_follow_cli_then_env_then_preset() {
+    let cli_ca = EphemeralHostCertFiles::generate().unwrap();
+    let env_ca = EphemeralHostCertFiles::generate().unwrap();
+    let preset_ca = EphemeralHostCertFiles::generate().unwrap();
+    assert_ne!(ca_der(&cli_ca), ca_der(&env_ca));
+    assert_ne!(ca_der(&env_ca), ca_der(&preset_ca));
+    let quic_only = QuicCliOptions { transport: Some(TransportPolicy::QuicOnly), ..Default::default() };
+    let with_cli = QuicCliOptions { realm_ca_certs: vec![cli_ca.cert_path().to_owned()], ..quic_only.clone() };
+    let env_path = env(None, env_ca.cert_path().to_str(), None);
+    let quic_preset = preset(true, Some(preset_ca.cert_path()), &[]);
+
+    assert_eq!(resolve(&with_cli, env_path, Some(&quic_preset)).unwrap().realm_roots_der, ca_der(&cli_ca));
+    assert_eq!(resolve(&quic_only, env_path, Some(&quic_preset)).unwrap().realm_roots_der, ca_der(&env_ca));
+    assert_eq!(resolve(&quic_only, QuicEnv::default(), Some(&quic_preset)).unwrap().realm_roots_der, ca_der(&preset_ca));
+    assert!(resolve(&quic_only, QuicEnv::default(), None).unwrap().realm_roots_der.is_empty());
+    // The preset CA loads at resolve time, never at Log In.
+    let missing = preset(true, Some(Path::new("/nonexistent/preset-ca.pem")), &[]);
+    assert!(resolve(&quic_only, QuicEnv::default(), Some(&missing)).unwrap_err().contains("--realm-ca-cert"));
+    assert!(resolve(&quic_only, env(None, Some("  "), None), None).unwrap_err().contains(ENV_CA_CERT));
+}
+
+#[cfg(feature = "quic")]
+#[test]
+fn spki_pins_follow_cli_then_env_then_preset_and_the_cli_replaces_the_lower_layers() {
+    let quic_only = QuicCliOptions { transport: Some(TransportPolicy::QuicOnly), ..Default::default() };
+    let with_cli = QuicCliOptions { spki_pins: vec![fp(1)], ..quic_only.clone() };
+    let env_pins = format!("{},{}", hex(2), hex(3));
+    let quic_preset = preset(true, None, &[fp(4), fp(5)]);
+
+    assert_eq!(resolve(&with_cli, env(None, None, Some(&env_pins)), Some(&quic_preset)).unwrap().spki_pins, [fp(1)]);
+    assert_eq!(resolve(&quic_only, env(None, None, Some(&env_pins)), Some(&quic_preset)).unwrap().spki_pins, [fp(2), fp(3)]);
+    assert_eq!(resolve(&quic_only, QuicEnv::default(), Some(&quic_preset)).unwrap().spki_pins, [fp(4), fp(5)]);
+    assert!(resolve(&quic_only, QuicEnv::default(), None).unwrap().spki_pins.is_empty());
+
+    // A bad env value never falls back to a lower layer, and a bad preset pin or a repeated CLI pin fails closed.
+    let blank = env(None, None, Some(" "));
+    assert!(resolve(&quic_only, blank, Some(&quic_preset)).unwrap_err().contains(ENV_SPKI_PINS));
+    let mut doubled = quic_preset.clone();
+    doubled.spki_pins = vec![fp(4), fp(4)];
+    assert!(resolve(&quic_only, QuicEnv::default(), Some(&doubled)).unwrap_err().contains("twice"));
+    let repeated = QuicCliOptions { spki_pins: vec![fp(1), fp(1)], ..quic_only.clone() };
+    assert!(resolve(&repeated, QuicEnv::default(), None).unwrap_err().contains("twice"));
+    let many = QuicCliOptions { spki_pins: (1..=5).map(fp).collect(), ..quic_only };
+    assert!(resolve(&many, QuicEnv::default(), None).unwrap_err().contains("at most"));
+}
+
+#[test]
+fn a_cli_ca_or_pin_under_the_tcp_policy_fails_closed_and_the_env_twins_are_ignored() {
+    let pin = QuicCliOptions { spki_pins: vec![fp(1)], ..Default::default() };
+    let ca = QuicCliOptions { realm_ca_certs: vec![PathBuf::from("ca.pem")], ..Default::default() };
+    let both = QuicCliOptions { spki_pins: vec![fp(1)], realm_ca_certs: vec![PathBuf::from("ca.pem")], ..Default::default() };
+    for env in [QuicEnv::default(), env(Some("tcp"), None, None)] {
+        assert_eq!(
+            resolve(&pin, env, None).unwrap_err(),
+            "--realm-spki-pin requires --quic-only (or D2R_REALM_TRANSPORT=dual|quic-only)"
+        );
+        assert_eq!(
+            resolve(&ca, env, None).unwrap_err(),
+            "--realm-ca-cert requires --quic-only (or D2R_REALM_TRANSPORT=dual|quic-only)"
+        );
+        assert!(resolve(&both, env, None).unwrap_err().starts_with("--realm-spki-pin"));
+    }
+    // A tcp preset is the same plain TCP policy.
+    let tcp_preset = preset(false, None, &[]);
+    assert!(resolve(&pin, QuicEnv::default(), Some(&tcp_preset)).is_err());
+    // A CLI `tcp` beats a QUIC environment, so the CLI CA is still refused.
+    let cli_tcp = QuicCliOptions { transport: Some(TransportPolicy::Tcp), ..ca };
+    assert!(resolve(&cli_tcp, env(Some("quic-only"), None, None), None).unwrap_err().contains("--realm-ca-cert requires"));
+
+    // The env twins, even unusable ones, are neither loaded nor stored nor an error under plain TCP.
+    let none = QuicCliOptions::default();
+    let ignored = env(None, Some("/nonexistent/env-ca.pem"), Some("not-a-pin"));
+    let settings = resolve(&none, ignored, None).unwrap();
+    assert_eq!(settings.policy, TransportPolicy::Tcp);
+    assert!(settings.realm_roots_der.is_empty() && settings.spki_pins.is_empty());
+    let blank = resolve(&none, env(Some("tcp"), Some(" "), Some(" ")), None).unwrap();
+    assert!(blank.realm_roots_der.is_empty() && blank.spki_pins.is_empty());
+    // A preset CA and pins that the env transport turned back to TCP are ignored the same way.
+    let quic_preset = preset(true, Some(Path::new("/nonexistent/preset-ca.pem")), &[fp(4)]);
+    let settings = resolve(&none, env(Some("tcp"), None, None), Some(&quic_preset)).unwrap();
+    assert!(settings.realm_roots_der.is_empty() && settings.spki_pins.is_empty());
+}
+
+#[test]
+fn the_tcp_env_warning_names_only_the_vars_that_no_cli_layer_overrides() {
+    let none = QuicCliOptions::default();
+    assert!(env_ignored_under_tcp(&none, QuicEnv::default()).is_empty());
+    assert!(env_ignored_under_tcp(&none, env(Some("tcp"), None, None)).is_empty());
+    assert_eq!(env_ignored_under_tcp(&none, env(None, None, Some("x"))), [ENV_SPKI_PINS]);
+    assert_eq!(env_ignored_under_tcp(&none, env(None, Some("x"), None)), [ENV_CA_CERT]);
+    assert_eq!(env_ignored_under_tcp(&none, env(None, Some("x"), Some("y"))), [ENV_SPKI_PINS, ENV_CA_CERT]);
+    let cli_pin = QuicCliOptions { spki_pins: vec![fp(1)], ..Default::default() };
+    assert_eq!(env_ignored_under_tcp(&cli_pin, env(None, Some("x"), Some("y"))), [ENV_CA_CERT]);
+}
+
+#[test]
+fn preset_defaults_parse_hex_pins_and_realms_compare_by_host_and_port() {
+    let pins = [hex(4), hex(5).to_uppercase()];
+    let defaults = QuicPresetDefaults::new(true, None, &pins).unwrap();
+    assert_eq!((defaults.quic_only, defaults.spki_pins), (true, vec![fp(4), fp(5)]));
+    let five: Vec<String> = (1..=5).map(hex).collect();
+    for bad in [vec!["abcd".to_owned()], vec![hex(1), hex(1)], vec![String::new()], five] {
+        assert!(QuicPresetDefaults::new(true, None, &bad).unwrap_err().contains("spkiPins"), "{bad:?}");
+    }
+
+    for same in ["realm.example.invalid", "REALM.example.invalid", "realm.example.invalid:6112"] {
+        assert!(same_realm("realm.example.invalid", same), "{same}");
+    }
+    for other in ["other.example.invalid", "realm.example.invalid:7000", "[::1]", ""] {
+        assert!(!same_realm("realm.example.invalid", other), "{other}");
+    }
+    assert!(same_realm("realm.example.invalid:7000", "Realm.Example.Invalid:7000"));
+}
+
+#[test]
+fn a_pending_activation_applies_the_preset_and_a_quic_policy_without_ca_stays_refused() {
+    let files = EphemeralHostCertFiles::generate().unwrap();
+    let quic_preset = preset(true, Some(files.cert_path()), &[fp(4)]);
+    let pending = PendingQuic::default();
+    let resolved = pending.activate_with_preset(Some("realm.example.invalid"), Some(&quic_preset));
+    #[cfg(feature = "quic")]
+    {
+        let settings = expect_policy(resolved, TransportPolicy::QuicOnly).unwrap();
+        assert_eq!((settings.realm_roots_der, settings.spki_pins), (ca_der(&files), vec![fp(4)]));
+    }
+    #[cfg(not(feature = "quic"))]
+    assert!(resolved.unwrap_err().contains("quic feature"));
+    // Without the preset the same server stays on plain TCP.
+    let plain = pending.activate(Some("realm.example.invalid")).unwrap();
+    assert_eq!(plain.policy, TransportPolicy::Tcp);
+    assert!(plain.realm_roots_der.is_empty() && plain.spki_pins.is_empty());
+    // A CLI `--quic-only` without any CA root is refused, never silently trusted.
+    let cli = QuicCliOptions { transport: Some(TransportPolicy::QuicOnly), ..Default::default() };
+    let pending = PendingQuic { cli, ..Default::default() };
+    let err = pending.activate_with_preset(Some("other.example.invalid"), None).unwrap_err();
+    assert!(err.contains("realm CA root") || err.contains("quic feature"), "{err}");
+}
+
+#[test]
+fn preflight_gateway_fails_closed_before_any_socket() {
+    let with_ca = |policy| QuicSettings { policy, realm_roots_der: vec![vec![1, 2, 3]], ..Default::default() };
+    for policy in [TransportPolicy::QuicOnly, TransportPolicy::Dual] {
+        let no_ca = QuicSettings { policy, ..Default::default() };
+        let why = with_settings_for_test(no_ca, || preflight_gateway("realm.example.invalid")).unwrap_err();
+        assert!(why.contains("realm CA root"), "{policy}: {why}");
+        assert_eq!(with_settings_for_test(with_ca(policy), || preflight_gateway("realm.example.invalid:7000")), Ok(()), "{policy}");
+        assert!(with_settings_for_test(with_ca(policy), || preflight_gateway("realm.example.invalid:0")).is_err(), "{policy}");
+        assert!(with_settings_for_test(with_ca(policy), || preflight_gateway("gateway.d2.invalid")).is_err(), "{policy}");
+    }
+    assert_eq!(with_settings_for_test(QuicSettings::default(), || preflight_gateway("realm.example.invalid")), Ok(()));
+}
+
+#[cfg(feature = "quic")]
 #[test]
 fn realm_ca_files_load_and_a_missing_one_fails_closed() {
     let files = EphemeralHostCertFiles::generate().unwrap();
     let der = d2_realm_tls::load_pem_certs(files.cert_path()).unwrap();
-    let cli = QuicCliOptions { realm_ca_certs: vec![files.cert_path().to_owned()], ..Default::default() };
-    let loaded = QuicSettings::resolve(&cli, None, None).unwrap();
+    let quic_only = QuicCliOptions { transport: Some(TransportPolicy::QuicOnly), ..Default::default() };
+    let cli = QuicCliOptions { realm_ca_certs: vec![files.cert_path().to_owned()], ..quic_only.clone() };
+    let loaded = resolve(&cli, QuicEnv::default(), None).unwrap();
     assert_eq!(loaded.realm_roots_der, [der[0].as_ref().to_vec()]);
-    let env = QuicSettings::resolve(&QuicCliOptions::default(), None, files.cert_path().to_str()).unwrap();
-    assert_eq!(env.realm_roots_der, loaded.realm_roots_der);
+    let from_env = resolve(&quic_only, env(None, files.cert_path().to_str(), None), None).unwrap();
+    assert_eq!(from_env.realm_roots_der, loaded.realm_roots_der);
 
-    let missing = QuicCliOptions { realm_ca_certs: vec![PathBuf::from("/nonexistent/realm-ca.pem")], ..Default::default() };
-    assert!(QuicSettings::resolve(&missing, None, None).unwrap_err().contains("--realm-ca-cert"));
-    assert!(QuicSettings::resolve(&QuicCliOptions::default(), None, Some("  ")).unwrap_err().contains(ENV_CA_CERT));
+    let missing = QuicCliOptions { realm_ca_certs: vec![PathBuf::from("/nonexistent/realm-ca.pem")], ..quic_only };
+    assert!(resolve(&missing, QuicEnv::default(), None).unwrap_err().contains("--realm-ca-cert"));
 }
 
 #[test]
@@ -358,6 +581,7 @@ fn pure_quic_proof_profile_does_not_require_legacy_tcp_ca() {
         cli: cli.quic,
         env_transport: None,
         env_ca_cert: None,
+        env_spki_pins: None,
         proof_profile,
     };
     if let Some(settings) = expect_policy(pending.activate(Some("realm.example")), TransportPolicy::QuicOnly) {

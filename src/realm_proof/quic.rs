@@ -20,6 +20,10 @@ use d2_transport::{ServerTrust, TransportPolicy, parse_fingerprint_hex};
 pub const ENV_TRANSPORT: &str = "D2R_REALM_TRANSPORT";
 /// Environment variable of the realm CA root PEM path, the twin of `--realm-ca-cert`.
 pub const ENV_CA_CERT: &str = "D2R_REALM_CA_CERT";
+/// Environment variable of the comma-separated gateway leaf SPKI SHA-256 pins, the twin of `--realm-spki-pin`.
+pub const ENV_SPKI_PINS: &str = "D2R_REALM_SPKI_PINS";
+/// The most SPKI pins one realm carries (the current and the backups).
+pub const MAX_SPKI_PINS: usize = 4;
 /// The most game node addresses one join carries (the `0xE4` limit).
 pub const MAX_NODE_CANDIDATES: usize = 4;
 /// How long a failed negotiation may flush its last bytes before its stream is dropped.
@@ -119,46 +123,132 @@ impl Default for QuicSettings {
     }
 }
 
+/// The QUIC part of a realm preset, the lowest settings layer. The preset type lives in the binary, so the realm
+/// window converts it and passes it only for the realm the preset names (see [`same_realm`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuicPresetDefaults {
+    pub quic_only: bool,
+    pub ca_cert: Option<PathBuf>,
+    pub spki_pins: Vec<[u8; 32]>,
+}
+
+impl QuicPresetDefaults {
+    /// Builds the defaults from a preset's hex pins; a bad, repeated or surplus pin is an error.
+    pub fn new(quic_only: bool, ca_cert: Option<PathBuf>, spki_pins: &[String]) -> Result<Self, String> {
+        let spki_pins = parse_spki_pins(spki_pins.iter().map(String::as_str), "realm preset spkiPins")?;
+        Ok(Self { quic_only, ca_cert, spki_pins })
+    }
+}
+
+/// True when `a` and `b` (`host[:port]`) name the same gateway; the default gateway port stands in for a missing one.
+pub fn same_realm(a: &str, b: &str) -> bool {
+    let key = |text: &str| parse_host_port(text, DEFAULT_BNCS_PORT).ok().map(|(host, port)| (host.to_ascii_lowercase(), port));
+    key(a).is_some_and(|a| Some(a) == key(b))
+}
+
+/// The QUIC environment variables, as read at startup.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QuicEnv<'a> {
+    pub transport: Option<&'a str>,
+    pub ca_cert: Option<&'a str>,
+    pub spki_pins: Option<&'a str>,
+}
+
 /// Unresolved QUIC startup inputs staged at process startup and validated only on online realm entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingQuic {
     pub cli: QuicCliOptions,
     pub env_transport: Option<String>,
     pub env_ca_cert: Option<String>,
+    pub env_spki_pins: Option<String>,
     pub proof_profile: Option<RealmProofProfileMode>,
 }
 
 impl PendingQuic {
-    /// Resolves and validates QUIC settings for an online realm (`Some(server)`) or `play`/`attach` (`None`).
+    fn env(&self) -> QuicEnv<'_> {
+        QuicEnv { transport: self.env_transport.as_deref(), ca_cert: self.env_ca_cert.as_deref(), spki_pins: self.env_spki_pins.as_deref() }
+    }
+
+    /// Resolves and validates QUIC settings for an online realm (`Some(server)`) or `play`/`attach` (`None`), without a preset.
     pub fn activate(&self, gateway_server: Option<&str>) -> Result<QuicSettings, String> {
-        let settings = QuicSettings::resolve_with_profile(
-            &self.cli,
-            self.env_transport.as_deref(),
-            self.env_ca_cert.as_deref(),
-            self.proof_profile,
-        )?;
+        self.activate_with_preset(gateway_server, None)
+    }
+
+    /// [`Self::activate`] with the realm preset as the lowest layer; the caller passes it only for the realm it names.
+    pub fn activate_with_preset(&self, gateway_server: Option<&str>, preset: Option<&QuicPresetDefaults>) -> Result<QuicSettings, String> {
+        let settings = QuicSettings::resolve_with_preset(&self.cli, self.env(), preset, self.proof_profile)?;
         settings.validate_online(gateway_server)?;
         Ok(settings)
     }
 }
 
-impl QuicSettings {
-    /// Merges the options with the environment (options win) and loads the CA files. Fails closed.
-    pub fn resolve(cli: &QuicCliOptions, env_transport: Option<&str>, env_ca_cert: Option<&str>) -> Result<Self, String> {
-        Self::resolve_with_profile(cli, env_transport, env_ca_cert, None)
-    }
+fn tcp_requires_quic(flag: &str) -> String {
+    format!("{flag} requires --quic-only (or {ENV_TRANSPORT}=dual|quic-only)")
+}
 
-    /// Merges QUIC options, env overrides, and optional `--realm-proof-profile`, then loads the CA files.
-    pub fn resolve_with_profile(
+/// Refuses a duplicate pin or more than [`MAX_SPKI_PINS`]; `origin` names the source.
+fn check_pin_set(pins: &[[u8; 32]], origin: &str) -> Result<(), String> {
+    if pins.len() > MAX_SPKI_PINS {
+        return Err(format!("{origin} lists {} SPKI pins, at most {MAX_SPKI_PINS} are allowed", pins.len()));
+    }
+    if pins.iter().enumerate().any(|(i, pin)| pins[..i].contains(pin)) {
+        return Err(format!("{origin} lists the same SPKI pin twice"));
+    }
+    Ok(())
+}
+
+/// Parses SPKI pin tokens; `origin` names the source in errors. Fails closed on a bad token, a duplicate or too many.
+fn parse_spki_pins<'a>(tokens: impl Iterator<Item = &'a str>, origin: &str) -> Result<Vec<[u8; 32]>, String> {
+    let mut pins = Vec::new();
+    for token in tokens {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(format!("{origin} has an empty SPKI pin"));
+        }
+        pins.push(parse_fingerprint_hex(token).ok_or_else(|| {
+            format!("invalid {origin}: expected 64 hex digits (SHA-256 of the gateway leaf SPKI), got {token:?}")
+        })?);
+    }
+    check_pin_set(&pins, origin)?;
+    Ok(pins)
+}
+
+/// Parses the comma-separated [`ENV_SPKI_PINS`] value; a blank value or an empty entry is an error.
+pub fn parse_env_spki_pins(raw: &str) -> Result<Vec<[u8; 32]>, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("{ENV_SPKI_PINS} must not be empty"));
+    }
+    parse_spki_pins(raw.split(','), ENV_SPKI_PINS)
+}
+
+/// The environment variables that name a CA or pins which the plain TCP policy ignores (the CLI layer wins over them).
+fn env_ignored_under_tcp(cli: &QuicCliOptions, env: QuicEnv<'_>) -> Vec<&'static str> {
+    let mut ignored = Vec::new();
+    if env.spki_pins.is_some() && cli.spki_pins.is_empty() {
+        ignored.push(ENV_SPKI_PINS);
+    }
+    if env.ca_cert.is_some() && cli.realm_ca_certs.is_empty() {
+        ignored.push(ENV_CA_CERT);
+    }
+    ignored
+}
+
+impl QuicSettings {
+    /// Merges the layers CLI > environment > realm preset > default and loads the CA files. Fails closed.
+    ///
+    /// Under the plain TCP policy a CLI CA root or pin is an error; the environment twins are ignored with one warning.
+    pub fn resolve_with_preset(
         cli: &QuicCliOptions,
-        env_transport: Option<&str>,
-        env_ca_cert: Option<&str>,
+        env: QuicEnv<'_>,
+        preset: Option<&QuicPresetDefaults>,
         proof_profile: Option<RealmProofProfileMode>,
     ) -> Result<Self, String> {
-        let mut policy = match (cli.transport, env_transport.map(str::trim)) {
+        let mut policy = match (cli.transport, env.transport.map(str::trim)) {
             (Some(policy), _) => policy,
             (None, Some(raw)) => TransportPolicy::from_str(raw).map_err(|e| format!("{ENV_TRANSPORT}: {e}"))?,
-            (None, None) => TransportPolicy::Tcp,
+            (None, None) => preset.map_or(TransportPolicy::Tcp, |preset| {
+                if preset.quic_only { TransportPolicy::QuicOnly } else { TransportPolicy::Tcp }
+            }),
         };
         if cli.node_fp.is_some() != !cli.nodes.is_empty() {
             return Err("--node-fp and --node must be given together".into());
@@ -167,23 +257,49 @@ impl QuicSettings {
         if cli.node_fp.is_some() && policy == TransportPolicy::Tcp {
             policy = TransportPolicy::Dual;
         }
-        if policy.allows_quic() && !cfg!(feature = "quic") {
+        if policy == TransportPolicy::Tcp {
+            if !cli.spki_pins.is_empty() {
+                return Err(tcp_requires_quic("--realm-spki-pin"));
+            }
+            if !cli.realm_ca_certs.is_empty() {
+                return Err(tcp_requires_quic("--realm-ca-cert"));
+            }
+            let ignored = env_ignored_under_tcp(cli, env);
+            if !ignored.is_empty() {
+                eprintln!("warning: {} ignored under transport tcp", ignored.join(" and "));
+            }
+            return Ok(Self { policy, realm_roots_der: Vec::new(), spki_pins: Vec::new(), node_fp: cli.node_fp, nodes: cli.nodes.clone(), proof_profile });
+        }
+        if !cfg!(feature = "quic") {
             return Err(format!("transport policy {policy} requires a client built with the quic feature"));
         }
-        let mut ca_paths = cli.realm_ca_certs.clone();
-        if ca_paths.is_empty() && let Some(raw) = env_ca_cert {
+        let ca_paths: Vec<PathBuf> = if !cli.realm_ca_certs.is_empty() {
+            cli.realm_ca_certs.clone()
+        } else if let Some(raw) = env.ca_cert {
             let raw = raw.trim();
             if raw.is_empty() {
                 return Err(format!("{ENV_CA_CERT} must not be empty"));
             }
-            ca_paths.push(PathBuf::from(raw));
-        }
+            vec![PathBuf::from(raw)]
+        } else {
+            preset.and_then(|preset| preset.ca_cert.clone()).into_iter().collect()
+        };
         let mut realm_roots_der = Vec::new();
         for path in &ca_paths {
             let certs = d2_realm_tls::load_pem_certs(path).map_err(|e| format!("invalid --realm-ca-cert {}: {e}", path.display()))?;
             realm_roots_der.extend(certs.iter().map(|cert| cert.as_ref().to_vec()));
         }
-        Ok(Self { policy, realm_roots_der, spki_pins: cli.spki_pins.clone(), node_fp: cli.node_fp, nodes: cli.nodes.clone(), proof_profile })
+        let spki_pins = if !cli.spki_pins.is_empty() {
+            check_pin_set(&cli.spki_pins, "--realm-spki-pin")?;
+            cli.spki_pins.clone()
+        } else if let Some(raw) = env.spki_pins {
+            parse_env_spki_pins(raw)?
+        } else {
+            let pins = preset.map(|preset| preset.spki_pins.clone()).unwrap_or_default();
+            check_pin_set(&pins, "realm preset spkiPins")?;
+            pins
+        };
+        Ok(Self { policy, realm_roots_der, spki_pins, node_fp: cli.node_fp, nodes: cli.nodes.clone(), proof_profile })
     }
 
     pub(super) fn validate_online(&self, gateway_server: Option<&str>) -> Result<(), String> {
@@ -231,6 +347,12 @@ pub(super) fn stage_pending(pending: PendingQuic) -> Result<(), String> {
 
 /// Validates and installs staged QUIC settings when entering an online realm (`Some(server)`) or `play`/`attach` (`None`).
 pub fn activate_online(gateway_server: Option<&str>) -> Result<Arc<QuicSettings>, String> {
+    activate_online_with_preset(gateway_server, None)
+}
+
+/// [`activate_online`] with the realm preset as the lowest layer. The first activation of the process wins: later calls
+/// validate and return its settings, whatever preset they pass.
+pub fn activate_online_with_preset(gateway_server: Option<&str>, preset: Option<&QuicPresetDefaults>) -> Result<Arc<QuicSettings>, String> {
     if let Some(existing) = SETTINGS.read().map_err(|_| "QUIC realm settings lock poisoned".to_owned())?.clone() {
         existing.validate_online(gateway_server)?;
         return Ok(existing);
@@ -240,7 +362,7 @@ pub fn activate_online(gateway_server: Option<&str>) -> Result<Arc<QuicSettings>
         .map_err(|_| "QUIC pending settings lock poisoned".to_owned())?
         .clone()
         .unwrap_or_default();
-    let settings = Arc::new(pending.activate(gateway_server)?);
+    let settings = Arc::new(pending.activate_with_preset(gateway_server, preset)?);
     *SETTINGS.write().map_err(|_| "QUIC realm settings lock poisoned".to_owned())? = Some(Arc::clone(&settings));
     Ok(settings)
 }
@@ -348,21 +470,36 @@ pub fn proof_wanted() -> bool {
     settings.node_fp.is_some() && !super::is_disabled()
 }
 
+/// The settings a gateway session for `server` dials with: the scoped or active ones, else the staged startup inputs.
+fn gateway_settings(server: &str, preset: Option<&QuicPresetDefaults>) -> io::Result<Arc<QuicSettings>> {
+    if let Some(settings) = active_or_thread_settings() {
+        return Ok(settings);
+    }
+    let staged = PENDING.read().ok().is_some_and(|slot| slot.is_some());
+    if !staged {
+        return Ok(Arc::new(QuicSettings::default()));
+    }
+    activate_online_with_preset(Some(server), preset).map_err(|msg| {
+        let kind = if msg.contains("quic feature") { ErrorKind::Unsupported } else { ErrorKind::InvalidInput };
+        io::Error::new(kind, msg)
+    })
+}
+
+/// Fails closed before any window or socket when the QUIC settings cannot reach the gateway `server` (`host[:port]`):
+/// a CLI CA or pin under the plain TCP policy, a QUIC policy without a CA root or a build without the `quic` feature.
+pub fn preflight_gateway(server: &str) -> Result<(), String> {
+    preflight_gateway_with_preset(server, None)
+}
+
+/// [`preflight_gateway`] with the realm preset as the lowest layer (see [`activate_online_with_preset`]).
+pub fn preflight_gateway_with_preset(server: &str, preset: Option<&QuicPresetDefaults>) -> Result<(), String> {
+    let settings = gateway_settings(server, preset).map_err(|e| e.to_string())?;
+    settings.gateway_trust(server).map(drop).map_err(|e| e.to_string())
+}
+
 /// Applies the process QUIC policy to a realm gateway session: the policy, the CA trust and the shared endpoint.
 pub fn configure_gateway(config: &mut Config, server: &str) -> io::Result<()> {
-    let settings = match active_or_thread_settings() {
-        Some(settings) => settings,
-        None => {
-            let pending = PENDING.read().ok().and_then(|slot| slot.clone());
-            match pending {
-                Some(_) => activate_online(Some(server)).map_err(|msg| {
-                    let kind = if msg.contains("quic feature") { ErrorKind::Unsupported } else { ErrorKind::InvalidInput };
-                    io::Error::new(kind, msg)
-                })?,
-                None => Arc::new(QuicSettings::default()),
-            }
-        }
-    };
+    let settings = gateway_settings(server, None)?;
     let Some(trust) = settings.gateway_trust(server)? else { return Ok(()) };
     config.policy = settings.policy;
     config.trust = Some(trust);

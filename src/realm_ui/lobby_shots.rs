@@ -38,6 +38,7 @@ use d2r_ui::frontend::{tree, CharacterRow, Layouts};
 use d2r_ui::overlay::Overlay;
 use d2r_ui::ui::Input;
 
+use super::login_brand::{self, ModDir};
 use super::{Frontend, Screen};
 
 const W: u32 = 1920;
@@ -136,6 +137,8 @@ struct Shots {
     states: Vec<String>,
     /// `--only`: the state name prefixes shot (empty: all)
     only: Vec<String>,
+    /// the `example-mod` fixture's login brand, as the realm window holds it after its early check
+    brand: d2r_ui::frontend::brand::FrontendBrand,
 }
 
 impl Shots {
@@ -395,6 +398,20 @@ fn login_states(s: &mut Shots) -> Result<(), String> {
     let _ = st.account.form.submit();
     let mut f = Frontend { login: Some(st), ..Frontend::default() };
     s.shoot(&mut f, "45-create-account-missing-email", &[])?;
+    // the example-mod fixture's backdrop and logo behind the sign-in screen and an account form
+    let mut st = stage(s)?;
+    st.form.brand = s.brand.clone();
+    st.form.account.set_text("lobbytest");
+    st.form.set_password("secret12");
+    let mut f = Frontend { login: Some(st), ..Frontend::default() };
+    s.shoot(&mut f, "43-login-brand", &[])?;
+    let mut st = stage(s)?;
+    st.form.brand = s.brand.clone();
+    st.form.account.set_text("newplayer");
+    st.form.set_password("secret12");
+    st.event(d2r_ui::frontend::login::LoginEvent::CreateAccount);
+    let mut f = Frontend { login: Some(st), ..Frontend::default() };
+    s.shoot(&mut f, "44-account-brand", &[])?;
     // character select from the list (three rows: expansion, hardcore, classic)
     let mut f = fixture();
     f.screen = Screen::Select;
@@ -668,6 +685,41 @@ fn stage_state(s: &mut Shots, appearance: [u8; 11]) -> Result<(), String> {
     Ok(())
 }
 
+/// A SpA1 RGBA8 strip: `frames` frames of `frame_w` x `h`, each pixel from `pixel(x, y, frame)`.
+pub(super) fn fixture_sprite(frame_w: u32, h: u32, frames: u32, pixel: impl Fn(u32, u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let strip_w = frame_w * frames;
+    let mut out = Vec::with_capacity(40 + (strip_w * h * 4) as usize);
+    out.extend(0x3141_7053u32.to_le_bytes());
+    out.extend(31u16.to_le_bytes());
+    out.extend((frame_w as u16).to_le_bytes());
+    out.extend(strip_w.to_le_bytes());
+    out.extend(h.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(frames.to_le_bytes());
+    out.extend([0u8; 8]);
+    out.extend((strip_w * h * 4).to_le_bytes());
+    out.extend(4u32.to_le_bytes());
+    for y in 0..h {
+        for x in 0..strip_w {
+            out.extend(pixel(x % frame_w, y, x / frame_w));
+        }
+    }
+    out
+}
+
+/// Writes the `example-mod` brand fixture (a gradient backdrop and a framed logo, synthetic art) into `dir`.
+fn write_brand_fixture(dir: &Path) -> Result<ModDir, String> {
+    let write = |rel: &str, bytes: &[u8]| {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap_or(dir)).and_then(|()| std::fs::write(&path, bytes)).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    write("art/login-backdrop.sprite", &fixture_sprite(192, 108, 1, |x, y, _| [(20 + x / 3) as u8, 30, (90 + y) as u8, 255]))?;
+    write("art/login-logo.sprite", &fixture_sprite(480, 160, 1, |x, y, _| if x < 6 || y < 6 || x >= 474 || y >= 154 { [230, 190, 80, 255] } else { [150, 40, 40, 255] }))?;
+    let client = r#"{"schemaVersion": 1, "login": {"backdrop": {"sprite": "art/login-backdrop.sprite", "fit": "cover"}, "logo": {"sprite": "art/login-logo.sprite"}}}"#;
+    write("client.json", client.as_bytes())?;
+    Ok(ModDir { id: "example-mod".into(), load_order: 0, dir: dir.to_owned() })
+}
+
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let dir = PathBuf::from(args.first().ok_or(USAGE)?);
     // lane lobby: --only S[,S...] and --stage [HEX22] (module note)
@@ -701,13 +753,16 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("--prepare-stage needs the feature world".into());
     }
     crate::play::open_assets()?;
-    let mut overlay = Overlay::new(Box::new(GameReader::new()?), None)?;
+    std::fs::create_dir_all(&dir)?;
+    let example_mod = write_brand_fixture(&dir.join("brand-fixture/example-mod"))?;
+    let (files, candidate) = login_brand::wrap_files_from_dirs(Box::new(GameReader::new()?), &[example_mod]);
+    let mut overlay = Overlay::new(files, None)?;
     overlay.assets.set_large_font(false);
+    let brand = login_brand::finalize_brand(candidate, &overlay.assets);
     let layouts = Layouts::load(&overlay.assets)?;
     let gpu = Gpu::new()?;
     println!("lobby-shots: adapter {}", gpu.adapter);
-    std::fs::create_dir_all(&dir)?;
-    let mut s = Shots { overlay, layouts, gpu, dir: dir.clone(), states: Vec::new(), only };
+    let mut s = Shots { overlay, layouts, gpu, dir: dir.clone(), states: Vec::new(), only, brand };
 
     let mut f = fixture();
     s.shoot(&mut f, "08-lobby", &[])?;

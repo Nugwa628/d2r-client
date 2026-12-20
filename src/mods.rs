@@ -627,6 +627,36 @@ pub fn with_manager<R>(f: impl FnOnce(&mut ModManager) -> R) -> Option<R> {
     slot.as_mut().map(f)
 }
 
+/// Directory metadata for an enabled directory-backed mod (`ModSource::Directory`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnabledModDir {
+    pub id: String,
+    pub load_order: i32,
+    pub dir: PathBuf,
+}
+
+/// Returns enabled mods that originated from an on-disk directory (`ModSource::Directory`), by `(load_order, id)`.
+pub fn enabled_mod_dirs() -> Vec<EnabledModDir> {
+    let mut dirs = with_manager(|manager| {
+        manager
+            .statuses()
+            .into_iter()
+            .filter(|status| status.enabled)
+            .filter_map(|status| match status.source {
+                d2_mod::ModSource::Directory(dir) => Some(EnabledModDir {
+                    id: status.id.to_string(),
+                    load_order: status.load_order,
+                    dir,
+                }),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    dirs.sort_by(|a, b| a.load_order.cmp(&b.load_order).then_with(|| a.id.cmp(&b.id)));
+    dirs
+}
+
 /// Loads mods from `mods_dir` into a fresh isolated [`ModManager`] (useful for tooling and tests).
 pub fn load_isolated(mods_dir: &Path) -> ModResult<ModManager> {
     let hooks = Arc::new(d2_mod::HookRegistry::new());

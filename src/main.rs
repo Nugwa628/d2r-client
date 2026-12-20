@@ -192,6 +192,7 @@ mod startup_quic_tests {
             cli: online_flags.realm_proof.quic,
             env_transport: Some("quic-only".into()),
             env_ca_cert: None,
+            env_spki_pins: None,
             proof_profile: None,
         };
         let err = missing_ca.activate(gateway_server).unwrap_err();
@@ -205,6 +206,7 @@ mod startup_quic_tests {
             cli: realm_proof::QuicCliOptions::default(),
             env_transport: Some("quic-only".into()),
             env_ca_cert: None,
+            env_spki_pins: None,
             proof_profile: None,
         };
         let err = no_ca.activate(gateway_server).unwrap_err();
@@ -246,6 +248,7 @@ mod startup_quic_tests {
             cli: parsed.realm_proof.quic,
             env_transport: None,
             env_ca_cert: None,
+            env_spki_pins: None,
             proof_profile: profile,
         };
         match pending.activate(target) {
