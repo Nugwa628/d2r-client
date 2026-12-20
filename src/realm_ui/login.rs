@@ -41,9 +41,15 @@ use d2r_ui::assets::Assets;
 use d2r_ui::frontend::login::{self, Login, LoginEvent, Message};
 use d2r_ui::frontend::text_input::TextKey;
 use d2r_ui::frontend::tree::Tree;
+use d2r_ui::draw::Rect;
+use d2r_ui::text::{HAlign, VAlign};
 use d2r_ui::ui::Ui;
 use d2_bnet::bncs_server::{account_create as ac, logon};
 use d2_bnet::session::{ClassicAuth, RealmError};
+
+#[cfg(unix)]
+#[path = "login_sealed_unix.rs"]
+mod sealed;
 
 use super::account::{AccountStage, Then};
 use super::worker::CloseCause;
@@ -87,6 +93,8 @@ pub struct LoginStage {
     pub(super) script: Option<(String, String)>,
     /// Account Settings and the e-mail address request (`account`)
     pub(super) account: AccountStage,
+    /// the realm line of a window opened from a preset, drawn under the form (not a `Message`)
+    realm_label: Option<String>,
 }
 
 impl LoginStage {
@@ -109,6 +117,7 @@ impl LoginStage {
 
     fn with_form(assets: &Assets, server: &str, classic: ClassicAuth, save_dir: Option<PathBuf>, mut form: Login, policy: LoginPolicy) -> Result<Self, String> {
         form.has_registration_url = policy.registration_url.is_some();
+        form = form.with_brand(super::login_brand::current());
         let account = AccountStage::new(assets, policy.require_email)?;
         Ok(Self {
             form,
@@ -125,6 +134,7 @@ impl LoginStage {
             save_dir,
             script: None,
             account,
+            realm_label: super::online_preset::realm_label_for_server(server),
         })
     }
 
@@ -243,13 +253,26 @@ impl LoginStage {
         }
         if self.account.open {
             let (server, classic) = (self.server.clone(), self.classic.clone());
+            self.form.brand.draw(ui);
             self.account.draw(ui, keys, &server, &classic);
+            self.draw_realm_label(ui);
             return false;
         }
         let tree = std::mem::replace(&mut self.tree, Tree { file: String::new(), nodes: Vec::new() });
         let e = self.form.draw(ui, &tree, keys);
         self.tree = tree;
+        self.draw_realm_label(ui);
         e.is_some_and(|e| self.event(e))
+    }
+
+    /// The preset's realm as one centred line in the bottom band, in the `Instructions` text style.
+    fn draw_realm_label(&self, ui: &mut Ui<'_>) {
+        let Some(label) = &self.realm_label else { return };
+        let Some(n) = self.tree.get("Instructions") else { return };
+        let style = n.style("style").align(HAlign::Center, VAlign::Center);
+        let h = ui.line_h(&style);
+        let band = Rect::new(0., ui.h - h - ui.px(16.), ui.w, h);
+        ui.text(&ui.assets.text(label), &style, band);
     }
 
     /// Finish an account request and report whether sign-in started this frame.
@@ -619,6 +642,7 @@ pub(super) fn bare_login_with_policy(server: &str, policy: LoginPolicy) -> Login
         save_dir: None,
         script: None,
         account,
+        realm_label: None,
     }
 }
 

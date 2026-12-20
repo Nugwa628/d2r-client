@@ -59,6 +59,9 @@ mod account; // The account screens and the e-mail address request
 mod check_account; // Their live pass (--check --login-screen, D2R_ACCOUNT_CHECK=1)
 mod check_refusals; // The live pass of the refusal texts (--check --refusals)
 mod login; // The Battle.net sign-in screen (no --credentials-stdin)
+pub(crate) mod login_brand;
+pub(crate) mod online_handoff;
+pub(crate) mod online_preset;
 mod lobby_check; // The live check's lobby steps
 mod lobby_state; // Lobby members, right click
 pub mod lobby_shots; // `d2r-client lobby-shots DIR`
@@ -285,7 +288,7 @@ impl Frontend {
     /// Character select of the TCP/IP game: the Offline tab, Play or Host by `public`.
     pub fn tcpip(public: bool, port: u16) -> Self {
         let mut front = Self { tcpip_port: port, ..Self::default() };
-        front.select.tcpip = Some(TcpipMode { public });
+        front.select.tcpip = Some(TcpipMode { public, online: false });
         front.select.set_roster(RosterTab::Offline);
         front
     }
@@ -1436,7 +1439,8 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     // the options window edits the user's settings (the game client's store) except under `--check`
     // The same store every attached game uses (`npc_talk::settings_store`), so neither saves a stale copy
     let store = check_dir.is_none().then(crate::item_sounds::npc_talk::settings_store);
-    let mut overlay = Overlay::new(Box::new(GameReader::new()?), store)?;
+    let mut overlay = Overlay::new(login_brand::wrap_files(Box::new(GameReader::new()?)), store)?;
+    login_brand::finalize(&overlay.assets);
     overlay.assets.set_large_font(false);
     // the game client's restriction (presentation window): the options window offers only what the client applies
     overlay.options.restrict_to_npc_speech();
@@ -3437,7 +3441,7 @@ mod tests {
             generation, ReturnTo::CharacterSelect, vec![look], rows,
         )));
         f.finish_worker_batch().expect("returned to the roster");
-        f.select.tcpip = Some(TcpipMode { public: true });
+        f.select.tcpip = Some(TcpipMode { public: true, online: false });
         f.on_select(SelectEvent::EnterPlay(0));
         assert_eq!(f.terror_difficulties("Scout"), Some([true; 3]));
         assert!(!f.terror_zones);
