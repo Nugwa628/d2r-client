@@ -279,6 +279,9 @@ pub fn take_startup_flags(args: &mut Vec<String>) -> Result<ModsStartupConfig, S
             if i + 1 >= args.len() {
                 return Err("--mods-dir requires a directory path".to_owned());
             }
+            if crate::realm_proof::is_recognized_cli_flag(&args[i + 1]) {
+                return Err(format!("--mods-dir requires a directory path, got flag '{}'", args[i + 1]));
+            }
             let path = args.remove(i + 1);
             args.remove(i);
             if path.trim().is_empty() {

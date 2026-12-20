@@ -1243,9 +1243,17 @@ pub(super) struct Options {
 
 impl Options {
     /// The TCP/IP game: no --server, no --check and no piped sign-in.
-    fn tcpip_game(&self) -> bool {
+    pub(super) fn tcpip_game(&self) -> bool {
         !self.server_given && self.check.is_none() && !self.credentials_stdin
     }
+
+    pub(super) fn server(&self) -> &str {
+        &self.server
+    }
+}
+
+pub(super) fn classic_realm_options(args: &[String]) -> Result<Options, String> {
+    options(args)
 }
 
 fn options(args: &[String]) -> Result<Options, String> {
@@ -1412,6 +1420,9 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
         }
     } else {
         prepare_classic_itemstatcost();
+    }
+    if !o.tcpip_game() {
+        crate::realm_proof::activate_online_quic(Some(&o.server))?;
     }
     #[cfg(d2r_world_host)]
     let witness = if o.check.is_none() { native_lifecycle::Trace::open()? } else { None };

@@ -27,7 +27,8 @@ fn server(alpn: &[u8]) -> (Arc<QuicEndpoint>, d2_transport::quic::QuicListener, 
 }
 
 struct Gateway {
-    _endpoint: Arc<QuicEndpoint>,
+    endpoint: Arc<QuicEndpoint>,
+    accept_thread: Option<std::thread::JoinHandle<()>>,
     addr: SocketAddr,
     fingerprint: [u8; 32],
     connections: Arc<AtomicUsize>,
@@ -35,19 +36,29 @@ struct Gateway {
     mcp_log: Arc<Mutex<Vec<String>>>,
 }
 
-/// BNCS on the first stream of each connection, MCP on every later one, as the realm gateway lays them out; every
-/// join answer is preceded by the `0xE4` that names the game node.
-fn gateway(node: SocketAddr, node_fp: [u8; 32]) -> Gateway {
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.endpoint.close();
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// BNCS on the first stream of each connection, MCP on every later one, as the realm gateway lays them out.
+fn spawn_gateway(join_endpoint: Option<(Vec<SocketAddr>, [u8; 32])>, fixed_mcp_id: Option<usize>) -> Gateway {
     let (endpoint, listener, addr, fingerprint) = server(ALPN_GATEWAY);
     let connections = Arc::new(AtomicUsize::new(0));
     let (bncs_log, mcp_log) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
     let (count, b, m) = (connections.clone(), bncs_log.clone(), mcp_log.clone());
-    std::thread::spawn(move || {
+    let accept_thread = std::thread::spawn(move || {
         let mcp_connections = Arc::new(AtomicUsize::new(0));
+        let mut conn_threads = Vec::new();
         while let Ok(conn) = listener.accept_conn() {
             count.fetch_add(1, Ordering::SeqCst);
-            let (b, m, mcps) = (b.clone(), m.clone(), mcp_connections.clone());
-            std::thread::spawn(move || {
+            let (b, m, mcps, join_endpoint) = (b.clone(), m.clone(), mcp_connections.clone(), join_endpoint.clone());
+            conn_threads.push(std::thread::spawn(move || {
+                let mut stream_threads = Vec::new();
                 while let Ok(stream) = conn.accept_bi() {
                     let mut stream = PeerStream::from(stream);
                     stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -61,18 +72,30 @@ fn gateway(node: SocketAddr, node_fp: [u8; 32]) -> Gateway {
                     }
                     peer.mcp = peer.buffer[0] != 0xff;
                     if peer.mcp {
-                        let n = mcps.fetch_add(1, Ordering::SeqCst) + 1;
+                        let n = fixed_mcp_id.unwrap_or_else(|| mcps.fetch_add(1, Ordering::SeqCst) + 1);
                         let log = m.clone();
-                        std::thread::spawn(move || serve_mcp_with_endpoint(peer, n, log, Some((vec![node], node_fp))));
+                        let target = join_endpoint.clone();
+                        stream_threads.push(std::thread::spawn(move || serve_mcp_with_endpoint(peer, n, log, target)));
                     } else {
                         let log = b.clone();
-                        std::thread::spawn(move || serve_bncs(peer, addr.port(), log, 0));
+                        stream_threads.push(std::thread::spawn(move || serve_bncs(peer, addr.port(), log, 0)));
                     }
                 }
-            });
+                for handle in stream_threads {
+                    let _ = handle.join();
+                }
+            }));
+        }
+        for handle in conn_threads {
+            let _ = handle.join();
         }
     });
-    Gateway { _endpoint: endpoint, addr, fingerprint, connections, bncs_log, mcp_log }
+    Gateway { endpoint, accept_thread: Some(accept_thread), addr, fingerprint, connections, bncs_log, mcp_log }
+}
+
+/// Every join answer is preceded by the `0xE4` that names the game node.
+fn gateway(node: SocketAddr, node_fp: [u8; 32]) -> Gateway {
+    spawn_gateway(Some((vec![node], node_fp)), None)
 }
 
 /// A classic realm game node: the preface, the proof, the greeting, then the join.
@@ -198,36 +221,5 @@ fn a_quic_only_realm_join_without_the_node_endpoint_is_refused() {
 
 /// A gateway whose join answers carry no `0xE4`.
 fn gateway_without_endpoint() -> Gateway {
-    let (endpoint, listener, addr, fingerprint) = server(ALPN_GATEWAY);
-    let connections = Arc::new(AtomicUsize::new(0));
-    let (bncs_log, mcp_log) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
-    let (b, m) = (bncs_log.clone(), mcp_log.clone());
-    std::thread::spawn(move || {
-        while let Ok(conn) = listener.accept_conn() {
-            let (b, m) = (b.clone(), m.clone());
-            std::thread::spawn(move || {
-                while let Ok(stream) = conn.accept_bi() {
-                    let mut stream = PeerStream::from(stream);
-                    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-                    let mut protocol = [0u8; 1];
-                    if stream.read_exact(&mut protocol).is_err() {
-                        continue;
-                    }
-                    let mut peer = Peer { stream, buffer: Vec::new(), mcp: false };
-                    if !peer.fill() {
-                        continue;
-                    }
-                    peer.mcp = peer.buffer[0] != 0xff;
-                    if peer.mcp {
-                        let log = m.clone();
-                        std::thread::spawn(move || serve_mcp_with_endpoint(peer, 2, log, None));
-                    } else {
-                        let log = b.clone();
-                        std::thread::spawn(move || serve_bncs(peer, addr.port(), log, 0));
-                    }
-                }
-            });
-        }
-    });
-    Gateway { _endpoint: endpoint, addr, fingerprint, connections, bncs_log, mcp_log }
+    spawn_gateway(None, Some(2))
 }

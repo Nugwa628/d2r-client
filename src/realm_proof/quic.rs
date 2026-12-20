@@ -102,17 +102,59 @@ pub struct QuicSettings {
     /// Set for an out-of-process `attach` or `play`: the node this process dials, with its own endpoint.
     pub node_fp: Option<[u8; 32]>,
     pub nodes: Vec<SocketAddr>,
+    /// Explicit `--realm-proof-profile` / `D2R_REALM_PROOF_PROFILE` for QUIC game joins.
+    pub proof_profile: Option<RealmProofProfileMode>,
 }
 
 impl Default for QuicSettings {
     fn default() -> Self {
-        Self { policy: TransportPolicy::Tcp, realm_roots_der: Vec::new(), spki_pins: Vec::new(), node_fp: None, nodes: Vec::new() }
+        Self {
+            policy: TransportPolicy::Tcp,
+            realm_roots_der: Vec::new(),
+            spki_pins: Vec::new(),
+            node_fp: None,
+            nodes: Vec::new(),
+            proof_profile: None,
+        }
+    }
+}
+
+/// Unresolved QUIC startup inputs staged at process startup and validated only on online realm entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingQuic {
+    pub cli: QuicCliOptions,
+    pub env_transport: Option<String>,
+    pub env_ca_cert: Option<String>,
+    pub proof_profile: Option<RealmProofProfileMode>,
+}
+
+impl PendingQuic {
+    /// Resolves and validates QUIC settings for an online realm (`Some(server)`) or `play`/`attach` (`None`).
+    pub fn activate(&self, gateway_server: Option<&str>) -> Result<QuicSettings, String> {
+        let settings = QuicSettings::resolve_with_profile(
+            &self.cli,
+            self.env_transport.as_deref(),
+            self.env_ca_cert.as_deref(),
+            self.proof_profile,
+        )?;
+        settings.validate_online(gateway_server)?;
+        Ok(settings)
     }
 }
 
 impl QuicSettings {
     /// Merges the options with the environment (options win) and loads the CA files. Fails closed.
     pub fn resolve(cli: &QuicCliOptions, env_transport: Option<&str>, env_ca_cert: Option<&str>) -> Result<Self, String> {
+        Self::resolve_with_profile(cli, env_transport, env_ca_cert, None)
+    }
+
+    /// Merges QUIC options, env overrides, and optional `--realm-proof-profile`, then loads the CA files.
+    pub fn resolve_with_profile(
+        cli: &QuicCliOptions,
+        env_transport: Option<&str>,
+        env_ca_cert: Option<&str>,
+        proof_profile: Option<RealmProofProfileMode>,
+    ) -> Result<Self, String> {
         let mut policy = match (cli.transport, env_transport.map(str::trim)) {
             (Some(policy), _) => policy,
             (None, Some(raw)) => TransportPolicy::from_str(raw).map_err(|e| format!("{ENV_TRANSPORT}: {e}"))?,
@@ -141,7 +183,22 @@ impl QuicSettings {
             let certs = d2_realm_tls::load_pem_certs(path).map_err(|e| format!("invalid --realm-ca-cert {}: {e}", path.display()))?;
             realm_roots_der.extend(certs.iter().map(|cert| cert.as_ref().to_vec()));
         }
-        Ok(Self { policy, realm_roots_der, spki_pins: cli.spki_pins.clone(), node_fp: cli.node_fp, nodes: cli.nodes.clone() })
+        Ok(Self { policy, realm_roots_der, spki_pins: cli.spki_pins.clone(), node_fp: cli.node_fp, nodes: cli.nodes.clone(), proof_profile })
+    }
+
+    pub(super) fn validate_online(&self, gateway_server: Option<&str>) -> Result<(), String> {
+        if self.policy.allows_quic() && !cfg!(feature = "quic") {
+            return Err(format!("transport policy {} requires a client built with the quic feature", self.policy));
+        }
+        if let Some(server) = gateway_server {
+            self.gateway_trust(server).map_err(|e| e.to_string())?;
+        } else if self.policy.require_quic() && self.node_fp.is_none() {
+            return Err(
+                "transport policy quic-only: the join has no QUIC endpoint, and no TCP game connection is allowed"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// The gateway trust for `server` (`host[:port]`): the realm CA chain, the DNS name and the optional SPKI pins.
@@ -163,19 +220,41 @@ impl QuicSettings {
     }
 }
 
+static PENDING: RwLock<Option<PendingQuic>> = RwLock::new(None);
 static SETTINGS: RwLock<Option<Arc<QuicSettings>>> = RwLock::new(None);
 
-pub(super) fn install_settings(settings: QuicSettings) -> Result<(), String> {
-    *SETTINGS.write().map_err(|_| "QUIC realm settings lock poisoned".to_owned())? = Some(Arc::new(settings));
+pub(super) fn stage_pending(pending: PendingQuic) -> Result<(), String> {
+    *PENDING.write().map_err(|_| "QUIC pending settings lock poisoned".to_owned())? = Some(pending);
+    *SETTINGS.write().map_err(|_| "QUIC realm settings lock poisoned".to_owned())? = None;
     Ok(())
 }
 
-/// The process-wide QUIC realm settings; the plain TCP policy until `realm_proof::initialize` installed others.
-pub fn settings() -> Arc<QuicSettings> {
-    if let Some(scoped) = THREAD_SETTINGS.with(|slot| slot.borrow().clone()) {
-        return scoped;
+/// Validates and installs staged QUIC settings when entering an online realm (`Some(server)`) or `play`/`attach` (`None`).
+pub fn activate_online(gateway_server: Option<&str>) -> Result<Arc<QuicSettings>, String> {
+    if let Some(existing) = SETTINGS.read().map_err(|_| "QUIC realm settings lock poisoned".to_owned())?.clone() {
+        existing.validate_online(gateway_server)?;
+        return Ok(existing);
     }
-    SETTINGS.read().ok().and_then(|slot| slot.clone()).unwrap_or_default()
+    let pending = PENDING
+        .read()
+        .map_err(|_| "QUIC pending settings lock poisoned".to_owned())?
+        .clone()
+        .unwrap_or_default();
+    let settings = Arc::new(pending.activate(gateway_server)?);
+    *SETTINGS.write().map_err(|_| "QUIC realm settings lock poisoned".to_owned())? = Some(Arc::clone(&settings));
+    Ok(settings)
+}
+
+fn active_or_thread_settings() -> Option<Arc<QuicSettings>> {
+    if let Some(scoped) = THREAD_SETTINGS.with(|slot| slot.borrow().clone()) {
+        return Some(scoped);
+    }
+    SETTINGS.read().ok().and_then(|slot| slot.clone())
+}
+
+/// The process-wide QUIC realm settings; the plain TCP policy until online realm entry activates others.
+pub fn settings() -> Arc<QuicSettings> {
+    active_or_thread_settings().unwrap_or_default()
 }
 
 thread_local! {
@@ -271,7 +350,19 @@ pub fn proof_wanted() -> bool {
 
 /// Applies the process QUIC policy to a realm gateway session: the policy, the CA trust and the shared endpoint.
 pub fn configure_gateway(config: &mut Config, server: &str) -> io::Result<()> {
-    let settings = settings();
+    let settings = match active_or_thread_settings() {
+        Some(settings) => settings,
+        None => {
+            let pending = PENDING.read().ok().and_then(|slot| slot.clone());
+            match pending {
+                Some(_) => activate_online(Some(server)).map_err(|msg| {
+                    let kind = if msg.contains("quic feature") { ErrorKind::Unsupported } else { ErrorKind::InvalidInput };
+                    io::Error::new(kind, msg)
+                })?,
+                None => Arc::new(QuicSettings::default()),
+            }
+        }
+    };
     let Some(trust) = settings.gateway_trust(server)? else { return Ok(()) };
     config.policy = settings.policy;
     config.trust = Some(trust);
@@ -532,7 +623,8 @@ pub fn connect_realm_classic_routed(
 ) -> io::Result<Session> {
     match realm_dial(policy, target)? {
         RealmDial::Quic(target) => {
-            connect_realm_quic(target, logon, timeout, proof.and_then(|config| config.profile_mode), None, false, &[])
+            let mode = proof.and_then(|config| config.profile_mode).or_else(|| settings().proof_profile);
+            connect_realm_quic(target, logon, timeout, mode, None, false, &[])
                 .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)
         }
         RealmDial::Tcp => super::connect_realm_classic(address, logon, timeout, proof),
@@ -554,7 +646,8 @@ pub fn connect_realm_d2r_routed(
 ) -> Result<Session, ModNegotiationError> {
     match realm_dial(policy, target)? {
         RealmDial::Quic(target) => {
-            connect_realm_quic(target, logon, timeout, proof.and_then(|config| config.profile_mode), Some(profile), stash, installed_mods)
+            let mode = proof.and_then(|config| config.profile_mode).or_else(|| settings().proof_profile);
+            connect_realm_quic(target, logon, timeout, mode, Some(profile), stash, installed_mods)
         }
         RealmDial::Tcp if stash => {
             super::connect_realm_stash_d2r_with_mods(address, logon, timeout, profile, installed_mods, proof)

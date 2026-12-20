@@ -64,11 +64,12 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 mod quic;
 pub use quic::{
-    ENV_CA_CERT, ENV_TRANSPORT, MAX_NODE_CANDIDATES, QuicCliOptions, QuicSettings, QuicTarget, RealmDial,
-    child_args as quic_child_args, configure_gateway as configure_quic_gateway, connect_realm_classic_routed,
-    connect_realm_d2r_routed, connect_realm_quic, finish_quic_bncs, finish_quic_leave,
-    gateway_endpoint_lost, proof_wanted as quic_proof_wanted, realm_dial, recover_gateway_endpoint,
-    settings as quic_settings, startup_target as quic_startup_target, transport_policy, with_settings_for_test,
+    ENV_CA_CERT, ENV_TRANSPORT, MAX_NODE_CANDIDATES, PendingQuic, QuicCliOptions, QuicSettings, QuicTarget, RealmDial,
+    activate_online as activate_online_quic, child_args as quic_child_args,
+    configure_gateway as configure_quic_gateway, connect_realm_classic_routed, connect_realm_d2r_routed,
+    connect_realm_quic, finish_quic_bncs, finish_quic_leave, gateway_endpoint_lost,
+    proof_wanted as quic_proof_wanted, realm_dial, recover_gateway_endpoint, settings as quic_settings,
+    startup_target as quic_startup_target, transport_policy, with_settings_for_test,
 };
 #[cfg(feature = "quic")]
 pub use quic::{BuildPresentation, connect_realm_quic_with};
@@ -271,13 +272,34 @@ impl RealmProofCliOptions {
             && self.quic.is_empty()
     }
 
+    /// Resolve the explicit `--realm-proof-profile` / `D2R_REALM_PROOF_PROFILE` mode without demanding a legacy TCP CA.
+    pub fn resolve_profile_mode(&self, env_profile: Option<&str>) -> Result<Option<RealmProofProfileMode>, String> {
+        match (self.profile_mode, env_profile) {
+            (Some(mode), _) => Ok(Some(mode)),
+            (None, Some(raw)) => Ok(Some(RealmProofProfileMode::parse(raw)?)),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// Merge CLI options with explicit environment values (CLI takes precedence over env).
-    /// Returns `Ok(None)` when no realm-proof trust is configured (connection stays stock).
+    /// Returns `Ok(None)` when no legacy TCP realm-proof trust is configured (connection stays stock or uses QUIC).
     pub fn resolve_paths_with(
         &self,
         env_ca: Option<&str>,
         env_server_name: Option<&str>,
         env_profile: Option<&str>,
+    ) -> Result<Option<ResolvedRealmProofPaths>, String> {
+        self.resolve_paths_with_env(env_ca, env_server_name, env_profile, None, None)
+    }
+
+    /// Like [`Self::resolve_paths_with`], also accounting for QUIC realm env vars so pure-QUIC `--realm-proof-profile` does not demand `--realm-proof-ca`.
+    pub fn resolve_paths_with_env(
+        &self,
+        env_ca: Option<&str>,
+        env_server_name: Option<&str>,
+        env_profile: Option<&str>,
+        env_transport: Option<&str>,
+        env_ca_cert: Option<&str>,
     ) -> Result<Option<ResolvedRealmProofPaths>, String> {
         let ca_path = match (&self.ca_path, env_ca) {
             (Some(p), _) => {
@@ -314,14 +336,12 @@ impl RealmProofCliOptions {
             (None, None) => None,
         };
 
-        let profile_mode = match (self.profile_mode, env_profile) {
-            (Some(mode), _) => Some(mode),
-            (None, Some(raw)) => Some(RealmProofProfileMode::parse(raw)?),
-            (None, None) => None,
-        };
+        let profile_mode = self.resolve_profile_mode(env_profile)?;
 
-        if ca_path.is_none() && server_name_val.is_none() && profile_mode.is_none() {
-            return Ok(None);
+        if ca_path.is_none() && server_name_val.is_none() {
+            if profile_mode.is_none() || has_quic_realm_config(&self.quic, env_transport, env_ca_cert) {
+                return Ok(None);
+            }
         }
         let Some(ca_path) = ca_path else {
             return Err(
@@ -339,6 +359,36 @@ impl RealmProofCliOptions {
             login: self.login.clone(),
         }))
     }
+}
+
+fn has_quic_realm_config(quic: &QuicCliOptions, env_transport: Option<&str>, env_ca_cert: Option<&str>) -> bool {
+    !quic.is_empty()
+        || env_transport.is_some_and(|raw| !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("tcp"))
+        || env_ca_cert.is_some_and(|raw| !raw.trim().is_empty())
+}
+
+/// True when `token` matches a recognized `d2r-client` CLI switch, preventing value-taking flags from swallowing it.
+pub fn is_recognized_cli_flag(token: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "--help", "--version", "--ui-preview", "--test-drivers",
+        "--no-mods", "--mods-dir",
+        "--ownership-path", "--realm-proof-test-profile", "--cookie-path",
+        "--no-realm-proof", "--realm-proof-ca", "--realm-proof-server-name", "--realm-proof-profile",
+        "--machine-guid", "--volume-serial",
+        "--quic-only", "--realm-ca-cert", "--realm-spki-pin", "--node-fp", "--node",
+        "--rust-gateway", "--d2r", "--shared-stash", "--realm-terror-zones",
+        "--server", "--require-email", "--registration-url", "--credentials-stdin",
+        "--check", "--create-account", "--login-screen", "--refusals",
+        "--server-exe", "--server-data", "--server-data-dir",
+        "--credits", "--out", "--hud", "--monsters", "--stage-only", "--ledger",
+    ];
+    const VALUE_PREFIXES: &[&str] = &[
+        "--mods-dir=", "--ownership-path=", "--cookie-path=",
+        "--realm-proof-ca=", "--realm-proof-server-name=", "--realm-proof-profile=",
+        "--machine-guid=", "--volume-serial=",
+        "--realm-ca-cert=", "--realm-spki-pin=", "--node-fp=", "--node=",
+    ];
+    EXACT.contains(&token) || VALUE_PREFIXES.iter().any(|prefix| token.starts_with(prefix))
 }
 
 /// Validated trust path and options for loading a [`RealmProofClientConfig`].
@@ -448,6 +498,9 @@ fn take_value_flag(
             if index + 1 >= args.len() {
                 return Err(format!("{flag} requires a value"));
             }
+            if is_recognized_cli_flag(&args[index + 1]) {
+                return Err(format!("{flag} requires a value, got flag '{}'", args[index + 1]));
+            }
             let value = args.remove(index + 1);
             args.remove(index);
             return Ok(Some((flag, value)));
@@ -518,8 +571,15 @@ impl RealmProofClientConfig {
         let env_ca = std::env::var(ENV_CA).ok();
         let env_sn = std::env::var(ENV_SERVER_NAME).ok();
         let env_profile = std::env::var(ENV_PROFILE).ok();
-        let Some(resolved) =
-            cli.resolve_paths_with(env_ca.as_deref(), env_sn.as_deref(), env_profile.as_deref())?
+        let env_transport = std::env::var(ENV_TRANSPORT).ok();
+        let env_ca_cert = std::env::var(ENV_CA_CERT).ok();
+        let Some(resolved) = cli.resolve_paths_with_env(
+            env_ca.as_deref(),
+            env_sn.as_deref(),
+            env_profile.as_deref(),
+            env_transport.as_deref(),
+            env_ca_cert.as_deref(),
+        )?
         else {
             return Ok(None);
         };
@@ -607,7 +667,19 @@ pub fn initialize(cli: &RealmProofCliOptions) -> Result<bool, String> {
     }
     let env_transport = std::env::var(ENV_TRANSPORT).ok();
     let env_ca_cert = std::env::var(ENV_CA_CERT).ok();
-    quic::install_settings(QuicSettings::resolve(&normalized_cli.quic, env_transport.as_deref(), env_ca_cert.as_deref())?)?;
+    let env_profile = std::env::var(ENV_PROFILE).ok();
+    let proof_profile = if normalized_cli.disabled {
+        None
+    } else {
+        normalized_cli.resolve_profile_mode(env_profile.as_deref())?
+    };
+    // Defer QUIC feature/CA validation until online realm entry so SP/LAN ignores QUIC config.
+    quic::stage_pending(PendingQuic {
+        cli: normalized_cli.quic.clone(),
+        env_transport,
+        env_ca_cert,
+        proof_profile,
+    })?;
     let loaded = RealmProofClientConfig::from_cli_and_env(&normalized_cli)?.map(Arc::new);
     let enabled = loaded.is_some();
     let mut guard = ACTIVE_CONFIG
@@ -953,7 +1025,13 @@ pub fn child_process_args() -> Vec<String> {
             return out;
         }
     }
-    login_args
+    let mut out = Vec::new();
+    if let Some(mode) = quic::settings().proof_profile {
+        out.push("--realm-proof-profile".to_owned());
+        out.push(mode.as_cli_value().to_owned());
+    }
+    out.extend(login_args);
+    out
 }
 
 /// Authenticated TLS 1.3 D2GS stream positioned immediately after `0xED ProofResult::Accepted`.

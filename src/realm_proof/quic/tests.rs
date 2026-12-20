@@ -337,6 +337,41 @@ fn a_node_that_negotiates_another_base_profile_is_refused() {
 }
 
 #[test]
+fn pure_quic_proof_profile_does_not_require_legacy_tcp_ca() {
+    let files = EphemeralHostCertFiles::generate().unwrap();
+    let mut argv = args(&[
+        "--quic-only",
+        "--realm-ca-cert",
+        files.cert_path().to_str().unwrap(),
+        "--realm-proof-profile",
+        "d2r",
+        "realm",
+        "--server",
+        "realm.example",
+    ]);
+    let cli = take_startup_flags(&mut argv).unwrap();
+    assert_eq!(cli.profile_mode, Some(RealmProofProfileMode::D2r));
+    assert_eq!(cli.resolve_paths_with(None, None, None).unwrap(), None);
+
+    let proof_profile = cli.resolve_profile_mode(None).unwrap();
+    let pending = PendingQuic {
+        cli: cli.quic,
+        env_transport: None,
+        env_ca_cert: None,
+        proof_profile,
+    };
+    if let Some(settings) = expect_policy(pending.activate(Some("realm.example")), TransportPolicy::QuicOnly) {
+        assert_eq!(settings.proof_profile, Some(RealmProofProfileMode::D2r));
+        assert!(!settings.realm_roots_der.is_empty());
+    }
+
+    // Without any QUIC config or legacy CA, --realm-proof-profile alone still fails closed.
+    let mut orphan = args(&["--realm-proof-profile", "d2r", "realm"]);
+    let orphan_cli = take_startup_flags(&mut orphan).unwrap();
+    assert!(orphan_cli.resolve_paths_with(None, None, None).is_err());
+}
+
+#[test]
 fn a_graceful_leave_on_a_tcp_stream_is_left_alone() {
     use d2_gs::d2gs::Command;
     let wire = Profile::extended_114d_proof();
@@ -614,6 +649,37 @@ mod over_quic {
             let error = connect_realm_d2r_routed(
                 TransportPolicy::QuicOnly, tcp, &logon(), TIMEOUT, base, stash, &[], Some(&proof(Extended114d)), Some(&target),
             )
+            .err()
+            .unwrap();
+            assert!(matches!(error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput));
+        }
+        assert!(sentinel_is_silent(&sentinel), "a QUIC dial happened");
+    }
+
+    #[test]
+    fn pure_quic_routed_joins_enforce_settings_proof_profile_without_legacy_tcp_config() {
+        use RealmProofProfileMode::{D2r, Extended114d};
+        let node = node();
+        let endpoint = client(Duration::from_secs(1));
+        let (sentinel, addr) = udp_sentinel();
+        let target = target(&node, &endpoint, vec![addr], None);
+        let tcp = sock("127.0.0.1:9");
+
+        let d2r_only = QuicSettings { policy: TransportPolicy::QuicOnly, proof_profile: Some(D2r), ..Default::default() };
+        let error = with_settings_for_test(d2r_only, || {
+            connect_realm_classic_routed(TransportPolicy::QuicOnly, tcp, &logon(), TIMEOUT, None, Some(&target))
+        })
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+
+        let classic_only =
+            QuicSettings { policy: TransportPolicy::QuicOnly, proof_profile: Some(Extended114d), ..Default::default() };
+        for stash in [false, true] {
+            let base = if stash { Profile::new(95032, d2_gs::d2r::STASH_CAPABILITIES) } else { native() };
+            let error = with_settings_for_test(classic_only.clone(), || {
+                connect_realm_d2r_routed(TransportPolicy::QuicOnly, tcp, &logon(), TIMEOUT, base, stash, &[], None, Some(&target))
+            })
             .err()
             .unwrap();
             assert!(matches!(error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput));

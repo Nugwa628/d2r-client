@@ -133,16 +133,169 @@ mod direct_prompt_tests {
     }
 }
 
+#[cfg(test)]
+mod startup_quic_tests {
+    use super::*;
+    use d2_transport::TransportPolicy;
+    use std::path::Path;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn startup_parser_rejects_missing_value_before_recognized_flags() {
+        for bad in [
+            vec_args(&["--cookie-path", "--quic-only", "--realm-ca-cert", "ca.pem", "realm", "--server", "realm.example"]),
+            vec_args(&["--cookie-path", "--realm-ca-cert=ca.pem", "realm", "--server", "realm.example"]),
+            vec_args(&["--mods-dir", "--quic-only", "realm", "--server", "realm.example"]),
+            vec_args(&["--ownership-path", "--quic-only", "realm", "--server", "realm.example"]),
+            vec_args(&["--realm-proof-ca", "--quic-only", "realm", "--server", "realm.example"]),
+            vec_args(&["--realm-ca-cert", "--quic-only", "realm", "--server", "realm.example"]),
+        ] {
+            let err = parse_startup_flags(&mut bad.clone()).err().unwrap_or_else(|| panic!("expected error for {bad:?}"));
+            assert!(err.contains("got flag"), "{bad:?}: {err}");
+        }
+
+        let mut valid = vec_args(&[
+            "--cookie-path", "/tmp/cookie.bin",
+            "--quic-only", "--realm-ca-cert", "ca.pem",
+            "realm", "--server", "realm.example",
+        ]);
+        let parsed = parse_startup_flags(&mut valid).unwrap();
+        assert_eq!(parsed.realm_proof.login.cookie_path.as_deref(), Some(Path::new("/tmp/cookie.bin")));
+        assert_eq!(parsed.realm_proof.quic.transport, Some(TransportPolicy::QuicOnly));
+        assert_eq!(valid, ["realm", "--server", "realm.example"]);
+    }
+
+    #[test]
+    fn offline_sp_lan_ignores_quic_only_and_missing_ca_while_online_realm_fails_closed() {
+        let mut offline_args = vec_args(&["--realm-ca-cert", "/nonexistent/realm-ca.pem", "realm"]);
+        let offline_flags = parse_startup_flags(&mut offline_args).unwrap();
+        assert_eq!(offline_flags.realm_proof.resolve_paths_with_env(None, None, None, Some("quic-only"), Some("/nonexistent/env-ca.pem")).unwrap(), None);
+        let offline_opts = realm_ui::classic_realm_options(&offline_args[1..]).unwrap();
+        assert!(offline_opts.tcpip_game());
+        assert_eq!(plan_online_quic_target(&offline_args, Some(&offline_opts)), None);
+
+        for passive in [vec_args(&["realm", "--help"]), vec_args(&["--ui-preview"]), vec_args(&["cinema"])] {
+            assert_eq!(plan_online_quic_target(&passive, None), None, "{passive:?}");
+        }
+
+        let mut online_args = vec_args(&["--realm-ca-cert", "/nonexistent/realm-ca.pem", "realm", "--server", "realm.example"]);
+        let online_flags = parse_startup_flags(&mut online_args).unwrap();
+        let online_opts = realm_ui::classic_realm_options(&online_args[1..]).unwrap();
+        assert!(!online_opts.tcpip_game());
+        let gateway_server = plan_online_quic_target(&online_args, Some(&online_opts)).expect("online realm target");
+        assert_eq!(gateway_server, Some("realm.example"));
+
+        let missing_ca = realm_proof::PendingQuic {
+            cli: online_flags.realm_proof.quic,
+            env_transport: Some("quic-only".into()),
+            env_ca_cert: None,
+            proof_profile: None,
+        };
+        let err = missing_ca.activate(gateway_server).unwrap_err();
+        if cfg!(feature = "quic") {
+            assert!(err.contains("--realm-ca-cert"), "{err}");
+        } else {
+            assert!(err.contains("quic feature"), "{err}");
+        }
+
+        let no_ca = realm_proof::PendingQuic {
+            cli: realm_proof::QuicCliOptions::default(),
+            env_transport: Some("quic-only".into()),
+            env_ca_cert: None,
+            proof_profile: None,
+        };
+        let err = no_ca.activate(gateway_server).unwrap_err();
+        if cfg!(feature = "quic") {
+            assert!(err.contains("realm CA root"), "{err}");
+        } else {
+            assert!(err.contains("quic feature"), "{err}");
+        }
+
+        let play_args = vec_args(&["play", "127.0.0.1:4000", "1", "2", "0", "Hero"]);
+        let play_target = plan_online_quic_target(&play_args, None).expect("play online target");
+        assert_eq!(play_target, None);
+        let err = no_ca.activate(play_target).unwrap_err();
+        if cfg!(feature = "quic") {
+            assert!(err.contains("quic-only"), "{err}");
+        } else {
+            assert!(err.contains("quic feature"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pure_quic_proof_profile_d2r_resolves_without_legacy_realm_proof_ca() {
+        let ca = realm_proof::EphemeralHostCertFiles::generate().unwrap();
+        let ca_str = ca.cert_path().to_str().unwrap();
+        let mut argv = vec_args(&[
+            "--quic-only",
+            "--realm-ca-cert", ca_str,
+            "--realm-proof-profile", "d2r",
+            "realm", "--server", "realm.example",
+        ]);
+        let parsed = parse_startup_flags(&mut argv).unwrap();
+        assert_eq!(parsed.realm_proof.resolve_paths_with_env(None, None, None, None, None).unwrap(), None);
+        let profile = parsed.realm_proof.resolve_profile_mode(None).unwrap();
+        assert_eq!(profile, Some(realm_proof::RealmProofProfileMode::D2r));
+
+        let opts = realm_ui::classic_realm_options(&argv[1..]).unwrap();
+        let target = plan_online_quic_target(&argv, Some(&opts)).unwrap();
+        let pending = realm_proof::PendingQuic {
+            cli: parsed.realm_proof.quic,
+            env_transport: None,
+            env_ca_cert: None,
+            proof_profile: profile,
+        };
+        match pending.activate(target) {
+            Ok(settings) => {
+                assert!(cfg!(feature = "quic"));
+                assert_eq!(settings.policy, TransportPolicy::QuicOnly);
+                assert_eq!(settings.proof_profile, Some(realm_proof::RealmProofProfileMode::D2r));
+                assert!(!settings.realm_roots_der.is_empty());
+            }
+            Err(err) => {
+                assert!(!cfg!(feature = "quic"), "unexpected error with quic feature: {err}");
+                assert!(err.contains("quic feature"), "{err}");
+            }
+        }
+    }
+}
+
+struct StartupFlags {
+    mods: mods::ModsStartupConfig,
+    ownership: ownership_check::StartupConfig,
+    realm_proof: realm_proof::RealmProofCliOptions,
+}
+
+fn parse_startup_flags(args: &mut Vec<String>) -> Result<StartupFlags, String> {
+    let mods = mods::take_startup_flags(args)?;
+    let ownership = ownership_check::take_startup_flags(args)?;
+    let mut realm_proof = realm_proof::take_startup_flags(args)?;
+    if realm_proof.login.cookie_path.is_none() {
+        realm_proof.login.cookie_path = ownership.cookie_path.clone();
+    }
+    Ok(StartupFlags { mods, ownership, realm_proof })
+}
+
+/// Returns `Some(gateway_server)` for online realm/`play`/`attach` entry, or `None` for SP/LAN and offline verbs.
+fn plan_online_quic_target<'a>(args: &[String], realm_options: Option<&'a realm_ui::Options>) -> Option<Option<&'a str>> {
+    if let Some(options) = realm_options {
+        return (!options.tcpip_game()).then(|| Some(options.server()));
+    }
+    if matches!(args.first().map(String::as_str), Some("play" | "attach")) && args.len() == 6 {
+        return Some(None);
+    }
+    None
+}
+
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "world"))]
     hang_report::install_from_env();
     let mut args: Vec<_> = env::args().skip(1).collect();
-    let mods_config = mods::take_startup_flags(&mut args)?;
-    let ownership_config = ownership_check::take_startup_flags(&mut args)?;
-    let mut realm_proof_cli = realm_proof::take_startup_flags(&mut args)?;
-    if realm_proof_cli.login.cookie_path.is_none() {
-        realm_proof_cli.login.cookie_path = ownership_config.cookie_path.clone();
-    }
+    let StartupFlags { mods: mods_config, ownership: ownership_config, realm_proof: realm_proof_cli } =
+        parse_startup_flags(&mut args)?;
     ruleset::apply_startup_args(&mut args)?;
     if args.first().map(String::as_str) == Some("realm-proof-demo") {
         if !realm_proof_cli.is_empty() {
@@ -164,9 +317,14 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         Some(realm_ui::d2r_options(&args[1..])?)
     } else if ruleset::rust_gateway() {
         Some(realm_ui::rust_gateway_options(&args[1..])?)
+    } else if args.first().map(String::as_str) == Some("realm") && !args[1..].iter().any(|a| a == "--help") {
+        Some(realm_ui::classic_realm_options(&args[1..])?)
     } else {
         None
     };
+    if let Some(gateway_server) = plan_online_quic_target(&args, realm_options.as_ref()) {
+        realm_proof::activate_online_quic(gateway_server)?;
+    }
     // A stage recording's window size, dump folder and HUD switch, before any thread exists.
     offline_stage::early_env(&env::args().collect::<Vec<_>>());
     // One program path on every start, so the driver's compiled pipelines survive a new folder.
