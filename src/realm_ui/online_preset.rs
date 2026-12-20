@@ -168,7 +168,7 @@ enum CaRule<'a> {
     ModSidecar { mod_dir: &'a Path },
 }
 
-fn load_preset_file(path: &Path, quic_compiled: bool) -> Result<RealmPreset, String> {
+pub(super) fn load_preset_file(path: &Path, quic_compiled: bool) -> Result<RealmPreset, String> {
     let shown = path.display();
     let canonical = std::fs::canonicalize(path).map_err(|e| format!("realm preset {shown}: cannot open: {e}"))?;
     let text = std::fs::read_to_string(&canonical).map_err(|e| format!("realm preset {shown}: cannot read: {e}"))?;

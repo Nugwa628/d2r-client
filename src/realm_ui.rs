@@ -131,6 +131,8 @@ local d2-server (--server-exe, default d2-server.exe beside the client) and Join
 With --server and without --credentials-stdin the window opens on the Battle.net sign-in screen. --credentials-stdin is for --check:\n\
 the account and password come on stdin. --check --login-screen types them into the screen.\n\
 PvPGN realms: the client answers their Diablo II 1.14d version check itself (no classic game files, no CD keys).\n\
+--realm-preset PATH (or D2R_REALM_PRESET=PATH) names a realm.json: the offline window then enables its Online tab, which restarts the client online on that realm.\n\
+D2R_REALM_SPKI_PINS=HEX[,HEX...] pins the QUIC gateway's public key (with --quic-only, like --realm-spki-pin).\n\
 --check --refusals COUNT runs the refusal pass instead: COUNT characters on the account, a missing game, a refused\n\
 channel, a friend position update and a duplicate game create.";
 
@@ -862,6 +864,13 @@ impl Frontend {
         // The TCP/IP roster supports local play, join, create, delete and convert; Lobby and Online tab switching are realm-only.
         let tcpip = self.select.tcpip.is_some();
         let realm_only = matches!(e, SelectEvent::Lobby(_) | SelectEvent::Roster(_));
+        // The offline window's Online tab is the preset hand-off; the realm-only Offline tab stays read-only
+        if tcpip && matches!(e, SelectEvent::Roster(RosterTab::Online)) {
+            if !self.busy && self.private_play.is_none() {
+                self.host_events.push(e);
+            }
+            return;
+        }
         if (tcpip && realm_only) || (!tcpip && self.select.roster() == RosterTab::Offline
             && matches!(e, SelectEvent::Play(_) | SelectEvent::EnterPlay(_) | SelectEvent::Lobby(_) | SelectEvent::Create | SelectEvent::Delete(_) | SelectEvent::Convert(_) | SelectEvent::Join(_)))
         {
@@ -1412,6 +1421,19 @@ pub fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     open(options(args)?)
 }
 
+/// The QUIC defaults of the active realm preset, only for the realm it names (never another `--server`'s).
+pub(crate) fn preset_quic_defaults(server: Option<&str>) -> Result<Option<crate::realm_proof::QuicPresetDefaults>, String> {
+    quic_defaults_for(online_preset::active_preset(), server)
+}
+
+fn quic_defaults_for(preset: Option<&online_preset::RealmPreset>, server: Option<&str>) -> Result<Option<crate::realm_proof::QuicPresetDefaults>, String> {
+    let (Some(p), Some(server)) = (preset, server) else { return Ok(None) };
+    if !crate::realm_proof::same_realm(&p.server(), server) {
+        return Ok(None);
+    }
+    crate::realm_proof::QuicPresetDefaults::new(p.quic_only, p.ca_cert.clone(), &p.spki_pins).map(Some)
+}
+
 pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     if crate::ruleset::d2r() {
         if crate::ruleset::native_realm() {
@@ -1425,7 +1447,8 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
         prepare_classic_itemstatcost();
     }
     if !o.tcpip_game() {
-        crate::realm_proof::activate_online_quic(Some(&o.server))?;
+        let preset_defaults = preset_quic_defaults(Some(&o.server))?;
+        crate::realm_proof::activate_online_quic_with_preset(Some(&o.server), preset_defaults.as_ref())?;
     }
     #[cfg(d2r_world_host)]
     let witness = if o.check.is_none() { native_lifecycle::Trace::open()? } else { None };
@@ -1463,6 +1486,9 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
         if crate::ruleset::d2r() {
             front.warlock = warlock_dialog::State::bound(crate::ruleset::d2r_profile());
             front.sync_tcpip_buttons();
+        }
+        if let Some(tcpip) = front.select.tcpip.as_mut() {
+            tcpip.online = online_preset::current().is_some(); // A refusing preset enables the tab too, so the click can explain
         }
         front
     } else {
@@ -2106,6 +2132,14 @@ impl App {
                     .set_tcpip_public(&self.overlay.options.store, public);
             }
             SelectEvent::GameSettings => crate::ui::menu::open_online_game_settings(&mut self.overlay),
+            SelectEvent::Roster(RosterTab::Online) if self.front.select.tcpip.is_some() => match online_preset::current() {
+                Some(online_preset::PresetState::Refused(err)) => self.front.notice = Some(Modal::message(err.clone())),
+                Some(online_preset::PresetState::Valid(preset)) => {
+                    online_handoff::arm(online_handoff::args(preset, &online_handoff::HandoffContext::from_process()));
+                    self.front.exit = true;
+                }
+                None => {}
+            },
             SelectEvent::Cinematics | SelectEvent::Credits if cinema::available(&self.front) && !self.intro.active() => {
                 self.keys.clear();
                 self.input.cut_cinema_gesture();
@@ -4361,5 +4395,103 @@ mod tests {
         assert!(realm_on.notice.is_none());
         assert!(matches!(realm_on.outbox.as_slice(), [Cmd::CreateCharacter(c)] if c.class == 7));
         crate::ruleset::override_rotw_for_thread(None);
+    }
+
+    #[test]
+    fn online_tab_in_the_offline_window_queues_the_handoff_only_when_idle() {
+        let online = || SelectEvent::Roster(RosterTab::Online);
+        let idle = || Frontend { busy: false, ..Frontend::tcpip(false, tcpip::DEFAULT_PORT) };
+        let mut f = idle();
+        f.on_select(online());
+        assert_eq!(f.host_events, [online()]);
+        assert_eq!(f.select.roster(), RosterTab::Offline, "the tab itself never switches");
+
+        let mut busy = Frontend { busy: true, ..idle() };
+        busy.on_select(online());
+        assert!(busy.host_events.is_empty());
+
+        let mut starting = idle();
+        starting.private_play = Some(PrivatePlay::Starting("Scout".into()));
+        starting.on_select(online());
+        assert!(starting.host_events.is_empty());
+    }
+
+    #[test]
+    fn realm_mode_tabs_never_start_a_handoff() {
+        let mut f = Frontend::default();
+        assert!(f.select.tcpip.is_none());
+        f.select.set_roster(RosterTab::Online);
+        f.on_select(SelectEvent::Roster(RosterTab::Offline));
+        f.on_select(SelectEvent::Roster(RosterTab::Online));
+        assert!(f.host_events.is_empty());
+    }
+
+    #[test]
+    fn preset_quic_defaults_apply_only_to_the_realm_the_preset_names() {
+        let preset = online_preset::RealmPreset {
+            name: String::new(),
+            host: "realm.example.invalid".into(),
+            port: None,
+            rust_gateway: true,
+            d2r: true,
+            quic_only: true,
+            ca_cert: Some("/opt/example/ca-root.pem".into()),
+            spki_pins: vec!["11".repeat(32)],
+        };
+        let own = quic_defaults_for(Some(&preset), Some("REALM.example.invalid:6112")).unwrap().expect("the preset's realm");
+        assert!(own.quic_only);
+        assert_eq!(own.ca_cert.as_deref(), Some(std::path::Path::new("/opt/example/ca-root.pem")));
+        assert_eq!(own.spki_pins, [[0x11; 32]]);
+        assert_eq!(quic_defaults_for(Some(&preset), Some("other.example.invalid")), Ok(None));
+        assert_eq!(quic_defaults_for(Some(&preset), Some("realm.example.invalid:7000")), Ok(None));
+        assert_eq!(quic_defaults_for(Some(&preset), None), Ok(None));
+        assert_eq!(quic_defaults_for(None, Some("realm.example.invalid")), Ok(None));
+        let bad = online_preset::RealmPreset { spki_pins: vec!["zz".into()], ..preset };
+        assert!(quic_defaults_for(Some(&bad), Some("realm.example.invalid")).is_err());
+    }
+
+    /// The brand's backdrop is the first quad of the frame under the sign-in form and under the account form.
+    #[test]
+    fn login_brand_draws_before_the_sign_in_and_account_forms() {
+        use d2r_ui::assets::Sheet;
+        use d2r_ui::frontend::brand::{Backdrop, FrontendBrand};
+        use d2r_ui::text::Fonts;
+        use d2r_ui::ui::UiState;
+        // Fonts and layouts come from the installed game files, as in the other asset-backed tests
+        if !matches!(d2r_assets::gamefiles::init_from_env(), Ok(Some(_))) {
+            eprintln!("skipped: {} is not set", d2r_assets::gamefiles::ENV);
+            return;
+        }
+        let assets = d2r_ui::assets::Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        assets.insert_sheet("brand/backdrop", Sheet::solid("backdrop", 64, 36, 1, [1, 2, 3, 255]));
+        let brand = FrontendBrand::default().with_backdrop(Backdrop::new("brand/backdrop"));
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut frame = |stage: &mut login::LoginStage| {
+            let input = Input::default();
+            let mut state = UiState::default();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            stage.draw(&mut ui, &[]);
+            ui.finish().0.quads
+        };
+        let mut sign_in = login::LoginStage::new(&assets, "realm.example.invalid", ClassicAuth::default(), None, login::LoginPolicy::default()).unwrap();
+        sign_in.form.brand = brand.clone();
+        let quads = frame(&mut sign_in);
+        assert!(quads.len() > 1, "the form draws after the brand");
+        assert_eq!(quads[0].dst, [0., 0., 1920., 1080.]);
+
+        let mut account = login::LoginStage::new(&assets, "realm.example.invalid", ClassicAuth::default(), None, login::LoginPolicy::default()).unwrap();
+        account.form.brand = brand;
+        account.event(d2r_ui::frontend::login::LoginEvent::CreateAccount);
+        assert!(account.account.open);
+        let quads = frame(&mut account);
+        assert!(quads.len() > 1, "the account form draws after the brand");
+        assert_eq!(quads[0].dst, [0., 0., 1920., 1080.]);
+    }
+
+    #[test]
+    fn usage_names_the_preset_flag_and_env() {
+        for needle in ["--realm-preset", "D2R_REALM_PRESET", "D2R_REALM_SPKI_PINS"] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
     }
 }
