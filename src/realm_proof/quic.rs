@@ -611,6 +611,16 @@ pub fn finish_quic_bncs(bncs: &mut BncsSession) {
     }
 }
 
+fn require_tcp_proof_when_profile_requested(proof: Option<&super::RealmProofClientConfig>) -> io::Result<()> {
+    if proof.is_none() && settings().proof_profile.is_some() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "realm proof profile requires --realm-proof-ca / D2R_REALM_PROOF_CA on a TCP route (or a QUIC join target)",
+        ));
+    }
+    Ok(())
+}
+
 /// A classic 1.14d realm join routed by `policy`: over QUIC when there is a target, else the TCP join. A QUIC-only
 /// policy without a target fails before any socket exists.
 pub fn connect_realm_classic_routed(
@@ -627,7 +637,10 @@ pub fn connect_realm_classic_routed(
             connect_realm_quic(target, logon, timeout, mode, None, false, &[])
                 .map_err(crate::wire::mod_protocol::mod_negotiation_error_to_io)
         }
-        RealmDial::Tcp => super::connect_realm_classic(address, logon, timeout, proof),
+        RealmDial::Tcp => {
+            require_tcp_proof_when_profile_requested(proof)?;
+            super::connect_realm_classic(address, logon, timeout, proof)
+        }
     }
 }
 
@@ -649,10 +662,14 @@ pub fn connect_realm_d2r_routed(
             let mode = proof.and_then(|config| config.profile_mode).or_else(|| settings().proof_profile);
             connect_realm_quic(target, logon, timeout, mode, Some(profile), stash, installed_mods)
         }
-        RealmDial::Tcp if stash => {
-            super::connect_realm_stash_d2r_with_mods(address, logon, timeout, profile, installed_mods, proof)
+        RealmDial::Tcp => {
+            require_tcp_proof_when_profile_requested(proof)?;
+            if stash {
+                super::connect_realm_stash_d2r_with_mods(address, logon, timeout, profile, installed_mods, proof)
+            } else {
+                super::connect_realm_d2r_with_mods(address, logon, timeout, profile, installed_mods, proof)
+            }
         }
-        RealmDial::Tcp => super::connect_realm_d2r_with_mods(address, logon, timeout, profile, installed_mods, proof),
     }
 }
 

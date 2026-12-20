@@ -687,6 +687,50 @@ mod over_quic {
         assert!(sentinel_is_silent(&sentinel), "a QUIC dial happened");
     }
 
+    #[test]
+    fn explicit_proof_profile_never_falls_back_to_unprotected_tcp_on_tcp_or_dual_routes() {
+        use std::net::TcpListener;
+        use RealmProofProfileMode::D2r;
+
+        // CLI check: --realm-ca-cert alone does not enable QUIC, so --realm-proof-profile still requires --realm-proof-ca.
+        let mut argv = args(&["--realm-ca-cert", "ca.pem", "--realm-proof-profile", "d2r", "attach"]);
+        let cli = take_startup_flags(&mut argv).unwrap();
+        let err = cli.resolve_paths_with_env(None, None, None, None, None).unwrap_err();
+        assert!(err.contains("--realm-proof-ca"), "expected legacy CA error without QUIC policy, got: {err}");
+
+        // Routed join check: both Tcp and Dual without a QUIC target reject before any TCP connect.
+        let tcp_sentinel = TcpListener::bind("127.0.0.1:0").unwrap();
+        tcp_sentinel.set_nonblocking(true).unwrap();
+        let tcp_addr = tcp_sentinel.local_addr().unwrap();
+
+        for policy in [TransportPolicy::Tcp, TransportPolicy::Dual] {
+            let cfg = QuicSettings { policy, proof_profile: Some(D2r), ..Default::default() };
+            let classic_err = with_settings_for_test(cfg.clone(), || {
+                connect_realm_classic_routed(policy, tcp_addr, &logon(), TIMEOUT, None, None)
+            })
+            .err()
+            .unwrap();
+            assert_eq!(classic_err.kind(), ErrorKind::InvalidInput, "{policy}: {classic_err}");
+
+            for stash in [false, true] {
+                let base = if stash { Profile::new(95032, d2_gs::d2r::STASH_CAPABILITIES) } else { native() };
+                let d2r_err = with_settings_for_test(cfg.clone(), || {
+                    connect_realm_d2r_routed(policy, tcp_addr, &logon(), TIMEOUT, base, stash, &[], None, None)
+                })
+                .err()
+                .unwrap();
+                assert!(
+                    matches!(d2r_err, ModNegotiationError::Io(ref e) if e.kind() == ErrorKind::InvalidInput),
+                    "{policy} stash={stash}: {d2r_err:?}"
+                );
+            }
+        }
+        assert!(
+            matches!(tcp_sentinel.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock),
+            "TCP route dialed before rejecting unprotected proof profile"
+        );
+    }
+
     /// A joined node that reads the game stream to its end: the bytes after the join and whether the client closed it.
     fn leave_node(node: &Node) -> JoinHandle<(Vec<u8>, bool)> {
         let listener = node.listener.try_clone().unwrap();

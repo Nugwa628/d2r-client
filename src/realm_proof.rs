@@ -299,7 +299,7 @@ impl RealmProofCliOptions {
         env_server_name: Option<&str>,
         env_profile: Option<&str>,
         env_transport: Option<&str>,
-        env_ca_cert: Option<&str>,
+        _env_ca_cert: Option<&str>,
     ) -> Result<Option<ResolvedRealmProofPaths>, String> {
         let ca_path = match (&self.ca_path, env_ca) {
             (Some(p), _) => {
@@ -339,7 +339,7 @@ impl RealmProofCliOptions {
         let profile_mode = self.resolve_profile_mode(env_profile)?;
 
         if ca_path.is_none() && server_name_val.is_none() {
-            if profile_mode.is_none() || has_quic_realm_config(&self.quic, env_transport, env_ca_cert) {
+            if profile_mode.is_none() || quic_transport_enabled(&self.quic, env_transport) {
                 return Ok(None);
             }
         }
@@ -361,10 +361,15 @@ impl RealmProofCliOptions {
     }
 }
 
-fn has_quic_realm_config(quic: &QuicCliOptions, env_transport: Option<&str>, env_ca_cert: Option<&str>) -> bool {
-    !quic.is_empty()
-        || env_transport.is_some_and(|raw| !raw.trim().is_empty() && !raw.trim().eq_ignore_ascii_case("tcp"))
-        || env_ca_cert.is_some_and(|raw| !raw.trim().is_empty())
+fn quic_transport_enabled(quic: &QuicCliOptions, env_transport: Option<&str>) -> bool {
+    if quic.node_fp.is_some() {
+        return true;
+    }
+    match (quic.transport, env_transport.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(policy), _) => policy.allows_quic(),
+        (None, Some(raw)) => !raw.eq_ignore_ascii_case("tcp"),
+        (None, None) => false,
+    }
 }
 
 /// True when `token` matches a recognized `d2r-client` CLI switch, preventing value-taking flags from swallowing it.
