@@ -208,16 +208,22 @@ fn resolve_mod_sidecars(enabled_mods: &[EnabledModDir], quic_compiled: bool) -> 
     for m in enabled_mods {
         let file = m.dir.join(SIDECAR_FILE);
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        if let Err(e) = reject_duplicate_json_keys(&text) {
-            declared.push(SidecarRealm { id: m.id.clone(), outcome: Err(format!("mod '{}' {}: {e}", m.id, file.display())) });
-            continue;
-        }
         let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&text) else {
             eprintln!("d2r-client: mod '{}': {} is not a JSON object; ignored for the realm preset", m.id, file.display());
             continue;
         };
-        let Some(realm) = root.get("realm").filter(|v| !v.is_null()) else { continue };
-        let outcome = check_sidecar_header(&root)
+        let Some(realm) = root.get("realm") else { continue };
+        let dup = reject_duplicate_json_keys(&text);
+        if realm.is_null() {
+            if let Err(e) = dup
+                && e.contains("'realm'")
+            {
+                declared.push(SidecarRealm { id: m.id.clone(), outcome: Err(format!("mod '{}' {}: {e}", m.id, file.display())) });
+            }
+            continue;
+        }
+        let outcome = dup
+            .and_then(|()| check_sidecar_header(&root))
             .and_then(|()| parse_realm(realm, &CaRule::ModSidecar { mod_dir: &m.dir }, quic_compiled))
             .map_err(|e| format!("mod '{}' {}: {e}", m.id, file.display()));
         declared.push(SidecarRealm { id: m.id.clone(), outcome });
@@ -1044,6 +1050,7 @@ mod tests {
     fn a_sidecar_with_duplicate_keys_is_refused_at_the_top_level_and_inside_realm() {
         for text in [
             r#"{"schemaVersion":1,"realm":{"host":"a.example.invalid"},"realm":{"host":"b.example.invalid"}}"#,
+            r#"{"realm":{"host":"a.example.invalid"},"realm":null}"#,
             r#"{"realm":{"host":"a.example.invalid","host":"b.example.invalid"}}"#,
             r#"{"login":{"x":1,"x":2},"realm":{"host":"a.example.invalid"}}"#,
         ] {
@@ -1051,6 +1058,28 @@ mod tests {
                 Some(PresetState::Refused(e)) => assert!(e.contains("example-mod") && e.contains("duplicate JSON key"), "{text}: {e}"),
                 other => panic!("{text}: unexpected {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_login_only_sidecar_with_duplicate_keys_never_declares_a_realm_or_triggers_d4() {
+        let login_only = r#"{"login":{"logo":"a","logo":"b"}}"#;
+        assert_eq!(sidecar_state("brand-only", login_only, |_| {}), None);
+
+        let dir = TempDir::new("login_only_dup_with_valid_realm");
+        let brand_dir = dir.path().join("brand-only");
+        let realm_dir = dir.path().join("realm-mod");
+        fs::create_dir_all(&brand_dir).unwrap();
+        fs::create_dir_all(&realm_dir).unwrap();
+        fs::write(brand_dir.join(SIDECAR_FILE), login_only).unwrap();
+        fs::write(realm_dir.join(SIDECAR_FILE), r#"{"schemaVersion":1,"realm":{"host":"realm.example.invalid"}}"#).unwrap();
+        let mods = vec![
+            EnabledModDir { id: "brand-only".into(), load_order: 10, dir: brand_dir },
+            EnabledModDir { id: "realm-mod".into(), load_order: 20, dir: realm_dir },
+        ];
+        match resolve(None, None, &mods, true).unwrap() {
+            Some(PresetState::Valid(p)) => assert_eq!(p.host, "realm.example.invalid"),
+            other => panic!("expected Valid preset without D4 refusal, got {other:?}"),
         }
     }
 
