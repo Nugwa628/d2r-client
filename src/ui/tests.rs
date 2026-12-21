@@ -322,7 +322,7 @@ fn live_rows_follow_the_viewer_rule() {
     assert_eq!(step(Some((3, 3)), 1, 3, true), Step::Set(1));
     assert_eq!(step(Some((3, 3)), 3, 4, false), Step::Store(4));
     assert_eq!(step(Some((3, 4)), 3, 4, false), Step::Keep);
-    assert_eq!(live::present_mode(true), wgpu::PresentMode::AutoVsync);
+    assert_eq!(live::present_mode(true), wgpu::PresentMode::Fifo);
     assert_eq!(live::present_mode(false), wgpu::PresentMode::AutoNoVsync);
     // the redraw timer: focused VSync on lets hardware FIFO pace natively (Duration::ZERO)
     let shared: store::Shared = std::sync::Arc::new(std::sync::RwLock::new(store_with(

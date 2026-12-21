@@ -99,7 +99,7 @@ impl Gfx {
         if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| formats.contains(f)) {
             config.format = f;
         }
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&device, &config);
         let renderer = d2r_ui::gpu::Renderer::new(&device, &queue, config.format);
         let movie = MoviePass::new(&device, config.format);

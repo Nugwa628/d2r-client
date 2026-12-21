@@ -106,7 +106,7 @@ pub fn apply_alt_enter_toggle(
 
 /// Chooses the `wgpu::PresentMode` for a VSync toggle and optional `D2R_CLIENT_PRESENT_MODE`
 /// override, checking `supported` for explicit hardware modes (`Immediate` / `Mailbox`) and
-/// falling back cleanly to `AutoNoVsync` / `AutoVsync` when unsupported.
+/// falling back cleanly to `AutoNoVsync` / `Fifo` when unsupported.
 pub fn select_present_mode(
     vsync: bool,
     env_override: Option<&str>,
@@ -129,10 +129,10 @@ pub fn select_present_mode(
                 }
             }
             "novsync" => wgpu::PresentMode::AutoNoVsync,
-            "fifo" | "vsync" => wgpu::PresentMode::AutoVsync,
+            "fifo" | "vsync" => wgpu::PresentMode::Fifo,
             _ => {
                 if vsync {
-                    wgpu::PresentMode::AutoVsync
+                    wgpu::PresentMode::Fifo
                 } else {
                     wgpu::PresentMode::AutoNoVsync
                 }
@@ -140,7 +140,7 @@ pub fn select_present_mode(
         };
     }
     if vsync {
-        wgpu::PresentMode::AutoVsync
+        wgpu::PresentMode::Fifo
     } else {
         wgpu::PresentMode::AutoNoVsync
     }
@@ -549,7 +549,7 @@ impl CachedWindowState {
 mod tests {
     use super::*;
     use d2r_ui::options::store::{MemBackend, Store, DOC};
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, Immediate, Mailbox};
+    use wgpu::PresentMode::{AutoNoVsync, Fifo, Immediate, Mailbox};
 
     #[test]
     fn dpi_physical_size_guards_zero_and_non_finite_inputs() {
@@ -567,14 +567,17 @@ mod tests {
     fn present_mode_selection_handles_vsync_and_supported_overrides() {
         let all = [Fifo, Immediate, Mailbox];
         let fifo_only = [Fifo];
-        assert_eq!(select_present_mode(true, None, &all), AutoVsync);
+        assert_eq!(select_present_mode(true, None, &all), Fifo);
         assert_eq!(select_present_mode(false, None, &all), AutoNoVsync);
         assert_eq!(select_present_mode(true, Some("mailbox"), &all), Mailbox);
         assert_eq!(select_present_mode(true, Some("mailbox"), &fifo_only), AutoNoVsync);
         assert_eq!(select_present_mode(true, Some("immediate"), &all), Immediate);
         assert_eq!(select_present_mode(true, Some("immediate"), &fifo_only), AutoNoVsync);
-        assert_eq!(select_present_mode(false, Some("fifo"), &all), AutoVsync);
+        assert_eq!(select_present_mode(false, Some("fifo"), &all), Fifo);
+        assert_eq!(select_present_mode(false, Some("vsync"), &all), Fifo);
         assert_eq!(select_present_mode(true, Some("novsync"), &all), AutoNoVsync);
+        assert_eq!(select_present_mode(true, Some("unknown"), &all), Fifo);
+        assert_eq!(select_present_mode(false, Some("unknown"), &all), AutoNoVsync);
     }
 
     #[test]

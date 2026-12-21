@@ -14,7 +14,7 @@
 //!   - Perspective -> `camera::set_perspective_option` (orthographic when off, reversed-infinite perspective when on);
 //!   - Camera Shake -> `camera::shake::set_option` (read at the next shake start).
 //! - **Window rows** ([`Live::window_rows`], every frame before the swap image is acquired):
-//!   - Vertical Sync -> the surface's present mode (`AutoVsync` / `AutoNoVsync`), reconciled on the current surface;
+//!   - Vertical Sync -> the surface's present mode (`Fifo` / `AutoNoVsync`), reconciled on the current surface;
 //!     `D2R_CLIENT_PRESENT_MODE` (clientload's knob) wins when set;
 //!   - Display Mode -> the window's borderless fullscreen, live on a DX12 world device or while the window is
 //!     resizable (no world on Vulkan); on a Vulkan world (the swap chain is held at the open extent) the row
@@ -27,7 +27,7 @@
 //!   Unfocused windows still pace to the configured background cap via `WaitUntil`. `D2R_CLIENT_FRAME_PACING=0`
 //!   still turns the refresh timer off.
 //!
-//! Off switch: [`LIVE_ENV`] (`D2R_CLIENT_LIVE_OPTIONS=0`): none of the above; the window presents with AutoVsync
+//! Off switch: [`LIVE_ENV`] (`D2R_CLIENT_LIVE_OPTIONS=0`): none of the above; the window presents with Fifo
 //! and paces to the refresh rate as before.
 use std::time::Duration;
 
@@ -329,7 +329,7 @@ fn exported(var: &str) -> bool {
 
 /// The present mode of the Vertical Sync row.
 pub fn present_mode(vsync: bool) -> wgpu::PresentMode {
-    if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync }
+    if vsync { wgpu::PresentMode::Fifo } else { wgpu::PresentMode::AutoNoVsync }
 }
 
 fn sync_vsync(
@@ -390,8 +390,8 @@ pub fn pacing(refresh: Duration, s: &store::Shared) -> Duration {
 /// background framerate cap (default 30 FPS) via `WaitUntil` so network `Wake` events still
 /// wake immediately while GPU work scales down cleanly.
 ///
-/// When focused and uncovered, returns `Duration::ZERO` even with VSync active (`AutoVsync` /
-/// `Fifo`) so DXGI FIFO VSync paces frames natively without fighting a drifting software timer.
+/// When focused and uncovered, returns `Duration::ZERO` even with VSync active (`Fifo`) so DXGI
+/// FIFO VSync paces frames natively without fighting a drifting software timer.
 pub fn pacing_for_focus(refresh: Duration, s: &store::Shared, focused: bool) -> Duration {
     if !focused && enabled() {
         let (vsync, fg_cap, bg_cap) = crate::display::pacing_settings(s);
@@ -531,7 +531,7 @@ pub fn clock(o: &mut Overlay, dt: f32, w: u32, h: u32) -> Option<d2r_ui::overlay
 #[cfg(test)]
 mod tests {
     use super::{store, sync_vsync};
-    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Immediate, Mailbox};
+    use wgpu::PresentMode::{AutoNoVsync, Fifo, Immediate, Mailbox};
 
     #[test]
     fn vsync_reconciles_replaced_surfaces_and_respects_override() {
@@ -560,7 +560,7 @@ mod tests {
         let apply_off = (AutoNoVsync, true, Some(false));
         let keep_off = (AutoNoVsync, false, Some(false));
         check("override at startup", &options, Mailbox, true, (Mailbox, false, None));
-        let loading = check("first loading frame", &options, AutoVsync, false, apply_off);
+        let loading = check("first loading frame", &options, Fifo, false, apply_off);
         check("steady loading frame", &options, loading, false, keep_off);
 
         let mut world = loading;
@@ -569,14 +569,14 @@ mod tests {
             "loading surface on reopen",
             "world adoption after reopen",
         ] {
-            world = check(transition, &options, AutoVsync, false, apply_off);
+            world = check(transition, &options, Fifo, false, apply_off);
             check("steady after replacement", &options, world, false, keep_off);
         }
 
         options.set(id, true.into());
-        check("preview On", &options, world, false, (AutoVsync, true, Some(true)));
-        let keep_on = (AutoVsync, false, Some(true));
-        let replacement = check("already-correct replacement", &options, AutoVsync, false, keep_on);
+        check("preview On", &options, world, false, (Fifo, true, Some(true)));
+        let keep_on = (Fifo, false, Some(true));
+        let replacement = check("already-correct replacement", &options, Fifo, false, keep_on);
         options.restore(&applied);
         let replacement = check("discard to Off", &options, replacement, false, apply_off);
         check("steady after discard", &options, replacement, false, keep_off);

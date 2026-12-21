@@ -2167,22 +2167,52 @@ impl WorldSlot {
     }
 }
 
-/// clientload measurement knob: `D2R_CLIENT_PRESENT_MODE=immediate|mailbox|novsync` presents the world window
-/// without the vsync cap (when the surface offers it), for frame-cost measurements; unset: `AutoVsync`, as before.
-fn present_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
-    let wanted = match std::env::var("D2R_CLIENT_PRESENT_MODE").ok().as_deref() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorldPresentChoice {
+    Default,
+    Override(wgpu::PresentMode),
+    Unsupported(wgpu::PresentMode),
+}
+
+impl WorldPresentChoice {
+    fn mode(self) -> wgpu::PresentMode {
+        match self {
+            Self::Override(mode) => mode,
+            Self::Default | Self::Unsupported(_) => wgpu::PresentMode::Fifo,
+        }
+    }
+}
+
+fn select_world_present_mode(env_override: Option<&str>, supported: &[wgpu::PresentMode]) -> WorldPresentChoice {
+    let normalized = env_override.map(|v| v.trim().to_ascii_lowercase());
+    let wanted = match normalized.as_deref() {
         Some("immediate") => wgpu::PresentMode::Immediate,
         Some("mailbox") => wgpu::PresentMode::Mailbox,
         Some("novsync") => wgpu::PresentMode::AutoNoVsync,
-        _ => return wgpu::PresentMode::AutoVsync,
+        Some("fifo" | "vsync") => wgpu::PresentMode::Fifo,
+        _ => return WorldPresentChoice::Default,
     };
-    if wanted == wgpu::PresentMode::AutoNoVsync || caps.present_modes.contains(&wanted) {
-        eprintln!("d2r-client world: present mode {wanted:?} (D2R_CLIENT_PRESENT_MODE)");
-        wanted
+    if matches!(wanted, wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Fifo) || supported.contains(&wanted) {
+        WorldPresentChoice::Override(wanted)
     } else {
-        eprintln!("d2r-client world: present mode {wanted:?} not offered ({:?}); AutoVsync", caps.present_modes);
-        wgpu::PresentMode::AutoVsync
+        WorldPresentChoice::Unsupported(wanted)
     }
+}
+
+/// `D2R_CLIENT_PRESENT_MODE=immediate|mailbox|novsync|fifo|vsync` overrides the world window present mode when offered; unset: `Fifo`.
+fn present_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
+    let env_override = std::env::var("D2R_CLIENT_PRESENT_MODE").ok();
+    let choice = select_world_present_mode(env_override.as_deref(), &caps.present_modes);
+    match choice {
+        WorldPresentChoice::Default => {}
+        WorldPresentChoice::Override(wanted) => {
+            eprintln!("d2r-client world: present mode {wanted:?} (D2R_CLIENT_PRESENT_MODE)");
+        }
+        WorldPresentChoice::Unsupported(wanted) => {
+            eprintln!("d2r-client world: present mode {wanted:?} not offered ({:?}); Fifo", caps.present_modes);
+        }
+    }
+    choice.mode()
 }
 
 pub(super) struct CopiedScene {
@@ -3908,5 +3938,28 @@ mod tests {
             legacy_present_mode([1920, 1080], fmt, [1920, 1080], fmt, render_only),
             LegacyPresentMode::Blit
         );
+    }
+
+    #[test]
+    fn world_present_mode_defaults_to_fifo_and_respects_overrides() {
+        let fifo_only = [wgpu::PresentMode::Fifo];
+        let all = [wgpu::PresentMode::Fifo, wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox];
+
+        assert_eq!(select_world_present_mode(None, &all), WorldPresentChoice::Default);
+        assert_eq!(select_world_present_mode(None, &all).mode(), wgpu::PresentMode::Fifo);
+        assert_eq!(select_world_present_mode(Some("unknown"), &all), WorldPresentChoice::Default);
+        assert_eq!(select_world_present_mode(Some("  FIFO "), &fifo_only), WorldPresentChoice::Override(wgpu::PresentMode::Fifo));
+        assert_eq!(select_world_present_mode(Some("vsync"), &fifo_only), WorldPresentChoice::Override(wgpu::PresentMode::Fifo));
+        assert_eq!(select_world_present_mode(Some("immediate"), &all), WorldPresentChoice::Override(wgpu::PresentMode::Immediate));
+        assert_eq!(select_world_present_mode(Some("Mailbox"), &all), WorldPresentChoice::Override(wgpu::PresentMode::Mailbox));
+        assert_eq!(select_world_present_mode(Some("novsync"), &fifo_only), WorldPresentChoice::Override(wgpu::PresentMode::AutoNoVsync));
+
+        let unsupported_imm = select_world_present_mode(Some("immediate"), &fifo_only);
+        assert_eq!(unsupported_imm, WorldPresentChoice::Unsupported(wgpu::PresentMode::Immediate));
+        assert_eq!(unsupported_imm.mode(), wgpu::PresentMode::Fifo);
+
+        let unsupported_mb = select_world_present_mode(Some("mailbox"), &fifo_only);
+        assert_eq!(unsupported_mb, WorldPresentChoice::Unsupported(wgpu::PresentMode::Mailbox));
+        assert_eq!(unsupported_mb.mode(), wgpu::PresentMode::Fifo);
     }
 }
