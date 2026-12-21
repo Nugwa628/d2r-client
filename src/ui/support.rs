@@ -209,6 +209,7 @@ pub fn command(id: &str) -> Support {
         }
         id if id.starts_with("skill") || id == "weapons" => Applies,
         "automap" | "automap_layout" => automap_row(),
+        "belt_show" | "belt1" | "belt2" | "belt3" | "belt4" => Applies,
         "party" | "hireling" => Applies, // ui: Party / Mercenary Screen (key file ids 2 / 54)
         "avatar" => NotApplicable("the server owns the character"),
         "terror" => NotApplicable("the server owns the terror zones"),

@@ -16,9 +16,8 @@
 //!   bottom row always and the popped rows while the belt is open.
 //! - Hovering the bottom row opens the available rows (Blizzard's Diablo II manual).
 //!   The painted popup keeps that hover while the cursor is inside it. The arrow/key toggle is independent.
-//! - Keys (AUTHORED like the window's other keys, from the original defaults above): the belt keys are matched by
-//!   physical key (Digit1..Digit4), so Shift + 1 still reaches belt slot 0 (with Shift the logical key of 1 is `!` on
-//!   a US layout); Backquote (the `~` key) toggles the popped belt.
+//! - Keys: belt keys and "Show Belt" are resolved dynamically through `GameKeys` (defaulting to `1`..`4` and `~`),
+//!   with `Shift + <bound belt key>` still reaching the bound belt slot for the hireling.
 //! - HOST GUARD (not an original rule): while the inventory panel has a locally carried item the server cursor is
 //!   still empty, so a belt click would pick the belt item up and a use would be accepted, unlike the original with
 //!   the item on the cursor. A displayed bag birth can target an empty slot through `pointer_with_bag`. The item
@@ -30,9 +29,10 @@
 //!   whether a right-click on a non-useable belt item does anything client-side (the guard refuses it).
 
 use d2r_ui::belt_panel::{BeltEvent, BeltLayout, BeltPanel, BeltState, COLUMNS, HUD_PANEL};
+use d2r_ui::bindings::game_keys::{GameCommand, GameKeys};
+use d2r_ui::bindings::Input as KeyInput;
 use d2r_ui::draw::Rect;
 use d2r_ui::ui::{id, Ui};
-use winit::keyboard::{KeyCode, PhysicalKey};
 
 /// What the window asks the product to do (or, for [`BeltIntent::ToggleBelt`], does locally).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,16 +91,55 @@ pub enum BeltKey {
     Show,
 }
 
-/// AUTHORED keys (module note), by physical key so that Shift does not change them.
-pub fn belt_key(key: PhysicalKey) -> Option<BeltKey> {
-    Some(match key {
-        PhysicalKey::Code(KeyCode::Digit1) => BeltKey::Use(0),
-        PhysicalKey::Code(KeyCode::Digit2) => BeltKey::Use(1),
-        PhysicalKey::Code(KeyCode::Digit3) => BeltKey::Use(2),
-        PhysicalKey::Code(KeyCode::Digit4) => BeltKey::Use(3),
-        PhysicalKey::Code(KeyCode::Backquote) => BeltKey::Show,
-        _ => return None,
-    })
+const BELT_USE_COMMANDS: [GameCommand; 4] = [
+    GameCommand::Belt(1),
+    GameCommand::Belt(2),
+    GameCommand::Belt(3),
+    GameCommand::Belt(4),
+];
+
+const BELT_COMMANDS: [GameCommand; 5] = [
+    GameCommand::Belt(1),
+    GameCommand::Belt(2),
+    GameCommand::Belt(3),
+    GameCommand::Belt(4),
+    GameCommand::BeltShow,
+];
+
+/// Map a resolved belt [`GameCommand`] to its [`BeltKey`].
+pub fn belt_key_from_command(command: GameCommand) -> Option<BeltKey> {
+    match command {
+        GameCommand::Belt(n @ 1..=4) => Some(BeltKey::Use(n - 1)),
+        GameCommand::BeltShow => Some(BeltKey::Show),
+        _ => None,
+    }
+}
+
+/// Resolve a keyboard press against belt commands, returning `(belt_key, on_merc)`.
+///
+/// - Exact `ShiftKey(vk)` (`shift && !ctrl`) or `CtrlKey(vk)` (`ctrl && !shift`) drinks for self (`on_merc = false`).
+/// - `Shift + <CtrlKey-bound belt>` (`ctrl && shift`) feeds the hireling (`on_merc = true`).
+/// - Plain `Key(vk)` (`!ctrl`) drinks for self when `!shift` and feeds the hireling when `shift` (use slots only).
+pub fn belt_key_for_press(keys: &GameKeys, vk: u16, shift: bool, ctrl: bool) -> Option<(BeltKey, bool)> {
+    let is_ctrl = d2r_ui::bindings::VK_CTRLS.contains(&vk);
+    let is_shift = d2r_ui::bindings::VK_SHIFTS.contains(&vk);
+    if ctrl && shift && !is_ctrl && !is_shift {
+        let command = keys.command_of(KeyInput::CtrlKey(vk), &BELT_USE_COMMANDS)?;
+        return belt_key_from_command(command).map(|k| (k, true));
+    }
+    if ctrl && !is_ctrl {
+        let command = keys.command_of(KeyInput::CtrlKey(vk), &BELT_COMMANDS)?;
+        return belt_key_from_command(command).map(|k| (k, false));
+    }
+    if shift && !is_shift {
+        if let Some(command) = keys.command_of(KeyInput::ShiftKey(vk), &BELT_COMMANDS) {
+            return belt_key_from_command(command).map(|k| (k, false));
+        }
+        let command = keys.command_of(KeyInput::Key(vk), &BELT_USE_COMMANDS)?;
+        return belt_key_from_command(command).map(|k| (k, true));
+    }
+    let command = keys.command_of(KeyInput::Key(vk), &BELT_COMMANDS)?;
+    belt_key_from_command(command).map(|k| (k, false))
 }
 
 /// A belt key press: the use of the bottom-row item of that column (open or closed belt), Shift for the hireling,
@@ -377,11 +416,25 @@ mod tests {
     }
 
     #[test]
-    fn belt_keys_are_physical_and_shift_gives_the_potion_to_the_hireling() {
-        let digits = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5].map(|k| belt_key(PhysicalKey::Code(k)));
-        assert_eq!(digits, [Some(BeltKey::Use(0)), Some(BeltKey::Use(1)), Some(BeltKey::Use(2)), Some(BeltKey::Use(3)), None]);
-        assert_eq!(belt_key(PhysicalKey::Code(KeyCode::Backquote)), Some(BeltKey::Show));
-        assert_eq!(belt_key(PhysicalKey::Code(KeyCode::Numpad1)), None);
+    fn belt_keys_follow_game_keys_and_shift_gives_the_potion_to_the_hireling() {
+        let defaults = GameKeys::defaults();
+        assert_eq!(belt_key_from_command(GameCommand::Belt(1)), Some(BeltKey::Use(0)));
+        assert_eq!(belt_key_from_command(GameCommand::Belt(4)), Some(BeltKey::Use(3)));
+        assert_eq!(belt_key_from_command(GameCommand::BeltShow), Some(BeltKey::Show));
+        assert_eq!(belt_key_from_command(GameCommand::Belt(5)), None);
+        assert_eq!(belt_key_from_command(GameCommand::Skill(1)), None);
+
+        let digits = [0x31u16, 0x32, 0x33, 0x34, 0x35].map(|vk| belt_key_for_press(&defaults, vk, false, false));
+        assert_eq!(
+            digits,
+            [Some((BeltKey::Use(0), false)), Some((BeltKey::Use(1), false)), Some((BeltKey::Use(2), false)), Some((BeltKey::Use(3), false)), None],
+        );
+        assert_eq!(belt_key_for_press(&defaults, 0x32, true, false), Some((BeltKey::Use(1), true)));
+        assert_eq!(belt_key_for_press(&defaults, 0x32, false, true), None, "unbound Ctrl+digit must not fire belt");
+        assert_eq!(belt_key_for_press(&defaults, 0xC0, false, false), Some((BeltKey::Show, false)));
+        assert_eq!(belt_key_for_press(&defaults, 0xC0, true, false), None, "Shift fallback is for belt use slots only");
+        assert_eq!(belt_key_for_press(&defaults, 0x61, false, false), None);
+
         let sash = BeltState { boxes: Some(8), items: &ITEMS };
         let panel = BeltPanel::default();
         let plain = PointerInput::default();
@@ -392,6 +445,42 @@ mod tests {
         assert_eq!(key_intent(&panel, &sash, BeltKey::Use(5), plain), None, "slot 5 is not a hotkey slot");
         assert_eq!(key_intent(&panel, &sash, BeltKey::Use(1), PointerInput { carried: true, ..shift }), None, "HOST GUARD");
         assert_eq!(key_intent(&panel, &sash, BeltKey::Show, PointerInput { carried: true, ..plain }), Some(BeltIntent::ToggleBelt));
+    }
+
+    #[test]
+    fn rebound_belt_keys_trigger_custom_slots_and_drop_old_digits() {
+        let mut keys = GameKeys::defaults();
+        let custom = [0x51u16, 0x57, 0x45, 0x52]; // Q W E R
+        for (i, vk) in custom.into_iter().enumerate() {
+            keys.set_inputs(GameCommand::Belt((i + 1) as u8), [Some(KeyInput::Key(vk)), None]);
+        }
+        keys.set_inputs(GameCommand::BeltShow, [Some(KeyInput::Key(0x46)), None]); // F
+
+        for (i, vk) in custom.into_iter().enumerate() {
+            assert_eq!(belt_key_for_press(&keys, vk, false, false), Some((BeltKey::Use(i as u8), false)));
+            assert_eq!(belt_key_for_press(&keys, vk, true, false), Some((BeltKey::Use(i as u8), true)));
+        }
+        assert_eq!(belt_key_for_press(&keys, 0x46, false, false), Some((BeltKey::Show, false)));
+        for old_vk in [0x31u16, 0x32, 0x33, 0x34, 0xC0] {
+            assert_eq!(belt_key_for_press(&keys, old_vk, false, false), None);
+            assert_eq!(belt_key_for_press(&keys, old_vk, true, false), None);
+        }
+
+        let sash = BeltState { boxes: Some(8), items: &ITEMS };
+        let panel = BeltPanel::default();
+        let (key_w, merc_plain) = belt_key_for_press(&keys, 0x57, false, false).expect("rebound Belt 2");
+        let (shift_w, merc_shift) = belt_key_for_press(&keys, 0x57, true, false).expect("Shift + rebound Belt 2");
+        assert_eq!(key_intent(&panel, &sash, key_w, PointerInput { shift: merc_plain, ..Default::default() }), Some(BeltIntent::Use { slot: 1, item_id: 7, on_merc: false }));
+        assert_eq!(key_intent(&panel, &sash, shift_w, PointerInput { shift: merc_shift, ..Default::default() }), Some(BeltIntent::Use { slot: 1, item_id: 7, on_merc: true }));
+
+        // Chorded belt bindings: Shift+Z drinks for self (on_merc=false); Ctrl+X drinks for self and Shift+Ctrl+X feeds merc.
+        keys.set_inputs(GameCommand::Belt(2), [Some(KeyInput::ShiftKey(0x5A)), None]);
+        keys.set_inputs(GameCommand::Belt(3), [Some(KeyInput::CtrlKey(0x58)), None]);
+        assert_eq!(belt_key_for_press(&keys, 0x5A, false, false), None);
+        assert_eq!(belt_key_for_press(&keys, 0x5A, true, false), Some((BeltKey::Use(1), false)));
+        assert_eq!(belt_key_for_press(&keys, 0x58, false, false), None);
+        assert_eq!(belt_key_for_press(&keys, 0x58, false, true), Some((BeltKey::Use(2), false)));
+        assert_eq!(belt_key_for_press(&keys, 0x58, true, true), Some((BeltKey::Use(2), true)));
     }
 
     #[test]
