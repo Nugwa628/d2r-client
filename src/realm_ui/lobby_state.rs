@@ -86,7 +86,7 @@ mod tests {
     #[test]
     fn filter_event_clears_stale_games_and_details_and_clamps_difficulty() {
         let mut f = Frontend::default();
-        f.games = vec![GameRow { name: "stale-norm".into(), players: 3 }];
+        f.games = vec![GameRow { name: "stale-norm".into(), players: 3, ..Default::default() }];
         f.details = Some(GameDetailsRow { name: "stale-norm".into(), elapsed_s: 42, ..Default::default() });
         f.now = 12.5;
         f.refreshed = 0.0;
@@ -140,7 +140,7 @@ mod tests {
         assert!(!dbg.contains("topsecret") && dbg.contains("*********"), "{dbg}");
 
         // Search filter trims whitespace.
-        let games = [GameRow { name: "Cow-1".into(), players: 3 }, GameRow { name: "Baal".into(), players: 8 }];
+        let games = [GameRow { name: "Cow-1".into(), players: 3, ..Default::default() }, GameRow { name: "Baal".into(), players: 8, ..Default::default() }];
         l.search.set_text("   ");
         assert_eq!(l.shown_games(&games).len(), 2);
         l.search.set_text("  baal ");

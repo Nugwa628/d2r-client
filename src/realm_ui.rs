@@ -37,6 +37,7 @@ pub(crate) mod preview_act;
 pub(crate) mod worker;
 #[cfg(not(test))]
 mod worker;
+mod region_probe;
 mod return_fence;
 #[cfg(d2r_world_host)]
 mod embedded;
@@ -85,11 +86,11 @@ use d2r_ui::frontend::ladder::{LadderChoice, LadderRow, LadderView};
 use d2r_ui::frontend::character_select::{CharacterSelect, RosterTab, SelectEvent};
 use d2r_ui::frontend::lobby::{GameDetailsRow, GameRow, Lobby, LobbyEvent, LobbyFrame, TAB_CREATE, TAB_JOIN, TAB_LADDER};
 use d2r_ui::frontend::modal::Modal;
-use d2r_ui::frontend::play_difficulty;
+use d2r_ui::frontend::play_difficulty::{self, PlayDifficultyState};
 use d2r_ui::frontend::text_input::TextKey;
 use d2r_ui::frontend::waiting::{self, JoinModal};
 use d2r_ui::frontend::tcpip::{JoinEvent, JoinPanel, JoinState, TcpipMode};
-use d2r_ui::frontend::{CharacterRow, Layouts};
+use d2r_ui::frontend::{CharacterRow, Layouts, RegionOption};
 use d2r_ui::options::store::Shared as Settings;
 use d2r_ui::overlay::{Overlay, Screen as OverlayScreen, VK_ESCAPE};
 use d2r_ui::ui::{Input, Ui};
@@ -104,7 +105,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 pub use worker::{Cmd, Reply, Worker};
-use worker::{CommittedReturn, GameGeneration, JoinedGame, ReturnTo};
+use worker::{CommittedReturn, GameGeneration, JoinedGame, RegionPreference, ReturnTo};
 use preview_act::ConfirmedAct;
 use return_fence::{GameKey, ReturnFence};
 
@@ -169,6 +170,8 @@ pub struct Frontend {
     pub create: CharacterCreate,
     warlock: warlock_dialog::State,
     pub lobby: Lobby,
+    pub regions: Vec<RegionOption>,
+    pub play_difficulty: PlayDifficultyState,
     pub games: Vec<GameRow>,
     pub details: Option<GameDetailsRow>,
     /// game list replies so far (an empty list is still a reply)
@@ -243,6 +246,8 @@ impl Default for Frontend {
             create: CharacterCreate::default(),
             warlock: warlock_dialog::State::default(),
             lobby: Lobby::default(),
+            regions: Vec::new(),
+            play_difficulty: PlayDifficultyState::default(),
             games: Vec::new(),
             details: None,
             games_seen: 0,
@@ -523,6 +528,18 @@ impl Frontend {
         self.outbox.push(cmd);
     }
 
+    pub(super) fn clear_regions(&mut self) {
+        self.regions.clear();
+        self.lobby.set_regions(Vec::new());
+        self.play_difficulty.set_regions(Vec::new());
+    }
+
+    fn show_play_regions(&self) -> bool {
+        self.select.tcpip.is_none()
+            && self.select.roster() == RosterTab::Online
+            && !self.play_difficulty.regions.is_empty()
+    }
+
     fn name(&self, i: usize) -> Option<String> {
         self.rows.get(i).map(|(r, _)| r.name.clone())
     }
@@ -619,6 +636,9 @@ impl Frontend {
                 self.lobby_ext = Default::default();
                 self.screen = Screen::Lobby;
                 self.lobby = Lobby::open(TAB_JOIN);
+                if self.select.tcpip.is_none() {
+                    self.lobby.set_regions(self.regions.clone());
+                }
                 self.games.clear();
                 self.details = None;
                 self.refreshed = self.now;
@@ -714,6 +734,20 @@ impl Frontend {
             Reply::Ladder { ladder, rows } => self.merge_ladder(ladder, rows),
             Reply::Lobby(r) => self.lobby_ext.reply(r),
             Reply::Looks(looks) => self.looks = looks,
+            Reply::Regions(regions) => {
+                if self.select.tcpip.is_some() {
+                    self.clear_regions();
+                } else {
+                    self.regions = regions.clone();
+                    if self.select.roster() == RosterTab::Online {
+                        self.lobby.set_regions(regions.clone());
+                        self.play_difficulty.set_regions(regions);
+                    } else {
+                        self.lobby.set_regions(Vec::new());
+                        self.play_difficulty.set_regions(Vec::new());
+                    }
+                }
+            }
             Reply::Email(_) => {} // The sign-in screen takes it (login::reply)
         }
     }
@@ -799,6 +833,9 @@ impl Frontend {
             ReturnTo::Lobby => {
                 self.screen = Screen::Lobby;
                 self.lobby = Lobby::open(TAB_JOIN);
+                if self.select.tcpip.is_none() {
+                    self.lobby.set_regions(self.regions.clone());
+                }
                 self.details = None;
                 self.games.clear();
                 self.refreshed = self.now;
@@ -840,10 +877,16 @@ impl Frontend {
             self.send(Cmd::HostTcpip { character, difficulty, public: mode.public, port: self.tcpip_port, terror_zones });
             return;
         }
+        let (preferred_region, allow_community) = if self.select.roster() == RosterTab::Online {
+            self.play_difficulty.selected_preference()
+        } else {
+            (None, false)
+        };
+        let region = RegionPreference { preferred_region, allow_community };
         let timing = entry_timing::commit(entry_timing::Route::PrivatePlay);
         let cmd = match choice {
-            Some(terror_zones) => Cmd::PlayPrivateZones { character, difficulty, timing, terror_zones },
-            None => Cmd::PlayPrivate { character, difficulty, timing },
+            Some(terror_zones) => Cmd::PlayPrivateZones { character, difficulty, timing, terror_zones, region },
+            None => Cmd::PlayPrivate { character, difficulty, timing, region },
         };
         self.send(cmd);
     }
@@ -897,6 +940,11 @@ impl Frontend {
                         self.nearby_looks = worker::local_looks(&saves);
                         self.offline_editions = saves.iter().map(|save| save.native_edition).collect();
                         self.offline_rows = saves.into_iter().map(|save| save.row).collect();
+                        self.lobby.set_regions(Vec::new());
+                        self.play_difficulty.set_regions(Vec::new());
+                    } else if self.select.tcpip.is_none() {
+                        self.lobby.set_regions(self.regions.clone());
+                        self.play_difficulty.set_regions(self.regions.clone());
                     }
                     self.select.set_roster(tab);
                 }
@@ -915,7 +963,7 @@ impl Frontend {
                     if self.block_unconfirmed_creation() { return; }
                     self.select.selected = Some(i);
                     // Even a Normal-only row may have a confirmed Normal Baal record.
-                    let has_choice = self.play_zone_mask(&row.name).is_some_and(|d| d[0]);
+                    let has_choice = self.play_zone_mask(&row.name).is_some_and(|d| d[0]) || self.show_play_regions();
                     self.private_play = Some(PrivatePlay::Picking(row.name));
                     // Play (mouse) and Enter (keyboard) on a Normal-only character start Normal
                     // without the Difficulty Modal; Nightmare/Hell characters open it. Community reports: D2R offers no
@@ -1209,19 +1257,49 @@ impl Frontend {
         }
         let enter = keys.contains(&TextKey::Enter);
         let escape = keys.contains(&TextKey::Escape);
+        let play_region_id = d2r_ui::ui::id(&["frontend/play-difficulty", "RegionDropdown"]);
         if !notice && let Some(PrivatePlay::Picking(name)) = &self.private_play {
-            match self.play_character(name) {
-                Some((_, max)) if !escape => {
-                    let chosen = play_difficulty::draw(ui, &l.play_difficulty, max)
-                        .or_else(|| play_difficulty::key_choice(difficulty_keys, max));
-                    if let Some(eligible) = self.play_zone_mask(name) {
-                        terror_choice::draw(ui, l, eligible, &mut self.terror_zones);
+            let show_regions = self.show_play_regions();
+            let region_dropdown_open = show_regions && ui.st.open_dropdown == Some(play_region_id);
+            if escape && region_dropdown_open {
+                ui.st.open_dropdown = None;
+            }
+            let play = self.play_character(name).map(|(_, max)| (max, self.play_zone_mask(name)));
+            match play {
+                Some((max, zone_mask)) if !escape || region_dropdown_open => {
+                    let dropdown_open_before = show_regions && ui.st.open_dropdown == Some(play_region_id);
+                    let clicked = if show_regions {
+                        play_difficulty::draw_with_regions(ui, &l.play_difficulty, max, &mut self.play_difficulty)
+                            .map(|choice| choice.difficulty)
+                    } else {
+                        play_difficulty::draw(ui, &l.play_difficulty, max)
+                    };
+                    let dropdown_open_after = show_regions && ui.st.open_dropdown == Some(play_region_id);
+                    let chosen = clicked.or_else(|| {
+                        if region_dropdown_open || dropdown_open_before || dropdown_open_after {
+                            None
+                        } else {
+                            play_difficulty::key_choice(difficulty_keys, max)
+                        }
+                    });
+                    if let Some(eligible) = zone_mask {
+                        ui.with_pointer_blocked(dropdown_open_before, |ui| {
+                            terror_choice::draw(ui, l, eligible, &mut self.terror_zones, show_regions);
+                        });
                     }
                     if let Some(difficulty) = chosen {
+                        if ui.st.open_dropdown == Some(play_region_id) {
+                            ui.st.open_dropdown = None;
+                        }
                         self.resolve_play_difficulty(Some(difficulty));
                     }
                 }
-                _ => self.resolve_play_difficulty(None),
+                _ => {
+                    if ui.st.open_dropdown == Some(play_region_id) {
+                        ui.st.open_dropdown = None;
+                    }
+                    self.resolve_play_difficulty(None);
+                }
             }
         }
         // The TCP/IP join panel
@@ -2273,6 +2351,7 @@ impl App {
             match login::LoginStage::recover(&self.overlay.assets, &self.server, classic, &self.front.account, &self.front.status, self.login_policy.clone()) {
                 Ok(login) => {
                     self.front.detach_warlock();
+                    self.front.clear_regions();
                     self.worker = login::idle_worker();
                     self.front.login = Some(login);
                     self.front.screen = Screen::Connecting;
@@ -3229,6 +3308,7 @@ impl Check<'_> {
         self.front.game_connected();
         self.log.push("console client: D2GS world loaded".into());
         self.front.lobby = Lobby::open(TAB_JOIN);
+        self.front.lobby.set_regions(self.front.regions.clone());
         self.front.screen = Screen::Lobby;
         self.front.outbox.push(Cmd::ListGames);
         self.front.outbox.push(Cmd::GameDetails(game.to_string()));
@@ -3249,6 +3329,7 @@ impl Check<'_> {
     /// The join tab with the server's list and the first listed game's details (MCP_GAMELIST and MCP_GAMEINFO only).
     fn join_tab_read_only(&mut self) -> Result<(), String> {
         self.front.lobby = Lobby::open(TAB_JOIN);
+        self.front.lobby.set_regions(self.front.regions.clone());
         self.front.screen = Screen::Lobby;
         let seen = self.front.games_seen;
         self.front.outbox.push(Cmd::ListGames);
@@ -3350,6 +3431,7 @@ fn describe_reply(r: &Reply) -> String {
         Reply::RealmTerrorZones(rows) => format!("RealmTerrorZones ({} rows)", rows.len()),
         Reply::Characters(rows) => format!("Characters ({} rows)", rows.len()),
         Reply::Looks(l) => format!("Looks ({})", l.len()),
+        Reply::Regions(r) => format!("Regions ({})", r.len()),
         Reply::OnlineEditions(e) => format!("OnlineEditions ({})", e.len()),
         Reply::Games(g) => format!("Games ({} rows: {:?})", g.len(), g.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()),
         Reply::Joined(g) => format!("Joined {:?}", g.destination),
@@ -4126,7 +4208,7 @@ mod tests {
         f.lobby.selected = Some("old game".into());
         f.lobby.join_name.set_text("Old Game");
         f.lobby.join_password.set_text("fixture");
-        f.reply(Reply::Games(vec![GameRow { name: "other".into(), players: 1 }]));
+        f.reply(Reply::Games(vec![GameRow { name: "other".into(), players: 1, ..Default::default() }]));
         assert!(f.lobby.selected.is_none() && f.lobby.join_name.is_empty() && f.lobby.join_password.is_empty());
         assert_eq!(f.games[0].name, "other");
     }
@@ -4599,5 +4681,169 @@ mod tests {
         for needle in ["--realm-preset", "D2R_REALM_PRESET", "D2R_REALM_SPKI_PINS"] {
             assert!(USAGE.contains(needle), "{needle}");
         }
+    }
+
+    fn sample_regions() -> Vec<RegionOption> {
+        vec![
+            RegionOption::auto(),
+            RegionOption {
+                id: Some("us-east".into()),
+                label: "US East".into(),
+                rtt_ms: Some(32),
+                player_hosted: false,
+                host_name: String::new(),
+                free_seats: 64,
+            },
+            RegionOption {
+                id: Some("comm-7".into()),
+                label: "EU".into(),
+                rtt_ms: Some(68),
+                player_hosted: true,
+                host_name: "Akara".into(),
+                free_seats: 8,
+            },
+        ]
+    }
+
+    #[test]
+    fn regions_reply_populates_lobby_and_play_difficulty_and_survives_lobby_open() {
+        let regions = sample_regions();
+        let mut f = Frontend::default();
+        f.reply(Reply::Characters(vec![row("Hero")]));
+        f.reply(Reply::Regions(regions.clone()));
+        assert_eq!(f.regions, regions);
+        assert_eq!(f.lobby.regions, regions);
+        assert_eq!(f.play_difficulty.regions, regions);
+
+        f.on_select(SelectEvent::Lobby(0));
+        f.reply(Reply::CharacterChosen);
+        assert_eq!((f.screen, f.lobby.tab), (Screen::Lobby, TAB_JOIN));
+        assert_eq!(f.lobby.regions, regions);
+
+        let key = GameKey { generation: GameGeneration::fixture(1), destination: ReturnTo::Lobby };
+        f.screen = Screen::InGame;
+        assert!(f.return_fence.accept(key));
+        f.game_ended(key.generation, true);
+        assert_eq!(f.screen, Screen::Lobby);
+        assert_eq!(f.lobby.regions, regions);
+
+        f.reply(Reply::Closed("signed out".into(), Default::default()));
+        assert!(f.regions.is_empty());
+        assert!(f.lobby.regions.is_empty());
+        assert!(f.play_difficulty.regions.is_empty());
+    }
+
+    #[test]
+    fn play_private_emits_auto_default_and_explicit_region_preferences() {
+        let regions = sample_regions();
+
+        let mut auto = Frontend::default();
+        auto.reply(Reply::Characters(vec![(row("Hero").0, 2)]));
+        auto.reply(Reply::Regions(regions.clone()));
+        auto.on_select(SelectEvent::Play(0));
+        auto.resolve_play_difficulty(Some(1));
+        assert!(matches!(
+            auto.outbox.as_slice(),
+            [Cmd::PlayPrivate { character, difficulty: 1, region, .. }]
+                if character == "Hero"
+                    && *region == RegionPreference { preferred_region: None, allow_community: false }
+        ));
+
+        let mut official = Frontend::default();
+        official.reply(Reply::Characters(vec![(row("Hero").0, 2)]));
+        official.reply(Reply::Regions(regions.clone()));
+        official.on_select(SelectEvent::Play(0));
+        official.play_difficulty.selected_region = 1;
+        official.resolve_play_difficulty(Some(2));
+        assert!(matches!(
+            official.outbox.as_slice(),
+            [Cmd::PlayPrivate { character, difficulty: 2, region, .. }]
+                if character == "Hero"
+                    && *region == RegionPreference { preferred_region: Some("us-east".into()), allow_community: false }
+        ));
+
+        let mut community = Frontend::default();
+        community.reply(Reply::Characters(vec![row("NormHero")]));
+        community.reply(Reply::Regions(regions));
+        community.on_select(SelectEvent::Play(0));
+        assert!(matches!(community.private_play, Some(PrivatePlay::Picking(ref n)) if n == "NormHero"));
+        assert!(community.outbox.is_empty());
+        community.play_difficulty.selected_region = 2;
+        community.resolve_play_difficulty(Some(0));
+        assert!(matches!(
+            community.outbox.as_slice(),
+            [Cmd::PlayPrivate { character, difficulty: 0, region, .. }]
+                if character == "NormHero"
+                    && *region == RegionPreference { preferred_region: Some("comm-7".into()), allow_community: true }
+        ));
+    }
+
+    #[test]
+    fn lobby_create_game_emits_selected_official_and_community_regions() {
+        let mut f = Frontend::default();
+        f.reply(Reply::Characters(vec![(row("Hero").0, 2)]));
+        f.reply(Reply::Regions(sample_regions()));
+        f.on_select(SelectEvent::Lobby(0));
+        f.reply(Reply::CharacterChosen);
+        f.outbox.clear();
+        f.lobby.game_name.set_text("baal-01");
+
+        let auto_req = f.lobby.create_request_for(2).expect("auto request");
+        f.on_lobby(LobbyEvent::Create(auto_req));
+        assert!(matches!(
+            f.outbox.as_slice(),
+            [Cmd::CreateGame(g)] if g.preferred_region.is_none() && !g.allow_community
+        ));
+
+        f.outbox.clear();
+        f.busy = false;
+        f.lobby.selected_region = 1;
+        let official_req = f.lobby.create_request_for(2).expect("official request");
+        f.on_lobby(LobbyEvent::Create(official_req));
+        assert!(matches!(
+            f.outbox.as_slice(),
+            [Cmd::CreateGame(g)] if g.preferred_region.as_deref() == Some("us-east") && !g.allow_community
+        ));
+
+        f.outbox.clear();
+        f.busy = false;
+        f.lobby.selected_region = 2;
+        let community_req = f.lobby.create_request_for(2).expect("community request");
+        f.on_lobby(LobbyEvent::Create(community_req));
+        assert!(matches!(
+            f.outbox.as_slice(),
+            [Cmd::CreateGame(g)] if g.preferred_region.as_deref() == Some("comm-7") && g.allow_community
+        ));
+    }
+
+    #[test]
+    fn offline_and_tcpip_modes_ignore_and_clear_online_regions() {
+        let regions = sample_regions();
+
+        let mut tcp = Frontend::tcpip(false, tcpip::DEFAULT_PORT);
+        tcp.reply(Reply::Characters(vec![row("LocalHero")]));
+        tcp.reply(Reply::Regions(regions.clone()));
+        assert!(tcp.regions.is_empty());
+        assert!(tcp.lobby.regions.is_empty());
+        assert!(tcp.play_difficulty.regions.is_empty());
+        assert!(!tcp.show_play_regions());
+        tcp.on_select(SelectEvent::Play(0));
+        assert!(matches!(
+            tcp.outbox.as_slice(),
+            [Cmd::HostTcpip { character, difficulty: 0, public: false, .. }] if character == "LocalHero"
+        ));
+
+        let mut online = Frontend::default();
+        online.reply(Reply::Characters(vec![row("RealmHero")]));
+        online.reply(Reply::Regions(regions.clone()));
+        assert!(online.show_play_regions());
+        online.on_select(SelectEvent::Roster(RosterTab::Offline));
+        assert!(online.lobby.regions.is_empty());
+        assert!(online.play_difficulty.regions.is_empty());
+        assert!(!online.show_play_regions());
+        online.on_select(SelectEvent::Roster(RosterTab::Online));
+        assert!(online.show_play_regions());
+        assert_eq!(online.lobby.regions, regions);
+        assert_eq!(online.play_difficulty.regions, regions);
     }
 }

@@ -611,7 +611,16 @@ pub fn startup_target() -> io::Result<Option<QuicTarget>> {
 #[cfg(feature = "quic")]
 fn target_for(node_fp: [u8; 32], candidates: Vec<SocketAddr>) -> io::Result<QuicTarget> {
     let endpoint = d2_transport::quic::QuicEndpoint::client_default()?;
-    Ok(QuicTarget { endpoint, candidates, node_fp, reach: d2_transport::JoinReach::Direct, ticket: None })
+    Ok(QuicTarget {
+        endpoint,
+        candidates,
+        node_fp,
+        reach: d2_transport::JoinReach::Direct,
+        ticket: None,
+        player_hosted: false,
+        region_id: None,
+        host_name: None,
+    })
 }
 
 #[cfg(not(feature = "quic"))]
@@ -873,14 +882,155 @@ pub(super) fn join_over_stream(
     Session::resume_after_proof(stream, logon, outcome).map_err(ModNegotiationError::Io)
 }
 
-/// Dials the node of `target`: the candidates by their `d2-ping/1` round trip, `Pinned(node_fp)`, stream 0.
-/// The returned stream has its read and write timeouts set and never used 0-RTT.
+#[cfg(any(feature = "quic", test))]
+const JOIN_TICKET_V1_LEN: usize = 280;
+#[cfg(any(feature = "quic", test))]
+const JOIN_TICKET_V1_VERSION: u8 = 1;
+#[cfg(any(feature = "quic", test))]
+const JOIN_TICKET_NONCE_OFFSET: usize = 16;
+#[cfg(any(feature = "quic", test))]
+const JOIN_TICKET_NONCE_LEN: usize = 16;
+
+#[cfg(any(feature = "quic", test))]
+pub(crate) fn ticket_nonce_hash(ticket: &[u8]) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    if ticket.len() != JOIN_TICKET_V1_LEN {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("join ticket must be {JOIN_TICKET_V1_LEN} bytes"),
+        ));
+    }
+    if ticket[0] != JOIN_TICKET_V1_VERSION {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "unsupported join ticket version"));
+    }
+    let nonce = &ticket[JOIN_TICKET_NONCE_OFFSET..JOIN_TICKET_NONCE_OFFSET + JOIN_TICKET_NONCE_LEN];
+    Ok(Sha256::digest(nonce).into())
+}
+
+#[cfg(feature = "quic")]
+fn dedup_candidates(candidates: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut unique = Vec::with_capacity(candidates.len());
+    for &addr in candidates {
+        let canonical = d2_transport::udp::canonical_addr(addr);
+        if !unique.contains(&canonical) {
+            unique.push(canonical);
+        }
+    }
+    unique
+}
+
+#[cfg(feature = "quic")]
+fn prioritize_candidates(candidates: &[SocketAddr], verified: SocketAddr) -> Vec<SocketAddr> {
+    let verified = d2_transport::udp::canonical_addr(verified);
+    let mut ordered = Vec::with_capacity(candidates.len() + 1);
+    ordered.push(verified);
+    for &addr in candidates {
+        let canonical = d2_transport::udp::canonical_addr(addr);
+        if !ordered.contains(&canonical) {
+            ordered.push(canonical);
+        }
+    }
+    ordered
+}
+
+#[cfg(feature = "quic")]
+fn punch_candidates(
+    endpoint: &d2_transport::quic::QuicEndpoint,
+    candidates: &[SocketAddr],
+    nonce_hash: &[u8; 32],
+    config: d2_transport::quic::PunchConfig,
+) -> io::Result<Option<SocketAddr>> {
+    use d2_transport::quic::{PunchDirection, PunchOutcome, encode_punch_packet};
+    use std::sync::{Condvar, Mutex};
+
+    let unique = dedup_candidates(candidates);
+    let Some((&primary, rest)) = unique.split_first() else {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "no candidate addresses"));
+    };
+    if rest.is_empty() {
+        return match endpoint.punch_and_wait(primary, nonce_hash, PunchDirection::ClientToNode, config)? {
+            PunchOutcome::PeerVerified { from, .. } => Ok(Some(from)),
+            PunchOutcome::BurstCompleted { .. } => Ok(None),
+        };
+    }
+
+    // One punch_and_wait waiter matches any candidate's reply while a cancellable helper bursts the rest.
+    let done = (Mutex::new(false), Condvar::new());
+    let packet = encode_punch_packet(nonce_hash, PunchDirection::ClientToNode);
+    let socket = endpoint.socket();
+    let initial_wait = config.initial_delay + (config.interval / 4).min(Duration::from_millis(15));
+
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            let (lock, cv) = &done;
+            let mut stopped = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !initial_wait.is_zero() {
+                (stopped, _) =
+                    cv.wait_timeout_while(stopped, initial_wait, |s| !*s).unwrap_or_else(|p| p.into_inner());
+            }
+            for burst in 0..config.burst_count {
+                if *stopped {
+                    return Ok(());
+                }
+                drop(stopped);
+                for &addr in rest {
+                    socket.send_punch_datagram(addr, &packet)?;
+                }
+                stopped = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *stopped || burst + 1 == config.burst_count {
+                    return Ok(());
+                }
+                (stopped, _) =
+                    cv.wait_timeout_while(stopped, config.interval, |s| !*s).unwrap_or_else(|p| p.into_inner());
+            }
+            Ok::<(), io::Error>(())
+        });
+
+        let outcome = endpoint.punch_and_wait(primary, nonce_hash, PunchDirection::ClientToNode, config);
+        {
+            let (lock, cv) = &done;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            cv.notify_all();
+        }
+        let sender_res = sender.join().unwrap_or_else(|_| Err(io::Error::other("punch sender panicked")));
+        match (outcome, sender_res) {
+            (Ok(PunchOutcome::PeerVerified { from, .. }), _) => Ok(Some(from)),
+            (Ok(PunchOutcome::BurstCompleted { .. }), Ok(())) => Ok(None),
+            (Ok(PunchOutcome::BurstCompleted { .. }), Err(error)) => Err(error),
+            (Err(error), _) => Err(error),
+        }
+    })
+}
+
+/// Dials the node of `target`, running `D2PN` hole punching first when `target.reach == JoinReach::Punch`.
 #[cfg(feature = "quic")]
 fn open_game_stream(target: &QuicTarget, timeout: Duration) -> io::Result<(d2_transport::PeerStream, [u8; 32])> {
-    use d2_transport::quic::ALPN_GS;
+    use d2_transport::JoinReach;
+    use d2_transport::quic::{ALPN_GS, PunchConfig};
 
     let trust = ServerTrust::Pinned { fingerprint: target.node_fp };
-    let conn = target.endpoint.connect_candidates(&target.candidates, ALPN_GS, &trust)?;
+    let conn = match target.reach {
+        JoinReach::Direct => target.endpoint.connect_candidates(&target.candidates, ALPN_GS, &trust)?,
+        JoinReach::Punch => {
+            let ticket = target.ticket.as_deref().ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, "hole punching requires a v1 join ticket")
+            })?;
+            let nonce_hash = ticket_nonce_hash(ticket)?;
+            let verified = punch_candidates(&target.endpoint, &target.candidates, &nonce_hash, PunchConfig::default())?;
+            match verified {
+                Some(peer) => {
+                    let ordered = prioritize_candidates(&target.candidates, peer);
+                    match target.endpoint.connect(ordered[0], ALPN_GS, &trust, None) {
+                        Ok(conn) => conn,
+                        Err(err) if ordered.len() == 1 => return Err(err),
+                        Err(_) => target.endpoint.connect_candidates(&ordered[1..], ALPN_GS, &trust)?,
+                    }
+                }
+                None => target.endpoint.connect_candidates(&target.candidates, ALPN_GS, &trust)?,
+            }
+        }
+    };
     let binding = conn.channel_binding()?;
     let stream = d2_transport::PeerStream::from(conn.open_bi_timeout(timeout)?);
     stream.set_read_timeout(Some(timeout))?;

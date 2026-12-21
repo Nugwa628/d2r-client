@@ -23,9 +23,12 @@ impl Frontend {
     }
 }
 
+// Clears d2r-ui play_difficulty's 12px gap + 124px region panel + 12px separation.
+pub(super) const REGION_PANEL_CLEARANCE: f32 = 148.;
+
 // One preference for all unlocked difficulties. Name exactly the buttons it applies to.
 // A disabled row must never clear the preference for the next creator.
-pub(super) fn draw(ui: &mut Ui<'_>, l: &Layouts, eligible: [bool; 3], preference: &mut bool) {
+pub(super) fn draw(ui: &mut Ui<'_>, l: &Layouts, eligible: [bool; 3], preference: &mut bool, below_region_panel: bool) {
     let Some(toggle) = l.create_game.get("DesecratedZonesCheckbox") else {
         return;
     };
@@ -77,7 +80,8 @@ pub(super) fn draw(ui: &mut Ui<'_>, l: &Layouts, eligible: [bool; 3], preference
     let height = h.max(ui.px(style.size * 1.6));
     let frame = tree::rect(ui, frame, [0.; 2]);
     let x = (ui.w - w - gap - width) / 2.;
-    let y = (frame.y + frame.h + gap).min(ui.h - height - gap);
+    let region_clearance = if below_region_panel { ui.px(REGION_PANEL_CLEARANCE) } else { 0. };
+    let y = (frame.y + frame.h + region_clearance + gap).min(ui.h - height - gap);
     ui.fill(
         Rect::new(x - gap, y - gap, w + width + 3. * gap, height + 2. * gap),
         [0., 0., 0., 0.8],
@@ -152,6 +156,11 @@ mod tests {
         assert!(matches!(f.outbox.as_slice(), [Cmd::JoinTcpip { character, .. }] if character == "Scout"));
         assert!(!f.terror_zones);
     }
+    #[test]
+    fn terror_choice_region_clearance_avoids_overlap_with_play_difficulty_region_panel() {
+        assert!(REGION_PANEL_CLEARANCE >= 12. + 124. + 12.);
+    }
+
     #[test]
     #[ignore = "requires installed D2R CASC assets for the realm UI"]
     fn terror_choice_installed_picker_toggles_before_the_difficulty_shortcut() {
