@@ -260,4 +260,20 @@ mod tests {
         }
         assert_eq!(ToGame::decode("D2GS LoadSuccess"), None);
     }
+
+    #[test]
+    fn global_chat_broadcast_round_trips_losslessly() {
+        let global_line = ChatLine::Broadcast(
+            "|c00FFA500[Global] |c00FFCC66Hero: |c00FFE8C0WTB: \"Shako\" | offer: Ist".into(),
+        );
+        let to_game = ToGame::Chat(vec![global_line]);
+        let encoded = to_game.encode();
+        assert!(encoded.starts_with(PREFIX) && !encoded.contains('\n'));
+        assert_eq!(ToGame::decode(&encoded), Some(to_game));
+
+        for cmd in ["/g hello world", "/global off", "/global on", "/all trade"] {
+            let to_realm = ToRealm::Chat(cmd.into());
+            assert_eq!(ToRealm::decode(&to_realm.encode()), Some(to_realm));
+        }
+    }
 }

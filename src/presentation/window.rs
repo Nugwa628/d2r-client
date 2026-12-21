@@ -179,6 +179,7 @@ use d2r_ui::stash_panel::{GoldTransfer, StashEvent, StashFrame, StashLayout, Sta
 
 /// Inventory and Cube feedback styling is unresolved. Stash follows its original act palette separately.
 const PLACEMENT_FEEDBACK_STYLE: Option<d2r_ui::inventory::FeedbackStyle> = None;
+pub(crate) const IN_GAME_HELP: &str = "Commands: /g <msg>, /global on|off, /fps, /nopickup, /w <name> <msg>, /r <msg>, !overhead, /help";
 use d2r_ui::ui::{Input, Ui};
 use d2r_ui::vendor_panel::VendorInput;
 #[cfg(test)]
@@ -11604,9 +11605,8 @@ impl App {
                                 let _ = ui.chat_box.key(ChatKey::Text("/help".into()), &roster);
                                 let out = ui.chat_box.key_with_reply(ChatKey::Enter, &roster, None);
                                 if let ChatOutcome::Client(crate::wire::chat_input::ClientCommand::Help) = out {
-                                    let help = "Commands: /fps, /nopickup, /w <name> <msg>, /r <msg>, !overhead, /help";
-                                    ui.message_log.push_local(help, 4);
-                                    ui.chat_window.push_local(help, [0.95, 0.85, 0.45, 1.0]);
+                                    ui.message_log.push_local(IN_GAME_HELP, 4);
+                                    ui.chat_window.push_local(IN_GAME_HELP, [0.95, 0.85, 0.45, 1.0]);
                                 }
                                 let _ = ui.chat_box.key(ChatKey::Enter, &roster);
                                 let _ = ui.chat_box.key(ChatKey::Text("/r hello!".into()), &roster);
@@ -14153,10 +14153,11 @@ impl App {
                                     ui.chat_window.push_local(msg, [0.95, 0.85, 0.45, 1.0]);
                                 }
                                 ClientCommand::Help => {
-                                    let help = "Commands: /fps, /nopickup, /w <name> <msg>, /r <msg>, !overhead, /help";
-                                    ui.message_log.push_local(help, 4);
-                                    ui.chat_window.push_local(help, [0.95, 0.85, 0.45, 1.0]);
-                                    ui.chat_window.realm_command("/help".into());
+                                    ui.message_log.push_local(IN_GAME_HELP, 4);
+                                    ui.chat_window.push_local(IN_GAME_HELP, [0.95, 0.85, 0.45, 1.0]);
+                                    if ui.chat_window.is_linked() {
+                                        ui.chat_window.realm_command("/help".into());
+                                    }
                                 }
                                 ClientCommand::SetPlayers(scaling) => {
                                     write_store_players_scaling(&ui.overlay.options.store, scaling);

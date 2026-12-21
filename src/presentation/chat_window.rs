@@ -117,6 +117,10 @@ impl ChatWindow {
         }
     }
 
+    pub fn is_linked(&self) -> bool {
+        self.link.linked()
+    }
+
     /// Most recent incoming BNCS/realm whisper sender (for `/r` reply alongside D2GS whispers).
     pub fn last_whisper_from(&self) -> Option<&str> {
         self.last_realm_whisper.as_deref()
@@ -181,8 +185,13 @@ impl ChatWindow {
         }
     }
 
+    /// Read-only view of accumulated chat history lines with arrival timestamps (ms).
+    pub fn history(&self) -> &[(u64, GameLine)] {
+        &self.history
+    }
+
     /// Takes the new D2GS lines and the realm link's messages.
-    fn update(&mut self, a: &Assets, lines: &[MessageLine]) {
+    pub fn update(&mut self, a: &Assets, lines: &[MessageLine]) {
         let now = self.now();
         let look = Look::from_assets(a);
         let white = [1.; 4];
@@ -447,5 +456,44 @@ mod tests {
         }]));
         w.update(&assets, &[]);
         assert_eq!(w.last_whisper_from(), Some("Ally*Acc"));
+    }
+
+    #[test]
+    fn global_chat_broadcast_renders_exact_rgb_runs_in_chat_window() {
+        let profile = d2r_ui::jsonc::Profile::from_value(
+            d2r_ui::jsonc::parse(
+                r#"{ "FontColorLightBlue": { "r": 100, "g": 180, "b": 255, "a": 255 } }"#,
+            )
+            .unwrap(),
+        );
+        let assets = Assets::synthetic(profile, Vec::new(), std::collections::HashMap::new());
+        let (mut realm, link) = crate::realm_link::RealmLink::local_pair();
+        let mut linked_window = ChatWindow::with_link(&assets, link);
+        assert!(linked_window.is_linked());
+
+        let global_line = chat::ChatLine::Broadcast(
+            "|c00FFA500[Global] |c00FFCC66Hero: |c00FFE8C0200ed | 15ias".into(),
+        );
+        let plain_broadcast = chat::ChatLine::Broadcast("[Global] Fake: spoofed".into());
+        realm.send(&ToGame::Chat(vec![global_line, plain_broadcast]));
+        linked_window.update(&assets, &[]);
+
+        assert_eq!(linked_window.history.len(), 2);
+        assert_eq!(linked_window.history[0].1.channel, None);
+        assert_eq!(
+            linked_window.history[0].1.runs,
+            vec![
+                ("[Global] ".to_owned(), [1.0, 165.0 / 255.0, 0.0, 1.0]),
+                ("Hero: ".to_owned(), [1.0, 204.0 / 255.0, 102.0 / 255.0, 1.0]),
+                ("200ed | 15ias".to_owned(), [1.0, 232.0 / 255.0, 192.0 / 255.0, 1.0]),
+            ]
+        );
+        assert_eq!(
+            linked_window.history[1].1.runs,
+            vec![(
+                "[Global] Fake: spoofed".to_owned(),
+                [100.0 / 255.0, 180.0 / 255.0, 1.0, 1.0],
+            )]
+        );
     }
 }

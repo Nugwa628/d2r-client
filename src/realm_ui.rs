@@ -53,6 +53,7 @@ mod device_lease;
 pub(crate) mod game_lease;
 #[cfg(d2r_world_host)]
 mod leased_open;
+pub(crate) mod global_chat;
 pub(crate) mod refusals; // Realm refusals in the installed game text (play: 0xB4 ends)
 mod tcpip; // The TCP/IP game (no --server): local characters, a hosted or joined open game
 mod account; // The account screens and the e-mail address request

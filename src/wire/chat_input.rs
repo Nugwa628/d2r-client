@@ -508,4 +508,61 @@ mod tests {
         assert_eq!(parse_line("/fps", roster), Ok(ChatLine::Client("/fps".into())));
         assert_eq!(parse_line("/nopickup", roster), Ok(ChatLine::Client("/nopickup".into())));
     }
+
+    #[test]
+    fn global_chat_commands_route_to_realm_without_breaking_existing_commands() {
+        for (input, expected) in [
+            ("/g hello", "/g hello"),
+            ("/global hello", "/global hello"),
+            ("/all hello", "/all hello"),
+            ("/global off", "/global off"),
+            ("/global on", "/global on"),
+            ("/g", "/g"),
+            ("/g   ", "/g   "),
+            ("  /G hi there", "/G hi there"),
+            ("/GLOBAL OFF", "/GLOBAL OFF"),
+            ("/ALL trade", "/ALL trade"),
+        ] {
+            assert_eq!(parse_client_command(input), None, "{input:?}");
+            assert_eq!(parse_line(input, roster), Ok(ChatLine::Realm(expected.into())), "{input:?}");
+        }
+
+        assert_eq!(
+            parse_line("/w CapDuoB hi", roster),
+            Ok(ChatLine::Send(WireCommand::Whisper {
+                to: ChatName::new("CapDuoB").unwrap(),
+                text: ChatMessage::new("hi").unwrap(),
+            }))
+        );
+        assert_eq!(parse_line("/w Stranger hi", roster), Ok(ChatLine::Realm("/w Stranger hi".into())));
+        for cmd in ["/f l", "/whois foo", "/whoami", "/help", "/o igw"] {
+            assert_eq!(parse_line(cmd, roster), Ok(ChatLine::Realm(cmd.into())), "{cmd:?}");
+        }
+        assert_eq!(parse_client_command("/help"), Some(ClientCommand::Help));
+        assert_eq!(parse_line("/squelch CapDuoB", roster), Ok(ChatLine::Client("/squelch CapDuoB".into())));
+        assert_eq!(parse_client_command("/fps"), Some(ClientCommand::ToggleFps));
+        assert_eq!(parse_line("/fps", roster), Ok(ChatLine::Client("/fps".into())));
+        assert_eq!(parse_client_command("/nopickup"), Some(ClientCommand::ToggleNoPickup));
+        assert_eq!(parse_line("/nopickup", roster), Ok(ChatLine::Client("/nopickup".into())));
+        assert_eq!(
+            parse_client_command("/players 5"),
+            Some(ClientCommand::SetPlayers(PlayersScaling::Custom(5)))
+        );
+        assert_eq!(
+            parse_line("/players 5", roster),
+            Ok(ChatLine::Send(WireCommand::Say {
+                text: ChatMessage::new("/players 5").unwrap(),
+            }))
+        );
+        assert_eq!(
+            parse_client_command("/r on my way"),
+            Some(ClientCommand::Reply { text: "on my way".into() })
+        );
+        assert_eq!(
+            parse_line("/gold 100", roster),
+            Ok(ChatLine::Send(WireCommand::Say {
+                text: ChatMessage::new("/gold 100").unwrap(),
+            }))
+        );
+    }
 }

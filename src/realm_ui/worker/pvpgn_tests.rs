@@ -79,7 +79,11 @@ fn chat_statstring(character: &str, blob: &[u8]) -> Vec<u8> {
 }
 
 fn event(event_id: u32, username: &str, text: &[u8]) -> BncsServer {
-    srv::ChatEvent { event_id, flags: 0, ping: 0, ip_address: 0, account_number: 0, registration_authority: 0, username: username.into(), text: CBytes(text.to_vec()) }.into()
+    event_with_flags(event_id, 0, username, text)
+}
+
+fn event_with_flags(event_id: u32, flags: u32, username: &str, text: &[u8]) -> BncsServer {
+    srv::ChatEvent { event_id, flags, ping: 0, ip_address: 0, account_number: 0, registration_authority: 0, username: username.into(), text: CBytes(text.to_vec()) }.into()
 }
 
 pub(super) fn serve_bncs(mut peer: Peer, mcp_port: u16, log: Arc<Mutex<Vec<String>>>, logon_status: u32) {
@@ -117,6 +121,28 @@ pub(super) fn serve_bncs(mut peer: Peer, mcp_port: u16, log: Arc<Mutex<Vec<Strin
                 peer.send_bncs(event(srv::chat_event::CHANNEL, "", m.channel.as_bytes()));
                 peer.send_bncs(event(srv::chat_event::SHOW_USER, OWN, &chat_statstring("PleaseWork", &new_sorceress_blob())));
                 peer.send_bncs(event(srv::chat_event::SHOW_USER, OTHER, &chat_statstring("Pala", &[&[0x84u8, 0x80][..], &[0xff; 11], &[4], &[0xff; 11], &[40], &[0x20 | 0x80, 0x80, 0x80, 0x80], &[1], &[0xff, 0xff]].concat())));
+            }
+            BncsClient::ChatCommand(cmd) => {
+                if let Some(msg) = cmd.text.strip_prefix("/g ") {
+                    peer.send_bncs(event_with_flags(
+                        srv::chat_event::BROADCAST,
+                        GLOBAL_CHAT_EVENT_FLAG,
+                        "PleaseWork",
+                        format!("[Global] PleaseWork: {msg}").as_bytes(),
+                    ));
+                    peer.send_bncs(event_with_flags(
+                        srv::chat_event::BROADCAST,
+                        0,
+                        "System",
+                        b"[Global] Fake: spoofed",
+                    ));
+                    peer.send_bncs(event_with_flags(
+                        srv::chat_event::TALK,
+                        GLOBAL_CHAT_EVENT_FLAG,
+                        "Spoofer",
+                        b"[Global] Spoofer: talk spoof",
+                    ));
+                }
             }
             BncsClient::Ping(p) => peer.send_bncs(srv::Ping { cookie: p.cookie }.into()),
             _ => {}
@@ -293,6 +319,133 @@ fn a_pvpgn_realm_that_closes_mcp_during_the_game_returns_to_the_lobby() {
     assert!(bncs.iter().any(|m| m == "LeaveGame") && bncs.iter().any(|m| m == "NotifyJoin"), "{bncs:?}");
     let mcp = mcp_log.lock().unwrap().clone();
     assert_eq!(mcp, ["1:Startup", "1:CharList2", "1:CharLogon", "1:Motd", "1:JoinGame", "2:Startup", "2:CharLogon", "2:Motd"]);
+}
+
+#[test]
+fn global_chat_broadcast_flag_styles_lobby_and_in_game_without_spoofing() {
+    let (address, bncs_log, _mcp_log) = madloop_realm();
+    let (tx, replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut later = Vec::new();
+    let mut realm = Realm::connect(
+        &address.to_string(),
+        "loopacc",
+        "loopback-only".into(),
+        false,
+        ClassicAuth::default(),
+        &rx,
+        &tx,
+    )
+    .expect("realm logon");
+    let characters = realm.characters().expect("character list");
+    realm.send(&tx, characters);
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("enter lobby").is_none());
+    let _ = replies.try_iter().count();
+
+    let pump_chat = |realm: &mut Realm, tx: &Sender<Reply>, replies: &Receiver<Reply>| -> Vec<ChatLine> {
+        let mut collected = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while collected.len() < 3 {
+            realm.idle_pump().expect("idle pump");
+            realm.pending_events(tx);
+            for reply in replies.try_iter() {
+                if let Reply::Chat(lines) = reply {
+                    collected.extend(lines);
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for chat events: {collected:?}");
+        }
+        collected
+    };
+
+    assert!(realm.handle(Cmd::Chat("/g lobby hi".into()), &rx, &tx, &mut later).expect("lobby /g").is_none());
+    let lobby_lines = pump_chat(&mut realm, &tx, &replies);
+    assert_eq!(
+        lobby_lines,
+        vec![
+            ChatLine::Broadcast("|c00FFA500[Global] |c00FFCC66PleaseWork: |c00FFE8C0lobby hi".into()),
+            ChatLine::Broadcast("[Global] Fake: spoofed".into()),
+            ChatLine::Talk { who: "Spoofer".into(), text: "[Global] Spoofer: talk spoof".into() },
+        ]
+    );
+
+    let Reply::Joined(_) = realm.join_game("madgame", "", ReturnTo::Lobby, None).expect("join game") else {
+        panic!("expected Joined");
+    };
+    assert_ne!(realm.bncs.state(), BncsState::InChat);
+
+    assert!(realm.handle(Cmd::Chat("/g ingame hi".into()), &rx, &tx, &mut later).expect("in-game /g").is_none());
+    let ingame_lines = pump_chat(&mut realm, &tx, &replies);
+    assert_eq!(
+        ingame_lines,
+        vec![
+            ChatLine::Broadcast("|c00FFA500[Global] |c00FFCC66PleaseWork: |c00FFE8C0ingame hi".into()),
+            ChatLine::Broadcast("[Global] Fake: spoofed".into()),
+            ChatLine::Talk { who: "Spoofer".into(), text: "[Global] Spoofer: talk spoof".into() },
+        ]
+    );
+
+    let wire = crate::realm_link::ToGame::Chat(ingame_lines);
+    assert_eq!(crate::realm_link::ToGame::decode(&wire.encode()), Some(wire));
+
+    drop(realm);
+    let bncs = bncs_log.lock().unwrap().clone();
+    assert!(bncs.iter().any(|m| m == "LeaveChat") && bncs.iter().any(|m| m == "NotifyJoin"), "{bncs:?}");
+}
+
+#[test]
+fn non_latin1_chat_emits_error_without_disconnecting_realm_session() {
+    let (address, bncs_log, _mcp_log) = madloop_realm();
+    let (tx, replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut later = Vec::new();
+    let mut realm = Realm::connect(
+        &address.to_string(),
+        "loopacc",
+        "loopback-only".into(),
+        false,
+        ClassicAuth::default(),
+        &rx,
+        &tx,
+    )
+    .expect("realm logon");
+    let characters = realm.characters().expect("character list");
+    realm.send(&tx, characters);
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("enter lobby").is_none());
+    let _ = replies.try_iter().count();
+
+    assert!(realm.handle(Cmd::Chat("/g hi 😀".into()), &rx, &tx, &mut later).expect("invalid chat keeps session").is_none());
+    let error_lines: Vec<ChatLine> = replies
+        .try_iter()
+        .filter_map(|r| match r {
+            Reply::Chat(lines) => Some(lines),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        error_lines,
+        vec![ChatLine::Error("Chat message contains unsupported characters.".into())]
+    );
+    assert!(!bncs_log.lock().unwrap().iter().any(|m| m == "ChatCommand"));
+
+    assert!(realm.handle(Cmd::Chat("/g still alive".into()), &rx, &tx, &mut later).expect("follow-up chat").is_none());
+    let mut received = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while received.is_empty() {
+        realm.idle_pump().expect("session stays connected");
+        realm.pending_events(&tx);
+        for reply in replies.try_iter() {
+            if let Reply::Chat(lines) = reply {
+                received.extend(lines);
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for follow-up global chat");
+    }
+    assert_eq!(
+        received[0],
+        ChatLine::Broadcast("|c00FFA500[Global] |c00FFCC66PleaseWork: |c00FFE8C0still alive".into())
+    );
 }
 
 /// A Battle.net session that closes during the game still returns a readable close (the window then shows the

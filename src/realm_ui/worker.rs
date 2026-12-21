@@ -32,6 +32,7 @@ use super::preview_act::ConfirmedAct;
 mod roster_acts;
 use roster_acts::RosterActs;
 
+use super::global_chat::{GLOBAL_CHAT_EVENT_FLAG, format_global_chat_line};
 use super::refusals::Subject;
 
 #[path = "worker_tcpip.rs"]
@@ -1215,7 +1216,13 @@ impl Realm {
                 ev::WHISPER_SENT => lines.push(ChatLine::WhisperTo { who, text }),
                 ev::INFO => lines.push(ChatLine::Info(text)),
                 ev::ERROR => lines.push(ChatLine::Error(text)),
-                ev::BROADCAST => lines.push(ChatLine::Broadcast(text)),
+                ev::BROADCAST => {
+                    if (e.flags & GLOBAL_CHAT_EVENT_FLAG) != 0 {
+                        lines.push(format_global_chat_line(&who, &text));
+                    } else {
+                        lines.push(ChatLine::Broadcast(text));
+                    }
+                }
                 ev::CHANNEL => {
                     self.users.clear();
                     self.channel = Some(text.clone());
@@ -1713,6 +1720,12 @@ impl Realm {
                 }
             }
             Cmd::Chat(text) => {
+                if d2_bnet::wire::text_bytes(&text, "text").is_err() {
+                    let _ = tx.send(Reply::Chat(vec![ChatLine::Error(
+                        "Chat message contains unsupported characters.".into(),
+                    )]));
+                    return Ok(None);
+                }
                 self.bncs.send_chat(&text)?;
                 // A typed `/f a|r|p|d` changes the list; realmd sends no SID_FRIENDSADD to POSITION
                 // (0x66 to 0x69, bncs.zig answers with info lines), so the window re-reads it
@@ -1957,6 +1970,8 @@ fn run(
 
 #[cfg(test)]
 mod pvpgn_tests;
+#[cfg(test)]
+mod global_chat_e2e_tests;
 
 #[cfg(all(test, feature = "quic"))]
 mod quic_tests;
