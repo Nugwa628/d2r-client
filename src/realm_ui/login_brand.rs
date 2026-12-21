@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use d2r_ui::assets::{sprite_path, Assets, Files};
-use d2r_ui::frontend::brand::{Backdrop, BackdropFit, FrontendBrand, Logo};
+use d2r_ui::frontend::brand::{Backdrop, BackdropFit, FrontendBrand, Logo, Panel};
 use serde_json::{Map, Value};
 
 /// A sprite file larger than this is refused unread.
@@ -230,7 +230,7 @@ fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candida
     }
     let Some(login) = top.get("login") else { return Ok(None) };
     let login = object(login, "login")?;
-    only_keys(login, &["backdrop", "logo"], "login")?;
+    only_keys(login, &["backdrop", "logo", "panel"], "login")?;
     check_mod_id(mod_id)?;
     let mut c = Candidate { mod_id: mod_id.to_owned(), ..Candidate::default() };
     if let Some(v) = login.get("backdrop") {
@@ -268,6 +268,13 @@ fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candida
         }
         c.files.insert(sprite_path(&sheet), BrandFileEntry { mod_root: root.to_owned(), rel_path });
         c.brand = c.brand.with_logo(l);
+    }
+    let want_panel = match login.get("panel") {
+        Some(v) => v.as_bool().ok_or("login.panel must be a boolean")?,
+        None => c.brand.backdrop.is_some(),
+    };
+    if want_panel {
+        c.brand = c.brand.with_panel(Panel::login());
     }
     Ok(Some(c))
 }
@@ -367,6 +374,7 @@ pub fn finalize_brand(candidate: Candidate, assets: &Assets) -> FrontendBrand {
         }
     };
     let mut brand = FrontendBrand::default();
+    let had_backdrop = candidate.brand.backdrop.is_some();
     if let Some(b) = candidate.brand.backdrop.clone() {
         if keep(FrontendBrand::default().with_backdrop(b.clone()), &b.sheet) {
             brand = brand.with_backdrop(b);
@@ -375,6 +383,11 @@ pub fn finalize_brand(candidate: Candidate, assets: &Assets) -> FrontendBrand {
     if let Some(l) = candidate.brand.logo.clone() {
         if keep(FrontendBrand::default().with_logo(l.clone()), &l.sheet) {
             brand = brand.with_logo(l);
+        }
+    }
+    if let Some(p) = candidate.brand.panel {
+        if (!had_backdrop || brand.backdrop.is_some()) && FrontendBrand::default().with_panel(p).check(assets).is_ok() {
+            brand = brand.with_panel(p);
         }
     }
     brand
@@ -554,7 +567,20 @@ mod tests {
         let m = example_mod(&dir, &Value::Null);
         let c = parse(&dir, &login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}, "logo": {"sprite": "art/login-logo.sprite"}}))).unwrap().unwrap();
         assert_eq!(c.mod_id, m.id);
-        assert_eq!(c.brand, FrontendBrand::default().with_backdrop(Backdrop::new("mod-brand/example-mod/backdrop")).with_logo(Logo::new("mod-brand/example-mod/logo")));
+        assert_eq!(
+            c.brand,
+            FrontendBrand::default()
+                .with_backdrop(Backdrop::new("mod-brand/example-mod/backdrop"))
+                .with_panel(Panel::login())
+                .with_logo(Logo::new("mod-brand/example-mod/logo")),
+        );
+        let no_panel = parse(&dir, &login_json(json!({"backdrop": {"sprite": "art/login-backdrop.sprite"}, "panel": false}))).unwrap().unwrap();
+        assert!(no_panel.brand.panel.is_none());
+        let logo_only = parse(&dir, &login_json(json!({"logo": {"sprite": "art/login-logo.sprite"}}))).unwrap().unwrap();
+        assert!(logo_only.brand.panel.is_none());
+        let logo_with_panel = parse(&dir, &login_json(json!({"logo": {"sprite": "art/login-logo.sprite"}, "panel": true}))).unwrap().unwrap();
+        assert_eq!(logo_with_panel.brand.panel, Some(Panel::login()));
+        assert!(parse(&dir, &login_json(json!({"panel": "yes"}))).is_err());
         let full = login_json(json!({
             "backdrop": {"sprite": "art/login-backdrop.sprite", "frame": 2, "fit": "stretch"},
             "logo": {"sprite": "art/login-logo.sprite", "frame": 1, "anchor": [1.0, 1.0], "pivot": [1.0, 1.0], "offset": [-10.5, -20.0], "scale": 0.5}

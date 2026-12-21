@@ -40,11 +40,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
 use d2r_ui::assets::Assets;
+use d2r_ui::draw::{Rect, Tex};
+use d2r_ui::frontend::brand::{FrontendBrand, Panel};
 use d2r_ui::frontend::login::{self, Login, LoginEvent, Message};
 use d2r_ui::frontend::modal::Modal;
 use d2r_ui::frontend::text_input::TextKey;
 use d2r_ui::frontend::tree::Tree;
-use d2r_ui::draw::Rect;
 use d2r_ui::text::{HAlign, VAlign};
 use d2r_ui::ui::Ui;
 use d2_bnet::bncs_server::{account_create as ac, logon};
@@ -257,7 +258,7 @@ impl LoginStage {
         }
         if self.account.open {
             let (server, classic) = (self.server.clone(), self.classic.clone());
-            self.form.brand.draw(ui);
+            self.account_brand().draw(ui);
             self.account.draw(ui, keys, &server, &classic);
             self.draw_realm_label(ui);
             return false;
@@ -269,14 +270,48 @@ impl LoginStage {
         e.is_some_and(|e| self.event(e))
     }
 
+    /// Brand layer sized for `Account` screens: widens the framed scrim panel from `Panel::login()` to
+    /// `Panel::account()` when a panel is enabled, leaving plain/panel-less brands untouched.
+    fn account_brand(&self) -> FrontendBrand {
+        let mut b = self.form.brand.clone();
+        if b.panel.is_some() {
+            b.panel = Some(Panel::account());
+        }
+        b
+    }
+
     /// The preset's realm as one centred line in the bottom band, in the `Instructions` text style.
+    /// When a brand backdrop or panel is active, draws a subtle framed dark pill behind the text so it stays
+    /// crisp and clearly separated from the main form panel above.
     fn draw_realm_label(&self, ui: &mut Ui<'_>) {
         let Some(label) = &self.realm_label else { return };
         let Some(n) = self.tree.get("Instructions") else { return };
         let style = n.style("style").align(HAlign::Center, VAlign::Center);
+        let shown = ui.assets.text(label);
         let h = ui.line_h(&style);
+        if self.form.brand.backdrop.is_some() || self.form.brand.panel.is_some() {
+            let pad_x = ui.px(44.).round();
+            let pad_y = ui.px(16.).round();
+            let text_w = ui.text_width(&shown, &style).ceil();
+            let pill_w = (text_w + pad_x * 2.).min(ui.w - ui.px(40.));
+            let pill_h = (h + pad_y * 2.).round();
+            let pill_x = ((ui.w - pill_w) * 0.5).round();
+            let pill_y = (ui.h - pill_h - ui.px(24.)).round();
+            let fill = [0.035, 0.03, 0.045, 0.80];
+            let border = [0.66, 0.50, 0.25, 0.52];
+            ui.list.quad(Tex::White, [0.; 4], [pill_x, pill_y, pill_w, pill_h], fill);
+            ui.list.quad(Tex::White, [0.; 4], [pill_x, pill_y, pill_w, 1.], border);
+            ui.list.quad(Tex::White, [0.; 4], [pill_x, pill_y + pill_h - 1., pill_w, 1.], border);
+            if pill_h > 2. {
+                ui.list.quad(Tex::White, [0.; 4], [pill_x, pill_y + 1., 1., pill_h - 2.], border);
+                ui.list.quad(Tex::White, [0.; 4], [pill_x + pill_w - 1., pill_y + 1., 1., pill_h - 2.], border);
+            }
+            let band = Rect::new(pill_x, pill_y, pill_w, pill_h);
+            ui.text(&shown, &style, band);
+            return;
+        }
         let band = Rect::new(0., ui.h - h - ui.px(16.), ui.w, h);
-        ui.text(&ui.assets.text(label), &style, band);
+        ui.text(&shown, &style, band);
     }
 
     /// Finish an account request and report whether sign-in started this frame.
@@ -1434,5 +1469,13 @@ mod tests {
         let status = child.wait().expect("wait gateway");
         assert!(status.success(), "gateway exit status: {status}");
         let _ = std::fs::remove_dir_all(&db_dir);
+    }
+
+    #[test]
+    fn account_brand_widens_login_panel_to_account_panel_and_leaves_plain_brand_unchanged() {
+        let mut stage = bare_login("realm.test");
+        assert!(stage.account_brand().panel.is_none());
+        stage.form = stage.form.with_brand(FrontendBrand::default().with_panel(Panel::login()));
+        assert_eq!(stage.account_brand().panel, Some(Panel::account()));
     }
 }
