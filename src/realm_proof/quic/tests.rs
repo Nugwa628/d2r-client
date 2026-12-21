@@ -559,6 +559,98 @@ fn a_node_that_negotiates_another_base_profile_is_refused() {
     let _ = node.join();
 }
 
+fn phase2_ticket(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 ^ 0xA5).collect()
+}
+
+#[test]
+fn join_tickets_must_fit_the_preface_before_anything_is_written() {
+    let max = d2_transport::preface::MAX_TICKET_LEN;
+    assert_eq!(max, 1014);
+    for len in [1, 280, max] {
+        assert!(validate_join_ticket(Some(&phase2_ticket(len))).is_ok(), "{len}");
+    }
+    assert!(validate_join_ticket(None).is_ok());
+    for ticket in [Vec::new(), phase2_ticket(max + 1)] {
+        let error = validate_join_ticket(Some(&ticket)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(ticket_join_error(&error), Some(TicketJoinError::Invalid));
+    }
+    // join_over_stream refuses first: the node never sees a byte and the error holds no ticket bytes.
+    let wire = Profile::extended_114d_proof();
+    let (client, server) = PeerStream::test_pair().unwrap();
+    server.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+    let ticket = phase2_ticket(max + 1);
+    let error = join_over_stream(client, fp(1), Some(&ticket), &logon(), wire, None, &[], &mut build).err().unwrap();
+    assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput), "{error:?}");
+    assert_eq!(error.to_string(), TicketJoinError::Invalid.to_string());
+    assert!(!format!("{error:?}").contains(&format!("{:?}", &ticket[..8])), "the ticket bytes leaked: {error:?}");
+    let mut seen = [0u8; 1];
+    let mut server = server;
+    assert!(matches!(server.read(&mut seen), Ok(0) | Err(_)), "nothing was written to the node");
+}
+
+#[test]
+fn a_node_that_closes_the_stream_before_0xed_refuses_the_ticket_clearly() {
+    let wire = Profile::extended_114d_proof();
+    let ticket = phase2_ticket(280);
+    let (client, server) = PeerStream::test_pair().unwrap();
+    drop(server);
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let began = std::cell::Cell::new(false);
+    let mut build = |_: &ProofChallenge, _: &[u8; 32]| {
+        began.set(true);
+        Ok(presentation())
+    };
+    let error = join_over_stream(client, fp(1), Some(&ticket), &logon(), wire, None, &[], &mut build).err().unwrap();
+    let ModNegotiationError::Io(io_error) = &error else { panic!("{error:?}") };
+    assert!(matches!(io_error.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe), "{io_error:?}");
+    assert_eq!(ticket_join_error(io_error), Some(TicketJoinError::Refused));
+    assert!(io_error.to_string().contains("please try joining again"), "{io_error}");
+    assert!(!began.get(), "the proof never started");
+
+    // without a ticket the same close stays the raw transport error
+    let (client, server) = PeerStream::test_pair().unwrap();
+    drop(server);
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let error = join_over_stream(client, fp(1), None, &logon(), wire, None, &[], &mut build).err().unwrap();
+    assert!(matches!(&error, ModNegotiationError::Io(e) if ticket_join_error(e).is_none()), "{error:?}");
+}
+
+#[test]
+fn a_close_after_the_proof_started_is_not_called_a_ticket_refusal() {
+    let wire = Profile::extended_114d_proof();
+    let ticket = phase2_ticket(280);
+    let (client, server) = PeerStream::test_pair().unwrap();
+    let node = spawn_node(server, wire, ProofResult::accepted());
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut lost = |_: &ProofChallenge, _: &[u8; 32]| Err(ProofNegotiationError::Io(io::Error::from(ErrorKind::UnexpectedEof)));
+    let error = join_over_stream(client, fp(1), Some(&ticket), &logon(), wire, None, &[], &mut lost).err().unwrap();
+    assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::UnexpectedEof && ticket_join_error(e).is_none()), "{error:?}");
+    let _ = node.join();
+}
+
+#[test]
+fn a_stage_b_expired_verdict_keeps_its_proof_reason_even_on_a_ticketed_join() {
+    let wire = Profile::extended_114d_proof();
+    let ticket = phase2_ticket(280);
+    for ticketed in [true, false] {
+        let (client, server) = PeerStream::test_pair().unwrap();
+        let node = spawn_node(server, wire, ProofResult::rejected(ProofStatus::Expired, "challenge expired"));
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+        let error = join_over_stream(client, fp(1), ticketed.then_some(ticket.as_slice()), &logon(), wire, None, &[], &mut build)
+            .err()
+            .unwrap();
+        let ModNegotiationError::Io(io_error) = &error else { panic!("{error:?}") };
+        assert_eq!(io_error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(ticket_join_error(io_error), None, "Stage-B 0xED Expired must not be relabelled as a ticket error");
+        assert!(io_error.to_string().contains("challenge expired"), "{io_error}");
+        let _ = node.join();
+    }
+}
+
 #[test]
 fn pure_quic_proof_profile_does_not_require_legacy_tcp_ca() {
     let files = EphemeralHostCertFiles::generate().unwrap();
@@ -862,6 +954,99 @@ mod over_quic {
     }
 
     #[test]
+    fn phase2_tickets_ride_the_preface_verbatim_before_the_native_proof_and_mods() {
+        let node = node();
+        let endpoint = client(Duration::from_secs(5));
+        for len in [280, d2_transport::preface::MAX_TICKET_LEN] {
+            let ticket = phase2_ticket(len);
+            let seen = accept_node(&node, native().with_realm_proof());
+            let target = target(&node, &endpoint, vec![node.addr], Some(ticket.clone()));
+            let mut bound = None;
+            let mut build = |_: &ProofChallenge, binding: &[u8; 32]| {
+                bound = Some(*binding);
+                Ok(presentation())
+            };
+            let session =
+                connect_realm_quic_with(&target, &logon(), TIMEOUT, None, Some(native()), false, &[], &mut build).unwrap();
+            assert_eq!(session.d2r_profile(), Some(native()));
+            assert_eq!(session.mod_manifest(), Some(&ModManifest::default()));
+            let seen = seen.join().unwrap();
+            assert_eq!(seen.preface.ticket, ticket, "{len}-byte ticket forwarded verbatim");
+            assert_eq!(bound, Some(seen.binding));
+            assert_eq!(seen.presentation, presentation());
+            drop(session);
+        }
+    }
+
+    #[test]
+    fn an_oversized_ticket_is_refused_before_any_dial() {
+        let node = node();
+        let endpoint = client(Duration::from_millis(300));
+        let dead = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap()
+        };
+        let ticket = phase2_ticket(d2_transport::preface::MAX_TICKET_LEN + 1);
+        let target = target(&node, &endpoint, vec![dead], Some(ticket.clone()));
+        let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+        let error = connect_realm_quic_with(&target, &logon(), TIMEOUT, None, None, false, &[], &mut build).err().unwrap();
+        // a dial to the dead candidate would end PermissionDenied or TimedOut, never InvalidInput
+        assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput && ticket_join_error(e) == Some(TicketJoinError::Invalid)), "{error:?}");
+        assert!(!format!("{error:?}").contains(&format!("{:?}", &ticket[..8])), "the ticket bytes leaked");
+    }
+
+    #[test]
+    fn a_node_that_drops_the_stream_after_the_preface_refuses_the_ticket() {
+        let node = node();
+        let endpoint = client(Duration::from_secs(5));
+        let listener = node.listener.try_clone().unwrap();
+        let ticket = phase2_ticket(280);
+        let served = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let preface = GsPreface::read_from_stream(&mut stream, PREFACE_DEADLINE).unwrap();
+            drop(stream);
+            preface
+        });
+        let target = target(&node, &endpoint, vec![node.addr], Some(ticket.clone()));
+        let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+        let error = connect_realm_quic_with(&target, &logon(), TIMEOUT, None, None, false, &[], &mut build).err().unwrap();
+        let ModNegotiationError::Io(io_error) = &error else { panic!("{error:?}") };
+        assert_eq!(ticket_join_error(io_error), Some(TicketJoinError::Refused), "{io_error:?}");
+        assert!(io_error.to_string().contains("please try joining again"), "{io_error}");
+        assert_eq!(served.join().unwrap().ticket, ticket);
+    }
+
+    #[test]
+    fn a_preface_write_failure_is_not_classified_as_a_stage_a_ticket_refusal() {
+        let node = node();
+        let endpoint = client(Duration::from_secs(5));
+        let (stream, binding) = open_game_stream(&target(&node, &endpoint, vec![node.addr], None), TIMEOUT).unwrap();
+        // Closing the client endpoint aborts the stream before GsPreface can be written.
+        endpoint.close();
+        let ticket = phase2_ticket(280);
+        let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+        let error = join_over_stream(
+            stream,
+            binding,
+            Some(&ticket),
+            &logon(),
+            Profile::extended_114d_proof(),
+            None,
+            &[],
+            &mut build,
+        )
+        .err()
+        .unwrap();
+        let ModNegotiationError::Io(io_error) = &error else { panic!("{error:?}") };
+        assert_eq!(
+            ticket_join_error(io_error),
+            None,
+            "preface write failure must not be called TicketJoinError::Refused: {io_error:?}"
+        );
+    }
+
+    #[test]
     fn native_join_over_quic_negotiates_mods_after_the_proof() {
         let node = node();
         let endpoint = client(Duration::from_secs(5));
@@ -936,7 +1121,7 @@ mod over_quic {
 
         let ticketed = QuicTarget { ticket: Some(vec![9]), ..target };
         let error = connect_without_proof(&ticketed, &logon(), TIMEOUT, None, false, &[]).err().unwrap();
-        assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput), "{error:?}");
+        assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput && ticket_join_error(e) == Some(TicketJoinError::NeedsProof)), "{error:?}");
     }
 
     #[test]

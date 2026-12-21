@@ -4,6 +4,12 @@
 
 use super::pvpgn_tests::{Peer, serve_bncs, serve_mcp_with_endpoint};
 use super::*;
+use d2_bnet::bncs_client::BncsClient;
+use d2_bnet::bncs_server::{self as srv, RealmIdentityResult};
+use d2_bnet::mcp_client::McpClient;
+use d2_bnet::mcp_server as msrv;
+use d2_bnet::wire::{CBytes, Rest};
+use crate::realm_proof::GatewayIdentityPresentation;
 use d2_gs::d2gs::GameLogon;
 use d2_gs::d2gs_compression::Codebook;
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
@@ -34,6 +40,7 @@ struct Gateway {
     connections: Arc<AtomicUsize>,
     bncs_log: Arc<Mutex<Vec<String>>>,
     mcp_log: Arc<Mutex<Vec<String>>>,
+    presented: Arc<Mutex<Vec<Presented>>>,
 }
 
 impl Drop for Gateway {
@@ -45,18 +52,144 @@ impl Drop for Gateway {
     }
 }
 
+/// What a gateway script does beyond the plain loopback realm.
+#[derive(Clone, Default)]
+struct Script {
+    join_endpoint: Option<(Vec<SocketAddr>, [u8; 32])>,
+    fixed_mcp_id: Option<usize>,
+    /// `Some`: a Phase 2 gateway that challenges behind the logon and answers the proof with this verdict.
+    identity: Option<RealmIdentityResult>,
+    /// Optional delay between `LogonResponse2(0)` and `0xE6 Challenge` (simulates WAN jitter).
+    identity_delay: Duration,
+    /// Every `0xE4` carries a fresh `TICKET_LEN`-byte join ticket.
+    tickets: bool,
+}
+
+const TICKET_LEN: usize = 280;
+
+/// What a Phase 2 gateway saw of one `0xE6` answer.
+#[derive(Debug, PartialEq, Eq)]
+struct Presented {
+    challenge: [u8; 32],
+    exporter: [u8; 32],
+    token_len: usize,
+    machine_hash: [u8; 20],
+    proof_len: usize,
+    /// The proof starts with the challenge and the exporter the gateway computed on its own side of the connection.
+    bound: bool,
+}
+
+const CHALLENGE: [u8; 32] = [0x5A; 32];
+
+/// The proof of a test client: the challenge and the exporter first, so the gateway can check the binding.
+fn bound_proof(nonce: [u8; 32], exporter: [u8; 32]) -> Vec<u8> {
+    let mut proof = [nonce, exporter].concat();
+    proof.resize(d2r::PROOF_SIZE, 0xAB);
+    proof
+}
+
+fn test_presentation(nonce: [u8; 32], exporter: [u8; 32]) -> RealmResult<GatewayIdentityPresentation> {
+    Ok(GatewayIdentityPresentation { token: vec![0x11; 64], machine_hash: [7; d2r::MACHINE_HASH_SIZE], proof: bound_proof(nonce, exporter) })
+}
+
+/// The gateway's BNCS stream up to the logon, then the `0xE6` exchange, then the plain realm.
+fn serve_identity_bncs(
+    mut peer: Peer,
+    mcp_port: u16,
+    log: Arc<Mutex<Vec<String>>>,
+    verdict: RealmIdentityResult,
+    delay: Duration,
+    exporter: [u8; 32],
+    seen: Arc<Mutex<Vec<Presented>>>,
+) {
+    while let Some((id, body)) = peer.next() {
+        let message = BncsClient::decode(id, &body).unwrap();
+        log.lock().unwrap().push(message.name().to_string());
+        match message {
+            BncsClient::AuthInfo(_) => peer.send_bncs(
+                srv::AuthInfo { logon_type: 0, server_token: 0x5eed_0001, udp_value: 0, mpq_filetime: 0, mpq_filename: "ver-IX86-1.mpq".into(), value_string: CBytes(b"AQIDBHJlc3Q=".to_vec()), signature: Rest(vec![]) }.into(),
+            ),
+            BncsClient::AuthCheck(_) => peer.send_bncs(srv::AuthCheck { result: 0, info: String::new() }.into()),
+            BncsClient::CreateAccount2(_) => peer.send_bncs(srv::CreateAccount2 { status: 0, suggestion: None }.into()),
+            BncsClient::LogonResponse2(_) => {
+                peer.send_bncs(srv::LogonResponse2 { status: 0, info: None }.into());
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                peer.send_bncs(srv::RealmIdentityProof::Challenge { challenge: CHALLENGE.to_vec() }.into());
+                let Some((id, body)) = peer.next() else { return };
+                let Ok(BncsClient::RealmIdentityProof(proof)) = BncsClient::decode(id, &body) else {
+                    log.lock().unwrap().push(format!("unexpected 0x{id:02x}"));
+                    return;
+                };
+                log.lock().unwrap().push("RealmIdentityProof".into());
+                seen.lock().unwrap().push(Presented {
+                    challenge: CHALLENGE,
+                    exporter,
+                    token_len: proof.token.len(),
+                    machine_hash: proof.machine_hash,
+                    proof_len: proof.proof.len(),
+                    bound: proof.proof.get(..64) == Some(&[CHALLENGE, exporter].concat()[..]),
+                });
+                peer.send_bncs(srv::RealmIdentityProof::Result { code: verdict }.into());
+                if verdict != RealmIdentityResult::Ok {
+                    return;
+                }
+                return serve_bncs(peer, mcp_port, log, 0);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The realm's MCP stream with a fresh `0xE4` join ticket per join.
+fn serve_ticketed_mcp(mut peer: Peer, connection: usize, log: Arc<Mutex<Vec<String>>>, join: (Vec<SocketAddr>, [u8; 32]), joins: Arc<AtomicUsize>) {
+    let blob = [&[0x84u8, 0x80][..], &[0xff; 11], &[2], &[0xff; 11], &[1], &[0x61 | 0x80, 0x80, 0x80, 0x80], &[1], &[0xff, 0xff]].concat();
+    while let Some((id, body)) = peer.next() {
+        let message = McpClient::decode(id, &body).unwrap();
+        log.lock().unwrap().push(format!("{connection}:{}", message.name()));
+        match message {
+            McpClient::Startup(_) => peer.send_mcp(msrv::Startup { result: 0 }.into()),
+            McpClient::CharList2(m) => peer.send_mcp(
+                msrv::CharList2 { requested: m.requested as u16, total: 1, characters: vec![msrv::Character2 { expiration: 0xffff_ffff, name: "PleaseWork".into(), statstring: CBytes(blob.clone()) }] }.into(),
+            ),
+            McpClient::CharLogon(_) => peer.send_mcp(msrv::CharLogon { result: 0 }.into()),
+            McpClient::Motd(_) => peer.send_mcp(msrv::Motd { unknown: 0, text: "madloop motd".into() }.into()),
+            McpClient::JoinGame(m) => {
+                let n = joins.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut endpoint = msrv::JoinGameEndpoint::new(m.request_id, join.0.clone(), join.1, d2_transport::JoinReach::Direct);
+                endpoint.ticket = vec![n as u8; TICKET_LEN];
+                peer.send_mcp(endpoint.into());
+                peer.send_mcp(msrv::JoinGame { request_id: m.request_id, game_token: 0x21, unknown: 0, game_server_ip: d2_bnet::wire::Ipv4([127, 0, 0, 1]), game_hash: 0x0bad_cafe, result: 0 }.into());
+                if connection == 1 {
+                    let _ = peer.stream.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// BNCS on the first stream of each connection, MCP on every later one, as the realm gateway lays them out.
 fn spawn_gateway(join_endpoint: Option<(Vec<SocketAddr>, [u8; 32])>, fixed_mcp_id: Option<usize>) -> Gateway {
+    spawn_gateway_with(Script { join_endpoint, fixed_mcp_id, ..Script::default() })
+}
+
+fn spawn_gateway_with(script: Script) -> Gateway {
     let (endpoint, listener, addr, fingerprint) = server(ALPN_GATEWAY);
     let connections = Arc::new(AtomicUsize::new(0));
     let (bncs_log, mcp_log) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
-    let (count, b, m) = (connections.clone(), bncs_log.clone(), mcp_log.clone());
+    let presented = Arc::new(Mutex::new(Vec::new()));
+    let (count, b, m, seen) = (connections.clone(), bncs_log.clone(), mcp_log.clone(), presented.clone());
     let accept_thread = std::thread::spawn(move || {
         let mcp_connections = Arc::new(AtomicUsize::new(0));
+        let joins = Arc::new(AtomicUsize::new(0));
         let mut conn_threads = Vec::new();
         while let Ok(conn) = listener.accept_conn() {
             count.fetch_add(1, Ordering::SeqCst);
-            let (b, m, mcps, join_endpoint) = (b.clone(), m.clone(), mcp_connections.clone(), join_endpoint.clone());
+            let exporter = conn.channel_binding().unwrap();
+            let (b, m, mcps, script, seen, joins) = (b.clone(), m.clone(), mcp_connections.clone(), script.clone(), seen.clone(), joins.clone());
             conn_threads.push(std::thread::spawn(move || {
                 let mut stream_threads = Vec::new();
                 while let Ok(stream) = conn.accept_bi() {
@@ -72,13 +205,22 @@ fn spawn_gateway(join_endpoint: Option<(Vec<SocketAddr>, [u8; 32])>, fixed_mcp_i
                     }
                     peer.mcp = peer.buffer[0] != 0xff;
                     if peer.mcp {
-                        let n = fixed_mcp_id.unwrap_or_else(|| mcps.fetch_add(1, Ordering::SeqCst) + 1);
+                        let n = script.fixed_mcp_id.unwrap_or_else(|| mcps.fetch_add(1, Ordering::SeqCst) + 1);
                         let log = m.clone();
-                        let target = join_endpoint.clone();
-                        stream_threads.push(std::thread::spawn(move || serve_mcp_with_endpoint(peer, n, log, target)));
+                        let target = script.join_endpoint.clone();
+                        if script.tickets {
+                            let (target, joins) = (target.expect("a ticketing gateway names its node"), joins.clone());
+                            stream_threads.push(std::thread::spawn(move || serve_ticketed_mcp(peer, n, log, target, joins)));
+                        } else {
+                            stream_threads.push(std::thread::spawn(move || serve_mcp_with_endpoint(peer, n, log, target)));
+                        }
                     } else {
                         let log = b.clone();
-                        stream_threads.push(std::thread::spawn(move || serve_bncs(peer, addr.port(), log, 0)));
+                        let (identity, delay, seen) = (script.identity, script.identity_delay, seen.clone());
+                        stream_threads.push(std::thread::spawn(move || match identity {
+                            Some(verdict) => serve_identity_bncs(peer, addr.port(), log, verdict, delay, exporter, seen),
+                            None => serve_bncs(peer, addr.port(), log, 0),
+                        }));
                     }
                 }
                 for handle in stream_threads {
@@ -90,7 +232,7 @@ fn spawn_gateway(join_endpoint: Option<(Vec<SocketAddr>, [u8; 32])>, fixed_mcp_i
             let _ = handle.join();
         }
     });
-    Gateway { endpoint, accept_thread: Some(accept_thread), addr, fingerprint, connections, bncs_log, mcp_log }
+    Gateway { endpoint, accept_thread: Some(accept_thread), addr, fingerprint, connections, bncs_log, mcp_log, presented }
 }
 
 /// Every join answer is preceded by the `0xE4` that names the game node.
@@ -222,4 +364,234 @@ fn a_quic_only_realm_join_without_the_node_endpoint_is_refused() {
 /// A gateway whose join answers carry no `0xE4`.
 fn gateway_without_endpoint() -> Gateway {
     spawn_gateway(None, Some(2))
+}
+
+fn client_config(gateway: &Gateway) -> (Config, Arc<QuicEndpoint>) {
+    let client = QuicEndpoint::client_default().unwrap();
+    let mut config = Config::new(gateway.addr);
+    config.timeout = TIMEOUT;
+    config.policy = TransportPolicy::QuicOnly;
+    config.trust = Some(ServerTrust::Pinned { fingerprint: gateway.fingerprint });
+    config.quic_endpoint = Some(Arc::clone(&client));
+    (config, client)
+}
+
+const PROBE: Duration = Duration::from_millis(200);
+
+/// The sign-in with the test prover, which fails the test when a challenge never comes and `challenged` is false.
+fn sign_in_with_test_identity(config: Config, challenged: bool) -> RealmResult<Realm> {
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    Realm::connect_with_identity(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx, |bncs| {
+        crate::realm_proof::complete_gateway_identity_with(bncs, PROBE, |nonce, exporter| {
+            assert!(challenged, "a gateway that sends no challenge is never answered");
+            test_presentation(nonce, exporter)
+        })
+    })
+}
+
+fn position(log: &[String], message: &str) -> usize {
+    log.iter().position(|m| m == message).unwrap_or_else(|| panic!("{message} missing in {log:?}"))
+}
+
+#[test]
+fn a_phase_two_gateway_gets_its_identity_proof_before_the_news_and_the_realm_logon() {
+    let (_node_endpoint, node_addr, node_fp, node) = game_node();
+    let gateway = spawn_gateway_with(Script { join_endpoint: Some((vec![node_addr], node_fp)), identity: Some(RealmIdentityResult::Ok), ..Script::default() });
+    let (config, client) = client_config(&gateway);
+    let mut realm = sign_in_with_test_identity(config, true).expect("sign-in through the identity proof");
+    let exporter = realm.bncs.quic_conn().unwrap().channel_binding().unwrap();
+
+    let presented = gateway.presented.lock().unwrap();
+    assert_eq!(*presented, [Presented { challenge: CHALLENGE, exporter, token_len: 64, machine_hash: [7; 20], proof_len: d2r::PROOF_SIZE, bound: true }]);
+    drop(presented);
+    let bncs = gateway.bncs_log.lock().unwrap().clone();
+    let proof = position(&bncs, "RealmIdentityProof");
+    assert!(position(&bncs, "LogonResponse2") < proof, "{bncs:?}");
+    for later in ["NewsInfo", "QueryRealms2", "LogonRealmEx"] {
+        assert!(proof < position(&bncs, later), "{later} came before the identity proof in {bncs:?}");
+    }
+
+    let (tx, replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let characters = realm.characters().expect("character list");
+    realm.send(&tx, characters);
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose and enter chat").is_none());
+    let _ = replies.try_iter().count();
+    let Reply::Joined(joined) = realm.join_game("quicgame", "", ReturnTo::Lobby, None).expect("game join") else { panic!("expected Joined") };
+    let target = take_quic_target(joined.generation).expect("a QUIC join sends its target beside the ticket");
+    let (name, class) = joined.ticket.character.clone().expect("the joined character");
+    let logon = GameLogon { game_hash: joined.ticket.game_hash, game_token: joined.ticket.game_token, character_class: class, locale: 0, character_name: &name };
+    let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(ProofPresentation::new(vec![0xAB; d2r::PROOF_SIZE], vec![0xCD; 64], [7; d2r::MACHINE_HASH_SIZE]));
+    let session = crate::realm_proof::connect_realm_quic_with(&target, &logon, Duration::from_secs(5), None, None, false, &[], &mut build).expect("QUIC game join");
+    drop(session);
+    node.join().unwrap();
+    assert_eq!(gateway.presented.lock().unwrap().len(), 1, "the join never asks for the identity again");
+    drop((realm, client));
+}
+
+#[test]
+fn every_identity_refusal_ends_the_sign_in_with_its_own_clear_text() {
+    let expected = [
+        (RealmIdentityResult::BadProof, "Battle.net identity verification failed. Please check your Battle.net login and try again."),
+        (RealmIdentityResult::BoundToAnotherIdentity, "This realm account is bound to another Battle.net identity."),
+        (RealmIdentityResult::Expired, "Battle.net identity verification expired. Please try signing in again."),
+        (RealmIdentityResult::NotRequired, "This realm refused the Battle.net identity proof because it was not required."),
+    ];
+    for (verdict, text) in expected {
+        let gateway = spawn_gateway_with(Script { identity: Some(verdict), ..Script::default() });
+        let (config, _client) = client_config(&gateway);
+        let error = sign_in_with_test_identity(config, true).err().expect("a refused identity ends the sign-in");
+        assert!(matches!(&error, RealmError::Refused { step: "realm identity", code, info: None } if *code == verdict.as_u32()), "{error:?}");
+        assert_eq!(describe(&error), text);
+        let notice = crate::realm_ui::refusals::notice(&error, &Default::default());
+        assert_eq!(notice, text);
+        assert_eq!(CloseCause::of(&error), CloseCause::Other);
+        assert!(matches!(closed(&error, &Default::default()), Reply::Closed(ref why, CloseCause::Other) if why == text));
+        let shown = format!("{error} {error:?}");
+        for secret in ["171", "205", "0xab", "0x11"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        let bncs = gateway.bncs_log.lock().unwrap().clone();
+        assert!(!bncs.iter().any(|m| matches!(m.as_str(), "NewsInfo" | "QueryRealms2" | "LogonRealmEx")), "{bncs:?}");
+        assert_eq!(gateway.presented.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn a_phase_two_gateway_refuses_a_client_without_a_battle_net_identity_in_actionable_words() {
+    let gateway = spawn_gateway_with(Script { identity: Some(RealmIdentityResult::Ok), ..Script::default() });
+    let (config, _client) = client_config(&gateway);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let error = Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+        .err()
+        .expect("no prepared login, no proof");
+    assert_eq!(describe(&error), crate::realm_proof::IDENTITY_REQUIRED_MESSAGE);
+    assert_eq!(CloseCause::of(&error), CloseCause::Other);
+    assert!(gateway.presented.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_phase_one_gateway_sends_no_challenge_and_the_sign_in_goes_on() {
+    let (_node_endpoint, node_addr, node_fp, _node) = game_node();
+    let gateway = gateway(node_addr, node_fp);
+    let (config, _client) = client_config(&gateway);
+    let started = std::time::Instant::now();
+    let mut realm = sign_in_with_test_identity(config, false).expect("a gateway without 0xE6 signs in");
+    assert!(started.elapsed() < TIMEOUT, "the probe waits only its own timeout");
+    assert!(realm.characters().is_ok());
+    assert!(gateway.presented.lock().unwrap().is_empty());
+    let bncs = gateway.bncs_log.lock().unwrap().clone();
+    assert!(!bncs.iter().any(|m| m == "RealmIdentityProof"), "{bncs:?}");
+}
+
+#[test]
+fn an_immediate_rejoin_on_the_same_gateway_connection_forwards_a_fresh_join_ticket() {
+    let (_node_endpoint, node_addr, node_fp, _node) = game_node();
+    let gateway = spawn_gateway_with(Script { join_endpoint: Some((vec![node_addr], node_fp)), identity: Some(RealmIdentityResult::Ok), tickets: true, ..Script::default() });
+    let (config, _client) = client_config(&gateway);
+    let mut realm = sign_in_with_test_identity(config, true).expect("sign-in through the identity proof");
+    let gateway_conn = realm.bncs.quic_conn().unwrap().conn_id();
+    let (tx, replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let characters = realm.characters().expect("character list");
+    realm.send(&tx, characters);
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose and enter chat").is_none());
+    let _ = replies.try_iter().count();
+
+    let Reply::Joined(first) = realm.join_game("quicgame", "", ReturnTo::Lobby, None).expect("first join") else { panic!("expected Joined") };
+    let target = take_quic_target(first.generation).expect("the first target");
+    assert_eq!(target.ticket, Some(vec![1; TICKET_LEN]));
+
+    let t = std::time::Instant::now();
+    while !realm.mcp_dropped {
+        realm.idle_pump().expect("an MCP close during the game keeps the session");
+        assert!(t.elapsed() < Duration::from_secs(10), "the MCP close was not seen");
+    }
+    let returned = realm.game_ended(first.generation, None, &rx, &tx, &mut later).expect("a return reply");
+    assert!(matches!(returned, Reply::GameReturned(_)), "{returned:?}");
+
+    let Reply::Joined(second) = realm.join_game("quicgame", "", ReturnTo::Lobby, None).expect("second join") else { panic!("expected Joined") };
+    let target = take_quic_target(second.generation).expect("the second target");
+    assert_eq!(target.ticket, Some(vec![2; TICKET_LEN]), "the second join forwards its own ticket");
+    assert_eq!(realm.bncs.quic_conn().unwrap().conn_id(), gateway_conn);
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(gateway.presented.lock().unwrap().len(), 1, "one identity proof for the whole connection");
+    let mcp = gateway.mcp_log.lock().unwrap().clone();
+    assert_eq!(mcp, ["1:Startup", "1:CharList2", "1:CharLogon", "1:Motd", "1:JoinGame", "2:Startup", "2:CharLogon", "2:Motd", "2:JoinGame"]);
+}
+
+#[test]
+fn delayed_phase_two_identity_challenge_completes_before_later_bncs_frames() {
+    let (_node_endpoint, node_addr, node_fp, _node) = game_node();
+    // Simulate a delayed 0xE6 challenge (> 500 ms) arriving under WAN jitter.
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![node_addr], node_fp)),
+        identity: Some(RealmIdentityResult::Ok),
+        identity_delay: Duration::from_millis(600),
+        ..Script::default()
+    });
+    let (config, _client) = client_config(&gateway);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let realm = Realm::connect_with_identity(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx, |bncs| {
+        crate::realm_proof::complete_gateway_identity_with_policy(
+            bncs,
+            crate::realm_proof::GATEWAY_IDENTITY_PROBE_TIMEOUT,
+            true,
+            test_presentation,
+        )
+    })
+    .expect("delayed 0xE6 challenge completes cleanly");
+    let bncs = gateway.bncs_log.lock().unwrap().clone();
+    let proof = position(&bncs, "RealmIdentityProof");
+    assert!(position(&bncs, "LogonResponse2") < proof, "{bncs:?}");
+    for later in ["NewsInfo", "QueryRealms2", "LogonRealmEx"] {
+        assert!(proof < position(&bncs, later), "{later} arrived before delayed 0xE6 in {bncs:?}");
+    }
+    drop(realm);
+}
+
+#[test]
+fn require_identity_mode_fails_closed_when_gateway_never_challenges() {
+    let gateway = spawn_gateway_with(Script::default());
+    let (mut config, _client) = client_config(&gateway);
+    config.timeout = Duration::from_millis(250);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let error = Realm::connect_with_identity(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx, |bncs| {
+        crate::realm_proof::complete_gateway_identity_with_policy(bncs, Duration::from_millis(50), true, test_presentation)
+    })
+    .err()
+    .expect("require_identity must fail closed when no 0xE6 challenge arrives");
+    assert!(matches!(error, RealmError::Timeout { step: "realm identity challenge" }), "{error:?}");
+}
+
+#[test]
+fn post_create_account_surfaces_identity_refusal_and_notes_account_exists() {
+    let gateway = spawn_gateway_with(Script { identity: Some(RealmIdentityResult::BoundToAnotherIdentity), ..Script::default() });
+    let (config, _client) = client_config(&gateway);
+    let mut bncs = BncsSession::connect(config).expect("connect to Phase 2 gateway");
+    bncs.create_account("newacc", "secret12").expect("account creation succeeds");
+    let logon = bncs.logon("newacc", "secret12");
+    let err = crate::realm_ui::login::finish_created_account_session(&mut bncs, logon, "new@example.com", false, |bncs| {
+        crate::realm_proof::complete_gateway_identity_with(bncs, PROBE, test_presentation)
+    })
+    .expect_err("post-create identity refusal must not be swallowed");
+    assert!(err.starts_with("Account created, but e-mail registration was skipped:"), "{err}");
+    assert!(err.contains("This realm account is bound to another Battle.net identity."), "{err}");
+    let bncs_log = gateway.bncs_log.lock().unwrap().clone();
+    assert!(!bncs_log.iter().any(|m| m == "SetEmail"), "SID_SETEMAIL must not be sent after refused 0xE6: {bncs_log:?}");
+}
+
+#[test]
+fn cmd_debug_redacts_game_passwords() {
+    let fixture = ["game", "pass", "marker"].join("-");
+    let join = Cmd::JoinGame { name: "g1".into(), password: fixture.clone(), timing: None };
+    let text = format!("{join:?}");
+    assert!(text.contains("g1") && text.contains("has_password: true"), "{text}");
+    assert!(!text.contains(&fixture), "game pass leaked in Cmd Debug: {text}");
 }

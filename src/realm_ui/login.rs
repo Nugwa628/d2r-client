@@ -483,45 +483,78 @@ pub(super) fn validate_create_account(account: &str, password: &str, email: &str
 /// a valid e-mail address.
 pub(super) fn create_account(server: &str, account: &str, password: String, email: &str, classic: ClassicAuth) -> Result<(), String> {
     validate_create_account(account, &password, email)?;
-    let run = || -> Result<(), (RealmError, bool)> {
-        let mut bncs = super::worker::connect_gateway(server, classic).map_err(|e| (e, false))?;
-        let nls = bncs.logon_type() != 0; // 0 selects SID_CREATEACCOUNT2, otherwise SID_AUTH_ACCOUNTCREATE.
-        bncs.create_account(account, &password).map(|_| ()).map_err(|e| (e, nls))?;
-        // 1.14d BNCS SID_SETEMAIL (0x59) binds an address to the logged-on account only, so log on
-        // immediately on the same session and send the validated non-empty e-mail without prompting again.
-        match bncs.logon(account, &password) {
-            Ok(()) => {
-                let mut asked = bncs.take_email_request();
-                if !asked {
-                    let _ = bncs.pump(std::time::Duration::from_millis(50));
-                    asked = bncs.take_email_request();
-                }
-                if let Err(e) = bncs.set_email(email) {
-                    if asked {
-                        return Err((e, nls));
-                    }
-                } else {
-                    // Let servers such as PvPGN persist SID_SETEMAIL before closing. Gateways that do not
-                    // implement SID_SETEMAIL (such as local d2-gateway) may close the socket on 0x59, which
-                    // is harmless because the account is already created.
-                    let _ = bncs.pump(std::time::Duration::from_millis(200));
-                }
-                crate::realm_proof::finish_quic_bncs(&mut bncs);
+    let mut bncs = super::worker::connect_gateway(server, classic).map_err(|e| create_text(&e, false))?;
+    let nls = bncs.logon_type() != 0; // 0 selects SID_CREATEACCOUNT2, otherwise SID_AUTH_ACCOUNTCREATE.
+    bncs.create_account(account, &password).map(|_| ()).map_err(|e| create_text(&e, nls))?;
+    // 1.14d BNCS SID_SETEMAIL (0x59) binds an address to the logged-on account only, so log on
+    // immediately on the same session and send the validated non-empty e-mail without prompting again.
+    let logon = bncs.logon(account, &password);
+    drop(password);
+    finish_created_account_session(
+        &mut bncs,
+        logon,
+        email,
+        nls,
+        crate::realm_proof::complete_gateway_identity,
+    )
+}
+
+/// Runs post-create identity verification and `SID_SETEMAIL` after `SID_CREATEACCOUNT2` already succeeded.
+/// A refused or failed identity proof is never swallowed: it tells the user the account exists while surfacing
+/// why identity binding and e-mail registration did not complete.
+pub(super) fn finish_created_account_session(
+    bncs: &mut d2_bnet::session::BncsSession,
+    logon: d2_bnet::session::RealmResult<()>,
+    email: &str,
+    nls: bool,
+    mut complete_identity: impl FnMut(&mut d2_bnet::session::BncsSession) -> d2_bnet::session::RealmResult<()>,
+) -> Result<(), String> {
+    match logon {
+        Ok(()) => {
+            if let Err(e) = complete_identity(bncs) {
+                eprintln!("realm account: post-create identity verification failed ({e})");
+                return Err(post_create_identity_text(&e));
             }
-            Err(e) => {
-                eprintln!("realm account: post-create logon skipped SID_SETEMAIL on this session ({e})");
+            let mut asked = bncs.take_email_request();
+            if !asked {
+                let _ = bncs.pump(std::time::Duration::from_millis(50));
+                asked = bncs.take_email_request();
             }
+            if let Err(e) = bncs.set_email(email) {
+                if asked {
+                    return Err(create_text(&e, nls));
+                }
+            } else {
+                // Let servers such as PvPGN persist SID_SETEMAIL before closing. Gateways that do not
+                // implement SID_SETEMAIL (such as local d2-gateway) may close the socket on 0x59, which
+                // is harmless because the account is already created.
+                let _ = bncs.pump(std::time::Duration::from_millis(200));
+            }
+            crate::realm_proof::finish_quic_bncs(bncs);
+            Ok(())
         }
-        Ok(())
+        Err(e) => {
+            eprintln!("realm account: post-create logon skipped SID_SETEMAIL on this session ({e})");
+            Ok(())
+        }
+    }
+}
+
+fn post_create_identity_text(e: &RealmError) -> String {
+    let reason = match e {
+        RealmError::Io(_) | RealmError::Timeout { .. } | RealmError::Closed => {
+            "Connection to the realm was lost during Battle.net identity verification.".into()
+        }
+        other => super::worker::describe(other),
     };
-    run().map_err(|(e, nls)| create_text(&e, nls))
+    format!("Account created, but e-mail registration was skipped: {reason}")
 }
 
 /// `nls`: the session's logon type is NLS (SID_AUTH_ACCOUNTCREATE), where codes 7 and 8 mean other things.
 fn create_text(e: &RealmError, nls: bool) -> String {
     match e {
         // A refused version check, whose codes overlap the account-creation codes
-        RealmError::Refused { step: "version check", .. } => super::worker::describe(e),
+        RealmError::Refused { step: "version check" | "realm identity", .. } => super::worker::describe(e),
         RealmError::Refused { code, .. } => match *code {
             ac::NLS_NAME_TOO_SHORT if nls => "@stratleasttwochars".into(),
             ac::NLS_INVALID_CHARACTERS if nls => "The account name contains invalid characters.".into(),
@@ -860,6 +893,43 @@ mod tests {
         assert_eq!(create_text(&version, false), "The realm did not accept this client's Diablo II 1.14d version answer. (code 0x001)");
         assert_eq!(text(RealmError::Refused { step: "version check", code: 0x200, info: None }), "The realm asks for a valid classic CD key. This client does not send CD keys. (code 0x200)");
         assert_eq!(sign_in_text("   ", &CloseCause::Other), "Connection to the realm was lost.");
+    }
+
+    #[test]
+    fn realm_identity_refusals_reach_the_sign_in_screen_in_clear_words() {
+        let identity = |code| RealmError::Refused { step: "realm identity", code, info: None };
+        let shown = |e: &RealmError| sign_in_text(&crate::realm_ui::refusals::notice(e, &Default::default()), &CloseCause::of(e));
+        let expected = [
+            (1, "Battle.net identity verification failed. Please check your Battle.net login and try again."),
+            (2, "This realm account is bound to another Battle.net identity."),
+            (3, "Battle.net identity verification expired. Please try signing in again."),
+            (4, "This realm refused the Battle.net identity proof because it was not required."),
+            (9, "Battle.net identity verification was refused by the realm."),
+        ];
+        for (code, text) in expected {
+            let e = identity(code);
+            assert_eq!(CloseCause::of(&e), CloseCause::Other);
+            assert_eq!(shown(&e), text);
+            assert_eq!(create_text(&e, false), text);
+            assert_eq!(create_text(&e, true), text);
+            assert_eq!(
+                post_create_identity_text(&e),
+                format!("Account created, but e-mail registration was skipped: {text}")
+            );
+            assert!(!text.starts_with('@') && !text.contains("0x"), "{text}");
+        }
+        // The local no-identity texts are shown as written, not as a protocol error.
+        for message in [crate::realm_proof::IDENTITY_REQUIRED_MESSAGE, d2_gs::d2r::SESSION_EXPIRED_MESSAGE] {
+            let e = RealmError::Protocol(message.into());
+            assert_eq!(shown(&e), message);
+            assert_eq!(
+                post_create_identity_text(&e),
+                format!("Account created, but e-mail registration was skipped: {message}")
+            );
+        }
+        assert!(
+            post_create_identity_text(&RealmError::Closed).starts_with("Account created, but e-mail registration was skipped:")
+        );
     }
 
     #[test]

@@ -62,6 +62,14 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
+mod gateway_identity;
+pub use gateway_identity::{
+    ENV_REQUIRE_IDENTITY, GATEWAY_IDENTITY_PROBE_TIMEOUT, GatewayIdentityPresentation, IDENTITY_REQUIRED_MESSAGE,
+    complete_gateway_identity, is_identity_notice, realm_identity_refusal_text,
+};
+#[cfg(feature = "quic")]
+pub use gateway_identity::{complete_gateway_identity_with, complete_gateway_identity_with_policy};
+
 mod quic;
 pub use quic::{
     ENV_CA_CERT, ENV_SPKI_PINS, ENV_TRANSPORT, EnvVar, HandoffQuicPlan, MAX_NODE_CANDIDATES, MAX_SPKI_PINS, PendingQuic, QuicCliOptions, QuicEnv, QuicPresetDefaults,
@@ -71,7 +79,7 @@ pub use quic::{
     connect_realm_quic, finish_quic_bncs, finish_quic_leave, gateway_endpoint_lost, preflight_gateway,
     plan_handoff_quic, preflight_gateway_with_preset, same_realm,
     proof_wanted as quic_proof_wanted, realm_dial, recover_gateway_endpoint, settings as quic_settings,
-    startup_target as quic_startup_target, transport_policy, with_settings_for_test,
+    startup_target as quic_startup_target, TicketJoinError, ticket_join_error, transport_policy, with_settings_for_test,
 };
 #[cfg(feature = "quic")]
 pub use quic::{BuildPresentation, connect_realm_quic_with};

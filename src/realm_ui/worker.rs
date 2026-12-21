@@ -231,7 +231,6 @@ fn retry_realm_logon<S, T>(
     }
 }
 
-#[derive(Debug)]
 pub enum Cmd {
     CreateCharacter(NewCharacter),
     /// Reconcile the offline roster without retrying a previous write.
@@ -278,6 +277,76 @@ pub enum Cmd {
     /// Join the TCP/IP game at `address` (`host[:port]`) with a local character
     JoinTcpip { character: String, address: String },
     Quit,
+}
+
+impl std::fmt::Debug for Cmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CreateCharacter(c) => f.debug_tuple("CreateCharacter").field(&c.name).finish(),
+            Self::RefreshWarlocks { generation } => f.debug_struct("RefreshWarlocks").field("generation", generation).finish(),
+            Self::CreateWarlock { generation, name, class, edition, .. } => f
+                .debug_struct("CreateWarlock")
+                .field("generation", generation)
+                .field("name", name)
+                .field("class", class)
+                .field("edition", edition)
+                .finish_non_exhaustive(),
+            Self::DeleteCharacter(n) => f.debug_tuple("DeleteCharacter").field(n).finish(),
+            Self::ConvertCharacter(n) => f.debug_tuple("ConvertCharacter").field(n).finish(),
+            Self::ChooseCharacter(n) => f.debug_tuple("ChooseCharacter").field(n).finish(),
+            Self::PlayPrivate { character, difficulty, .. } => {
+                f.debug_struct("PlayPrivate").field("character", character).field("difficulty", difficulty).finish_non_exhaustive()
+            }
+            Self::PlayPrivateZones { character, difficulty, terror_zones, .. } => f
+                .debug_struct("PlayPrivateZones")
+                .field("character", character)
+                .field("difficulty", difficulty)
+                .field("terror_zones", terror_zones)
+                .finish_non_exhaustive(),
+            Self::BackToCharacters => f.write_str("BackToCharacters"),
+            Self::ListGames => f.write_str("ListGames"),
+            Self::GameDetails(n) => f.debug_tuple("GameDetails").field(n).finish(),
+            Self::CreateGame(g) => f
+                .debug_struct("CreateGame")
+                .field("name", &g.name)
+                .field("has_password", &!g.password.is_empty())
+                .finish_non_exhaustive(),
+            Self::CreateGameZones { character, game, terror_zones } => f
+                .debug_struct("CreateGameZones")
+                .field("character", character)
+                .field("name", &game.name)
+                .field("has_password", &!game.password.is_empty())
+                .field("terror_zones", terror_zones)
+                .finish_non_exhaustive(),
+            Self::CancelCreate => f.write_str("CancelCreate"),
+            Self::JoinGame { name, password, .. } => f
+                .debug_struct("JoinGame")
+                .field("name", name)
+                .field("has_password", &!password.is_empty())
+                .finish_non_exhaustive(),
+            Self::GameEnded { generation, confirmed_act } => {
+                f.debug_struct("GameEnded").field("generation", generation).field("confirmed_act", confirmed_act).finish()
+            }
+            Self::Chat(_) => f.write_str("Chat(..)"),
+            Self::JoinChannel(c) => f.debug_tuple("JoinChannel").field(c).finish(),
+            Self::Friends => f.write_str("Friends"),
+            Self::AddFriend(a) => f.debug_tuple("AddFriend").field(a).finish(),
+            Self::RemoveFriend(a) => f.debug_tuple("RemoveFriend").field(a).finish(),
+            Self::Ladder { ladder, start } => f.debug_struct("Ladder").field("ladder", ladder).field("start", start).finish(),
+            Self::Lobby(cmd) => f.debug_tuple("Lobby").field(cmd).finish(),
+            Self::Email(addr) => f.debug_struct("Email").field("provided", &addr.is_some()).finish(),
+            Self::HostTcpip { character, difficulty, public, port, terror_zones } => f
+                .debug_struct("HostTcpip")
+                .field("character", character)
+                .field("difficulty", difficulty)
+                .field("public", public)
+                .field("port", port)
+                .field("terror_zones", terror_zones)
+                .finish(),
+            Self::JoinTcpip { character, address } => f.debug_struct("JoinTcpip").field("character", character).field("address", address).finish(),
+            Self::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 /// One roster character's statstring appearance (the 3D stage's hero, `stage`).
@@ -542,6 +611,8 @@ pub fn describe(e: &RealmError) -> String {
         RealmError::Protocol(m) if unsupported_check(m) => unsupported_check_text(m),
         // A local RotW refusal, not a fault of the realm.
         RealmError::Protocol(m) if m == crate::ruleset::ROTW_UNAVAILABLE => m.clone(),
+        RealmError::Protocol(m) if crate::realm_proof::is_identity_notice(m) => m.clone(),
+        RealmError::Refused { step: "realm identity", code, .. } => crate::realm_proof::realm_identity_refusal_text(*code).to_owned(),
         RealmError::Refused { step, code, info } => match info {
             Some(i) => format!("The realm refused the {step} (code 0x{code:02x}): {i}"),
             None => format!("The realm refused the {step} (code 0x{code:02x})."),
@@ -892,12 +963,30 @@ impl Realm {
         rx: &Receiver<Cmd>,
         tx: &Sender<Reply>,
     ) -> RealmResult<Self> {
+        Self::connect_with_identity(config, server, account, password, create_account, require_email, initial_email, rx, tx, crate::realm_proof::complete_gateway_identity)
+    }
+
+    /// [`Self::connect_with_config`] with the gateway identity step (`0xE6`, right behind the account logon) of the caller.
+    #[allow(clippy::too_many_arguments)]
+    fn connect_with_identity(
+        config: Config,
+        server: &str,
+        account: &str,
+        password: String,
+        create_account: bool,
+        require_email: bool,
+        initial_email: Option<&str>,
+        rx: &Receiver<Cmd>,
+        tx: &Sender<Reply>,
+        identity: impl FnOnce(&mut BncsSession) -> RealmResult<()>,
+    ) -> RealmResult<Self> {
         let _ = tx.send(Reply::Status(format!("Connecting to {server}")));
         let mut bncs = BncsSession::connect(config.clone())?;
         let created = if create_account { bncs.create_account(account, &password).map(|_| ()) } else { Ok(()) };
         let signed_in = created.and_then(|()| bncs.logon(account, &password));
         drop(password);
         signed_in?;
+        identity(&mut bncs)?;
         super::account::email_request(&mut bncs, rx, tx, require_email, initial_email)?; // The e-mail address request
         // Request the news after logon.
         // SOURCE (public documentation, BNETDocs SID_NEWS_INFO): the entry with timestamp 0 is the message of the day.

@@ -770,6 +770,62 @@ pub(super) fn wire_profile(mode: Option<RealmProofProfileMode>, base_native: Opt
     super::wire_profile_for_mode(mode, Some(native))
 }
 
+/// Why a ticketed QUIC join ended before the game. The text is the player-facing reason and never holds ticket bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketJoinError {
+    /// The ticket is empty or longer than [`d2_transport::preface::MAX_TICKET_LEN`]; nothing was dialed or written.
+    Invalid,
+    /// The node closed the stream right after the preface, before its `0xED` challenge.
+    Refused,
+    /// `--no-realm-proof` cannot carry a ticket.
+    NeedsProof,
+}
+
+impl std::fmt::Display for TicketJoinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid => write!(f, "the join ticket is empty or longer than {} bytes", d2_transport::preface::MAX_TICKET_LEN),
+            Self::Refused => f.write_str("Join ticket expired or was refused by the game server \u{2014} please try joining again."),
+            Self::NeedsProof => f.write_str("a join ticket needs the realm proof; drop --no-realm-proof"),
+        }
+    }
+}
+
+impl std::error::Error for TicketJoinError {}
+
+/// The ticket join reason carried by `error`, if it came from a ticketed QUIC join.
+pub fn ticket_join_error(error: &io::Error) -> Option<TicketJoinError> {
+    error.get_ref()?.downcast_ref::<TicketJoinError>().copied()
+}
+
+/// A join ticket must be absent or fit the preface (`1..=MAX_TICKET_LEN` bytes); checked before any dial or write.
+#[cfg(any(feature = "quic", test))]
+fn validate_join_ticket(ticket: Option<&[u8]>) -> io::Result<()> {
+    match ticket {
+        Some(bytes) if bytes.is_empty() || bytes.len() > d2_transport::preface::MAX_TICKET_LEN => {
+            Err(io::Error::new(ErrorKind::InvalidInput, TicketJoinError::Invalid))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A stream the node closed after receiving the preface and before sending its `0xED` challenge is how a node refuses
+/// a ticket at Stage A; the I/O error kind stays intact.
+#[cfg(any(feature = "quic", test))]
+fn stage_a_ticket_refusal(error: ModNegotiationError) -> ModNegotiationError {
+    match error {
+        ModNegotiationError::Io(io_error)
+            if matches!(
+                io_error.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe
+            ) =>
+        {
+            ModNegotiationError::Io(io::Error::new(io_error.kind(), TicketJoinError::Refused))
+        }
+        other => other,
+    }
+}
+
 /// How a QUIC join proves the realm login: the startup-prepared login, or a test's own presentation.
 #[cfg(any(feature = "quic", test))]
 pub type BuildPresentation<'a> = &'a mut dyn FnMut(&ProofChallenge, &[u8; 32]) -> Result<ProofPresentation, ProofNegotiationError>;
@@ -788,18 +844,26 @@ pub(super) fn join_over_stream(
     installed_mods: &[ClientModEntry],
     build: BuildPresentation<'_>,
 ) -> Result<Session, ModNegotiationError> {
+    validate_join_ticket(ticket)?;
+    let ticketed = ticket.is_some();
+    let mut preface_written = false;
+    let mut proof_began = false;
     let negotiated = d2_gs::d2gs::write_gs_preface(&mut stream, ticket).map_err(ModNegotiationError::Io).and_then(|()| {
-        d2_gs::d2r::negotiate_client_proof_and_mods(&mut stream, wire, installed_mods, |challenge| build(challenge, &channel_binding))
-            .map_err(|error| match error {
-                d2_gs::d2r::ProofAndModsError::Proof(error) => ModNegotiationError::Io(super::proof_negotiation_error_to_io(error)),
-                d2_gs::d2r::ProofAndModsError::Mods(error) => error,
-            })
+        preface_written = true;
+        d2_gs::d2r::negotiate_client_proof_and_mods(&mut stream, wire, installed_mods, |challenge| {
+            proof_began = true;
+            build(challenge, &channel_binding)
+        })
+        .map_err(|error| match error {
+            d2_gs::d2r::ProofAndModsError::Proof(error) => ModNegotiationError::Io(super::proof_negotiation_error_to_io(error)),
+            d2_gs::d2r::ProofAndModsError::Mods(error) => error,
+        })
     });
     let outcome = match negotiated {
         Ok(outcome) => outcome,
         Err(error) => {
             let _ = stream.finish_and_drain(FAILED_JOIN_DRAIN);
-            return Err(error);
+            return Err(if ticketed && preface_written && !proof_began { stage_a_ticket_refusal(error) } else { error });
         }
     };
     if expected_base.is_some_and(|expected| outcome.base_profile != expected) {
@@ -863,6 +927,7 @@ pub fn connect_realm_quic_with(
     build: BuildPresentation<'_>,
 ) -> Result<Session, ModNegotiationError> {
     let wire = wire_profile(mode, base_native, stash)?;
+    validate_join_ticket(target.ticket.as_deref())?;
     let (stream, binding) = open_game_stream(target, timeout)?;
     join_over_stream(stream, binding, target.ticket.as_deref(), logon, wire, base_native, installed_mods, build)
 }
@@ -878,7 +943,7 @@ fn connect_without_proof(
     installed_mods: &[ClientModEntry],
 ) -> Result<Session, ModNegotiationError> {
     if target.ticket.is_some() {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "a join ticket needs the realm proof; drop --no-realm-proof").into());
+        return Err(io::Error::new(ErrorKind::InvalidInput, TicketJoinError::NeedsProof).into());
     }
     let (stream, _) = open_game_stream(target, timeout)?;
     match (base_native, stash) {

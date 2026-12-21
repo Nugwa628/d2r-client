@@ -235,6 +235,30 @@ pub fn changes_friends(text: &str) -> bool {
         && words.next().is_some()
 }
 
+/// Shown when a realm game server ends the session without a player exit or a server reason (D8: the player rejoins).
+pub const GAME_SERVER_ENDED_NOTICE: &str = "Game server session ended; your character was saved. You can rejoin or create a new game.";
+/// Shown when the node closes a ticketed QUIC join stream after the preface and before its proof challenge.
+pub const TICKET_REFUSED_NOTICE: &str = "Join ticket expired or was refused by the game server \u{2014} please try joining again.";
+
+/// The notice of a failed realm QUIC join (a ticket, the proof or the identity refusal), `None` for any other error.
+pub(crate) fn quic_logon_notice(error: &std::io::Error) -> Option<String> {
+    use crate::realm_proof::TicketJoinError;
+    use std::io::ErrorKind;
+    match crate::realm_proof::ticket_join_error(error) {
+        Some(TicketJoinError::Refused) => Some(TICKET_REFUSED_NOTICE.to_owned()),
+        Some(TicketJoinError::Invalid | TicketJoinError::NeedsProof) => Some(error.to_string()),
+        // The proof's own rejection text (`format_proof_rejection`) already says what to do.
+        None => matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::WouldBlock)
+            .then(|| error.to_string()),
+    }
+}
+
+/// True when `error` is the game connection itself ending (a disconnect, reset, abort or timeout), not a protocol fault.
+pub(crate) fn is_transport_loss(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected, TimedOut, UnexpectedEof};
+    matches!(error.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected | TimedOut)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +391,35 @@ mod tests {
             assert_eq!(slots(k), Some(*args), "{k}");
         }
         println!("refusals: {} installed keys checked", keys.len());
+    }
+
+    #[test]
+    fn quic_join_errors_take_the_ticket_notices_and_other_errors_stay_unclassified() {
+        use crate::realm_proof::TicketJoinError;
+        use std::io::{Error, ErrorKind};
+        let typed = |kind, why| Error::new(kind, why);
+        assert_eq!(quic_logon_notice(&typed(ErrorKind::UnexpectedEof, TicketJoinError::Refused)).as_deref(), Some(TICKET_REFUSED_NOTICE));
+        let proof = typed(ErrorKind::InvalidInput, TicketJoinError::NeedsProof);
+        assert_eq!(quic_logon_notice(&proof).as_deref(), Some("a join ticket needs the realm proof; drop --no-realm-proof"));
+        assert!(quic_logon_notice(&typed(ErrorKind::InvalidInput, TicketJoinError::Invalid)).unwrap().contains("1014 bytes"));
+        // a proof or identity refusal keeps the server's own reason
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::Unsupported, ErrorKind::WouldBlock] {
+            assert_eq!(quic_logon_notice(&Error::new(kind, "no entitlement")).as_deref(), Some("no entitlement"));
+        }
+        // transport faults and 0xB4 refusals are not ticket errors
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionRefused, ErrorKind::UnexpectedEof] {
+            assert_eq!(quic_logon_notice(&Error::new(kind, "x")), None);
+        }
+    }
+
+    #[test]
+    fn transport_loss_covers_disconnects_and_not_protocol_faults() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::UnexpectedEof, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::BrokenPipe, ErrorKind::TimedOut] {
+            assert!(is_transport_loss(&Error::new(kind, "quinn")), "{kind:?}");
+        }
+        for kind in [ErrorKind::InvalidData, ErrorKind::PermissionDenied, ErrorKind::ConnectionRefused] {
+            assert!(!is_transport_loss(&Error::new(kind, "x")), "{kind:?}");
+        }
     }
 }

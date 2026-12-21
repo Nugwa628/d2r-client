@@ -66,6 +66,8 @@ struct Active {
     checked: Option<Checked>,
     /// The joined character's expansion flag (roster row), for the 0xB4 refusal text.
     expansion: bool,
+    /// The realm game rides a QUIC join target (never single player, LAN or a TCP/IP game).
+    is_quic: bool,
 }
 
 // Only a generation that accepted LogonConfirmed and FirstWorldPresented can
@@ -112,6 +114,39 @@ pub(super) fn logon_refusal(tcpip: bool, error: &std::io::Error, expansion: bool
     }
     let code = crate::open_game::refusal_code(error)?;
     Some(super::refusals::system_error(code, expansion, &error.to_string()))
+}
+
+/// What a finished game network needs to say why it ended.
+pub(super) struct FinishedContext {
+    pub tcpip: bool,
+    pub quic: bool,
+    pub expansion: bool,
+    pub requested_in_play: bool,
+    pub notice_set: bool,
+}
+
+/// The notice of a finished game network, `None` when the game ended as the player asked or a reason is already
+/// shown. A realm QUIC game the server ended unasked gets the D8 text; the window still drains and returns to the
+/// lobby (or character select) so the player can rejoin at once.
+pub(super) fn finished_notice(cx: &FinishedContext, outcome: AttachedNetworkOutcome) -> Option<String> {
+    let realm_quic = cx.quic && !cx.tcpip;
+    let unprompted = !cx.requested_in_play && !cx.notice_set;
+    match outcome {
+        AttachedNetworkOutcome::FaultBeforeD2gs => Some("The diagnostic game connection stopped before logon.".into()),
+        AttachedNetworkOutcome::Panicked => Some("the gameplay network worker stopped unexpectedly".into()),
+        AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Logon, error } => logon_refusal(cx.tcpip, &error, cx.expansion)
+            .or_else(|| if realm_quic { super::refusals::quic_logon_notice(&error) } else { None }),
+        AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Session, error }
+            if realm_quic && super::refusals::is_transport_loss(&error) =>
+        {
+            unprompted.then(|| super::refusals::GAME_SERVER_ENDED_NOTICE.to_owned())
+        }
+        AttachedNetworkOutcome::Failed { error, .. } => Some(error.to_string()),
+        AttachedNetworkOutcome::Ended { sent_leave: false } if realm_quic && unprompted => {
+            Some(super::refusals::GAME_SERVER_ENDED_NOTICE.to_owned())
+        }
+        _ => None,
+    }
 }
 
 /// The end reason of a presenter whose game ended before attachment (`None` inside: no reason), closing its window
@@ -188,6 +223,7 @@ impl Embedded {
             .is_none_or(|(row, _)| row.expansion);
         // The QUIC target of a realm join travels beside the unchanged ticket; local games have none.
         let quic = super::worker::take_quic_target(joined.generation);
+        let is_quic = quic.is_some();
         let Ok(start) = self.session.accept(joined.ticket, origin) else {
             // The realm fence prevents another accepted ticket while this window is occupied.
             return;
@@ -220,7 +256,7 @@ impl Embedded {
             id: start.id, key, link, game_link: Some(game_link),
             start: None, presenter: None, stage_detached: false, realm_surface_released: false,
             presenter_drained: false, confirmed_preview_act: None, attach_attempted: false, timing: joined.timing, checked: flow,
-            expansion,
+            expansion, is_quic,
         });
         // Start D2GS off-thread before making a potentially expensive loading frame.
         let (network_start, absent) = if app.render_lease.is_some() {
@@ -425,7 +461,7 @@ impl Embedded {
                 AttachedNetworkEvent::Finished { id: finished, outcome, d2gs_logon_attempts } if finished == id => {
                     let run = self.active.as_mut().expect("active handoff");
                     run.exit.finish(&outcome);
-                    let expansion = run.expansion;
+                    let (expansion, quic, requested_in_play) = (run.expansion, run.is_quic, run.exit.requested_in_play);
                     let witness_outcome = match &outcome {
                         AttachedNetworkOutcome::FaultBeforeD2gs => Some("fault_before_d2gs"),
                         AttachedNetworkOutcome::Ended { .. } => Some("ended"),
@@ -434,19 +470,17 @@ impl Embedded {
                     if let (true, Some(outcome), Some(attempts)) = (app.witness.is_some(), witness_outcome, d2gs_logon_attempts) {
                         self.mark_active(app, "network_drained", json!({"joined": true, "outcome": outcome, "d2gs_logon_attempts": attempts}));
                     }
-                    let failure = match outcome {
-                        AttachedNetworkOutcome::FaultBeforeD2gs => Some("The diagnostic game connection stopped before logon.".into()),
-                        AttachedNetworkOutcome::Failed { phase, error } => {
-                            eprintln!("d2r-client realm: attached gameplay {phase:?}: {error}");
-                            if phase == AttachedNetworkPhase::Logon {
-                                logon_refusal(app.front.select.tcpip.is_some(), &error, expansion)
-                            } else {
-                                Some(error.to_string())
-                            }
-                        }
-                        AttachedNetworkOutcome::Panicked => Some("the gameplay network worker stopped unexpectedly".into()),
-                        _ => None,
+                    if let AttachedNetworkOutcome::Failed { phase, error } = &outcome {
+                        eprintln!("d2r-client realm: attached gameplay {phase:?}: {error}");
+                    }
+                    let cx = FinishedContext {
+                        tcpip: app.front.select.tcpip.is_some(),
+                        quic,
+                        expansion,
+                        requested_in_play,
+                        notice_set: app.front.notice.is_some(),
                     };
+                    let failure = finished_notice(&cx, outcome);
                     if let Some(error) = failure
                         && app.front.screen != Screen::Closed
                     {
@@ -993,5 +1027,103 @@ fn draw_loading(app: &mut App, game: WitnessGame) {
     gfx.queue.present(frame);
     if let Some(trace) = app.witness.as_mut() {
         trace.mark(&gfx.window, Some(game), "loading_presented", json!({"present_returned": true}));
+    }
+}
+
+#[cfg(test)]
+mod finished_notice_tests {
+    use super::*;
+    use crate::realm_proof::TicketJoinError;
+    use super::super::refusals::{GAME_SERVER_ENDED_NOTICE, TICKET_REFUSED_NOTICE};
+    use std::io::{Error, ErrorKind};
+
+    fn cx(tcpip: bool, quic: bool) -> FinishedContext {
+        FinishedContext { tcpip, quic, expansion: true, requested_in_play: false, notice_set: false }
+    }
+
+    fn failed(phase: AttachedNetworkPhase, error: Error) -> AttachedNetworkOutcome {
+        AttachedNetworkOutcome::Failed { phase, error }
+    }
+
+    #[test]
+    fn quic_logon_failures_name_the_ticket_the_proof_or_keep_the_0xb4_text() {
+        let logon = |error| finished_notice(&cx(false, true), failed(AttachedNetworkPhase::Logon, error));
+        assert_eq!(logon(Error::new(ErrorKind::UnexpectedEof, TicketJoinError::Refused)).as_deref(), Some(TICKET_REFUSED_NOTICE));
+        assert!(logon(Error::new(ErrorKind::InvalidInput, TicketJoinError::NeedsProof)).unwrap().contains("--no-realm-proof"));
+        assert_eq!(logon(Error::new(ErrorKind::PermissionDenied, "identity refused")).as_deref(), Some("identity refused"));
+        // the 0xB4 refusal and the mod rejection keep their texts
+        let refused = Error::new(ErrorKind::ConnectionRefused, "D2GS refused the join with code 43 (x) while waiting for GameFlags");
+        let expected = super::super::refusals::system_error(43, true, &refused.to_string());
+        assert_eq!(logon(refused).as_deref(), Some(expected.as_str()));
+        let mod_error = Error::new(ErrorKind::ConnectionRefused, "Required server mods missing or outdated: a");
+        assert_eq!(logon(mod_error).as_deref(), Some("Required server mods missing or outdated: a"));
+        // a plain transport failure keeps Cannot Connect
+        assert_eq!(logon(Error::new(ErrorKind::TimedOut, "timed out")), None);
+    }
+
+    #[test]
+    fn tcpip_and_non_quic_realm_logon_failures_never_take_the_quic_notices() {
+        let ticket = || Error::new(ErrorKind::UnexpectedEof, TicketJoinError::Refused);
+        assert_eq!(finished_notice(&cx(true, true), failed(AttachedNetworkPhase::Logon, ticket())), None);
+        assert_eq!(finished_notice(&cx(false, false), failed(AttachedNetworkPhase::Logon, ticket())), None);
+        let proof = || Error::new(ErrorKind::PermissionDenied, "refused");
+        assert_eq!(finished_notice(&cx(true, false), failed(AttachedNetworkPhase::Logon, proof())), None);
+        assert_eq!(finished_notice(&cx(false, false), failed(AttachedNetworkPhase::Logon, proof())), None);
+    }
+
+    #[test]
+    fn an_unasked_realm_quic_end_shows_the_d8_notice() {
+        let ended = || AttachedNetworkOutcome::Ended { sent_leave: false };
+        assert_eq!(finished_notice(&cx(false, true), ended()).as_deref(), Some(GAME_SERVER_ENDED_NOTICE));
+        for kind in [ErrorKind::UnexpectedEof, ErrorKind::ConnectionReset, ErrorKind::ConnectionAborted, ErrorKind::BrokenPipe, ErrorKind::TimedOut] {
+            let lost = failed(AttachedNetworkPhase::Session, Error::new(kind, "quinn: connection lost"));
+            assert_eq!(finished_notice(&cx(false, true), lost).as_deref(), Some(GAME_SERVER_ENDED_NOTICE), "{kind:?}");
+        }
+        // a protocol fault keeps its own text
+        let fault = failed(AttachedNetworkPhase::Session, Error::new(ErrorKind::InvalidData, "bad frame"));
+        assert_eq!(finished_notice(&cx(false, true), fault).as_deref(), Some("bad frame"));
+    }
+
+    #[test]
+    fn a_player_exit_or_an_earlier_notice_suppresses_the_d8_notice() {
+        let lost = || failed(AttachedNetworkPhase::Session, Error::new(ErrorKind::ConnectionReset, "reset"));
+        let ended = || AttachedNetworkOutcome::Ended { sent_leave: false };
+        let requested = FinishedContext { requested_in_play: true, ..cx(false, true) };
+        let noticed = FinishedContext { notice_set: true, ..cx(false, true) };
+        for suppressed in [&requested, &noticed] {
+            assert_eq!(finished_notice(suppressed, ended()), None);
+            assert_eq!(finished_notice(suppressed, lost()), None);
+        }
+        // Save and Exit wrote Leave
+        assert_eq!(finished_notice(&cx(false, true), AttachedNetworkOutcome::Ended { sent_leave: true }), None);
+    }
+
+    #[test]
+    fn tcpip_and_non_quic_games_never_take_the_d8_notice() {
+        let lost = || failed(AttachedNetworkPhase::Session, Error::new(ErrorKind::ConnectionReset, "reset"));
+        let ended = || AttachedNetworkOutcome::Ended { sent_leave: false };
+        for (tcpip, quic) in [(true, true), (true, false), (false, false)] {
+            assert_eq!(finished_notice(&cx(tcpip, quic), ended()), None, "tcpip={tcpip} quic={quic}");
+            assert_eq!(finished_notice(&cx(tcpip, quic), lost()).as_deref(), Some("reset"), "tcpip={tcpip} quic={quic}");
+        }
+    }
+
+    #[test]
+    fn a_d8_end_still_drains_and_returns_to_the_lobby_or_character_select() {
+        for origin in [Origin::Lobby, Origin::PrivatePlay] {
+            let mut host = WindowSession::new(());
+            let id = host.accept((), origin).unwrap().id;
+            host.event(id, Event::LogonConfirmed);
+            host.event(id, Event::FirstWorldPresented);
+            let mut exit = GameExit::default();
+            let outcome = AttachedNetworkOutcome::Ended { sent_leave: false };
+            exit.finish(&outcome);
+            assert!(finished_notice(&cx(false, true), outcome).is_some());
+            // the server ended the game: the presenter fails, then the network drains
+            assert!(host.event(id, Event::PresenterFailed).complete.is_none());
+            assert!(host.event(id, Event::NetworkDrained).complete.is_none());
+            let done = host.event(id, Event::PresenterDrained).complete;
+            assert!(matches!(done, Some(Completion::Return { origin: returned, .. }) if returned == origin), "{done:?}");
+        }
     }
 }
