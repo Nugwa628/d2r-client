@@ -83,6 +83,9 @@ fn main() {
         }
     };
     mods::shutdown("client exit");
+    if let Some(code) = realm_ui::online_handoff::run_if_armed() {
+        std::process::exit(code);
+    }
     if exit::begun() {
         exit::mark("main returns"); // The process end follows
     }
@@ -169,6 +172,17 @@ mod startup_quic_tests {
     }
 
     #[test]
+    fn realm_preset_flag_is_taken_before_the_other_startup_flags() {
+        let mut args = vec_args(&["--realm-preset", "/opt/example/realm.json", "--no-mods", "--quic-only", "realm"]);
+        let parsed = parse_startup_flags(&mut args).unwrap();
+        assert_eq!(parsed.realm_preset.as_deref(), Some(Path::new("/opt/example/realm.json")));
+        assert!(parsed.mods.disabled);
+        assert_eq!(args, ["realm"]);
+        let mut twice = vec_args(&["--realm-preset=a.json", "--realm-preset", "b.json", "realm"]);
+        assert!(parse_startup_flags(&mut twice).is_err());
+    }
+
+    #[test]
     fn offline_sp_lan_ignores_quic_only_and_missing_ca_while_online_realm_fails_closed() {
         let mut offline_args = vec_args(&["--realm-ca-cert", "/nonexistent/realm-ca.pem", "realm"]);
         let offline_flags = parse_startup_flags(&mut offline_args).unwrap();
@@ -192,7 +206,9 @@ mod startup_quic_tests {
             cli: online_flags.realm_proof.quic,
             env_transport: Some("quic-only".into()),
             env_ca_cert: None,
+            env_spki_pins: None,
             proof_profile: None,
+            proof_profile_env_invalid: false,
         };
         let err = missing_ca.activate(gateway_server).unwrap_err();
         if cfg!(feature = "quic") {
@@ -205,7 +221,9 @@ mod startup_quic_tests {
             cli: realm_proof::QuicCliOptions::default(),
             env_transport: Some("quic-only".into()),
             env_ca_cert: None,
+            env_spki_pins: None,
             proof_profile: None,
+            proof_profile_env_invalid: false,
         };
         let err = no_ca.activate(gateway_server).unwrap_err();
         if cfg!(feature = "quic") {
@@ -246,7 +264,9 @@ mod startup_quic_tests {
             cli: parsed.realm_proof.quic,
             env_transport: None,
             env_ca_cert: None,
+            env_spki_pins: None,
             proof_profile: profile,
+            proof_profile_env_invalid: false,
         };
         match pending.activate(target) {
             Ok(settings) => {
@@ -264,19 +284,21 @@ mod startup_quic_tests {
 }
 
 struct StartupFlags {
+    realm_preset: Option<std::path::PathBuf>,
     mods: mods::ModsStartupConfig,
     ownership: ownership_check::StartupConfig,
     realm_proof: realm_proof::RealmProofCliOptions,
 }
 
 fn parse_startup_flags(args: &mut Vec<String>) -> Result<StartupFlags, String> {
+    let realm_preset = realm_ui::online_preset::take_startup_flag(args)?;
     let mods = mods::take_startup_flags(args)?;
     let ownership = ownership_check::take_startup_flags(args)?;
     let mut realm_proof = realm_proof::take_startup_flags(args)?;
     if realm_proof.login.cookie_path.is_none() {
         realm_proof.login.cookie_path = ownership.cookie_path.clone();
     }
-    Ok(StartupFlags { mods, ownership, realm_proof })
+    Ok(StartupFlags { realm_preset, mods, ownership, realm_proof })
 }
 
 /// Returns `Some(gateway_server)` for online realm/`play`/`attach` entry, or `None` for SP/LAN and offline verbs.
@@ -294,8 +316,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(all(windows, feature = "world"))]
     hang_report::install_from_env();
     let mut args: Vec<_> = env::args().skip(1).collect();
-    let StartupFlags { mods: mods_config, ownership: ownership_config, realm_proof: realm_proof_cli } =
+    let StartupFlags { realm_preset, mods: mods_config, ownership: ownership_config, realm_proof: realm_proof_cli } =
         parse_startup_flags(&mut args)?;
+    realm_ui::online_handoff::set_mods_startup(&mods_config);
     ruleset::apply_startup_args(&mut args)?;
     if args.first().map(String::as_str) == Some("realm-proof-demo") {
         if !realm_proof_cli.is_empty() {
@@ -322,9 +345,6 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     } else {
         None
     };
-    if let Some(gateway_server) = plan_online_quic_target(&args, realm_options.as_ref()) {
-        realm_proof::activate_online_quic(gateway_server)?;
-    }
     // A stage recording's window size, dump folder and HUD switch, before any thread exists.
     offline_stage::early_env(&env::args().collect::<Vec<_>>());
     // One program path on every start, so the driver's compiled pipelines survive a new folder.
@@ -389,6 +409,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         println!("       QUIC realm (build with --features quic): [--quic-only] [--realm-ca-cert PATH]... [--realm-spki-pin HEX]...");
         println!("                 (D2R_REALM_TRANSPORT=quic-only, D2R_REALM_CA_CERT=PATH; gateway trust is the realm CA root)");
         println!("                 play/attach: [--quic-only] --node-fp HEX --node IP:PORT... (own QUIC endpoint, pinned game node)");
+        println!("       Realm preset: --realm-preset PATH (or D2R_REALM_PRESET=PATH) names a realm.json; the offline window then enables its Online tab");
+        println!("                 D2R_REALM_SPKI_PINS=HEX[,HEX...] (comma-separated 64-hex SPKI pins, like --realm-spki-pin)");
         println!("       Player entries verify the Battle.net Diablo II: Resurrected ClientSdk cookie (login check).");
         println!("                 Windows: reads cookie.bin, MachineGuid and the game drive volume serial automatically.");
         println!("                 Linux/macOS: pass --cookie-path PATH, --machine-guid GUID and --volume-serial HEX.");
@@ -408,6 +430,12 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     mods::initialize(&mods_config)?;
     mods_ui::configure_runtime(&mods_config);
+    // The preset reads the enabled mods and must be known before the first QUIC activation, which the process keeps
+    realm_ui::online_preset::initialize(realm_preset)?;
+    if let Some(gateway_server) = plan_online_quic_target(&args, realm_options.as_ref()) {
+        let preset_defaults = realm_ui::preset_quic_defaults(gateway_server)?;
+        realm_proof::activate_online_quic_with_preset(gateway_server, preset_defaults.as_ref())?;
+    }
     #[cfg(feature = "world")]
     if args.first().map(String::as_str) == Some("bestiary3d") {
         return bestiary_check::run(&args[1..]).map(|()| false); // cinema: headless check of the Bestiary render view

@@ -942,6 +942,7 @@ version = "0.1.0"
 dependencies = [
  "bnet-crypt-vm",
  "bytemuck",
+ "chacha20poly1305",
  "d2-bnet",
  "d2-compat",
  "d2-gs",
@@ -962,6 +963,7 @@ dependencies = [
  "d2r-stage-scene",
  "d2r-test-saves",
  "d2r-ui",
+ "getrandom 0.4.3",
  "gilrs",
  "libc",
  "png",
@@ -976,6 +978,7 @@ dependencies = [
  "wgpu",
  "windows-sys 0.52.0",
  "winit",
+ "zeroize",
 ]
 
 [[package]]

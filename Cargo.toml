@@ -95,6 +95,9 @@ wgpu = { workspace = true, features = ["metal", "vulkan"] }
 # unix_fs_compat: O_NOFOLLOW / O_DIRECTORY for the open-flag mapping of the Windows file-safety code.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
+getrandom = "=0.4.3"
+zeroize = "=1.9.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); cookie_check/ownership_check: Win32_System_Registry (MachineGuid/ACCOUNT_TS) + Win32_Storage_FileSystem (GetVolumeInformationW); sorceress: Win32_UI_Input_KeyboardAndMouse

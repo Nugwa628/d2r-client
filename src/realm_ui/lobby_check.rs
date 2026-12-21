@@ -35,7 +35,8 @@ impl Check<'_> {
     /// password box shows stars), Create New Account (the server creates it), the same name again (the server's
     /// refusal shows), Log In with a wrong password (the screen stays with the reason), then Log In with Save
     /// password. With a moved settings folder (`D2R_SETTINGS_DIR`) the saved file is read back: the account in plain
-    /// text, the password through DPAPI, and no plain password in the file. The password is never logged.
+    /// text, the password through the platform store (DPAPI on Windows, the sealed `0600` file on Linux), and no
+    /// plain password in the file. The password is never logged.
     pub(super) fn lobby_login(&mut self) -> Result<(), String> {
         use d2r_ui::frontend::login::{Login, LoginEvent, Message};
         use d2r_ui::frontend::text_input::TextKey;
@@ -120,9 +121,9 @@ impl Check<'_> {
                         let back = super::login::load(&dir, &server);
                         let round_trip = back.as_ref().is_some_and(|b| b.account == account && b.password.as_deref() == Some(password.as_str()));
                         if !round_trip || text.contains(password.as_str()) {
-                            return Err(format!("login: the saved sign-in does not hold the account and the DPAPI password (account {:?})", back.map(|b| b.account)));
+                            return Err(format!("login: the saved sign-in does not hold the account and the password ({}; account {:?})", super::login::PASSWORD_BACKEND, back.map(|b| b.account)));
                         }
-                        self.log.push(format!("login: saved sign-in {}: account in plain text, password decrypts with DPAPI to the typed one, no plain password in the file", dir.join(super::login::SAVE_FILE).display()));
+                        self.log.push(format!("login: saved sign-in {}: account in plain text, password {} and opens to the typed one, no plain password in the file", dir.join(super::login::SAVE_FILE).display(), super::login::PASSWORD_BACKEND));
                     }
                     _ => self.log.push("login: the settings folder is not moved (D2R_SETTINGS_DIR): nothing saved".into()),
                 }

@@ -201,7 +201,7 @@ impl TcpipAuto {
         self.joined_at_attempt = front.joined_count;
         match &self.plan {
             Plan::Host { port, difficulty, .. } | Plan::CreateWarlock { port, difficulty, .. } => {
-                front.select.tcpip = Some(TcpipMode { public: true });
+                front.select.tcpip = Some(TcpipMode { public: true, online: false });
                 front.tcpip_port = *port;
                 front.join_wait = Some(JoinModal::Wait);
                 eprintln!("tcpip-auto: host {character} public port {port} difficulty {difficulty} (game {})", self.played + 1);
@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(Plan::parse("join:TcpPala:127.0.0.1:4000", 0), Ok(Plan::Join { character: "TcpPala".into(), address: "127.0.0.1:4000".into() }));
         assert_eq!(Plan::parse("join:TcpPala:localhost", 0), Ok(Plan::Join { character: "TcpPala".into(), address: "localhost".into() }));
         assert_eq!(Plan::parse("create-warlock:AshHex:4000", 0), Ok(Plan::CreateWarlock { character: "AshHex".into(), port: 4000, difficulty: 0 }));
-        for bad in ["", "host:TcpSorc", "host:TcpSorc:0", "host:TcpSorc:x", "play:TcpSorc:4000", "join:TcpPala:", "host::4000", "join:TcpPala:1.2.3.4:99999", "create-warlock:AshHex:0", "create-warlock::4000"] {
+        for bad in ["", "host:TcpSorc", "host:TcpSorc:0", "host:TcpSorc:x", "play:TcpSorc:4000", "join:TcpPala:", "host::4000", "join:TcpPala:203.0.113.4:99999", "create-warlock:AshHex:0", "create-warlock::4000"] {
             assert!(Plan::parse(bad, 0).is_err(), "{bad:?}");
         }
     }
@@ -273,7 +273,7 @@ mod tests {
     fn a_game_counts_by_the_join_reply_and_the_stage_gates_the_entry() {
         use d2r_ui::frontend::CharacterRow;
         let mut f = Frontend::default();
-        f.select.tcpip = Some(TcpipMode { public: true });
+        f.select.tcpip = Some(TcpipMode { public: true, online: false });
         f.screen = Screen::Select;
         f.busy = false; // the default frontend is busy until the roster arrives
         f.rows = vec![(CharacterRow { name: "TcpPala".into(), expansion: true, ..CharacterRow::default() }, 1)];

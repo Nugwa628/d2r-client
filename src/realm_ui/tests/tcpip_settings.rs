@@ -66,7 +66,7 @@ fn public_port_survives_restart_and_private_toggle_uses_ephemeral_loopback() {
     let dir = ConfigDir::new();
     let mut options = Options::new(dir.load());
     let mut front = Frontend::tcpip_from_settings(&options.store);
-    assert_eq!(front.select.tcpip, Some(TcpipMode { public: false }));
+    assert_eq!(front.select.tcpip, Some(TcpipMode { public: false, online: false }));
     assert_eq!(front.tcpip_port, 4000);
 
     options.restrict_to_npc_speech();
@@ -80,7 +80,7 @@ fn public_port_survives_restart_and_private_toggle_uses_ephemeral_loopback() {
     options.apply();
     assert_eq!(options.last_error, None);
     front.sync_tcpip(&options.store);
-    assert_eq!(front.select.tcpip, Some(TcpipMode { public: true }));
+    assert_eq!(front.select.tcpip, Some(TcpipMode { public: true, online: false }));
     assert_eq!(front.tcpip_port, 4100);
     drop(options);
 
