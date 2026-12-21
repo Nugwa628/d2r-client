@@ -1463,7 +1463,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     // The same store every attached game uses (`npc_talk::settings_store`), so neither saves a stale copy
     let store = check_dir.is_none().then(crate::item_sounds::npc_talk::settings_store);
     let mut overlay = Overlay::new(login_brand::wrap_files(Box::new(GameReader::new()?)), store)?;
-    login_brand::finalize(&overlay.assets);
+    login_brand::finalize(&mut overlay.assets);
     overlay.assets.set_large_font(false);
     // the game client's restriction (presentation window): the options window offers only what the client applies
     overlay.options.restrict_to_npc_speech();

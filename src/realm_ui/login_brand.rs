@@ -41,11 +41,13 @@ struct BrandFileEntry {
     rel_path: PathBuf,
 }
 
-/// The winning mod's configured brand, before its sprites are checked: the layers and the files behind them.
+/// The winning mod's configured brand, before its sprites are checked: the layers, optional service branding
+/// name and the files behind them.
 #[derive(Clone, Debug, Default)]
 pub struct Candidate {
     mod_id: String,
     brand: FrontendBrand,
+    service_name: Option<String>,
     files: HashMap<String, BrandFileEntry>,
 }
 
@@ -65,6 +67,10 @@ impl Files for BrandFiles {
 
     fn reads_game_files(&self) -> bool {
         self.inner.reads_game_files()
+    }
+
+    fn namespaced_strings(&self) -> Vec<String> {
+        self.inner.namespaced_strings()
     }
 }
 
@@ -209,6 +215,15 @@ fn fit_of(obj: &Map<String, Value>, what: &str) -> Result<Option<BackdropFit>, S
     }
 }
 
+fn non_empty_string_of(obj: &Map<String, Value>, key: &str, what: &str) -> Result<Option<String>, String> {
+    let Some(v) = obj.get(key) else { return Ok(None) };
+    let s = v.as_str().ok_or_else(|| format!("{what}.{key} must be a string"))?.trim();
+    if s.is_empty() {
+        return Err(format!("{what}.{key} must not be empty"));
+    }
+    Ok(Some(s.to_owned()))
+}
+
 fn sprite_of(obj: &Map<String, Value>, what: &str) -> Result<PathBuf, String> {
     let rel = obj.get("sprite").and_then(Value::as_str).ok_or_else(|| format!("{what}.sprite must be a string"))?;
     resolve_mod_file(rel).map_err(|e| format!("{what}: {e}"))
@@ -230,7 +245,7 @@ fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candida
     }
     let Some(login) = top.get("login") else { return Ok(None) };
     let login = object(login, "login")?;
-    only_keys(login, &["backdrop", "logo", "panel"], "login")?;
+    only_keys(login, &["backdrop", "logo", "panel", "serviceName", "title", "instructions"], "login")?;
     check_mod_id(mod_id)?;
     let mut c = Candidate { mod_id: mod_id.to_owned(), ..Candidate::default() };
     if let Some(v) = login.get("backdrop") {
@@ -276,6 +291,20 @@ fn parse_login(mod_id: &str, root: &Path, json: &Value) -> Result<Option<Candida
     if want_panel {
         c.brand = c.brand.with_panel(Panel::login());
     }
+    let service_name = non_empty_string_of(login, "serviceName", "login")?;
+    let title = non_empty_string_of(login, "title", "login")?.or_else(|| service_name.clone());
+    let instructions = non_empty_string_of(login, "instructions", "login")?.or_else(|| {
+        service_name.as_deref().map(|svc| {
+            format!("To use an existing {svc} account, enter the information below and click 'Log In'. Otherwise, click 'Create Account'.")
+        })
+    });
+    if let Some(t) = title {
+        c.brand = c.brand.with_title(t);
+    }
+    if let Some(i) = instructions {
+        c.brand = c.brand.with_instructions(i);
+    }
+    c.service_name = service_name;
     Ok(Some(c))
 }
 
@@ -390,12 +419,68 @@ pub fn finalize_brand(candidate: Candidate, assets: &Assets) -> FrontendBrand {
             brand = brand.with_panel(p);
         }
     }
+    if let Some(title) = candidate.brand.title {
+        brand = brand.with_title(title);
+    }
+    if let Some(instructions) = candidate.brand.instructions {
+        brand = brand.with_instructions(instructions);
+    }
     brand
 }
 
-/// Runs the early check for the realm window's `assets` and stores the pruned brand for [`current`].
-pub fn finalize(assets: &Assets) {
+/// Replaces case-insensitive `Battle.net` (with optional `®`/`(R)` suffix) with `service_name`.
+fn replace_battle_net(text: &str, service_name: &str) -> Option<String> {
+    const NEEDLE: &[u8] = b"battle.net";
+    let bytes = text.as_bytes();
+    if bytes.len() < NEEDLE.len() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if i + NEEDLE.len() <= bytes.len() && bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            out.push_str(service_name);
+            i += NEEDLE.len();
+            if text[i..].starts_with('®') {
+                i += '®'.len_utf8();
+            } else if text[i..].len() >= 3 && text[i..i + 3].eq_ignore_ascii_case("(r)") {
+                i += 3;
+            }
+            changed = true;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Rewrites installed realm/login/account UI strings mentioning `Battle.net` to the mod's configured
+/// `serviceName`, and applies explicit `title` / `instructions` overrides when present. Vanilla (no brand)
+/// leaves every string untouched.
+pub fn apply_brand_strings(candidate: &Candidate, assets: &mut Assets) {
+    if let Some(svc) = candidate.service_name.as_deref() {
+        for value in assets.strings.values_mut() {
+            if let Some(updated) = replace_battle_net(value, svc) {
+                *value = updated;
+            }
+        }
+    }
+    if let Some(title) = candidate.brand.title.as_deref() {
+        assets.strings.insert("strBattleNetLogin".to_owned(), title.to_owned());
+    }
+    if let Some(instructions) = candidate.brand.instructions.as_deref() {
+        assets.strings.insert("strEnterAccount".to_owned(), instructions.to_owned());
+    }
+}
+
+/// Runs the early check for the realm window's `assets`, applies any data-driven brand string overrides, and
+/// stores the pruned brand for [`current`].
+pub fn finalize(assets: &mut Assets) {
     let candidate = CANDIDATE.get().cloned().unwrap_or_default();
+    apply_brand_strings(&candidate, assets);
     BRAND.get_or_init(|| finalize_brand(candidate, assets));
 }
 
@@ -581,6 +666,41 @@ mod tests {
         let logo_with_panel = parse(&dir, &login_json(json!({"logo": {"sprite": "art/login-logo.sprite"}, "panel": true}))).unwrap().unwrap();
         assert_eq!(logo_with_panel.brand.panel, Some(Panel::login()));
         assert!(parse(&dir, &login_json(json!({"panel": "yes"}))).is_err());
+
+        // Data-driven serviceName, title and instructions branding
+        let svc = parse(&dir, &login_json(json!({"serviceName": "Median XL Online"}))).unwrap().unwrap();
+        assert_eq!(svc.service_name.as_deref(), Some("Median XL Online"));
+        assert_eq!(svc.brand.title.as_deref(), Some("Median XL Online"));
+        assert_eq!(
+            svc.brand.instructions.as_deref(),
+            Some("To use an existing Median XL Online account, enter the information below and click 'Log In'. Otherwise, click 'Create Account'."),
+        );
+        let explicit = parse(&dir, &login_json(json!({"serviceName": "Median XL Online", "title": "Custom Title", "instructions": "Custom copy."}))).unwrap().unwrap();
+        assert_eq!(explicit.brand.title.as_deref(), Some("Custom Title"));
+        assert_eq!(explicit.brand.instructions.as_deref(), Some("Custom copy."));
+        for bad in [
+            login_json(json!({"serviceName": ""})),
+            login_json(json!({"serviceName": "   "})),
+            login_json(json!({"title": 123})),
+            login_json(json!({"instructions": ""})),
+        ] {
+            assert!(parse(&dir, &bad).is_err(), "{bad}");
+        }
+        let mut a = assets();
+        a.strings.insert("strBattleNetLogin".into(), "Battle.net Log In".into());
+        a.strings.insert("strEnterAccount".into(), "To use an existing Battle.net account, click 'Create New Account'.".into());
+        a.strings.insert("strAccountRecoverMessage".into(), "Enter your Battle.net® account name and e-mail.".into());
+        a.strings.insert("strConnecting".into(), "Connecting to Battle.net...".into());
+        a.strings.insert("strAccountName".into(), "Account Name".into());
+        apply_brand_strings(&svc, &mut a);
+        assert_eq!(a.text("@strBattleNetLogin"), "Median XL Online");
+        assert_eq!(
+            a.text("@strEnterAccount"),
+            "To use an existing Median XL Online account, enter the information below and click 'Log In'. Otherwise, click 'Create Account'.",
+        );
+        assert_eq!(a.text("@strAccountRecoverMessage"), "Enter your Median XL Online account name and e-mail.");
+        assert_eq!(a.text("@strConnecting"), "Connecting to Median XL Online...");
+        assert_eq!(a.text("@strAccountName"), "Account Name");
         let full = login_json(json!({
             "backdrop": {"sprite": "art/login-backdrop.sprite", "frame": 2, "fit": "stretch"},
             "logo": {"sprite": "art/login-logo.sprite", "frame": 1, "anchor": [1.0, 1.0], "pivot": [1.0, 1.0], "offset": [-10.5, -20.0], "scale": 0.5}
@@ -687,7 +807,7 @@ mod tests {
     }
 
     fn candidate(brand: FrontendBrand) -> Candidate {
-        Candidate { mod_id: "example-mod".into(), brand, files: HashMap::new() }
+        Candidate { mod_id: "example-mod".into(), brand, service_name: None, files: HashMap::new() }
     }
 
     fn both() -> FrontendBrand {
