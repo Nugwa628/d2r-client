@@ -417,6 +417,7 @@ pub(super) fn reply(front: &mut Frontend, r: Reply) -> Option<Reply> {
             front.games.clear();
             front.details = None;
             front.lobby.selected = None;
+            front.clear_regions();
             None
         }
         Reply::Email(r) => {
@@ -445,6 +446,7 @@ pub(super) fn reply(front: &mut Frontend, r: Reply) -> Option<Reply> {
             front.games.clear();
             front.details = None;
             front.lobby.selected = None;
+            front.clear_regions();
             front.login = None;
             Some(Reply::Account(a))
         }
@@ -935,14 +937,18 @@ mod tests {
     #[test]
     fn login_failure_recovers_focus_and_clears_stale_games_on_reconnect() {
         use super::super::Frontend;
+        use d2r_ui::frontend::RegionOption;
         use d2r_ui::frontend::lobby::{GameDetailsRow, GameRow};
 
         let mut f = Frontend { login: Some(bare_login("realm.test")), ..Frontend::default() };
-        f.games = vec![GameRow { name: "old-game".into(), players: 2 }];
+        f.games = vec![GameRow { name: "old-game".into(), players: 2, ..Default::default() }];
         f.details = Some(GameDetailsRow { name: "old-game".into(), ..Default::default() });
         f.lobby.selected = Some("old-game".into());
+        f.regions = vec![RegionOption::auto()];
+        f.lobby.set_regions(f.regions.clone());
+        f.play_difficulty.set_regions(f.regions.clone());
 
-        // Wrong password clears password, focuses Password box, and clears stale game list.
+        // Wrong password clears password, focuses Password box, and clears stale game list and regions.
         {
             let st = f.login.as_mut().unwrap();
             st.form.account.set_text("acc");
@@ -955,6 +961,7 @@ mod tests {
         f.reply(Reply::Closed(worker::describe(&wrong), CloseCause::of(&wrong)));
         assert_eq!(f.login.as_ref().unwrap().form.focus, login::Field::Password);
         assert!(f.games.is_empty() && f.details.is_none() && f.lobby.selected.is_none());
+        assert!(f.regions.is_empty() && f.lobby.regions.is_empty() && f.play_difficulty.regions.is_empty());
 
         // Unknown account focuses Account box so user can immediately fix the typo.
         {
@@ -968,10 +975,13 @@ mod tests {
         f.reply(Reply::Closed(worker::describe(&missing), CloseCause::of(&missing)));
         assert_eq!(f.login.as_ref().unwrap().form.focus, login::Field::Account);
 
-        // Successful reconnect also clears any stale game list / details / selection.
-        f.games = vec![GameRow { name: "stale-again".into(), players: 1 }];
+        // Successful reconnect also clears any stale game list / details / selection / regions.
+        f.games = vec![GameRow { name: "stale-again".into(), players: 1, ..Default::default() }];
         f.details = Some(GameDetailsRow { name: "stale-again".into(), ..Default::default() });
         f.lobby.selected = Some("stale-again".into());
+        f.regions = vec![RegionOption::auto()];
+        f.lobby.set_regions(f.regions.clone());
+        f.play_difficulty.set_regions(f.regions.clone());
         {
             let st = f.login.as_mut().unwrap();
             st.form.set_password("goodpw");
@@ -981,6 +991,7 @@ mod tests {
         f.reply(Reply::Account("acc".into()));
         assert!(f.login.is_none());
         assert!(f.games.is_empty() && f.details.is_none() && f.lobby.selected.is_none());
+        assert!(f.regions.is_empty() && f.lobby.regions.is_empty() && f.play_difficulty.regions.is_empty());
     }
 
     /// The screen's state flow over the realm worker's replies (no server: the replies are fed in).

@@ -15,7 +15,7 @@ use d2_gs::d2gs_compression::Codebook;
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
 use d2_gs::d2r::{self, ModManifest, Profile, ProofChallenge, ProofPresentation, ProofResult};
 use d2_gs::open_game;
-use d2_transport::quic::{ALPN_GATEWAY, ALPN_GS, Identity, QuicEndpoint, ServerEndpointConfig};
+use d2_transport::quic::{ALPN_GATEWAY, ALPN_GS, ALPN_PING, Identity, QuicEndpoint, ServerEndpointConfig};
 use d2_transport::{PeerStream, ServerTrust, TransportPolicy};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +41,7 @@ struct Gateway {
     bncs_log: Arc<Mutex<Vec<String>>>,
     mcp_log: Arc<Mutex<Vec<String>>>,
     presented: Arc<Mutex<Vec<Presented>>>,
+    region_events: Arc<Mutex<Vec<RegionMcpEvent>>>,
 }
 
 impl Drop for Gateway {
@@ -63,6 +64,33 @@ struct Script {
     identity_delay: Duration,
     /// Every `0xE4` carries a fresh `TICKET_LEN`-byte join ticket.
     tickets: bool,
+    /// `Some`: answers `0xE5` catalog/meta/preference and `0x03`/`0x05` lobby calls.
+    regions: Option<RegionScript>,
+    /// Strictly closes the MCP stream if the client ever sends `0xE5` (`RealmRegions`).
+    strict_no_regions: bool,
+}
+
+#[derive(Clone, Default)]
+struct RegionScript {
+    catalog: Vec<msrv::RegionBucket>,
+    game_meta: Vec<msrv::GameRegionMeta>,
+    games: Vec<(String, u8)>,
+    push_catalog_on_startup: bool,
+    timeout_catalog_from_conn: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RegionMcpEvent {
+    CreateGamePreference {
+        request_id: u16,
+        preferred_region: Option<String>,
+        allow_community: bool,
+        client_rtts: Vec<(String, u16)>,
+    },
+    CreateGame {
+        request_id: u16,
+        game_name: String,
+    },
 }
 
 const TICKET_LEN: usize = 280;
@@ -171,6 +199,187 @@ fn serve_ticketed_mcp(mut peer: Peer, connection: usize, log: Arc<Mutex<Vec<Stri
     }
 }
 
+/// Phase 1 MCP stream that immediately disconnects if it ever receives `0xE5` (`RealmRegions`).
+fn serve_strict_phase1_mcp(
+    mut peer: Peer,
+    connection: usize,
+    log: Arc<Mutex<Vec<String>>>,
+    join: Option<(Vec<SocketAddr>, [u8; 32])>,
+) {
+    let blob = [&[0x84u8, 0x80][..], &[0xff; 11], &[2], &[0xff; 11], &[1], &[0x61 | 0x80, 0x80, 0x80, 0x80], &[1], &[0xff, 0xff]].concat();
+    while let Some((id, body)) = peer.next() {
+        let message = McpClient::decode(id, &body).unwrap();
+        log.lock().unwrap().push(format!("{connection}:{}", message.name()));
+        match message {
+            McpClient::RealmRegions(_) => {
+                let _ = peer.stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            McpClient::Startup(_) => peer.send_mcp(msrv::Startup { result: 0 }.into()),
+            McpClient::CharList2(m) => peer.send_mcp(
+                msrv::CharList2 {
+                    requested: m.requested as u16,
+                    total: 1,
+                    characters: vec![msrv::Character2 {
+                        expiration: 0xffff_ffff,
+                        name: "PleaseWork".into(),
+                        statstring: CBytes(blob.clone()),
+                    }],
+                }
+                .into(),
+            ),
+            McpClient::CharLogon(_) => peer.send_mcp(msrv::CharLogon { result: 0 }.into()),
+            McpClient::Motd(_) => peer.send_mcp(msrv::Motd { unknown: 0, text: "madloop motd".into() }.into()),
+            McpClient::CreateGame(m) => {
+                peer.send_mcp(msrv::CreateGame { request_id: m.request_id, game_token: 0x21, unknown: 0, result: 0 }.into());
+            }
+            McpClient::JoinGame(m) => {
+                if let Some((candidates, fingerprint)) = &join {
+                    peer.send_mcp(
+                        msrv::JoinGameEndpoint::new(
+                            m.request_id,
+                            candidates.clone(),
+                            *fingerprint,
+                            d2_transport::JoinReach::Direct,
+                        )
+                        .into(),
+                    );
+                }
+                peer.send_mcp(
+                    msrv::JoinGame {
+                        request_id: m.request_id,
+                        game_token: 0x21,
+                        unknown: 0,
+                        game_server_ip: d2_bnet::wire::Ipv4([127, 0, 0, 1]),
+                        game_hash: 0x0bad_cafe,
+                        result: 0,
+                    }
+                    .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The realm's MCP stream with `0xE5` region catalog, game metadata, and create preference recording.
+fn serve_regions_mcp(
+    mut peer: Peer,
+    connection: usize,
+    log: Arc<Mutex<Vec<String>>>,
+    join: Option<(Vec<SocketAddr>, [u8; 32])>,
+    script: RegionScript,
+    events: Arc<Mutex<Vec<RegionMcpEvent>>>,
+) {
+    let blob = [&[0x84u8, 0x80][..], &[0xff; 11], &[2], &[0xff; 11], &[1], &[0x61 | 0x80, 0x80, 0x80, 0x80], &[1], &[0xff, 0xff]].concat();
+    let skip_catalog = script.timeout_catalog_from_conn.is_some_and(|n| connection >= n);
+    while let Some((id, body)) = peer.next() {
+        let message = McpClient::decode(id, &body).unwrap();
+        log.lock().unwrap().push(format!("{connection}:{}", message.name()));
+        match message {
+            McpClient::Startup(_) => {
+                peer.send_mcp(msrv::Startup { result: 0 }.into());
+                if script.push_catalog_on_startup && !skip_catalog && !script.catalog.is_empty() {
+                    peer.send_mcp(msrv::RealmRegions::RegionsCatalog { regions: script.catalog.clone() }.into());
+                }
+            }
+            McpClient::CharList2(m) => peer.send_mcp(
+                msrv::CharList2 {
+                    requested: m.requested as u16,
+                    total: 1,
+                    characters: vec![msrv::Character2 {
+                        expiration: 0xffff_ffff,
+                        name: "PleaseWork".into(),
+                        statstring: CBytes(blob.clone()),
+                    }],
+                }
+                .into(),
+            ),
+            McpClient::CharLogon(_) => peer.send_mcp(msrv::CharLogon { result: 0 }.into()),
+            McpClient::Motd(_) => peer.send_mcp(msrv::Motd { unknown: 0, text: "madloop motd".into() }.into()),
+            McpClient::RealmRegions(mc::RealmRegions::RequestCatalog) => {
+                if !skip_catalog {
+                    peer.send_mcp(msrv::RealmRegions::RegionsCatalog { regions: script.catalog.clone() }.into());
+                }
+            }
+            McpClient::RealmRegions(mc::RealmRegions::CreateGamePreference {
+                request_id,
+                preferred_region,
+                allow_community,
+                client_rtts,
+            }) => {
+                events.lock().unwrap().push(RegionMcpEvent::CreateGamePreference {
+                    request_id,
+                    preferred_region,
+                    allow_community,
+                    client_rtts,
+                });
+            }
+            McpClient::CreateGame(m) => {
+                events.lock().unwrap().push(RegionMcpEvent::CreateGame {
+                    request_id: m.request_id,
+                    game_name: m.game_name.clone(),
+                });
+                peer.send_mcp(msrv::CreateGame { request_id: m.request_id, game_token: 0x21, unknown: 0, result: 0 }.into());
+            }
+            McpClient::GameList(m) => {
+                if !script.game_meta.is_empty() {
+                    peer.send_mcp(msrv::RealmRegions::GameMeta { entries: script.game_meta.clone() }.into());
+                }
+                for (idx, (name, players)) in script.games.iter().enumerate() {
+                    peer.send_mcp(
+                        msrv::GameList {
+                            request_id: m.request_id,
+                            index: idx as u32 + 1,
+                            players: *players,
+                            status: 0x0030_0004,
+                            game_name: Some(name.clone()),
+                            description: Some(String::new()),
+                        }
+                        .into(),
+                    );
+                }
+                peer.send_mcp(
+                    msrv::GameList {
+                        request_id: m.request_id,
+                        index: 0,
+                        players: 0,
+                        status: msrv::GAME_LIST_END,
+                        game_name: None,
+                        description: None,
+                    }
+                    .into(),
+                );
+            }
+            McpClient::JoinGame(m) => {
+                if let Some((candidates, fingerprint)) = &join {
+                    peer.send_mcp(
+                        msrv::JoinGameEndpoint::new(
+                            m.request_id,
+                            candidates.clone(),
+                            *fingerprint,
+                            d2_transport::JoinReach::Direct,
+                        )
+                        .into(),
+                    );
+                }
+                peer.send_mcp(
+                    msrv::JoinGame {
+                        request_id: m.request_id,
+                        game_token: 0x21,
+                        unknown: 0,
+                        game_server_ip: d2_bnet::wire::Ipv4([127, 0, 0, 1]),
+                        game_hash: 0x0bad_cafe,
+                        result: 0,
+                    }
+                    .into(),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 /// BNCS on the first stream of each connection, MCP on every later one, as the realm gateway lays them out.
 fn spawn_gateway(join_endpoint: Option<(Vec<SocketAddr>, [u8; 32])>, fixed_mcp_id: Option<usize>) -> Gateway {
     spawn_gateway_with(Script { join_endpoint, fixed_mcp_id, ..Script::default() })
@@ -181,7 +390,8 @@ fn spawn_gateway_with(script: Script) -> Gateway {
     let connections = Arc::new(AtomicUsize::new(0));
     let (bncs_log, mcp_log) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
     let presented = Arc::new(Mutex::new(Vec::new()));
-    let (count, b, m, seen) = (connections.clone(), bncs_log.clone(), mcp_log.clone(), presented.clone());
+    let region_events = Arc::new(Mutex::new(Vec::new()));
+    let (count, b, m, seen, revents) = (connections.clone(), bncs_log.clone(), mcp_log.clone(), presented.clone(), region_events.clone());
     let accept_thread = std::thread::spawn(move || {
         let mcp_connections = Arc::new(AtomicUsize::new(0));
         let joins = Arc::new(AtomicUsize::new(0));
@@ -189,7 +399,7 @@ fn spawn_gateway_with(script: Script) -> Gateway {
         while let Ok(conn) = listener.accept_conn() {
             count.fetch_add(1, Ordering::SeqCst);
             let exporter = conn.channel_binding().unwrap();
-            let (b, m, mcps, script, seen, joins) = (b.clone(), m.clone(), mcp_connections.clone(), script.clone(), seen.clone(), joins.clone());
+            let (b, m, mcps, script, seen, joins, revents) = (b.clone(), m.clone(), mcp_connections.clone(), script.clone(), seen.clone(), joins.clone(), revents.clone());
             conn_threads.push(std::thread::spawn(move || {
                 let mut stream_threads = Vec::new();
                 while let Ok(stream) = conn.accept_bi() {
@@ -208,7 +418,12 @@ fn spawn_gateway_with(script: Script) -> Gateway {
                         let n = script.fixed_mcp_id.unwrap_or_else(|| mcps.fetch_add(1, Ordering::SeqCst) + 1);
                         let log = m.clone();
                         let target = script.join_endpoint.clone();
-                        if script.tickets {
+                        if let Some(regions) = script.regions.clone() {
+                            let events = revents.clone();
+                            stream_threads.push(std::thread::spawn(move || serve_regions_mcp(peer, n, log, target, regions, events)));
+                        } else if script.strict_no_regions {
+                            stream_threads.push(std::thread::spawn(move || serve_strict_phase1_mcp(peer, n, log, target)));
+                        } else if script.tickets {
                             let (target, joins) = (target.expect("a ticketing gateway names its node"), joins.clone());
                             stream_threads.push(std::thread::spawn(move || serve_ticketed_mcp(peer, n, log, target, joins)));
                         } else {
@@ -232,7 +447,7 @@ fn spawn_gateway_with(script: Script) -> Gateway {
             let _ = handle.join();
         }
     });
-    Gateway { endpoint, accept_thread: Some(accept_thread), addr, fingerprint, connections, bncs_log, mcp_log, presented }
+    Gateway { endpoint, accept_thread: Some(accept_thread), addr, fingerprint, connections, bncs_log, mcp_log, presented, region_events }
 }
 
 /// Every join answer is preceded by the `0xE4` that names the game node.
@@ -594,4 +809,439 @@ fn cmd_debug_redacts_game_passwords() {
     let text = format!("{join:?}");
     assert!(text.contains("g1") && text.contains("has_password: true"), "{text}");
     assert!(!text.contains(&fixture), "game pass leaked in Cmd Debug: {text}");
+}
+
+fn ping_node() -> (Arc<QuicEndpoint>, SocketAddr, [u8; 32]) {
+    let identity = Identity::generate_self_signed(&["localhost".to_owned()]).unwrap();
+    let fingerprint = identity.fingerprint();
+    let config = ServerEndpointConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        identity,
+        vec![ALPN_GS.to_vec(), ALPN_PING.to_vec()],
+    );
+    let (endpoint, _listener) = QuicEndpoint::server(config).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    (endpoint, addr, fingerprint)
+}
+
+fn wait_for_region_rtt(realm: &mut Realm, tx: &Sender<Reply>, region_id: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !realm.region_rtts.contains_key(region_id) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for region RTT for {region_id}");
+        realm.idle_pump().expect("idle pump while probing regions");
+        realm.pending_events(tx);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn phase_one_gateway_that_disconnects_on_0xe5_succeeds_without_regions_traffic_or_stall() {
+    let (_node_endpoint, node_addr, node_fp, node) = game_node();
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![node_addr], node_fp)),
+        strict_no_regions: true,
+        ..Script::default()
+    });
+    let (config, _client) = client_config(&gateway);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect to strict Phase 1 gateway");
+
+    let char_started = std::time::Instant::now();
+    let characters = realm.characters().expect("character list without 0xE5");
+    realm.send(&tx, characters);
+    realm.publish_regions(&tx);
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("enter lobby without 0xE5").is_none());
+    let char_and_lobby_elapsed = char_started.elapsed();
+    assert!(
+        char_and_lobby_elapsed < Duration::from_millis(450),
+        "Phase 1 gateway must not incur a 500ms 0xE5 probe stall (took {char_and_lobby_elapsed:?})"
+    );
+    assert!(!realm.supports_regions);
+    assert!(realm.last_catalog.is_empty());
+
+    let create_reply = realm
+        .handle(
+            Cmd::CreateGame(NewGameRequest {
+                name: "PhaseOneGame".into(),
+                password: String::new(),
+                description: String::new(),
+                difficulty: 0,
+                max_players: 8,
+                level_difference: 0xff,
+                preferred_region: Some("us-east".into()),
+                allow_community: true,
+            }),
+            &rx,
+            &tx,
+            &mut later,
+        )
+        .expect("create and join on strict Phase 1 gateway");
+    let Some(Reply::Joined(joined)) = create_reply else {
+        panic!("expected Joined: {create_reply:?}");
+    };
+    let target = take_quic_target(joined.generation).expect("QUIC target");
+    let (name, class) = joined.ticket.character.clone().expect("character");
+    let logon = GameLogon {
+        game_hash: joined.ticket.game_hash,
+        game_token: joined.ticket.game_token,
+        character_class: class,
+        locale: 0,
+        character_name: &name,
+    };
+    let mut build = |_: &ProofChallenge, _: &[u8; 32]| {
+        Ok(ProofPresentation::new(vec![0xAB; d2r::PROOF_SIZE], vec![0xCD; 64], [7; d2r::MACHINE_HASH_SIZE]))
+    };
+    let session = crate::realm_proof::connect_realm_quic_with(&target, &logon, Duration::from_secs(5), None, None, false, &[], &mut build)
+        .expect("QUIC game join");
+    drop(session);
+    node.join().unwrap();
+
+    let returned = realm.game_ended(joined.generation, None, &rx, &tx, &mut later).expect("return to lobby");
+    assert!(matches!(returned, Reply::GameReturned(_)), "{returned:?}");
+    drop(realm);
+
+    let mcp = gateway.mcp_log.lock().unwrap().clone();
+    assert!(!mcp.iter().any(|m| m.contains("RealmRegions")), "Phase 1 gateway must never receive 0xE5: {mcp:?}");
+    assert_eq!(mcp, ["1:Startup", "1:CharList2", "1:CharLogon", "1:Motd", "1:CreateGame", "1:JoinGame", "1:Motd"]);
+}
+
+#[test]
+fn auto_create_game_and_play_private_send_preference_with_measured_rtts_and_no_community() {
+    let (ping_ep, ping_addr, ping_fp) = ping_node();
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![ping_addr], ping_fp)),
+        regions: Some(RegionScript {
+            catalog: vec![
+                msrv::RegionBucket {
+                    region_id: "us-east".into(),
+                    label: "US East".into(),
+                    tier: msrv::REGION_TIER_OFFICIAL,
+                    player_hosted: false,
+                    host_name: String::new(),
+                    probe_addrs: vec![ping_addr],
+                    active_games: 1,
+                    free_seats: 15,
+                },
+                msrv::RegionBucket {
+                    region_id: "comm-host".into(),
+                    label: "Community EU".into(),
+                    tier: msrv::REGION_TIER_COMMUNITY,
+                    player_hosted: true,
+                    host_name: "HostAlpha".into(),
+                    probe_addrs: vec![ping_addr],
+                    active_games: 1,
+                    free_seats: 7,
+                },
+            ],
+            push_catalog_on_startup: true,
+            ..RegionScript::default()
+        }),
+        ..Script::default()
+    });
+    let (config, _client) = client_config(&gateway);
+    let (tx, replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect");
+    assert!(!realm.supports_regions);
+    assert!(!gateway.mcp_log.lock().unwrap().iter().any(|m| m.contains("RealmRegions")));
+    let characters = realm.characters().expect("characters");
+    assert!(realm.supports_regions, "server-pushed 0xE5 RegionsCatalog activates supports_regions");
+    assert!(!gateway.mcp_log.lock().unwrap().iter().any(|m| m.contains("RealmRegions")));
+    realm.send(&tx, characters);
+    realm.publish_regions(&tx);
+    wait_for_region_rtt(&mut realm, &tx, "us-east");
+
+    let region_options = replies
+        .try_iter()
+        .filter_map(|r| match r {
+            Reply::Regions(opts) => Some(opts),
+            _ => None,
+        })
+        .last()
+        .expect("Regions reply");
+    assert_eq!(region_options[0], RegionOption::auto());
+    assert_eq!(region_options[1].id.as_deref(), Some("us-east"));
+    assert!(region_options[1].rtt_ms.is_some());
+    assert_eq!(region_options[2].id.as_deref(), Some("comm-host"));
+    assert!(region_options[2].player_hosted && region_options[2].rtt_ms.is_some());
+
+    let mut later = Vec::new();
+    let private_reply = realm
+        .handle(
+            Cmd::PlayPrivate {
+                character: "PleaseWork".into(),
+                difficulty: 0,
+                timing: None,
+                region: RegionPreference { preferred_region: None, allow_community: true },
+            },
+            &rx,
+            &tx,
+            &mut later,
+        )
+        .expect("play private");
+    let Some(Reply::Joined(private_joined)) = private_reply else {
+        panic!("expected Joined from PlayPrivate: {private_reply:?}");
+    };
+    let events = std::mem::take(&mut *gateway.region_events.lock().unwrap());
+    assert_eq!(events.len(), 2, "{events:?}");
+    match (&events[0], &events[1]) {
+        (
+            RegionMcpEvent::CreateGamePreference { request_id: pref_id, preferred_region, allow_community, client_rtts },
+            RegionMcpEvent::CreateGame { request_id: create_id, .. },
+        ) => {
+            assert_eq!(pref_id, create_id);
+            assert_eq!(preferred_region, &None);
+            assert!(!allow_community, "Auto PlayPrivate must never allow community nodes");
+            assert!(client_rtts.iter().any(|(id, ms)| id == "us-east" && *ms >= 1), "{client_rtts:?}");
+        }
+        other => panic!("unexpected PlayPrivate MCP order: {other:?}"),
+    }
+
+    let returned = realm.game_ended(private_joined.generation, None, &rx, &tx, &mut later).expect("return");
+    assert!(matches!(returned, Reply::GameReturned(_)), "{returned:?}");
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose").is_none());
+    assert!(
+        gateway.mcp_log.lock().unwrap().iter().any(|m| m == "2:RealmRegions"),
+        "Lobby entry refreshes catalog via 0xE5 RequestCatalog once supports_regions is active"
+    );
+    wait_for_region_rtt(&mut realm, &tx, "us-east");
+
+    let lobby_reply = realm
+        .handle(
+            Cmd::CreateGame(NewGameRequest {
+                name: "AutoLobby".into(),
+                password: String::new(),
+                description: String::new(),
+                difficulty: 0,
+                max_players: 8,
+                level_difference: 0xff,
+                preferred_region: None,
+                allow_community: true,
+            }),
+            &rx,
+            &tx,
+            &mut later,
+        )
+        .expect("create game");
+    assert!(matches!(lobby_reply, Some(Reply::Joined(_))), "{lobby_reply:?}");
+    let events = gateway.region_events.lock().unwrap().clone();
+    assert_eq!(events.len(), 2, "{events:?}");
+    match (&events[0], &events[1]) {
+        (
+            RegionMcpEvent::CreateGamePreference { request_id: pref_id, preferred_region, allow_community, client_rtts },
+            RegionMcpEvent::CreateGame { request_id: create_id, game_name },
+        ) => {
+            assert_eq!(pref_id, create_id);
+            assert_eq!(game_name, "AutoLobby");
+            assert_eq!(preferred_region, &None);
+            assert!(!allow_community, "Auto CreateGame must never allow community nodes");
+            assert!(client_rtts.iter().any(|(id, ms)| id == "us-east" && *ms >= 1), "{client_rtts:?}");
+        }
+        other => panic!("unexpected CreateGame MCP order: {other:?}"),
+    }
+    drop(realm);
+    ping_ep.close();
+}
+
+#[test]
+fn explicit_community_selection_sends_allow_community_preference_before_create_game() {
+    let (ping_ep, ping_addr, ping_fp) = ping_node();
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![ping_addr], ping_fp)),
+        regions: Some(RegionScript {
+            catalog: vec![
+                msrv::RegionBucket {
+                    region_id: "us-east".into(),
+                    label: "US East".into(),
+                    tier: msrv::REGION_TIER_OFFICIAL,
+                    player_hosted: false,
+                    host_name: String::new(),
+                    probe_addrs: vec![ping_addr],
+                    active_games: 1,
+                    free_seats: 15,
+                },
+                msrv::RegionBucket {
+                    region_id: "comm-eu".into(),
+                    label: "EU Community".into(),
+                    tier: msrv::REGION_TIER_COMMUNITY,
+                    player_hosted: true,
+                    host_name: "EuroHost".into(),
+                    probe_addrs: vec![ping_addr],
+                    active_games: 1,
+                    free_seats: 7,
+                },
+            ],
+            push_catalog_on_startup: true,
+            ..RegionScript::default()
+        }),
+        ..Script::default()
+    });
+    let (config, _client) = client_config(&gateway);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect");
+    assert!(!gateway.mcp_log.lock().unwrap().iter().any(|m| m.contains("RealmRegions")));
+    let characters = realm.characters().expect("characters");
+    assert!(realm.supports_regions);
+    realm.send(&tx, characters);
+    wait_for_region_rtt(&mut realm, &tx, "comm-eu");
+
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose").is_none());
+    assert!(gateway.mcp_log.lock().unwrap().iter().any(|m| m == "1:RealmRegions"));
+    let reply = realm
+        .handle(
+            Cmd::CreateGame(NewGameRequest {
+                name: "CommGame".into(),
+                password: String::new(),
+                description: String::new(),
+                difficulty: 0,
+                max_players: 8,
+                level_difference: 0xff,
+                preferred_region: Some("comm-eu".into()),
+                allow_community: true,
+            }),
+            &rx,
+            &tx,
+            &mut later,
+        )
+        .expect("create community game");
+    assert!(matches!(reply, Some(Reply::Joined(_))), "{reply:?}");
+    let events = gateway.region_events.lock().unwrap().clone();
+    assert_eq!(events.len(), 2, "{events:?}");
+    match (&events[0], &events[1]) {
+        (
+            RegionMcpEvent::CreateGamePreference { request_id: pref_id, preferred_region, allow_community, client_rtts },
+            RegionMcpEvent::CreateGame { request_id: create_id, game_name },
+        ) => {
+            assert_eq!(pref_id, create_id);
+            assert_eq!(game_name, "CommGame");
+            assert_eq!(preferred_region.as_deref(), Some("comm-eu"));
+            assert!(*allow_community);
+            assert!(client_rtts.iter().any(|(id, ms)| id == "comm-eu" && *ms >= 1), "{client_rtts:?}");
+        }
+        other => panic!("unexpected community CreateGame order: {other:?}"),
+    }
+    drop(realm);
+    ping_ep.close();
+}
+
+#[test]
+fn lobby_game_list_joins_game_meta_catalog_label_and_live_ping() {
+    let (ping_ep, ping_addr, ping_fp) = ping_node();
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![ping_addr], ping_fp)),
+        regions: Some(RegionScript {
+            catalog: vec![msrv::RegionBucket {
+                region_id: "comm-eu".into(),
+                label: "EU Community".into(),
+                tier: msrv::REGION_TIER_COMMUNITY,
+                player_hosted: true,
+                host_name: "EuroHost".into(),
+                probe_addrs: vec![ping_addr],
+                active_games: 1,
+                free_seats: 7,
+            }],
+            game_meta: vec![msrv::GameRegionMeta {
+                game_name: "BaalHost1".into(),
+                region_id: "comm-eu".into(),
+                player_hosted: true,
+                host_name: "EuroHost".into(),
+            }],
+            games: vec![("baalhost1".into(), 3)],
+            push_catalog_on_startup: true,
+            timeout_catalog_from_conn: None,
+        }),
+        ..Script::default()
+    });
+    let (config, _client) = client_config(&gateway);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect");
+    assert!(!gateway.mcp_log.lock().unwrap().iter().any(|m| m.contains("RealmRegions")));
+    let characters = realm.characters().expect("characters");
+    assert!(realm.supports_regions);
+    realm.send(&tx, characters);
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose").is_none());
+    assert!(gateway.mcp_log.lock().unwrap().iter().any(|m| m == "1:RealmRegions"));
+    wait_for_region_rtt(&mut realm, &tx, "comm-eu");
+
+    let reply = realm.handle(Cmd::ListGames, &rx, &tx, &mut later).expect("list games");
+    let Some(Reply::Games(rows)) = reply else {
+        panic!("expected Games reply: {reply:?}");
+    };
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].name, "baalhost1");
+    assert_eq!(rows[0].players, 3);
+    assert!(rows[0].player_hosted);
+    assert_eq!(rows[0].host_name, "EuroHost");
+    assert_eq!(rows[0].region_label, "EU Community");
+    assert!(rows[0].ping_ms.is_some_and(|ms| ms >= 1 && ms < 800), "{rows:?}");
+    drop(realm);
+    ping_ep.close();
+}
+
+#[test]
+fn transient_catalog_timeout_after_relogon_preserves_last_catalog_and_region_support() {
+    let (ping_ep, ping_addr, ping_fp) = ping_node();
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![ping_addr], ping_fp)),
+        regions: Some(RegionScript {
+            catalog: vec![msrv::RegionBucket {
+                region_id: "us-east".into(),
+                label: "US East".into(),
+                tier: msrv::REGION_TIER_OFFICIAL,
+                player_hosted: false,
+                host_name: String::new(),
+                probe_addrs: vec![ping_addr],
+                active_games: 1,
+                free_seats: 15,
+            }],
+            push_catalog_on_startup: true,
+            timeout_catalog_from_conn: Some(2),
+            ..RegionScript::default()
+        }),
+        ..Script::default()
+    });
+    let (config, _client) = client_config(&gateway);
+    let (tx, replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect");
+    let characters = realm.characters().expect("characters");
+    realm.send(&tx, characters);
+    realm.publish_regions(&tx);
+    assert!(realm.supports_regions && realm.session_has_catalog);
+    assert_eq!(realm.last_catalog.len(), 1);
+    let _ = replies.try_iter().count();
+
+    // Bound the simulated timeout on the reopened MCP session.
+    realm.config.timeout = Duration::from_millis(400);
+    let mut later = Vec::new();
+    let back = realm.handle(Cmd::BackToCharacters, &rx, &tx, &mut later).expect("back to characters");
+    assert!(matches!(back, Some(Reply::Characters(_))), "{back:?}");
+    realm.publish_regions(&tx);
+
+    assert!(realm.supports_regions, "transient timeout must not clear supports_regions");
+    assert!(!realm.session_has_catalog, "session 2 never received a catalog");
+    assert_eq!(realm.last_catalog.len(), 1, "transient timeout must not wipe last_catalog");
+    assert_eq!(realm.last_catalog[0].region_id, "us-east");
+    let cleared_regions = replies
+        .try_iter()
+        .any(|r| matches!(r, Reply::Regions(opts) if opts.is_empty()));
+    assert!(!cleared_regions, "transient timeout must not emit empty Reply::Regions");
+    drop(realm);
+    ping_ep.close();
 }

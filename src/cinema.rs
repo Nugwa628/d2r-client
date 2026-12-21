@@ -461,7 +461,11 @@ fn font_check(dir: &Path, mut overlay: Overlay) -> Result<(), String> {
 
     // 3. the Join Game lobby with a selected game and its details
     let me = CharacterRow { name: "Vexamara".into(), class: 1, level: 24, expansion: true, ..Default::default() };
-    let games = vec![GameRow { name: "cows-4".into(), players: 3 }, GameRow { name: "baal run 12".into(), players: 7 }, GameRow { name: "trade".into(), players: 1 }];
+    let games = vec![
+        GameRow { name: "cows-4".into(), players: 3, ..Default::default() },
+        GameRow { name: "baal run 12".into(), players: 7, ..Default::default() },
+        GameRow { name: "trade".into(), players: 1, ..Default::default() },
+    ];
     let details = GameDetailsRow { name: "baal run 12".into(), elapsed_s: 754, level_range: Some((14, 34)), description: "fast runs".into(), players: vec![("Orvalin".into(), 3, 61), ("Mirelle".into(), 0, 40)] };
     let mut lobby = Lobby::open(TAB_JOIN);
     lobby.selected = Some("baal run 12".into());

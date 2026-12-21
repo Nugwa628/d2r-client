@@ -103,7 +103,7 @@ fn fixture() -> Frontend {
         "baal run 01", "cows nm", "act1-5", "baal hell 2", "trade 8/8", "pindle runs", "lets go hell", "baal-02", "chaos 12", "lk keys", "mephisto", "nihl run",
         "tele baal 38", "travincal",
     ];
-    f.games = names.iter().enumerate().map(|(i, n)| GameRow { name: (*n).into(), players: 1 + (i % 3) as u8 }).collect();
+    f.games = names.iter().enumerate().map(|(i, n)| GameRow { name: (*n).into(), players: 1 + (i % 3) as u8, ..Default::default() }).collect();
     f.games_seen = 1;
     f.friends = vec![
         FriendRow { account: "fixturefriend".into(), status: 1, location: 2, location_name: "Lobby".into() },

@@ -874,6 +874,49 @@ fn a_graceful_leave_on_a_tcp_stream_is_left_alone() {
     drop(session);
 }
 
+fn v1_ticket_with_nonce(nonce: [u8; 16]) -> Vec<u8> {
+    let mut ticket = vec![0x5A; 280];
+    ticket[0] = 1;
+    ticket[16..32].copy_from_slice(&nonce);
+    ticket
+}
+
+#[test]
+fn ticket_nonce_hash_hashes_v1_nonce_and_rejects_invalid_tickets() {
+    use sha2::{Digest, Sha256};
+
+    let nonce = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x42];
+    let mut ticket = v1_ticket_with_nonce(nonce);
+    let expected: [u8; 32] = Sha256::digest(nonce).into();
+    assert_eq!(ticket_nonce_hash(&ticket).unwrap(), expected);
+
+    ticket[1] ^= 0xFF;
+    ticket[279] ^= 0xFF;
+    assert_eq!(ticket_nonce_hash(&ticket).unwrap(), expected);
+
+    let mut different_nonce = ticket.clone();
+    different_nonce[16] ^= 0x01;
+    assert_ne!(ticket_nonce_hash(&different_nonce).unwrap(), expected);
+
+    for bad_len in [0, 16, 32, 279, 281, d2_transport::preface::MAX_TICKET_LEN] {
+        let mut bad = vec![0x33; bad_len];
+        if !bad.is_empty() {
+            bad[0] = 1;
+        }
+        let err = ticket_nonce_hash(&bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "len={bad_len}");
+    }
+
+    for bad_version in [0u8, 2, 0xFF] {
+        let mut bad = v1_ticket_with_nonce(nonce);
+        bad[0] = bad_version;
+        let err = ticket_nonce_hash(&bad).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "version={bad_version}");
+        let msg = err.to_string();
+        assert!(!msg.contains("0x11") && !msg.contains("17, 34"), "nonce bytes leaked: {msg}");
+    }
+}
+
 #[cfg(feature = "quic")]
 mod over_quic {
     use super::*;
@@ -907,6 +950,9 @@ mod over_quic {
             node_fp: node.fingerprint,
             reach: d2_transport::JoinReach::Direct,
             ticket,
+            player_hosted: false,
+            region_id: None,
+            host_name: None,
         }
     }
 
@@ -1335,5 +1381,162 @@ mod over_quic {
         let (after, closed) = served.join().unwrap();
         assert_eq!(after, [0x69], "the node reads Command::Leave (0x69), then the end of the stream");
         assert!(closed);
+    }
+
+    #[test]
+    fn prioritize_candidates_places_verified_peer_first_without_duplicates() {
+        let dead = sock("192.0.2.1:4000");
+        let a = sock("192.0.2.2:4000");
+        let b = sock("192.0.2.3:4000");
+        let mapped_a = sock("[::ffff:192.0.2.2]:4000");
+        let nat_c = sock("198.51.100.9:51234");
+
+        assert_eq!(prioritize_candidates(&[dead, a, b], a), vec![a, dead, b]);
+        assert_eq!(prioritize_candidates(&[dead, mapped_a, b], a), vec![a, dead, b]);
+        assert_eq!(prioritize_candidates(&[dead, a], nat_c), vec![nat_c, dead, a]);
+    }
+
+    #[test]
+    fn punch_reach_exchanges_d2pn_on_shared_endpoint_before_opening_game_stream() {
+        use d2_transport::JoinReach;
+        use d2_transport::quic::{PunchConfig, PunchDirection, PunchOutcome};
+
+        let node = node();
+        let endpoint = QuicEndpoint::client_default().unwrap();
+        let client_port = endpoint.local_addr().unwrap().port();
+        let client_v4 = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), client_port);
+
+        let nonce = [0xA1; 16];
+        let ticket = v1_ticket_with_nonce(nonce);
+        let nonce_hash = ticket_nonce_hash(&ticket).unwrap();
+
+        let (dead_sentinel, dead_addr) = udp_sentinel();
+        let server_ep = Arc::clone(&node._endpoint);
+        let listener = node.listener.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            let outcome = server_ep
+                .punch_and_wait(client_v4, &nonce_hash, PunchDirection::NodeToClient, PunchConfig::default())
+                .unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let binding = stream.channel_binding().unwrap();
+            let mut probe = [0u8; 10];
+            stream.read_exact(&mut probe).unwrap();
+            (outcome, binding, probe)
+        });
+
+        let mut punch_target = target(&node, &endpoint, vec![dead_addr, node.addr], Some(ticket));
+        punch_target.reach = JoinReach::Punch;
+        let started = std::time::Instant::now();
+        let (mut stream, client_binding) = open_game_stream(&punch_target, TIMEOUT).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "concurrent punch should finish quickly");
+        stream.write_all(b"punch-live").unwrap();
+        drop(stream);
+
+        let (outcome, server_binding, probe) = server.join().unwrap();
+        assert!(
+            matches!(outcome, PunchOutcome::PeerVerified { from, packets_sent, .. } if from == client_v4 && packets_sent >= 1),
+            "expected server PeerVerified from {client_v4}, got {outcome:?}"
+        );
+        assert_eq!(client_binding, server_binding);
+        assert_eq!(&probe, b"punch-live");
+        drop(dead_sentinel);
+    }
+
+    #[test]
+    fn punch_reach_rejects_missing_or_invalid_ticket_before_sending_packets() {
+        use d2_transport::JoinReach;
+
+        let node = node();
+        let endpoint = client(Duration::from_millis(300));
+        let (sentinel, addr) = udp_sentinel();
+
+        let mut bad_version = v1_ticket_with_nonce([0x55; 16]);
+        bad_version[0] = 2;
+        for ticket in [None, Some(vec![1; 100]), Some(bad_version)] {
+            let mut punch_target = target(&node, &endpoint, vec![addr], ticket);
+            punch_target.reach = JoinReach::Punch;
+            let err = open_game_stream(&punch_target, TIMEOUT).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+        }
+        assert!(sentinel_is_silent(&sentinel), "invalid punch ticket must not send UDP packets");
+    }
+
+    #[test]
+    fn punch_reach_falls_through_to_connect_candidates_after_burst_completed() {
+        use d2_transport::JoinReach;
+        use d2_transport::quic::{PUNCH_PACKET_LEN, PunchDirection, verify_punch_packet};
+
+        let node = node();
+        let endpoint = QuicEndpoint::client_default().unwrap();
+        let (sentinel, sentinel_addr) = udp_sentinel();
+
+        let nonce = [0xC3; 16];
+        let ticket = v1_ticket_with_nonce(nonce);
+        let nonce_hash = ticket_nonce_hash(&ticket).unwrap();
+
+        let listener = node.listener.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut buf = [0u8; 8];
+            stream.read_exact(&mut buf).unwrap();
+            buf
+        });
+
+        let mut punch_target = target(&node, &endpoint, vec![sentinel_addr, node.addr], Some(ticket));
+        punch_target.reach = JoinReach::Punch;
+        let (mut stream, _) = open_game_stream(&punch_target, TIMEOUT).unwrap();
+        stream.write_all(b"fallback").unwrap();
+        drop(stream);
+
+        assert_eq!(&server.join().unwrap(), b"fallback");
+
+        let mut saw_valid_punch = false;
+        let mut buf = [0u8; 1500];
+        while let Ok((n, _)) = sentinel.recv_from(&mut buf) {
+            if n == PUNCH_PACKET_LEN && verify_punch_packet(&buf[..n], &nonce_hash, PunchDirection::ClientToNode) {
+                saw_valid_punch = true;
+            }
+        }
+        assert!(saw_valid_punch, "expected verified ClientToNode D2PN burst to candidate");
+    }
+
+    #[test]
+    fn direct_reach_opens_game_stream_without_punch_packets_or_ticket() {
+        use d2_transport::quic::is_punch_header;
+
+        let node = node();
+        let endpoint = QuicEndpoint::client_default().unwrap();
+        let listener = node.listener.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let binding = stream.channel_binding().unwrap();
+            let mut buf = [0u8; 6];
+            stream.read_exact(&mut buf).unwrap();
+            (binding, buf)
+        });
+
+        let direct_target = target(&node, &endpoint, vec![node.addr], None);
+        let (mut stream, client_binding) = open_game_stream(&direct_target, TIMEOUT).unwrap();
+        stream.write_all(b"direct").unwrap();
+        drop(stream);
+        let (server_binding, buf) = server.join().unwrap();
+        assert_eq!(client_binding, server_binding);
+        assert_eq!(&buf, b"direct");
+
+        let probe_endpoint = client(Duration::from_millis(200));
+        let (sentinel, sentinel_addr) = udp_sentinel();
+        let probe_target = target(&node, &probe_endpoint, vec![sentinel_addr], Some(v1_ticket_with_nonce([0x77; 16])));
+        assert!(open_game_stream(&probe_target, Duration::from_millis(200)).is_err());
+
+        let mut received = 0usize;
+        let mut pkt = [0u8; 1500];
+        while let Ok((n, _)) = sentinel.recv_from(&mut pkt) {
+            received += 1;
+            assert!(!is_punch_header(&pkt[..n]), "JoinReach::Direct must never send D2PN packets");
+        }
+        assert!(received > 0, "expected QUIC dial datagrams on sentinel");
     }
 }
