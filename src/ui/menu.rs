@@ -237,14 +237,36 @@ pub fn exit_requested(o: &Overlay) -> bool {
     o.quit_requested()
 }
 
+pub(crate) fn viewer_input_with_mods(vk: usize, shift: bool, ctrl: bool) -> Input {
+    let vk = vk as u16;
+    if ctrl && !shift && !d2r_ui::bindings::VK_CTRLS.contains(&vk) {
+        Input::CtrlKey(vk)
+    } else if shift && !ctrl && !d2r_ui::bindings::VK_SHIFTS.contains(&vk) {
+        Input::ShiftKey(vk)
+    } else {
+        Input::Key(vk)
+    }
+}
+
+/// Whether `input` matches any client-supported viewer command (Automap, HUD toggle, Zoom).
+pub fn has_viewer_key(b: &d2r_ui::bindings::Bindings, auto_map: [Option<Input>; 2], input: Input) -> bool {
+    super::automap::map_key(b, auto_map, input).is_some()
+        || (switch_on(super::HUD_ENV) && super::hud::is_hud_key(b, input))
+        || command_key(b, "zoom", input)
+}
+
 /// A key the game key file leaves free (`vk`, Shift held): the viewer command bound to it, when the client carries
 /// it out (module note). Returns whether a command ran.
 pub fn viewer_key(w: &mut Window, o: &Overlay, vk: usize, shift: bool, auto_map: [Option<Input>; 2]) -> bool {
-    let input = if shift { Input::ShiftKey(vk as u16) } else { Input::Key(vk as u16) };
-    viewer_key_input(w, o, input, auto_map)
+    viewer_key_with_mods(w, o, vk, shift, false, auto_map)
 }
 
-/// Dispatches a keyboard or mouse-button binding (`Input::Key`, `Input::ShiftKey`, `Input::Mouse`)
+/// Like [`viewer_key`], with explicit Shift and Ctrl modifier state for `ShiftKey` and `CtrlKey` bindings.
+pub fn viewer_key_with_mods(w: &mut Window, o: &Overlay, vk: usize, shift: bool, ctrl: bool, auto_map: [Option<Input>; 2]) -> bool {
+    viewer_key_input(w, o, viewer_input_with_mods(vk, shift, ctrl), auto_map)
+}
+
+/// Dispatches a keyboard or mouse-button binding (`Input::Key`, `Input::ShiftKey`, `Input::CtrlKey`, `Input::Mouse`)
 /// to client-supported viewer commands (Automap, HUD toggle, Zoom).
 pub fn viewer_key_input(w: &mut Window, o: &Overlay, input: Input, auto_map: [Option<Input>; 2]) -> bool {
     if w.automap.key(super::automap::map_key(o.options.bindings(), auto_map, input), &o.options.store) {

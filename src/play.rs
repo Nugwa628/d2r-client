@@ -5100,10 +5100,7 @@ impl Network {
         }
     }
 
-    /// Skill n over a hovered picker tile binds it to server hotkey slot `slot` (0x51). The server
-    /// stores the slot and sends nothing back; the stored slot is published as 0x7B at the next join. The server
-    /// refuses a skill the player does not have and ignores the command, so only a skill of the selectable list goes
-    /// out. Only a published slot updates the connected snapshot.
+    /// Bind, move, or toggle-unbind server hotkey `slot` (0x51) and mirror accepted writes locally.
     fn bind_hotkey<E: std::fmt::Display>(
         world: &mut ClientWorld,
         player: Option<u32>,
@@ -5112,21 +5109,84 @@ impl Network {
         slot: u8,
         binding: presentation::SkillHotkey,
         item_granted: bool,
-        submit: impl FnOnce(&d2_gs::d2gs_messages::ClientMessage) -> Result<(), E>,
+        mut submit: impl FnMut(&d2_gs::d2gs_messages::ClientMessage) -> Result<(), E>,
     ) -> bool {
+        const WIRE_CLEAR_SKILL: u16 = 0x7FFF;
+
         let presentation::SkillHotkey { side, skill, source } = binding;
-        if !session.allows_class(world.hud.class) || !session.allows_hand(rules, skill, side) {
+        if usize::from(slot) >= d2_gs::skill_hotkeys::HOTKEY_SLOTS
+            || !session.allows_class(world.hud.class)
+            || !session.allows_hand(rules, skill, side)
+        {
             return false;
         }
         let selectable = match source {
             None => own_skill_selectable(world, rules, session, skill, || item_granted),
             Some(owner) => player.is_some_and(|p| charged_skills::available(&world.items, p).iter().any(|s| s.id == skill && s.owner == owner)),
         };
-        if usize::from(slot) >= d2_gs::skill_hotkeys::HOTKEY_SLOTS || !selectable {
+        if !selectable {
             eprintln!("skills: hotkey {slot} for skill {skill} ({side:?}, owner {source:?}) not sent: not selectable");
             return false;
         }
         let left = side == SkillSide::Left;
+        let hand = if left { SkillHand::Left } else { SkillHand::Right };
+        let target = d2_gs::skill_hotkeys::Hotkey { skill, hand, owner: source };
+        let local_apply = std::env::var("D2R_HOTKEY_LOCAL_APPLY").map_or(true, |v| v.trim() != "0");
+        let clear_wire = |clear_slot: u8| {
+            d2_gs::d2gs_messages::ClientMessage::BindHotkey(d2_gs::d2gs_messages::c2s::BindHotkey {
+                skill: WIRE_CLEAR_SKILL,
+                left: true,
+                hotkey: u16::from(clear_slot),
+                item_id: u32::MAX,
+            })
+        };
+        let clear_local = |world: &mut ClientWorld, clear_slot: u8| {
+            if local_apply {
+                world.hotkeys.apply(&d2_gs::skill_hotkeys::HotkeyPacket {
+                    slot: clear_slot,
+                    skill: d2_gs::skill_hotkeys::NO_SKILL,
+                    hand_bits: 0,
+                    item: u32::MAX,
+                });
+            }
+        };
+
+        // Pressing the bound hotkey on the same selectable skill toggles/unbinds it.
+        if world.hotkeys.slot(slot) == Some(target) {
+            let message = clear_wire(slot);
+            return match submit(&message) {
+                Ok(()) => {
+                    eprintln!("skills: cleared hotkey {slot} for skill {skill} ({side:?}, owner {source:?})");
+                    clear_local(world, slot);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("skills: could not send the hotkey {slot} clear: {e}");
+                    false
+                }
+            };
+        }
+
+        // Clear any prior slot holding the same (skill, hand, owner) before binding the new slot.
+        let old_slots: Vec<u8> = (0..d2_gs::skill_hotkeys::HOTKEY_SLOTS as u8)
+            .filter(|&old_slot| old_slot != slot && world.hotkeys.slot(old_slot) == Some(target))
+            .collect();
+        let mut changed = false;
+        for old_slot in old_slots {
+            let message = clear_wire(old_slot);
+            match submit(&message) {
+                Ok(()) => {
+                    eprintln!("skills: cleared prior hotkey {old_slot} for skill {skill} ({side:?}, owner {source:?})");
+                    clear_local(world, old_slot);
+                    changed = true;
+                }
+                Err(e) => {
+                    eprintln!("skills: could not send the hotkey {old_slot} clear: {e}");
+                    return changed;
+                }
+            }
+        }
+
         let item = source.unwrap_or(u32::MAX);
         let message = d2_gs::d2gs_messages::ClientMessage::BindHotkey(d2_gs::d2gs_messages::c2s::BindHotkey {
             skill,
@@ -5137,9 +5197,7 @@ impl Network {
         match submit(&message) {
             Ok(()) => {
                 eprintln!("skills: submitted hotkey {slot} for skill {skill} ({side:?}, owner {source:?})");
-                // The server does not echo 0x7B for 0x51. Apply the submitted slot locally
-                // once the write succeeds so the OP5 Active Skill Bindings bar and hotkey selection work immediately.
-                if std::env::var("D2R_HOTKEY_LOCAL_APPLY").map_or(true, |v| v.trim() != "0") {
+                if local_apply {
                     world.hotkeys.apply(&d2_gs::skill_hotkeys::HotkeyPacket {
                         slot,
                         skill,
@@ -5151,7 +5209,7 @@ impl Network {
             }
             Err(e) => {
                 eprintln!("skills: could not send the hotkey {slot} bind: {e}");
-                false
+                changed
             }
         }
     }
@@ -5299,18 +5357,14 @@ impl Network {
         }
     }
 
-    /// Persist this character's current hotkey slots and active Left/Right hand skills atomically.
-    fn save_character_bindings(&self, override_hand: Option<(SkillSide, u16, Option<u32>)>) {
+    fn character_bindings_snapshot(
+        world: &ClientWorld,
+        key: &crate::ui::char_bindings::CharacterKey,
+        override_hand: Option<(SkillSide, u16, Option<u32>)>,
+    ) -> crate::ui::char_bindings::CharacterBindings {
         use crate::ui::char_bindings::{CharacterBindings, SavedHandSkill, SavedHotkey, SavedSide};
-        if !crate::ui::char_bindings::enabled() {
-            return;
-        }
-        if self.char_bindings_loaded_owner != self.world.hud.skill_owner || self.world.hud.skill_owner.is_none() {
-            return;
-        }
-        let Some(key) = self.character_bindings_key() else { return };
-        let mut doc = CharacterBindings::new(&key);
-        for (i, slot) in self.world.hotkeys.slots().iter().enumerate() {
+        let mut doc = CharacterBindings::new(key);
+        for (i, slot) in world.hotkeys.slots().iter().enumerate() {
             if let Some(h) = *slot {
                 doc.hotkeys[i] = Some(SavedHotkey {
                     skill: h.skill,
@@ -5322,13 +5376,13 @@ impl Network {
                 });
             }
         }
-        let mut left = self.world.hud.left_skill.map(|skill| SavedHandSkill {
+        let mut left = world.hud.left_skill.map(|skill| SavedHandSkill {
             skill,
-            source: self.world.hud.left_skill_source,
+            source: world.hud.left_skill_source,
         });
-        let mut right = self.world.hud.right_skill.map(|skill| SavedHandSkill {
+        let mut right = world.hud.right_skill.map(|skill| SavedHandSkill {
             skill,
-            source: self.world.hud.right_skill_source,
+            source: world.hud.right_skill_source,
         });
         if let Some((side, skill, source)) = override_hand {
             let entry = Some(SavedHandSkill { skill, source });
@@ -5339,6 +5393,19 @@ impl Network {
         }
         doc.left_skill = left;
         doc.right_skill = right;
+        doc
+    }
+
+    /// Persist this character's current hotkey slots and active Left/Right hand skills atomically.
+    fn save_character_bindings(&self, override_hand: Option<(SkillSide, u16, Option<u32>)>) {
+        if !crate::ui::char_bindings::enabled() {
+            return;
+        }
+        if self.char_bindings_loaded_owner != self.world.hud.skill_owner || self.world.hud.skill_owner.is_none() {
+            return;
+        }
+        let Some(key) = self.character_bindings_key() else { return };
+        let doc = Self::character_bindings_snapshot(&self.world, &key, override_hand);
         match doc.save(&key) {
             Ok(path) => eprintln!("char_bindings: saved {} ({})", key.character, path.display()),
             Err(e) => eprintln!("char_bindings: failed to save {}: {e}", key.character),
@@ -10993,6 +11060,202 @@ mod player_state_tests {
             chest_check_detail(None, None),
             "gate chest: no container was pressed (none in AOI)",
         );
+    }
+}
+
+#[cfg(test)]
+mod bind_hotkey_tests {
+    use super::*;
+    use crate::ui::char_bindings::{CharacterBindings, CharacterKey, SavedHotkey, SavedSide};
+    use d2_gs::d2gs::{Position, decode_world};
+    use d2_gs::d2gs_messages::{ClientMessage, c2s};
+    use d2_gs::skill_hotkeys::{Hotkey, HotkeyPacket};
+    use d2_gs::skill_packets::{SkillEntry, SkillPacket};
+
+    const HERO: u32 = 7;
+    const SKILL_ATTACK: u16 = 0;
+    const SKILL_FIRE_BOLT: u16 = 36;
+    const SKILL_EXTENDED: u16 = 1109;
+    const CLEAR_SKILL: u16 = 0x7FFF;
+
+    fn setup_world(skills: &[u16]) -> ClientWorld {
+        let mut world = ClientWorld::new("Hero");
+        world.apply(&WorldEvent::PlayerAssigned {
+            id: HERO,
+            class: 1,
+            name: b"Hero".to_vec(),
+            position: Position { x: 180, y: 200 },
+        });
+        let packet = SkillPacket::List {
+            unit_id: HERO,
+            entries: skills.iter().map(|&skill| SkillEntry { skill, hard: 1 }).collect(),
+        }
+        .encode();
+        let (event, consumed) = decode_world(&packet).unwrap().unwrap();
+        assert_eq!(consumed, packet.len());
+        world.apply(&event);
+        world
+    }
+
+    fn wire_bind(slot: u8, skill: u16, left: bool) -> c2s::BindHotkey {
+        c2s::BindHotkey { skill, left, hotkey: u16::from(slot), item_id: u32::MAX }
+    }
+
+    fn wire_clear(slot: u8) -> c2s::BindHotkey {
+        c2s::BindHotkey { skill: CLEAR_SKILL, left: true, hotkey: u16::from(slot), item_id: u32::MAX }
+    }
+
+    fn submit_bind(world: &mut ClientWorld, slot: u8, side: SkillSide, skill: u16) -> (bool, Vec<c2s::BindHotkey>) {
+        let mut sent = Vec::new();
+        let ok = Network::bind_hotkey(
+            world,
+            Some(HERO),
+            None,
+            SkillSession::new(false, 0),
+            slot,
+            presentation::SkillHotkey { side, skill, source: None },
+            false,
+            |message| {
+                let ClientMessage::BindHotkey(m) = message else { panic!("expected BindHotkey") };
+                sent.push(m.clone());
+                Ok::<(), &str>(())
+            },
+        );
+        (ok, sent)
+    }
+
+    #[test]
+    fn bind_attack_left_and_right_hands_stay_independent() {
+        let mut world = setup_world(&[SKILL_ATTACK, SKILL_FIRE_BOLT]);
+
+        let (ok_left, sent_left) = submit_bind(&mut world, 1, SkillSide::Left, SKILL_ATTACK);
+        assert!(ok_left);
+        assert_eq!(sent_left, vec![wire_bind(1, SKILL_ATTACK, true)]);
+
+        let (ok_right, sent_right) = submit_bind(&mut world, 3, SkillSide::Right, SKILL_ATTACK);
+        assert!(ok_right);
+        assert_eq!(sent_right, vec![wire_bind(3, SKILL_ATTACK, false)]);
+
+        assert_eq!(world.hotkeys.slot(1), Some(Hotkey { skill: SKILL_ATTACK, hand: SkillHand::Left, owner: None }));
+        assert_eq!(world.hotkeys.slot(3), Some(Hotkey { skill: SKILL_ATTACK, hand: SkillHand::Right, owner: None }));
+
+        let view = connected_skills_snapshot(&world, None).1.unwrap();
+        assert_eq!(view.hotkeys[1], Some(presentation::SkillHotkey { skill: SKILL_ATTACK, side: SkillSide::Left, source: None }));
+        assert_eq!(view.hotkeys[3], Some(presentation::SkillHotkey { skill: SKILL_ATTACK, side: SkillSide::Right, source: None }));
+    }
+
+    #[test]
+    fn rebind_extended_skill_clears_old_slot_and_repeat_unbinds() {
+        let mut world = setup_world(&[SKILL_ATTACK, SKILL_EXTENDED]);
+
+        let (ok_bind, sent_bind) = submit_bind(&mut world, 0, SkillSide::Right, SKILL_EXTENDED);
+        assert!(ok_bind);
+        assert_eq!(sent_bind, vec![wire_bind(0, SKILL_EXTENDED, false)]);
+        assert_eq!(world.hotkeys.slot(0), Some(Hotkey { skill: SKILL_EXTENDED, hand: SkillHand::Right, owner: None }));
+
+        let (ok_move, sent_move) = submit_bind(&mut world, 2, SkillSide::Right, SKILL_EXTENDED);
+        assert!(ok_move);
+        assert_eq!(sent_move, vec![wire_clear(0), wire_bind(2, SKILL_EXTENDED, false)]);
+        assert_eq!(world.hotkeys.slot(0), None);
+        assert_eq!(world.hotkeys.slot(2), Some(Hotkey { skill: SKILL_EXTENDED, hand: SkillHand::Right, owner: None }));
+
+        let moved_view = connected_skills_snapshot(&world, None).1.unwrap();
+        assert_eq!(moved_view.hotkeys[0], None);
+        assert_eq!(moved_view.hotkeys[2], Some(presentation::SkillHotkey { skill: SKILL_EXTENDED, side: SkillSide::Right, source: None }));
+
+        let (ok_unbind, sent_unbind) = submit_bind(&mut world, 2, SkillSide::Right, SKILL_EXTENDED);
+        assert!(ok_unbind);
+        assert_eq!(sent_unbind, vec![wire_clear(2)]);
+        assert_eq!(world.hotkeys.slot(2), None);
+
+        let unbound_view = connected_skills_snapshot(&world, None).1.unwrap();
+        assert_eq!(unbound_view.hotkeys[2], None);
+    }
+
+    #[test]
+    fn overwrite_slot_replaces_cleanly_and_unselectable_is_rejected() {
+        let mut world = setup_world(&[SKILL_ATTACK, SKILL_FIRE_BOLT, SKILL_EXTENDED]);
+
+        let (ok_first, sent_first) = submit_bind(&mut world, 0, SkillSide::Right, SKILL_FIRE_BOLT);
+        assert!(ok_first);
+        assert_eq!(sent_first, vec![wire_bind(0, SKILL_FIRE_BOLT, false)]);
+
+        let (ok_replace, sent_replace) = submit_bind(&mut world, 0, SkillSide::Right, SKILL_EXTENDED);
+        assert!(ok_replace);
+        assert_eq!(sent_replace, vec![wire_bind(0, SKILL_EXTENDED, false)]);
+        assert_eq!(world.hotkeys.slot(0), Some(Hotkey { skill: SKILL_EXTENDED, hand: SkillHand::Right, owner: None }));
+
+        // Out-of-range slot is rejected before any packet is emitted.
+        let (ok_oob, sent_oob) = submit_bind(&mut world, 16, SkillSide::Right, SKILL_EXTENDED);
+        assert!(!ok_oob);
+        assert!(sent_oob.is_empty());
+
+        // A clear write failure during rebind stops before binding the new slot to avoid duplicates.
+        let mut failed_clear_packets = Vec::new();
+        let ok_fail_clear = Network::bind_hotkey(
+            &mut world,
+            Some(HERO),
+            None,
+            SkillSession::new(false, 0),
+            2,
+            presentation::SkillHotkey { side: SkillSide::Right, skill: SKILL_EXTENDED, source: None },
+            false,
+            |message| {
+                let ClientMessage::BindHotkey(m) = message else { panic!("expected BindHotkey") };
+                failed_clear_packets.push(m.clone());
+                Err("clear failed")
+            },
+        );
+        assert!(!ok_fail_clear);
+        assert_eq!(failed_clear_packets, vec![wire_clear(0)]);
+        assert_eq!(world.hotkeys.slot(0), Some(Hotkey { skill: SKILL_EXTENDED, hand: SkillHand::Right, owner: None }));
+        assert_eq!(world.hotkeys.slot(2), None);
+
+        // An unselectable skill (for example, a depleted charged skill) is rejected even if previously bound.
+        world.hotkeys.apply(&HotkeyPacket { slot: 4, skill: 999, hand_bits: 0x00, item: u32::MAX });
+        let (ok_clear_unselectable, sent_clear_unselectable) = submit_bind(&mut world, 4, SkillSide::Right, 999);
+        assert!(!ok_clear_unselectable);
+        assert!(sent_clear_unselectable.is_empty());
+        assert_eq!(world.hotkeys.slot(4), Some(Hotkey { skill: 999, hand: SkillHand::Right, owner: None }));
+    }
+
+    #[test]
+    fn character_bindings_json_round_trip_reflects_bind_rebind_and_unbind() {
+        let mut world = setup_world(&[SKILL_ATTACK, SKILL_EXTENDED]);
+        let key = CharacterKey::new("test-realm", "test-account", "Hero").unwrap();
+        let dir = std::env::temp_dir().join(format!("d2r-bind-hotkey-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(submit_bind(&mut world, 0, SkillSide::Right, SKILL_EXTENDED).0);
+        assert!(submit_bind(&mut world, 1, SkillSide::Left, SKILL_ATTACK).0);
+        let doc_bound = Network::character_bindings_snapshot(&world, &key, None);
+        doc_bound.save_to_dir(&dir, &key).unwrap();
+        let loaded_bound = CharacterBindings::load_from_dir(&dir, &key).unwrap();
+        assert_eq!(loaded_bound.hotkeys[0], Some(SavedHotkey { skill: SKILL_EXTENDED, side: SavedSide::Right, source: None }));
+        assert_eq!(loaded_bound.hotkeys[1], Some(SavedHotkey { skill: SKILL_ATTACK, side: SavedSide::Left, source: None }));
+        assert_eq!(loaded_bound.hotkeys[2], None);
+
+        assert!(submit_bind(&mut world, 2, SkillSide::Right, SKILL_EXTENDED).0);
+        let doc_moved = Network::character_bindings_snapshot(&world, &key, None);
+        let moved_path = doc_moved.save_to_dir(&dir, &key).unwrap();
+        let moved_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&moved_path).unwrap()).unwrap();
+        assert!(moved_json["hotkeys"][0].is_null());
+        let loaded_moved = CharacterBindings::load_from_dir(&dir, &key).unwrap();
+        assert_eq!(loaded_moved.hotkeys[0], None);
+        assert_eq!(loaded_moved.hotkeys[1], Some(SavedHotkey { skill: SKILL_ATTACK, side: SavedSide::Left, source: None }));
+        assert_eq!(loaded_moved.hotkeys[2], Some(SavedHotkey { skill: SKILL_EXTENDED, side: SavedSide::Right, source: None }));
+
+        assert!(submit_bind(&mut world, 2, SkillSide::Right, SKILL_EXTENDED).0);
+        let doc_unbound = Network::character_bindings_snapshot(&world, &key, None);
+        let unbound_path = doc_unbound.save_to_dir(&dir, &key).unwrap();
+        let unbound_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&unbound_path).unwrap()).unwrap();
+        assert!(unbound_json["hotkeys"][2].is_null());
+        let loaded_unbound = CharacterBindings::load_from_dir(&dir, &key).unwrap();
+        assert_eq!(loaded_unbound.hotkeys[0], None);
+        assert_eq!(loaded_unbound.hotkeys[1], Some(SavedHotkey { skill: SKILL_ATTACK, side: SavedSide::Left, source: None }));
+        assert_eq!(loaded_unbound.hotkeys[2], None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

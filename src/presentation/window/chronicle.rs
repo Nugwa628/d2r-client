@@ -291,8 +291,9 @@ mod tests {
         assert_eq!(keys.command_of(KeyInput::Key(vk), &KEY_COMMANDS), None);
         assert_eq!(crate::ui::skill_keys::loot_action(&keys, &bindings, KeyInput::Key(vk)),
             Some(crate::ui::skill_keys::LootAction::ShowUnfiltered));
-        assert_eq!(crate::ui::skill_keys::SKILL_KEYS[3], u16::from(b'U'));
-        assert!(bindings.slots.iter().any(|pair| pair.contains(&Some(KeyInput::Key(u16::from(b'U'))))));
+        assert_eq!(crate::ui::skill_keys::SKILL_KEYS[0], 0x70);
+        assert!(bindings.slots.iter().any(|pair| pair.contains(&Some(KeyInput::Key(0x70)))));
+        assert!(bindings.slots.iter().any(|pair| pair.contains(&Some(KeyInput::Key(0x31)))));
     }
 
     #[test]

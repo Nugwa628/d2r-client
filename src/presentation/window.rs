@@ -2971,7 +2971,8 @@ impl UiState {
     fn follow_character_keys(&mut self) {
         let name = self.snapshot.hud.character_name.as_str();
         let name = (!name.is_empty()).then_some(name);
-        if self.keys_for.as_deref() == name && !crate::ui::skill_keys::bindings_changed(&mut self.ui.keys_seen, self.overlay.options.bindings()) { // Controls Apply reloads
+        let changed = crate::ui::skill_keys::bindings_changed(&mut self.ui.keys_seen, self.overlay.options.bindings());
+        if self.keys_for.as_deref() == name && !changed {
             return;
         }
         let force_before = self.trace_presses && self.moves.force_moving(&self.keys, self.ctrl, self.shift);
@@ -3026,18 +3027,184 @@ impl UiState {
         })
     }
 
-    /// A belt key press as a belt intent: the bottom-row use of that column (Shift: the hireling) or the show-belt
-    /// toggle; no use while any panel carries an item locally (HOST GUARD).
-    fn belt_key(&self, key: BeltKey) -> Option<BeltIntent> {
+    fn dispatch_skill_hotkey(&mut self, command: G, vk: u16) -> Option<Action> {
+        let qc_blocked = crate::ui::quick_cast::QuickCast::modal_blocked(
+            self.vendor.is_open(),
+            self.stash.is_open(),
+            self.cube.is_open(),
+            self.trade.ui_flag || self.trade.gold_open(),
+            self.waypoint.is_open(),
+            self.npc_menu.is_open(),
+            self.gold.is_open() || self.vendor.notice_modal(self.snapshot.vendor.as_deref()),
+            self.snapshot.wire.as_deref().is_some_and(|w| w.hire.open.is_some()),
+            self.chat_box.is_open(),
+            self.chat_window.wants_keys(),
+            self.overlay.screen != Screen::Closed,
+            self.picker.open.is_some(),
+        );
+        let on = crate::ui::quick_cast::enabled(&self.overlay.options.store);
+        let sel = self.skill_key(command);
+        if !(on && qc_blocked) && matches!(sel, Some(Action::SelectSkill { .. })) {
+            self.ui.cycle.activated(command.hotkey_slot());
+        }
+        resolve_skill_hotkey_action(&mut self.ui.quick, on, qc_blocked, vk, sel, &self.snapshot)
+    }
+
+    /// A belt key press as a belt intent: the bottom-row use of that column (`on_merc`: the hireling) or the
+    /// show-belt toggle; no use while any panel carries an item locally (HOST GUARD).
+    fn belt_key(&self, key: BeltKey, on_merc: bool) -> Option<BeltIntent> {
         let inv = InventoryParts::new_for(self.snapshot.inventory.as_deref(), self.active_ui_mode);
         let belt = BeltParts::new_for(self.snapshot.belt.as_deref(), &self.tables, self.active_ui_mode);
         let carried = self.panel.selected_item(&inv.inventory()).is_some()
             || self.stash.has_selection()
             || self.page_carry.is_some()
             || self.cube.carrying(self.snapshot.cube.as_deref());
-        let input = PointerInput { shift: self.shift, carried, ..Default::default() };
+        let input = PointerInput { shift: on_merc, carried, ..Default::default() };
         belt_input::key_intent(&self.belt_panel, &belt.state(), key, input)
     }
+}
+
+fn resolve_skill_hotkey_action(
+    quick: &mut crate::ui::quick_cast::QuickCast,
+    quick_cast_on: bool,
+    modal_blocked: bool,
+    vk: u16,
+    sel: Option<Action>,
+    snapshot: &Snapshot,
+) -> Option<Action> {
+    if matches!(sel, Some(Action::BindHotkey { .. })) {
+        return sel;
+    }
+    if quick_cast_on && modal_blocked {
+        return None;
+    }
+    crate::ui::quick_cast::on_key(quick, quick_cast_on, vk, sel, snapshot)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyboardDispatch {
+    Command { command: G, on_merc: bool },
+    SkillCycle(i32),
+    Phrase(u16),
+    Hireling,
+    Party,
+    MessageLog,
+    Viewer(KeyInput),
+    None,
+}
+
+fn exact_chord_input(vk: u16, shift: bool, ctrl: bool) -> Option<KeyInput> {
+    if ctrl && !shift && !d2r_ui::bindings::VK_CTRLS.contains(&vk) {
+        Some(KeyInput::CtrlKey(vk))
+    } else if shift && !ctrl && !d2r_ui::bindings::VK_SHIFTS.contains(&vk) {
+        Some(KeyInput::ShiftKey(vk))
+    } else {
+        None
+    }
+}
+
+fn match_exact_input(
+    keys: &GameKeys,
+    bindings: &d2r_ui::bindings::Bindings,
+    input: KeyInput,
+    msg_log_on: bool,
+) -> KeyboardDispatch {
+    if let Some(command) = keys.command_of(input, &KEY_COMMANDS) {
+        return KeyboardDispatch::Command { command, on_merc: false };
+    }
+    let steps = crate::ui::skill_cycle::key_steps(keys, input);
+    if steps != 0 {
+        return KeyboardDispatch::SkillCycle(steps);
+    }
+    if keys.by_id(HIRELING_COMMAND).contains(&Some(input)) {
+        return KeyboardDispatch::Hireling;
+    }
+    if keys.by_id(PARTY_COMMAND).contains(&Some(input)) {
+        return KeyboardDispatch::Party;
+    }
+    if msg_log_on && keys.by_id(MESSAGE_LOG_COMMAND).contains(&Some(input)) {
+        return KeyboardDispatch::MessageLog;
+    }
+    if crate::ui::menu::has_viewer_key(bindings, keys.inputs(G::AutoMap), input) {
+        return KeyboardDispatch::Viewer(input);
+    }
+    KeyboardDispatch::None
+}
+
+/// Two-phase keyboard dispatch:
+/// 1. Exact modifier chords (`CtrlKey`/`ShiftKey`, plus `Shift+CtrlKey` hireling belt) across all command tables.
+/// 2. Plain `Key(vk)` when unmodified (or bare modifier VK), or `Shift`-only gameplay fallback (`Belt(1..4)` hireling
+///    feed and `Skill(1..16)` stand-still hotkey/quick-cast).
+fn resolve_keyboard_dispatch(
+    keys: &GameKeys,
+    bindings: &d2r_ui::bindings::Bindings,
+    vk: u16,
+    shift: bool,
+    ctrl: bool,
+    msg_log_on: bool,
+) -> KeyboardDispatch {
+    let is_ctrl = d2r_ui::bindings::VK_CTRLS.contains(&vk);
+    let is_shift = d2r_ui::bindings::VK_SHIFTS.contains(&vk);
+    if ctrl && shift && !is_ctrl && !is_shift {
+        if let Some((BeltKey::Use(col), on_merc)) = belt_input::belt_key_for_press(keys, vk, true, true) {
+            return KeyboardDispatch::Command { command: G::Belt(col + 1), on_merc };
+        }
+        return KeyboardDispatch::None;
+    }
+    if let Some(chord) = exact_chord_input(vk, shift, ctrl) {
+        let exact = match_exact_input(keys, bindings, chord, msg_log_on);
+        if exact != KeyboardDispatch::None {
+            return exact;
+        }
+        if ctrl {
+            return KeyboardDispatch::None;
+        }
+        // Shift-only fallback for commands where Shift is an intentional gameplay modifier.
+        if let Some((BeltKey::Use(col), on_merc)) = belt_input::belt_key_for_press(keys, vk, true, false) {
+            return KeyboardDispatch::Command { command: G::Belt(col + 1), on_merc };
+        }
+        if let Some(command @ G::Skill(_)) = keys.command_of(KeyInput::Key(vk), &KEY_COMMANDS) {
+            return KeyboardDispatch::Command { command, on_merc: false };
+        }
+        return KeyboardDispatch::None;
+    }
+
+    let plain = KeyInput::Key(vk);
+    if let Some(command) = keys.command_of(plain, &KEY_COMMANDS) {
+        return KeyboardDispatch::Command { command, on_merc: false };
+    }
+    let steps = crate::ui::skill_cycle::key_steps(keys, plain);
+    if steps != 0 {
+        return KeyboardDispatch::SkillCycle(steps);
+    }
+    if let Some(sound) = crate::wire::phrase_keys::phrase_for(keys, vk) {
+        return KeyboardDispatch::Phrase(sound);
+    }
+    if keys.by_id(HIRELING_COMMAND).contains(&Some(plain)) {
+        return KeyboardDispatch::Hireling;
+    }
+    if keys.by_id(PARTY_COMMAND).contains(&Some(plain)) {
+        return KeyboardDispatch::Party;
+    }
+    let msg_log_bound = keys.by_id(MESSAGE_LOG_COMMAND);
+    if msg_log_on
+        && (msg_log_bound.contains(&Some(plain))
+            || (!shift && !ctrl && msg_log_bound == [None, None] && vk == u16::from(b'M')))
+    {
+        return KeyboardDispatch::MessageLog;
+    }
+    if crate::ui::menu::has_viewer_key(bindings, keys.inputs(G::AutoMap), plain) {
+        return KeyboardDispatch::Viewer(plain);
+    }
+    KeyboardDispatch::None
+}
+
+fn overlay_mouse_target(cursor: [f32; 2], frame_map: ([u32; 2], [u32; 2]), gfx_size: Option<[u32; 2]>) -> Option<([f32; 2], u32, u32)> {
+    let (win, frame) = frame_map;
+    if frame[0] > 0 && frame[1] > 0 {
+        return Some((super::world_view::frame_cursor(cursor, win, frame), frame[0], frame[1]));
+    }
+    gfx_size.map(|[w, h]| (cursor, w, h))
 }
 
 /// A belt intent as an action; the show-belt toggle is local (None, the caller toggles).
@@ -4119,6 +4286,7 @@ impl App {
         overlay.assets.set_legacy_act(1);
         let mut ui_window = crate::ui::Window::default();
         ui_window.cursor.set_legacy_mode(initial_legacy_active);
+        ui_window.keys_seen = Some(overlay.options.bindings().slots.clone());
         Ok(UiState {
             chronicle: Default::default(),
             #[cfg(d2r_world_host)]
@@ -10006,7 +10174,9 @@ impl App {
                 }
             } else {
                 // Classic Legacy Pause/Options menus are drawn inside `legacy_ui.draw_frame`.
-                // Keep requesting frames while open so spinning pentagrams animate smoothly.
+                if controls_reload_on() {
+                    ui.follow_character_keys();
+                }
                 if crate::ui::menu::after_frame(&mut ui.overlay) || ui.overlay.screen != Screen::Closed {
                     request_redraw();
                 }
@@ -11486,7 +11656,7 @@ impl App {
                     AuditAction::BeltKey { col, shift } => {
                         let prev_shift = ui.shift;
                         ui.shift = shift;
-                        let intent = ui.belt_key(BeltKey::Use(col));
+                        let intent = ui.belt_key(BeltKey::Use(col), shift);
                         ui.shift = prev_shift;
                         let act = intent.and_then(belt_action);
                         let belt_n = ui.snapshot.belt.as_deref().map_or(0, |b| b.items.len());
@@ -13530,7 +13700,17 @@ impl App {
                 self.redraw();
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                let gfx_size = self.gfx.as_ref().map(|g| [g.config.width, g.config.height]);
                 if let Some(ui) = self.ui.as_mut() {
+                    if state == ElementState::Pressed
+                        && ui.overlay.screen == Screen::Options
+                        && ui.overlay.options.capturing()
+                        && let Some((cursor, w, h)) = overlay_mouse_target(ui.cursor, ui.last_frame_map, gfx_size)
+                        && ui.overlay.mouse_input(KeyInput::Mouse(1), cursor, w, h)
+                    {
+                        self.redraw();
+                        return;
+                    }
                     if state == ElementState::Released {
                         ui.trace_release(MouseButton::Left, "raw");
                     } else if ui.trace_presses && ui.down {
@@ -13728,8 +13908,17 @@ impl App {
                 self.redraw();
             }
             WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+                let gfx_size = self.gfx.as_ref().map(|g| [g.config.width, g.config.height]);
                 if let Some(ui) = self.ui.as_mut() {
                     let down = state == ElementState::Pressed;
+                    if down
+                        && ui.overlay.screen == Screen::Options
+                        && let Some((cursor, w, h)) = overlay_mouse_target(ui.cursor, ui.last_frame_map, gfx_size)
+                        && ui.overlay.mouse_input(KeyInput::Mouse(2), cursor, w, h)
+                    {
+                        self.redraw();
+                        return;
+                    }
                     if MousePress::record(&mut ui.mouse_presses, MouseButton::Right, ui.sorc.right_down, down, ui.cursor, ui.shift) {
                         ui.trace_input("right-window-press", format_args!("next_edge={} had_shift_left_cast_hold={}", ui.sorc.right_edge.wrapping_add(1).max(1), ui.sorc.left_ground_hold.is_some()));
                         ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
@@ -13811,14 +14000,13 @@ impl App {
                 if let Some(command) = ui.keys.command_of(input, &KEY_COMMANDS) {
                     let mut action = None;
                     match command {
-                        G::Belt(n @ 1..=4) => match ui.belt_key(BeltKey::Use(n - 1)) {
-                            Some(BeltIntent::ToggleBelt) => ui.toggle_belt(),
-                            Some(intent) => action = belt_action(intent),
-                            None => {}
-                        },
-                        G::BeltShow => {
-                            if let Some(BeltIntent::ToggleBelt) = ui.belt_key(BeltKey::Show) {
-                                ui.toggle_belt();
+                        G::Belt(_) | G::BeltShow => {
+                            if let Some(key) = belt_input::belt_key_from_command(command) {
+                                match ui.belt_key(key, ui.shift) {
+                                    Some(BeltIntent::ToggleBelt) => ui.toggle_belt(),
+                                    Some(intent) => action = belt_action(intent),
+                                    None => {}
+                                }
                             }
                         }
                         G::Inventory => ui.toggle_inventory(),
@@ -13841,30 +14029,7 @@ impl App {
                                 }
                             }
                         }
-                        G::Skill(_) => {
-                            let qc_blocked = crate::ui::quick_cast::QuickCast::modal_blocked(
-                                ui.vendor.is_open(),
-                                ui.stash.is_open(),
-                                ui.cube.is_open(),
-                                ui.trade.ui_flag || ui.trade.gold_open(),
-                                ui.waypoint.is_open(),
-                                ui.npc_menu.is_open(),
-                                ui.gold.is_open() || ui.vendor.notice_modal(ui.snapshot.vendor.as_deref()),
-                                ui.snapshot.wire.as_deref().is_some_and(|w| w.hire.open.is_some()),
-                                ui.chat_box.is_open(),
-                                ui.chat_window.wants_keys(),
-                                ui.overlay.screen != Screen::Closed,
-                                ui.picker.open.is_some(),
-                            );
-                            let on = crate::ui::quick_cast::enabled(&ui.overlay.options.store);
-                            let sel = ui.skill_key(command);
-                            if matches!(sel, Some(Action::SelectSkill { .. })) { ui.ui.cycle.activated(command.hotkey_slot()) }
-                            if on && qc_blocked {
-                                action = None;
-                            } else {
-                                action = crate::ui::quick_cast::on_key(&mut ui.ui.quick, on, quick_vk, sel, &ui.snapshot);
-                            }
-                        }
+                        G::Skill(_) => action = ui.dispatch_skill_hotkey(command, quick_vk),
                         G::SwapWeapons => {
                             ui.ui.quick.release_all();
                             if crate::inventory_actions::equip_pickup_cursor_on()
@@ -14291,62 +14456,65 @@ impl App {
                     }
                     return;
                 }
-                let shifted = ui.shift.then(|| ui.keys.command_of(KeyInput::ShiftKey(vk), &KEY_COMMANDS)).flatten();
-                let Some(command) = shifted.or_else(|| ui.keys.command_of(KeyInput::Key(vk), &KEY_COMMANDS)) else {
-                    // Select Previous / Next Skill on a key (`ui::skill_cycle`).
-                    let steps = crate::ui::skill_cycle::key_steps(&ui.keys, KeyInput::Key(vk));
-                    if steps != 0 {
+                let dispatch = resolve_keyboard_dispatch(
+                    &ui.keys,
+                    ui.overlay.options.bindings(),
+                    vk,
+                    ui.shift,
+                    ui.ctrl,
+                    message_log_toggle_on(),
+                );
+                let (command, belt_on_merc) = match dispatch {
+                    KeyboardDispatch::Command { command, on_merc } => (command, on_merc),
+                    KeyboardDispatch::SkillCycle(steps) => {
                         if let Some(a) = ui.ui.cycle.select(&ui.snapshot, ui.picker.open.is_some(), steps) {
                             let _ = self.actions.send(a);
                         }
                         self.redraw();
                         return;
                     }
-                    // The phrase keys, key file ids 27..=33 and 55 (`wire::phrase_keys`), 0x3F.
-                    if let Some(sound) = crate::wire::phrase_keys::phrase_for(&ui.keys, vk) {
+                    KeyboardDispatch::Phrase(sound) => {
                         let _ = self.actions.send(Action::Wire(crate::wire::commands::WireCommand::Phrase(sound)));
                         self.redraw();
                         return;
                     }
-                    // Mercenary Screen: key file id 54 (`game_keys` names no command for it yet), plain or Shift.
-                    let input = if ui.shift { KeyInput::ShiftKey(vk) } else { KeyInput::Key(vk) };
-                    let bound = ui.keys.by_id(HIRELING_COMMAND);
-                    if bound.contains(&Some(input)) || bound.contains(&Some(KeyInput::Key(vk))) {
+                    KeyboardDispatch::Hireling => {
                         ui.toggle_hireling();
                         self.redraw();
                         return;
                     }
-                    // Party Screen: key file id 2 (player-companions HOOK; `game_keys` names no command for it).
-                    let party_bound = ui.keys.by_id(PARTY_COMMAND);
-                    let msg_log_bound = ui.keys.by_id(MESSAGE_LOG_COMMAND);
-                    let is_msg_log = message_log_toggle_on()
-                        && !ui.shift
-                        && (msg_log_bound.contains(&Some(input))
-                            || msg_log_bound.contains(&Some(KeyInput::Key(vk)))
-                            || (msg_log_bound == [None, None] && vk == u16::from(b'M')));
-                    if party_bound.contains(&Some(input)) || party_bound.contains(&Some(KeyInput::Key(vk))) {
+                    KeyboardDispatch::Party => {
                         ui.toggle_party();
                         self.redraw();
-                    } else if is_msg_log {
+                        return;
+                    }
+                    KeyboardDispatch::MessageLog => {
                         ui.message_log.toggle();
                         self.redraw();
-                    } else if crate::ui::menu::viewer_key(&mut ui.ui, &ui.overlay, usize::from(vk), ui.shift, ui.keys.inputs(G::AutoMap)) {
-                        self.redraw();
-                    } else if !ui.npc_menu.is_open() && ui.ui.automap.pan(usize::from(vk), &ui.snapshot) {
-                        self.redraw();
+                        return;
                     }
-                    return;
+                    KeyboardDispatch::Viewer(input) => {
+                        if crate::ui::menu::viewer_key_input(&mut ui.ui, &ui.overlay, input, ui.keys.inputs(G::AutoMap)) {
+                            self.redraw();
+                        }
+                        return;
+                    }
+                    KeyboardDispatch::None => {
+                        if !ui.shift && !ui.ctrl && !ui.npc_menu.is_open() && ui.ui.automap.pan(usize::from(vk), &ui.snapshot) {
+                            self.redraw();
+                        }
+                        return;
+                    }
                 };
                 let mut action = None;
                 match command {
-                    G::Belt(n @ 1..=4) => match ui.belt_key(BeltKey::Use(n - 1)) {
-                        Some(BeltIntent::ToggleBelt) => ui.toggle_belt(),
-                        Some(intent) => action = belt_action(intent),
-                        None => {}
-                    },
-                    G::BeltShow => {
-                        if let Some(BeltIntent::ToggleBelt) = ui.belt_key(BeltKey::Show) {
-                            ui.toggle_belt();
+                    G::Belt(_) | G::BeltShow => {
+                        if let Some(key) = belt_input::belt_key_from_command(command) {
+                            match ui.belt_key(key, belt_on_merc) {
+                                Some(BeltIntent::ToggleBelt) => ui.toggle_belt(),
+                                Some(intent) => action = belt_action(intent),
+                                None => {}
+                            }
                         }
                     }
                     G::Inventory => ui.toggle_inventory(),
@@ -14372,30 +14540,7 @@ impl App {
                         }
                     }
                     // The server's hotkey slot, through the product's guarded skill select (module note).
-                    G::Skill(_) => {
-                        let qc_blocked = crate::ui::quick_cast::QuickCast::modal_blocked(
-                            ui.vendor.is_open(),
-                            ui.stash.is_open(),
-                            ui.cube.is_open(),
-                            ui.trade.ui_flag || ui.trade.gold_open(),
-                            ui.waypoint.is_open(),
-                            ui.npc_menu.is_open(),
-                            ui.gold.is_open() || ui.vendor.notice_modal(ui.snapshot.vendor.as_deref()),
-                            ui.snapshot.wire.as_deref().is_some_and(|w| w.hire.open.is_some()),
-                            ui.chat_box.is_open(),
-                            ui.chat_window.wants_keys(),
-                            ui.overlay.screen != Screen::Closed,
-                            ui.picker.open.is_some(),
-                        );
-                        let on = crate::ui::quick_cast::enabled(&ui.overlay.options.store);
-                        let sel = ui.skill_key(command);
-                        if matches!(sel, Some(Action::SelectSkill { .. })) { ui.ui.cycle.activated(command.hotkey_slot()) }
-                        if on && qc_blocked {
-                            action = None;
-                        } else {
-                            action = crate::ui::quick_cast::on_key(&mut ui.ui.quick, on, vk, sel, &ui.snapshot);
-                        }
-                    } // Quick Cast, the cycle's last slot
+                    G::Skill(_) => action = ui.dispatch_skill_hotkey(command, vk),
                     // The other weapon set, as the inventory's swap tabs ask; only with a known active set. The
                     // product's swap guard refuses it outside Expansion or while another request waits.
                     G::SwapWeapons => {
@@ -20737,5 +20882,141 @@ mod classic_ui_mode_tests {
             }
             other => panic!("expected 4:3 classic mode, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod controls_keybinds_tests {
+    use super::*;
+    use crate::presentation::SkillSide;
+    use d2r_ui::bindings::COMMANDS;
+    use d2r_ui::options::store::Store;
+
+    #[test]
+    fn resolve_skill_hotkey_action_allows_flyout_bind_while_quick_cast_modal_blocked() {
+        let mut quick = crate::ui::quick_cast::QuickCast::default();
+        let snapshot = Snapshot::default();
+
+        for bind in [
+            Action::BindHotkey { slot: 0, side: SkillSide::Left, skill: 0, source: None },
+            Action::BindHotkey { slot: 1, side: SkillSide::Right, skill: 0, source: None },
+            Action::BindHotkey { slot: 2, side: SkillSide::Right, skill: 1109, source: None },
+        ] {
+            let got = resolve_skill_hotkey_action(&mut quick, true, true, 0x44, Some(bind.clone()), &snapshot);
+            assert_eq!(got, Some(bind));
+            assert!(!quick.active());
+        }
+
+        let select = Action::SelectSkill {
+            side: SkillSide::Right,
+            skill: 54,
+            source: None,
+            weapon_set: WeaponSet::One,
+            owner: None,
+        };
+        assert_eq!(
+            resolve_skill_hotkey_action(&mut quick, true, true, 0x44, Some(select.clone()), &snapshot),
+            None,
+        );
+        assert!(!quick.active());
+
+        assert_eq!(
+            resolve_skill_hotkey_action(&mut quick, false, true, 0x44, Some(select.clone()), &snapshot),
+            Some(select.clone()),
+        );
+        assert!(!quick.active());
+
+        assert_eq!(
+            resolve_skill_hotkey_action(&mut quick, true, false, 0x44, Some(select.clone()), &snapshot),
+            Some(select),
+        );
+        assert!(quick.active());
+    }
+
+    #[test]
+    fn resolve_keyboard_dispatch_runs_exact_chords_before_plain_fallbacks() {
+        let mut bindings = crate::ui::skill_keys::client_defaults();
+        let zoom = COMMANDS.iter().position(|c| c.id == "zoom").unwrap();
+        let automap = COMMANDS.iter().position(|c| c.id == "automap").unwrap();
+        bindings.slots[zoom] = [Some(KeyInput::CtrlKey(0x31)), None]; // Ctrl+1 -> Zoom (shares key 1 with Belt 1)
+        bindings.slots[automap] = [Some(KeyInput::CtrlKey(0x49)), None]; // Ctrl+I -> Automap (shares key I with Inventory)
+
+        let mut keys = crate::ui::skill_keys::client_keys(GameKeys::defaults(), &bindings);
+        keys.set_inputs(G::Belt(2), [Some(KeyInput::ShiftKey(0x5A)), None]); // Shift+Z -> Belt 2 (self)
+        keys.set_inputs(G::Belt(3), [Some(KeyInput::CtrlKey(0x58)), None]); // Ctrl+X -> Belt 3 (self), Shift+Ctrl+X -> merc
+        keys.set_by_id(PARTY_COMMAND, [Some(KeyInput::CtrlKey(0x70)), None]); // Ctrl+F1 -> Party (shares F1 with Skill 1)
+
+        // Exact Ctrl chords reach viewer/party commands without being stolen by plain Belt 1 / Inventory / Skill 1.
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x31, false, true, true), KeyboardDispatch::Viewer(KeyInput::CtrlKey(0x31)));
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x49, false, true, true), KeyboardDispatch::Viewer(KeyInput::CtrlKey(0x49)));
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x70, false, true, true), KeyboardDispatch::Party);
+
+        // Unbound Ctrl+key never triggers plain Belt / Skill / Inventory / Hireling.
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x34, false, true, true), KeyboardDispatch::None);
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x71, false, true, true), KeyboardDispatch::None);
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x4F, false, true, true), KeyboardDispatch::None);
+
+        // Plain Belt 1 drinks self; Shift+Belt 1 feeds merc; plain Skill 1 works with or without Shift (Stand Still).
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x31, false, false, true), KeyboardDispatch::Command { command: G::Belt(1), on_merc: false });
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x31, true, false, true), KeyboardDispatch::Command { command: G::Belt(1), on_merc: true });
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x70, true, false, true), KeyboardDispatch::Command { command: G::Skill(1), on_merc: false });
+        // Unbound Shift+I does not spuriously open Inventory.
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x49, true, false, true), KeyboardDispatch::None);
+
+        // Chorded belt bindings: Shift+Z drinks self (on_merc=false); Ctrl+X drinks self; Shift+Ctrl+X feeds merc.
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x5A, true, false, true), KeyboardDispatch::Command { command: G::Belt(2), on_merc: false });
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x58, false, true, true), KeyboardDispatch::Command { command: G::Belt(3), on_merc: false });
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x58, true, true, true), KeyboardDispatch::Command { command: G::Belt(3), on_merc: true });
+
+        // Bare modifier VKs (e.g. bound via finish_bare_modifier) match plain Key(vk) instead of invalid CtrlKey(0x11).
+        keys.set_by_id(MESSAGE_LOG_COMMAND, [Some(KeyInput::Key(0x11)), None]);
+        assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x11, false, true, true), KeyboardDispatch::MessageLog);
+    }
+
+    #[test]
+    fn overlay_mouse_target_uses_frame_map_and_falls_back_to_gfx_size() {
+        assert_eq!(
+            overlay_mouse_target([960.0, 540.0], ([1920, 1080], [1280, 720]), Some([1920, 1080])),
+            Some(([640.0, 360.0], 1280, 720)),
+        );
+        assert_eq!(
+            overlay_mouse_target([500.0, 250.0], ([0, 0], [0, 0]), Some([1920, 1080])),
+            Some(([500.0, 250.0], 1920, 1080)),
+        );
+        assert_eq!(overlay_mouse_target([500.0, 250.0], ([0, 0], [0, 0]), None), None);
+    }
+
+    #[test]
+    fn follow_character_keys_reloads_on_very_first_controls_apply() {
+        let settings = Arc::new(std::sync::RwLock::new(Store::memory()));
+        let mut ui = App::build_ui(super::super::GameMode::Expansion, None, settings, None).expect("installed game files");
+        assert!(ui.ui.keys_seen.is_some(), "keys_seen must be primed during UiState construction");
+
+        let skill1 = COMMANDS.iter().position(|c| c.id == "skill1").expect("skill1 row");
+        ui.overlay.options.begin_edit();
+        ui.overlay.options.start_capture(skill1, 0);
+        ui.overlay.options.capture_key(KeyInput::CtrlKey(0x51));
+        let belt1 = COMMANDS.iter().position(|c| c.id == "belt1");
+        if let Some(ci) = belt1 {
+            ui.overlay.options.start_capture(ci, 0);
+            ui.overlay.options.capture_key(KeyInput::Key(0x5A));
+        }
+        ui.overlay.options.apply();
+
+        ui.follow_character_keys();
+        assert_eq!(ui.keys.inputs(G::Skill(1))[0], Some(KeyInput::CtrlKey(0x51)));
+        if belt1.is_some() {
+            assert_eq!(ui.keys.inputs(G::Belt(1))[0], Some(KeyInput::Key(0x5A)));
+        }
+
+        // Character name transitions must keep keys_seen synchronized so a subsequent Apply reloads immediately.
+        ui.snapshot.hud.character_name = "TestHero".into();
+        ui.follow_character_keys();
+        ui.overlay.options.begin_edit();
+        ui.overlay.options.start_capture(skill1, 0);
+        ui.overlay.options.capture_key(KeyInput::Key(0x47));
+        ui.overlay.options.apply();
+        ui.follow_character_keys();
+        assert_eq!(ui.keys.inputs(G::Skill(1))[0], Some(KeyInput::Key(0x47)));
     }
 }

@@ -73,6 +73,9 @@ fn every_controls_command_has_a_client_verdict() {
         println!("| `{}` | {} | {} | {} |", c.id, c.name, support::word(s), support::reason(s));
     }
     assert_eq!(support::command("hud"), Support::Applies);
+    for id in ["belt_show", "belt1", "belt2", "belt3", "belt4"] {
+        assert_eq!(support::command(id), Support::Applies, "{id}");
+    }
 }
 
 /// L11perf (M4): the viewer's monster density change (key B, `viewer.monster_density`) has no client path;
@@ -1249,76 +1252,71 @@ fn quick_cast_fast_tap_separates_press_and_restore() {
     assert!(!q.active());
 }
 
-/// Skills 1-8 default to D J L U X Y 5 6, all free in the installed default key file. F1-F8 remain aliases,
-/// the belt keeps 1-4 and Skills 9-16 keep their file bindings. The client stores editable bindings in its own
-/// Controls document. A custom binding replaces its row. Check the skill commands and the Quick Cast and
-/// Display Active Skill Bindings options.
+/// Skills 1-8 default to F1-F8, Belt 1-4 default to 1-4, Show Belt defaults to `` ` ``, and Skills 9-16 stay unbound.
+/// The client stores editable bindings in its own Controls document. A custom binding replaces its row. Check the skill
+/// and belt commands and the Quick Cast and Display Active Skill Bindings options.
 #[test]
-fn skill_keys_take_free_letters_and_the_belt_keeps_the_digits() {
+fn skill_keys_use_function_keys_and_the_belt_keeps_the_digits() {
     use d2r_ui::bindings::game_keys::{GameCommand as G, GameKeys};
     use d2r_ui::bindings::Bindings;
     let k = |vk: u16| Some(Input::Key(vk));
     let row = |id: &str| COMMANDS.iter().position(|c| c.id == id).unwrap();
     let defaults = skill_keys::client_defaults();
-    // Keys bound by the default key file (preset 0).
-    const INSTALLED: &[u16] = &[
-        0x09, 0x0D, 0x10, 0x11, 0x12, 0x1B, 0x20, 0x2C, 0x31, 0x32, 0x33, 0x34, 0x41, 0x42, 0x43, 0x45, 0x46, 0x47,
-        0x48, 0x49, 0x4D, 0x4E, 0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x56, 0x57, 0x5A, 0x60, 0x61, 0x62, 0x63, 0x64,
-        0x65, 0x66, 0x67, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0xC0,
-    ];
-    let mut seen_keys = Vec::new();
+    assert_eq!(skill_keys::SKILL_KEYS, [0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77]);
+    assert_eq!(skill_keys::BELT_SHOW_KEY, 0xC0);
+    assert_eq!(skill_keys::BELT_KEYS, [0x31, 0x32, 0x33, 0x34]);
     for (n, vk) in skill_keys::SKILL_KEYS.iter().enumerate() {
-        assert!(!INSTALLED.contains(vk), "Skill {}: {vk:#x} is an installed default key", n + 1);
-        assert_ne!(*vk, 0x4B, "K stays the record key");
-        assert!(!seen_keys.contains(vk));
-        seen_keys.push(*vk);
         assert_eq!(defaults.slots[row(&format!("skill{}", n + 1))], [k(*vk), None]);
+    }
+    for n in 9..=16u8 {
+        assert_eq!(defaults.slots[row(&format!("skill{n}"))], [None, None]);
+    }
+    assert_eq!(defaults.slots[row("belt_show")], [k(skill_keys::BELT_SHOW_KEY), None]);
+    for (c, vk) in skill_keys::BELT_KEYS.iter().enumerate() {
+        assert_eq!(defaults.slots[row(&format!("belt{}", c + 1))], [k(*vk), None]);
     }
     assert_eq!(defaults.slots[row("zoom")], [k(0x46), None], "the installed Zoom key");
     assert_eq!(defaults.slots[row("weapons")], [k(0x57), None], "the installed Swap Weapons key");
     assert_eq!(defaults.slots[row("record")], [k(0x4B), None]);
     let every: Vec<_> = defaults.slots.iter().flatten().flatten().copied().collect();
-    for vk in skill_keys::SKILL_KEYS.iter().chain([&0x46, &0x57]) {
-        assert_eq!(every.iter().filter(|i| **i == Input::Key(*vk)).count(), 1, "{vk:#x} has one row in the client's defaults");
+    for input in &every {
+        assert_eq!(every.iter().filter(|i| *i == input).count(), 1, "{input:?} has one row in the client's defaults");
     }
     assert_eq!(Bindings::default().slots[row("skill1")], [k(0x31), None], "the viewer keeps its digits");
 
     {
         let keys = skill_keys::client_keys(GameKeys::defaults(), &defaults);
         for n in 1..=8u8 {
-            let letter = skill_keys::SKILL_KEYS[usize::from(n - 1)];
-            assert_eq!(keys.inputs(G::Skill(n)), [k(letter), k(0x6F + u16::from(n))], "Skill {n}: the letter, F{n} as the alias");
+            assert_eq!(keys.inputs(G::Skill(n)), [k(0x6F + u16::from(n)), None], "Skill {n}: F{n}");
         }
         assert_eq!(keys.inputs(G::Skill(9)), [None, None]);
+        assert_eq!(keys.inputs(G::BeltShow), [k(0xC0), None], "Show Belt keeps backquote");
         for c in 1..=4u8 {
             assert_eq!(keys.inputs(G::Belt(c)), [k(0x30 + u16::from(c)), None], "Belt {c} keeps its digit");
         }
         assert_eq!(keys.inputs(G::Zoom), [k(0x46), None], "the key file's zoom stays");
         assert_eq!(keys.command_of(Input::Key(0x31), &[G::Belt(1), G::Skill(1)]), Some(G::Belt(1)));
-        assert_eq!(keys.command_of(Input::Key(0x44), &[G::Belt(1), G::Skill(1)]), Some(G::Skill(1)));
-        assert_eq!(keys.command_of(Input::Key(0x70), &[G::Skill(1)]), Some(G::Skill(1)), "F1 still works");
-        assert_eq!(keys.label(G::Skill(1), &|_| None).as_deref(), Some("D"), "the label names the letter");
+        assert_eq!(keys.command_of(Input::Key(0x70), &[G::Belt(1), G::Skill(1)]), Some(G::Skill(1)));
+        assert_eq!(keys.label(G::Skill(1), &|_| None).as_deref(), Some("F1"), "the label names F1");
     }
 
-    // The viewer's rows in the client are the user's own keys (they differ from the client's defaults): Skill 1-8
-    // on the digits, so the belt gives 1-4 up. The client always loads its own document over its defaults.
+    // The viewer's rows in the client differ from the client's defaults: Skill 1-8 on digits, belt rows unbound.
     let keys = skill_keys::client_keys(GameKeys::defaults(), &Bindings::default());
     assert_eq!(keys.inputs(G::Skill(1)), [k(0x31), None]);
     assert_eq!(keys.inputs(G::Belt(1)), [None, None]);
 
-    // The user's own Controls keys: Skill 1 on 1 only (the belt gives it up), Skill 9 on Z.
+    // The user's own Controls keys: Skill 1 on 1 only (the untouched belt gives it up), Skill 9 on Z.
     let mut b = defaults.clone();
     b.slots[row("skill1")] = [k(0x31), None];
     b.slots[row("skill9")] = [k(0x5A), None];
     let keys = skill_keys::client_keys(GameKeys::defaults(), &b);
     assert_eq!(keys.inputs(G::Skill(1)), [k(0x31), None]);
-    assert_eq!(keys.inputs(G::Skill(2)), [k(0x4A), k(0x71)]);
+    assert_eq!(keys.inputs(G::Skill(2)), [k(0x71), None]);
     assert_eq!(keys.inputs(G::Skill(9)), [k(0x5A), None]);
     assert_eq!(keys.inputs(G::Belt(1)), [None, None], "the digit 1 is a skill key now");
     assert!(keys.notes.iter().any(|n| n.contains("Belt 1 gave")), "{:?}", keys.notes);
 
-    // The client's Controls document: missing = the client's defaults; a saved file over the client's defaults;
-    // the viewer's document is not read.
+    // The client's Controls document: missing = the client's defaults; a saved file over the client's defaults.
     let mut opts = d2r_ui::options::Options::in_memory();
     opts.set_host(support::CLIENT);
     assert_eq!(opts.bindings(), &defaults);
@@ -1327,7 +1325,8 @@ fn skill_keys_take_free_letters_and_the_belt_keeps_the_digits() {
     let partial = r#"{"version":1,"bindings":{"skill1":["key:0x31",null]}}"#;
     let over = Bindings::from_text_over(partial, skill_keys::client_defaults());
     assert_eq!(over.slots[row("skill1")], [k(0x31), None]);
-    assert_eq!(over.slots[row("skill2")], [k(0x4A), None], "a missing row takes the client's default");
+    assert_eq!(over.slots[row("skill2")], [k(0x71), None], "a missing row takes the client's default");
+    assert_eq!(over.slots[row("belt1")], [None, None], "legacy skill1=1 yields belt1");
     assert_eq!(support::CLIENT.keys.map(|k| k.doc), Some("keybindings-client.json"));
 
     // A Controls Apply is seen once.
@@ -1337,12 +1336,55 @@ fn skill_keys_take_free_letters_and_the_belt_keeps_the_digits() {
     assert!(skill_keys::bindings_changed(&mut seen, &b));
     assert!(!skill_keys::bindings_changed(&mut seen, &b));
 
-    for id in ["skill1", "skill8", "skill16", "weapons"] {
+    for id in ["skill1", "skill8", "skill16", "weapons", "belt_show", "belt1", "belt2", "belt3", "belt4"] {
         assert_eq!(support::command(id), Support::Applies, "{id}");
     }
     for id in ["gameplay.quick_cast", "gameplay.skill_bindings"] {
         assert_eq!(support::option(id), Support::Applies, "{id}");
     }
+}
+
+#[test]
+fn belt_controls_live_override_round_trip_and_ctrl_menu_input() {
+    use d2r_ui::bindings::game_keys::{GameCommand as G, GameKeys};
+    let row = |id: &str| COMMANDS.iter().position(|c| c.id == id).unwrap();
+    let belt_show = row("belt_show");
+    let belt1 = row("belt1");
+    let belt4 = row("belt4");
+
+    assert_eq!(support::command("belt_show"), Support::Applies);
+    assert_eq!(support::command("belt1"), Support::Applies);
+
+    let mut opts = d2r_ui::options::Options::in_memory();
+    opts.set_host(support::CLIENT);
+    opts.begin_edit();
+    opts.start_capture(belt_show, 0);
+    opts.capture_key(Input::Key(0x59));
+    opts.start_capture(belt1, 0);
+    opts.capture_key(Input::Key(0x51));
+    opts.start_capture(belt4, 0);
+    opts.capture_key(Input::Key(0x45));
+    opts.apply();
+    opts.reload();
+
+    let keys = skill_keys::client_keys(GameKeys::defaults(), opts.bindings());
+    assert_eq!(keys.inputs(G::BeltShow), [Some(Input::Key(0x59)), None]);
+    assert_eq!(keys.inputs(G::Belt(1)), [Some(Input::Key(0x51)), None]);
+    assert_eq!(keys.inputs(G::Belt(2)), [Some(Input::Key(0x32)), None]);
+    assert_eq!(keys.inputs(G::Belt(3)), [Some(Input::Key(0x33)), None]);
+    assert_eq!(keys.inputs(G::Belt(4)), [Some(Input::Key(0x45)), None]);
+    assert_eq!(keys.command_of(Input::Key(0x31), &[G::Belt(1)]), None);
+    assert_eq!(keys.command_of(Input::Key(0x51), &[G::Belt(1)]), Some(G::Belt(1)));
+    assert_eq!(keys.command_of(Input::Key(0xC0), &[G::BeltShow]), None);
+    assert_eq!(keys.command_of(Input::Key(0x59), &[G::BeltShow]), Some(G::BeltShow));
+
+    let mut b = skill_keys::client_defaults();
+    b.assign(row("zoom"), 0, Input::CtrlKey(0x46));
+    assert_eq!(menu::viewer_input_with_mods(0x46, false, true), Input::CtrlKey(0x46));
+    assert_eq!(menu::viewer_input_with_mods(0x46, true, false), Input::ShiftKey(0x46));
+    assert_eq!(menu::viewer_input_with_mods(0x11, false, true), Input::Key(0x11));
+    assert!(menu::command_key(&b, "zoom", menu::viewer_input_with_mods(0x46, false, true)));
+    assert!(!menu::command_key(&b, "zoom", menu::viewer_input_with_mods(0x46, false, false)));
 }
 
 /// Round 3 (1): the bind row lists the server's hotkey slots that carry a skill with an icon and a key, in slot

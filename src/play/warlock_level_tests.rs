@@ -73,6 +73,32 @@ fn view(world: &ClientWorld, rules: &SkillRequirementsTable) -> presentation::Sk
     skills_view_for(world, Some(rules), native()).unwrap()
 }
 
+fn bind_slot(
+    world: &mut ClientWorld,
+    rules: &SkillRequirementsTable,
+    session: SkillSession,
+    slot: u8,
+    skill: u16,
+    source: Option<u32>,
+    granted: bool,
+) -> bool {
+    let binding = presentation::SkillHotkey { skill, side: SkillSide::Right, source };
+    let mut bound_sent = false;
+    let accepted = Network::bind_hotkey(world, Some(PLAYER), Some(rules), session, slot, binding, granted, |msg| {
+        let d2_gs::d2gs_messages::ClientMessage::BindHotkey(m) = msg else { panic!("expected 0x51") };
+        if m.skill == 0x7FFF {
+            assert_eq!((m.item_id, m.left), (u32::MAX, true));
+            assert_ne!(m.hotkey, u16::from(slot), "expected bind/move, not toggle-unbind of target slot");
+        } else {
+            assert_eq!((m.skill, m.item_id, m.hotkey, m.left), (skill, source.unwrap_or(u32::MAX), u16::from(slot), false));
+            bound_sent = true;
+        }
+        Ok::<(), &str>(())
+    });
+    assert_eq!(accepted, bound_sent);
+    bound_sent
+}
+
 fn bind(
     world: &mut ClientWorld,
     rules: &SkillRequirementsTable,
@@ -81,16 +107,7 @@ fn bind(
     source: Option<u32>,
     granted: bool,
 ) -> bool {
-    let binding = presentation::SkillHotkey { skill, side: SkillSide::Right, source };
-    let mut sent = false;
-    let accepted = Network::bind_hotkey(world, Some(PLAYER), Some(rules), session, 15, binding, granted, |msg| {
-        let d2_gs::d2gs_messages::ClientMessage::BindHotkey(m) = msg else { panic!("expected 0x51") };
-        assert_eq!((m.skill, m.item_id, m.hotkey, m.left), (skill, source.unwrap_or(u32::MAX), 15, false));
-        sent = true;
-        Ok::<(), &str>(())
-    });
-    assert_eq!(accepted, sent);
-    sent
+    bind_slot(world, rules, session, 15, skill, source, granted)
 }
 
 fn plan(
@@ -327,7 +344,7 @@ fn fresh_zero_blocks_only_the_own_grant() {
     assert!(current.learnable.contains(&BOLT));
     assert!(!own_skill_selectable(&world, Some(&rules), native(), BOLT, || false));
     assert_eq!(plan(&mut guard, &world, &rules, BOLT, false, 200), Err(CastRefusal::NotKnown(BOLT)));
-    assert!(bind(&mut world, &rules, native(), BOLT, Some(ITEM), false));
+    assert!(bind_slot(&mut world, &rules, native(), 13, BOLT, Some(ITEM), false));
     plan(&mut guard, &world, &rules, BOLT, true, 0).unwrap();
 
     // The equipment remains valid if a later equipment change invalidates the report.
@@ -381,11 +398,11 @@ fn warlock_sources_follow_the_skill_class_and_preserve_classic_bindings() {
     receive(&mut world, &[0x7b, 14, 54, 0, 0x35, 0x12, 0, 0]);
     let grants_teleport = world.resistance.item_grants_skill(&world.hud.attributes, &world.items, TELEPORT, true);
     assert_eq!(grants_teleport, Some(true));
-    for session in [SkillSession::new(false, 0), native()] {
+    for (i, session) in [SkillSession::new(false, 0), native()].into_iter().enumerate() {
         let current = skills_view_for(&world, Some(&rules), session).unwrap();
         assert!(current.selectable.iter().any(|s| s.id == TELEPORT && s.source.is_none()));
         assert_eq!(current.hotkeys[14].unwrap().source, Some(ITEM + 1));
-        assert!(bind(&mut world, &rules, session, TELEPORT, None, true));
+        assert!(bind_slot(&mut world, &rules, session, 15 - (i as u8) * 2, TELEPORT, None, true));
     }
 }
 
@@ -424,7 +441,7 @@ fn explicit_warlock_slot_clears_survive_recharge_and_failed_rebinds() {
             let d2_gs::d2gs_messages::ClientMessage::BindHotkey(m) = message else {
                 panic!("expected bind")
             };
-            assert_eq!((m.skill, m.left, m.hotkey, m.item_id), (BOLT, true, 15, u32::MAX));
+            assert_eq!((m.skill, m.left, m.hotkey, m.item_id), (0x7FFF, true, 0, u32::MAX));
             attempted = true;
             Err("write failed")
         }

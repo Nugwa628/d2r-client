@@ -1,24 +1,20 @@
 //! The client's skill keys and the Display Active Skill Bindings row.
 //!
 //! **Keys**. [`client_keys`] applies the client defaults after `window::load_keys` loads the game's bindings.
-//! Skills 1–8 can be used without function keys, leaving digits 1–4 for the belt.
+//! Skills 1–8 default to F1–F8, Belt 1–4 default to 1–4, and Show Belt defaults to `` ` ``.
 //! 1. The client's Controls page has its own document `keybindings-client.json` (settings folder, beside the viewer's
 //!    `keybindings.json`) with the client's defaults ([`client_defaults`], `options::HostKeys`): the viewer keeps its
-//!    digit skill keys, the client its letters; both stay editable on their own Controls page.
-//! 2. The client defaults ([`SKILL_KEYS`]) assign D J L U X Y to Skills 1–6 and tentatively use 5 and 6
-//!    for Skills 7–8. The default key file (preset 0, 138 records) binds 19 letters and belt digits 1–4.
-//!    K is reserved for recording. Zoom uses F (id 57), freeing J. The client omits conflicting viewer
-//!    bindings for fly and DLSS. Swap Weapons uses W.
-//! 3. A Controls row the user changed against the client's defaults replaces the game command's keys
-//!    ([`apply_client_overrides`]: the skill rows directly, because `GameKeys::apply_overrides` compares against the
-//!    viewer's defaults and would drop a user's Skill 1 on the digit 1, the viewer's default; the other rows through
-//!    it).
-//! 4. Skill 1-8 rows at the client's defaults: the letter becomes Key 1, the key file's Key 1 (F1-F8 in the original
-//!    defaults) stays as Key 2 (hidden alias: the labels name the first key). Skill 9-16 keep the key file's keys.
-//! 5. A belt key that is also a skill key leaves the belt (the skill wins). With the client's defaults no digit 1-4 is
-//!    a skill key, so the belt keeps 1-4.
+//!    digit skill keys, the client uses F1–F8 for skills and 1–4 / `` ` `` for belt; both stay editable on their own Controls page.
+//! 2. The client defaults assign F1–F8 ([`SKILL_KEYS`]) to Skills 1–8, 1–4 ([`BELT_KEYS`]) to Belt 1–4, `` ` `` ([`BELT_SHOW_KEY`])
+//!    to Show Belt, F ([`ZOOM_KEY`]) to Zoom, W ([`SWAP_KEY`]) to Swap Weapons, and P / O ([`HOST_SCREEN_KEYS`]) to Party / Mercenary,
+//!    clearing any colliding viewer-only defaults so no key appears twice.
+//! 3. A Controls row the user changed against the client's defaults replaces the game command's keys directly
+//!    ([`apply_client_overrides`]), including when rebinding to a key that happened to be the viewer's default.
+//! 4. Untouched Skill 1–8 rows use F1–F8 as Key 1 and keep any distinct `.key` file binding as Key 2 unless claimed by an
+//!    explicit Controls override. Skill 9–16 keep the key file's keys.
+//! 5. Untouched Belt 1–4 rows yield any key claimed by a skill override; explicit Controls belt overrides are never stripped.
 //!
-//! `D2R_CLIENT_SKILL_KEYS=0` keeps the game key file alone (F1-F8, belt 1-4).
+//! `D2R_CLIENT_SKILL_KEYS=0` keeps the game key file alone (F1-F8, belt 1-4, show belt `` ` ``).
 //!
 //! **Bind row** ([`bind_row`]): the always-shown skill bar of the Gameplay row Display Active Skill Bindings
 //! (`gameplay.skill_bindings`, default on; installed tooltip "display active hotkey bound skills on the in-game UI").
@@ -41,8 +37,12 @@ pub const ENV: &str = "D2R_CLIENT_SKILL_KEYS";
 pub const BINDS_ENV: &str = "D2R_CLIENT_SKILL_BINDS";
 /// The client's Controls document (module note, step 1).
 pub const DOC: &str = "keybindings-client.json";
-/// Skill 1-8 of the client's defaults (module note, step 2): D J L U X Y 5 6.
-pub const SKILL_KEYS: [u16; 8] = [0x44, 0x4A, 0x4C, 0x55, 0x58, 0x59, 0x35, 0x36];
+/// Skill 1-8 of the client's defaults (F1-F8).
+pub const SKILL_KEYS: [u16; 8] = [0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77];
+/// Default Show Belt key (Backquote / tilde).
+pub const BELT_SHOW_KEY: u16 = 0xC0;
+/// Default Use Belt 1-4 keys (1-4).
+pub const BELT_KEYS: [u16; 4] = [0x31, 0x32, 0x33, 0x34];
 /// Default Zoom key (id 57, F).
 pub const ZOOM_KEY: u16 = 0x46;
 /// Default Swap Weapons key (W).
@@ -72,7 +72,7 @@ pub fn loot_action(keys: &GameKeys, bindings: &Bindings, input: Input) -> Option
     } else if input == Input::Key(0xdc) && bindings.unbound(show)
         && !bindings.slots.iter().any(|pair| pair.contains(&Some(input)))
     {
-        // Backslash is only a fallback. The client's U remains Skill 4.
+        // Backslash is only a fallback when Show Items (Unfiltered) is unbound.
         LootAction::ShowUnfiltered
     } else {
         return None;
@@ -95,6 +95,16 @@ pub fn client_defaults() -> Bindings {
             taken.push(ci);
         }
     }
+    if let Some(ci) = row("belt_show") {
+        b.slots[ci] = [Some(Input::Key(BELT_SHOW_KEY)), None];
+        taken.push(ci);
+    }
+    for (n, vk) in BELT_KEYS.iter().enumerate() {
+        if let Some(ci) = row(&format!("belt{}", n + 1)) {
+            b.slots[ci] = [Some(Input::Key(*vk)), None];
+            taken.push(ci);
+        }
+    }
     if let Some(ci) = row("zoom") {
         b.slots[ci] = [Some(Input::Key(ZOOM_KEY)), None];
         taken.push(ci);
@@ -103,8 +113,7 @@ pub fn client_defaults() -> Bindings {
         b.slots[ci] = [Some(Input::Key(SWAP_KEY)), None];
         taken.push(ci);
     }
-    // ui: the Party / Mercenary Screen rows show the keys the client dispatches (the installed default key
-    // file: id 2 = P, id 54 = O); the viewer rows that held them (DLSS Preset Next P, Original Game View O) drop them.
+    // Party (id 2 = P) and Mercenary (id 54 = O) claim their installed defaults from viewer-only rows.
     for (id, vk) in HOST_SCREEN_KEYS {
         if let Some(ci) = row(id) {
             b.slots[ci] = [Some(Input::Key(vk)), None];
@@ -125,54 +134,76 @@ pub fn client_defaults() -> Bindings {
     b
 }
 
-/// Step 3 (module note): any Controls row that differs from the client's defaults replaces that game command's
-/// keys directly — including when a user rebinds a client row to what happened to be the viewer's default (for
-/// example Skill 1 on digit `1`, Swap Weapons on `G`, or Zoom on `J`). Returns the changed skill numbers.
-pub fn apply_client_overrides(keys: &mut GameKeys, bindings: &Bindings) -> Vec<u8> {
+struct ClientOverrides {
+    skills: Vec<u8>,
+    belts: Vec<u8>,
+}
+
+fn apply_client_overrides_detailed(keys: &mut GameKeys, bindings: &Bindings) -> ClientOverrides {
     let d = client_defaults();
-    let mut own_skills = Vec::new();
+    let mut out = ClientOverrides {
+        skills: Vec::new(),
+        belts: Vec::new(),
+    };
     for (ci, slots) in bindings.slots.iter().enumerate() {
         if d.slots.get(ci) == Some(slots) {
             continue;
         }
-        let skill = COMMANDS[ci].id.strip_prefix("skill").and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=16).contains(n));
+        let id = COMMANDS[ci].id;
+        let skill = id.strip_prefix("skill").and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=16).contains(n));
         if let Some(n) = skill {
             keys.set_inputs(GameCommand::Skill(n), *slots);
             keys.notes.push(format!("override: Skill {n} from the client's Controls tab"));
-            own_skills.push(n);
-        } else if let Some((_, id)) = HOST_SCREEN_IDS.iter().find(|(id, _)| *id == COMMANDS[ci].id) {
-            // A Party / Mercenary row changed in Controls (also cleared) replaces the key file's keys,
-            // so the screen never opens on a key the list does not name for it.
-            keys.set_by_id(*id, *slots);
-            keys.notes.push(format!("override: {} from the client's Controls tab", COMMANDS[ci].id));
+            out.skills.push(n);
+        } else if let Some((_, key_id)) = HOST_SCREEN_IDS.iter().find(|(row_id, _)| *row_id == id) {
+            keys.set_by_id(*key_id, *slots);
+            keys.notes.push(format!("override: {id} from the client's Controls tab"));
         } else if let Some(game_name) = COMMANDS[ci].game_name {
             if let Some(cmd) = GameCommand::all().into_iter().find(|c| c.game_name() == game_name) {
                 keys.set_inputs(cmd, *slots);
                 keys.notes.push(format!("override: {game_name} from the client's Controls tab"));
+                if let GameCommand::Belt(c) = cmd {
+                    out.belts.push(c);
+                }
             }
         }
     }
-    own_skills
+    out
 }
 
-/// The game's keys with the client's skill key rule (module note). Notes go to `keys.notes`.
+/// Step 3 (module note): any Controls row that differs from the client's defaults replaces that game command's
+/// keys directly — including when a user rebinds a client row to what happened to be the viewer's default (for
+/// example Skill 1 on digit `1`, Swap Weapons on `G`, or Zoom on `J`). Returns the changed skill numbers.
+pub fn apply_client_overrides(keys: &mut GameKeys, bindings: &Bindings) -> Vec<u8> {
+    apply_client_overrides_detailed(keys, bindings).skills
+}
+
+/// The game's keys with the client's skill and belt key rules (module note). Notes go to `keys.notes`.
 pub fn client_keys(mut keys: GameKeys, bindings: &Bindings) -> GameKeys {
     if !super::switch_on(ENV) {
         keys.notes.push(format!("skill keys: the key file alone ({ENV}=0)"));
         return keys;
     }
     let file: Vec<_> = (1..=8u8).map(|n| keys.inputs(GameCommand::Skill(n))).collect();
-    let own = apply_client_overrides(&mut keys, bindings);
+    let overrides = apply_client_overrides_detailed(&mut keys, bindings);
+    let assigned_inputs: Vec<Input> = bindings.slots.iter().flatten().flatten().copied().collect();
     for n in 1..=8u8 {
-        if own.contains(&n) {
-            continue; // the user's own Controls keys (step 3)
+        if overrides.skills.contains(&n) {
+            continue;
         }
-        let letter = Some(Input::Key(SKILL_KEYS[usize::from(n - 1)]));
-        let alias = file[usize::from(n - 1)].iter().flatten().copied().find(|i| Some(*i) != letter);
-        keys.set_inputs(GameCommand::Skill(n), [letter, alias]);
+        let primary = Some(Input::Key(SKILL_KEYS[usize::from(n - 1)]));
+        let alias = file[usize::from(n - 1)]
+            .iter()
+            .flatten()
+            .copied()
+            .find(|i| Some(*i) != primary && !assigned_inputs.contains(i));
+        keys.set_inputs(GameCommand::Skill(n), [primary, alias]);
     }
     let skill: Vec<_> = (1..=16u8).flat_map(|n| keys.inputs(GameCommand::Skill(n))).flatten().collect();
     for c in 1..=4u8 {
+        if overrides.belts.contains(&c) {
+            continue;
+        }
         let belt = keys.inputs(GameCommand::Belt(c));
         let kept = belt.map(|i| i.filter(|i| !skill.contains(i)));
         if kept != belt {
@@ -180,7 +211,7 @@ pub fn client_keys(mut keys: GameKeys, bindings: &Bindings) -> GameKeys {
             keys.notes.push(format!("skill keys: Belt {c} gave {:?} to a skill key", belt.iter().flatten().filter(|i| skill.contains(i)).collect::<Vec<_>>()));
         }
     }
-    keys.notes.push("skill keys: Skill 1-8 on the client's Controls rows (D J L U X Y 5 6 by default), the key file's keys as aliases".into());
+    keys.notes.push("skill keys: Skill 1-8 on the client's Controls rows (F1-F8 by default), Belt 1-4 (1-4) and Show Belt (`)".into());
     keys
 }
 
@@ -346,10 +377,120 @@ mod loot_tests {
         let keys_unbound = client_keys(GameKeys::defaults(), &b);
         assert_eq!(keys_unbound.inputs(GameCommand::SwapWeapons), [None, None]);
 
-        // Resetting to client_defaults restores W (Swap Weapons), F (Zoom), and default skill letters.
+        // Resetting to client_defaults restores W (Swap Weapons), F (Zoom), and default F1-F8 skill keys.
         let reset = client_keys(GameKeys::defaults(), &client_defaults());
         assert_eq!(reset.inputs(GameCommand::SwapWeapons), [Some(Input::Key(SWAP_KEY)), None]);
         assert_eq!(reset.inputs(GameCommand::Zoom), [Some(Input::Key(ZOOM_KEY)), None]);
         assert_eq!(reset.inputs(GameCommand::Skill(1))[0], Some(Input::Key(SKILL_KEYS[0])));
+    }
+
+    #[test]
+    fn client_defaults_assign_function_skills_and_belt_with_zero_overlap() {
+        let b = client_defaults();
+        for n in 1..=8u8 {
+            let expected = Input::Key(0x6F + u16::from(n));
+            assert_eq!(b.slots[row(&format!("skill{n}")).unwrap()], [Some(expected), None], "skill{n}");
+        }
+        for n in 9..=16u8 {
+            assert_eq!(b.slots[row(&format!("skill{n}")).unwrap()], [None, None], "skill{n}");
+        }
+        for c in 1..=4u8 {
+            let expected = Input::Key(0x30 + u16::from(c));
+            assert_eq!(b.slots[row(&format!("belt{c}")).unwrap()], [Some(expected), None], "belt{c}");
+        }
+        assert_eq!(b.slots[row("belt_show").unwrap()], [Some(Input::Key(BELT_SHOW_KEY)), None]);
+        let mut seen = Vec::new();
+        for (ci, slots) in b.slots.iter().enumerate() {
+            for input in slots.iter().flatten() {
+                assert!(!seen.contains(input), "duplicate default {input:?} on {}", COMMANDS[ci].id);
+                seen.push(*input);
+            }
+        }
+    }
+
+    #[test]
+    fn belt_rebind_clear_and_hidden_alias_precedence() {
+        let mut b = client_defaults();
+        let belt1 = row("belt1").unwrap();
+        b.assign(belt1, 0, Input::Key(0x51));
+        let keys = client_keys(GameKeys::defaults(), &b);
+        assert_eq!(keys.command_of(Input::Key(0x51), &[GameCommand::Belt(1), GameCommand::Skill(1)]), Some(GameCommand::Belt(1)));
+        assert_eq!(keys.command_of(Input::Key(0x31), &[GameCommand::Belt(1), GameCommand::Skill(1)]), None);
+
+        // Explicit Belt 1 Controls binding overrides a hidden key-file alias on untouched Skill 1.
+        let mut file_keys = GameKeys::defaults();
+        file_keys.set_inputs(GameCommand::Skill(1), [Some(Input::Key(0x51)), None]);
+        let merged = client_keys(file_keys, &b);
+        assert_eq!(merged.inputs(GameCommand::Belt(1)), [Some(Input::Key(0x51)), None]);
+        assert_eq!(merged.inputs(GameCommand::Skill(1)), [Some(Input::Key(0x70)), None]);
+        assert_eq!(merged.command_of(Input::Key(0x51), &[GameCommand::Skill(1), GameCommand::Belt(1)]), Some(GameCommand::Belt(1)));
+
+        b.clear(belt1, 0);
+        let cleared = client_keys(GameKeys::defaults(), &b);
+        assert_eq!(cleared.inputs(GameCommand::Belt(1)), [None, None]);
+        assert_eq!(cleared.command_of(Input::Key(0x31), &[GameCommand::Belt(1)]), None);
+    }
+
+    #[test]
+    fn legacy_json_skill1_on_digit1_yields_belt1_without_collision() {
+        let legacy = r#"{"version":1,"bindings":{"skill1":["key:0x31",null]}}"#;
+        let b = Bindings::from_text_over(legacy, client_defaults());
+        assert_eq!(b.slots[row("skill1").unwrap()], [Some(Input::Key(0x31)), None]);
+        assert_eq!(b.slots[row("belt1").unwrap()], [None, None]);
+        let keys = client_keys(GameKeys::defaults(), &b);
+        assert_eq!(keys.inputs(GameCommand::Skill(1)), [Some(Input::Key(0x31)), None]);
+        assert_eq!(keys.inputs(GameCommand::Belt(1)), [None, None]);
+        assert_eq!(keys.command_of(Input::Key(0x31), &[GameCommand::Belt(1), GameCommand::Skill(1)]), Some(GameCommand::Skill(1)));
+    }
+
+    #[test]
+    fn hidden_key_file_alias_never_collides_with_untouched_controls_defaults() {
+        let bindings = client_defaults();
+        let mut from_file = GameKeys::defaults();
+        from_file.set_inputs(GameCommand::Skill(1), [Some(Input::Key(0x31)), Some(Input::Key(0x71))]); // 1 and F2
+        from_file.set_inputs(GameCommand::Skill(3), [Some(Input::Key(0x47)), None]); // G (free)
+        let keys = client_keys(from_file, &bindings);
+
+        // Skill 1 must not adopt digit 1 (Belt 1 default) or F2 (Skill 2 default) as a hidden alias.
+        assert_eq!(keys.inputs(GameCommand::Skill(1)), [Some(Input::Key(0x70)), None]);
+        assert_eq!(keys.inputs(GameCommand::Skill(2)), [Some(Input::Key(0x71)), None]);
+        assert_eq!(keys.inputs(GameCommand::Belt(1)), [Some(Input::Key(0x31)), None]);
+        assert_eq!(keys.command_of(Input::Key(0x31), &[GameCommand::Belt(1), GameCommand::Skill(1)]), Some(GameCommand::Belt(1)));
+        assert_eq!(keys.command_of(Input::Key(0x71), &[GameCommand::Skill(1), GameCommand::Skill(2)]), Some(GameCommand::Skill(2)));
+        // A genuinely free .key file binding (G) can still serve as Skill 3's hidden alias.
+        assert_eq!(keys.inputs(GameCommand::Skill(3)), [Some(Input::Key(0x72)), Some(Input::Key(0x47))]);
+    }
+
+    #[test]
+    fn reset_to_defaults_restores_skills_and_belt_with_zero_overlap() {
+        let mut options = Options::in_memory();
+        options.set_host(super::super::support::CLIENT);
+        options.begin_edit();
+        options.start_capture(row("belt1").unwrap(), 0);
+        options.capture_key(Input::Key(0x51));
+        options.start_capture(row("skill1").unwrap(), 0);
+        options.capture_key(Input::Key(0x31));
+        options.apply();
+
+        options.begin_edit();
+        options.defaults(d2r_ui::options::Page::KeyBindings);
+        options.apply();
+
+        let b = options.bindings();
+        let keys = client_keys(GameKeys::defaults(), b);
+        for n in 1..=8u8 {
+            assert_eq!(keys.inputs(GameCommand::Skill(n)), [Some(Input::Key(0x6F + u16::from(n))), None]);
+        }
+        for c in 1..=4u8 {
+            assert_eq!(keys.inputs(GameCommand::Belt(c)), [Some(Input::Key(0x30 + u16::from(c))), None]);
+        }
+        assert_eq!(keys.inputs(GameCommand::BeltShow), [Some(Input::Key(BELT_SHOW_KEY)), None]);
+        let mut seen = Vec::new();
+        for slots in &b.slots {
+            for input in slots.iter().flatten() {
+                assert!(!seen.contains(input), "duplicate after reset: {input:?}");
+                seen.push(*input);
+            }
+        }
     }
 }
