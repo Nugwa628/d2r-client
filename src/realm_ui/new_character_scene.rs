@@ -97,7 +97,7 @@ fn installed_empty_online_roster_submits_expansion_warlock_to_realm() {
     click(&mut front, layouts.create.get("Warlock").unwrap(), "");
     assert_eq!(front.create.class, Some(7));
     click(&mut front, layouts.create.get("ToGame").unwrap(), "Ash");
-    let expected = NewCharacter { name: "Ash".into(), class: 7, expansion: true, hardcore: false, ladder: false };
+    let expected = NewCharacter { name: "Ash".into(), class: 7, expansion: true, hardcore: false, ladder: false, rotw: false };
     assert!(matches!(front.outbox.as_slice(), [Cmd::CreateCharacter(c)] if c == &expected));
     assert!(front.busy && front.rows.is_empty());
 }
@@ -148,7 +148,7 @@ fn installed_create_resolves_selected_starters_on_act_one() {
     for (name, class) in [("Willow", 1), ("Rowan", 0), ("Ash", 2), ("Oak", 3), ("Elm", 4), ("Pine", 5), ("Yew", 6)] {
         front.on_select(SelectEvent::Create);
         assert_eq!(front.screen, Screen::Create);
-        let request = NewCharacter { name: name.to_ascii_lowercase(), class, hardcore: false, ladder: true, expansion: true };
+        let request = NewCharacter { name: name.to_ascii_lowercase(), class, hardcore: false, ladder: true, expansion: true, rotw: false };
         front.on_create(CreateEvent::Create(request.clone()));
         assert!(matches!(front.outbox.as_slice(), [Cmd::CreateCharacter(sent)] if sent == &request));
         front.outbox.clear();

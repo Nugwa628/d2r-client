@@ -79,7 +79,7 @@ impl Check<'_> {
             self.front.on_select(SelectEvent::Create);
             self.front.create.class = Some(1);
             self.front.create.name.set_text(&name);
-            self.front.on_create(CreateEvent::Create(NewCharacter { name: name.clone(), class: 1, hardcore: false, ladder: false, expansion: true }));
+            self.front.on_create(CreateEvent::Create(NewCharacter { name: name.clone(), class: 1, hardcore: false, ladder: false, expansion: true, rotw: false }));
             match self.wait("character create", |f| !f.busy && f.screen == Screen::Select) {
                 Ok(()) => created.push(name),
                 Err(e) => {

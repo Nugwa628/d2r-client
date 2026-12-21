@@ -578,6 +578,7 @@ mod tests {
                 hardcore: false,
                 ladder: false,
                 expansion: true,
+                rotw: false,
             })
         };
         realm.on_create(create());

@@ -941,9 +941,7 @@ impl Frontend {
                 if tcpip && crate::ruleset::d2r() {
                     let _ = self.refresh_warlocks();
                 } else if !self.busy && self.private_play.is_none() {
-                    let class_labels = self.create.class_labels;
-                    self.create = CharacterCreate { offline: tcpip, class_labels, ..CharacterCreate::default() };
-                    self.screen = Screen::Create;
+                    self.open_create_screen(crate::ruleset::native_realm());
                 }
             }
             SelectEvent::Delete(i) if !self.busy && self.private_play.is_none() && !self.warlock.waiting() => {
@@ -1001,13 +999,41 @@ impl Frontend {
         }
     }
 
+    fn open_create_screen(&mut self, native_realm: bool) {
+        let tcpip = self.select.tcpip.is_some();
+        let class_labels = self.create.class_labels;
+        let rotw_enabled = !tcpip && native_realm && crate::ruleset::rotw_available();
+        let version = if rotw_enabled { 2 } else { 1 };
+        self.create = CharacterCreate {
+            offline: tcpip,
+            class_labels,
+            rotw_enabled,
+            version,
+            ..CharacterCreate::default()
+        };
+        self.screen = Screen::Create;
+    }
+
+    fn sync_create_rotw(&mut self, native_realm: bool, rotw: bool) {
+        self.create.rotw_enabled = self.select.tcpip.is_none() && native_realm && rotw;
+        self.create.clamp_version_and_class();
+        if !rotw && self.create.class == Some(7) {
+            self.create.class = None;
+        }
+    }
+
     pub fn on_create(&mut self, e: CreateEvent) {
         if self.warlock.open() || (self.select.tcpip.is_some() && crate::ruleset::d2r()) { return; }
         match e {
             CreateEvent::Back => self.screen = Screen::Select,
             CreateEvent::Create(mut c) => {
-                if !crate::ruleset::rotw_available() && c.class == 7 {
-                    self.create.class = None;
+                if !crate::ruleset::rotw_available() && (c.rotw || c.class == 7) {
+                    if c.class == 7 {
+                        self.create.class = None;
+                    }
+                    if self.create.version >= 2 {
+                        self.create.version = 1;
+                    }
                     self.refuse_rotw();
                     return;
                 }
@@ -1142,9 +1168,7 @@ impl Frontend {
             }
             Screen::Create => {
                 let rotw = crate::ruleset::rotw_available();
-                if !rotw && self.create.class == Some(7) {
-                    self.create.class = None;
-                }
+                self.sync_create_rotw(crate::ruleset::native_realm(), rotw);
                 let prev_class = self.create.class;
                 let prev_sounds = ui.sounds.len();
                 let ev = self.create.draw(ui, l, busy, screen_keys);
@@ -3032,7 +3056,7 @@ impl Check<'_> {
         self.front.create.class = Some(1);
         self.front.create.name.set_text(&name);
         self.shot("realm-create.png")?;
-        self.front.on_create(CreateEvent::Create(NewCharacter { name: name.clone(), class: 1, hardcore: false, ladder: false, expansion: true }));
+        self.front.on_create(CreateEvent::Create(NewCharacter { name: name.clone(), class: 1, hardcore: false, ladder: false, expansion: true, rotw: false }));
         self.wait("character create", |f| !f.busy && f.screen == Screen::Select)?;
         let index = self.front.rows.iter().position(|(r, _)| r.name == name).ok_or_else(|| format!("{name} is not in the list after the create"))?;
         self.created = Some(name.clone());
@@ -3790,7 +3814,7 @@ mod tests {
     fn submit_new_character(f: &mut Frontend, name: &str) {
         f.on_select(SelectEvent::Create);
         assert_eq!((f.screen, f.busy), (Screen::Create, false));
-        let request = NewCharacter { name: name.into(), class: 1, hardcore: false, ladder: false, expansion: true };
+        let request = NewCharacter { name: name.into(), class: 1, hardcore: false, ladder: false, expansion: true, rotw: false };
         f.on_create(CreateEvent::Create(request.clone()));
         assert_eq!((f.screen, f.busy), (Screen::Create, true));
         assert!(matches!(f.outbox.as_slice(), [Cmd::CreateCharacter(sent)] if sent == &request));
@@ -4380,7 +4404,7 @@ mod tests {
         assert!(online.notice.is_none());
         assert!(matches!(online.outbox.as_slice(), [Cmd::ChooseCharacter(n)] if n == "RealmExp"));
 
-        // Realm creator refuses Warlock (class 7) when RotW is off, but permits Expansion/Classic classes.
+        // Realm creator refuses Warlock (class 7) and rotw=true when RotW is off, but permits Expansion/Classic classes.
         let mut realm = Frontend::default();
         realm.screen = Screen::Create;
         realm.busy = false;
@@ -4390,6 +4414,19 @@ mod tests {
             hardcore: false,
             ladder: false,
             expansion: true,
+            rotw: true,
+        }));
+        assert!(realm.notice.is_some());
+        assert!(realm.outbox.is_empty());
+
+        realm.notice = None;
+        realm.on_create(CreateEvent::Create(NewCharacter {
+            name: "RotwSorc".into(),
+            class: 1,
+            hardcore: false,
+            ladder: false,
+            expansion: true,
+            rotw: true,
         }));
         assert!(realm.notice.is_some());
         assert!(realm.outbox.is_empty());
@@ -4401,9 +4438,10 @@ mod tests {
             hardcore: false,
             ladder: false,
             expansion: true,
+            rotw: false,
         }));
         assert!(realm.notice.is_none());
-        assert!(matches!(realm.outbox.as_slice(), [Cmd::CreateCharacter(c)] if c.class == 1));
+        assert!(matches!(realm.outbox.as_slice(), [Cmd::CreateCharacter(c)] if c.class == 1 && !c.rotw));
 
         // With RotW ON: no row is locked, Expansion -> RotW convert is offered, and Warlock creation succeeds.
         crate::ruleset::override_rotw_for_thread(Some(true));
@@ -4421,9 +4459,47 @@ mod tests {
             hardcore: false,
             ladder: false,
             expansion: true,
+            rotw: true,
         }));
         assert!(realm_on.notice.is_none());
-        assert!(matches!(realm_on.outbox.as_slice(), [Cmd::CreateCharacter(c)] if c.class == 7));
+        assert!(matches!(realm_on.outbox.as_slice(), [Cmd::CreateCharacter(c)] if c.class == 7 && c.rotw));
+        crate::ruleset::override_rotw_for_thread(None);
+    }
+
+    #[test]
+    fn online_native_realm_create_defaults_to_rotw_and_hides_when_unavailable() {
+        // Native 3.4 online realm with RotW available: enables 3 editions and defaults to RotW (version 2).
+        crate::ruleset::override_rotw_for_thread(Some(true));
+        let mut online = Frontend { busy: false, ..Frontend::default() };
+        online.open_create_screen(true);
+        assert_eq!(online.screen, Screen::Create);
+        assert!(online.create.rotw_enabled);
+        assert_eq!(online.create.version, 2);
+        assert_eq!(online.create.version_keys(), &["@Classic", "@Expansion", "@RotWLong"]);
+
+        // Syncing while RotW turns off hides RotW, clamps version 2 -> 1, and clears Warlock selection.
+        online.create.class = Some(7);
+        online.sync_create_rotw(true, false);
+        assert!(!online.create.rotw_enabled);
+        assert_eq!(online.create.version, 1);
+        assert_eq!(online.create.class, None);
+        assert_eq!(online.create.version_keys(), &["@Classic", "@Expansion"]);
+
+        // Native 3.4 online realm opened while RotW is unavailable: 2 editions only, defaults to Expansion (1).
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        let mut no_rotw = Frontend { busy: false, ..Frontend::default() };
+        no_rotw.open_create_screen(true);
+        assert!(!no_rotw.create.rotw_enabled);
+        assert_eq!(no_rotw.create.version, 1);
+        assert_eq!(no_rotw.create.version_keys(), &["@Classic", "@Expansion"]);
+
+        // Legacy 1.14d online realm (!native_realm): never enables RotW even when rotw_available() is true.
+        crate::ruleset::override_rotw_for_thread(Some(true));
+        let mut legacy = Frontend { busy: false, ..Frontend::default() };
+        legacy.open_create_screen(false);
+        assert!(!legacy.create.rotw_enabled);
+        assert_eq!(legacy.create.version, 1);
+        assert_eq!(legacy.create.version_keys(), &["@Classic", "@Expansion"]);
         crate::ruleset::override_rotw_for_thread(None);
     }
 

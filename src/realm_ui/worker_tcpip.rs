@@ -1175,7 +1175,7 @@ mod tests {
                     continue;
                 }
                 let name = format!("Starter{}{}", ["Ama", "Sor", "Nec", "Pal", "Bar", "Dru", "Asn"][usize::from(class)], if expansion { "X" } else { "C" });
-                let new_char = d2r_ui::frontend::character_create::NewCharacter { name: name.clone(), class, hardcore: false, ladder: false, expansion };
+                let new_char = d2r_ui::frontend::character_create::NewCharacter { name: name.clone(), class, hardcore: false, ladder: false, expansion, rotw: false };
                 let bytes = build_classic_starter(&new_char).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let save = d2_save::character::read(&bytes, &tables).unwrap_or_else(|e| panic!("{name}: decode: {e}"));
                 assert_eq!((save.name(), save.header.class, save.header.expansion), (name.clone(), class, expansion));

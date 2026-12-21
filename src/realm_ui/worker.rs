@@ -1643,7 +1643,7 @@ impl Realm {
             .and_then(|name| self.roster.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
             .and_then(|c| c.summary.as_ref());
         let expansion = match cmd {
-            Cmd::CreateCharacter(c) => c.expansion,
+            Cmd::CreateCharacter(c) => c.expansion || c.rotw,
             _ => summary.is_some_and(|s| s.expansion()),
         };
         let ladder = summary.map(|s| s.ladder());
@@ -1675,13 +1675,7 @@ impl Realm {
                 result: Err("Warlock creation requires offline TCP/IP with 3.4 rules.".into()),
             },
             Cmd::CreateCharacter(c) => {
-                let mut flags = if c.expansion { mc::char_flags::EXPANSION } else { mc::char_flags::CLASSIC };
-                if c.hardcore {
-                    flags |= mc::char_flags::HARDCORE;
-                }
-                if c.ladder {
-                    flags |= mc::char_flags::LADDER;
-                }
+                let flags = create_char_flags(&c, crate::ruleset::native_realm());
                 self.mcp_mut()?.char_create(u32::from(c.class), flags, &c.name)?;
                 self.preview_acts.forget(&c.name);
                 self.characters()?
@@ -1776,6 +1770,26 @@ impl Realm {
     }
 }
 
+/// Encode MCP `CharCreate.flags` (`0x02`) from a `NewCharacter` request.
+/// On native 3.4 realms (`native_realm == true`), `c.rotw` sets `EXPANSION | NATIVE_FLAG_ROTW` (`0x20 | 0x2000`).
+/// Legacy 1.14d realms (`native_realm == false`) never set `NATIVE_FLAG_ROTW`.
+fn create_char_flags(c: &NewCharacter, native_realm: bool) -> u16 {
+    let mut flags = if native_realm && c.rotw {
+        mc::char_flags::EXPANSION | crate::ruleset::NATIVE_FLAG_ROTW
+    } else if c.expansion {
+        mc::char_flags::EXPANSION
+    } else {
+        mc::char_flags::CLASSIC
+    };
+    if c.hardcore {
+        flags |= mc::char_flags::HARDCORE;
+    }
+    if c.ladder {
+        flags |= mc::char_flags::LADDER;
+    }
+    flags
+}
+
 fn is_rotw_character(roster: &[Character], name: &str, native_realm: bool) -> bool {
     roster
         .iter()
@@ -1804,7 +1818,7 @@ fn rotw_refused(
         return false;
     }
     match cmd {
-        Cmd::CreateCharacter(c) => c.class == WARLOCK,
+        Cmd::CreateCharacter(c) => c.class == WARLOCK || c.rotw,
         Cmd::ChooseCharacter(name) => is_rotw_character(roster, name, native_realm),
         Cmd::ConvertCharacter(name) => {
             if is_rotw_character(roster, name, native_realm) {
@@ -1979,22 +1993,27 @@ mod tests {
             make_char("RotwSorc", 1, 0x0020 | crate::ruleset::NATIVE_FLAG_ROTW),
             make_char("WarlockHero", 7, 0x0020 | crate::ruleset::NATIVE_FLAG_ROTW),
         ];
-        let create = |class, expansion| {
+        let create = |class, expansion, rotw| {
             Cmd::CreateCharacter(NewCharacter {
                 name: "Hero".into(),
                 class,
                 hardcore: false,
                 ladder: false,
                 expansion,
+                rotw,
             })
         };
 
-        // Classic & Expansion character creation remain allowed on native realm; Warlock (class 7) is refused.
-        assert!(!rotw_refused(&create(1, false), false, true, &roster, None));
-        assert!(!rotw_refused(&create(1, true), false, true, &roster, None));
-        assert!(rotw_refused(&create(7, true), false, true, &roster, None));
-        assert!(rotw_refused(&create(7, true), false, false, &roster, None));
-        assert!(!rotw_refused(&create(7, true), true, true, &roster, None));
+        // Classic & Expansion character creation remain allowed on native realm; Warlock (class 7) and rotw=true are refused.
+        assert!(!rotw_refused(&create(1, false, false), false, true, &roster, None));
+        assert!(!rotw_refused(&create(1, true, false), false, true, &roster, None));
+        assert!(rotw_refused(&create(1, true, true), false, true, &roster, None));
+        assert!(rotw_refused(&create(1, true, true), false, false, &roster, None));
+        assert!(!rotw_refused(&create(1, true, true), true, true, &roster, None));
+        assert!(rotw_refused(&create(7, true, false), false, true, &roster, None));
+        assert!(rotw_refused(&create(7, true, true), false, true, &roster, None));
+        assert!(rotw_refused(&create(7, true, true), false, false, &roster, None));
+        assert!(!rotw_refused(&create(7, true, true), true, true, &roster, None));
 
         // Convert: Classic -> Expansion is allowed; Expansion -> RotW and already-RotW are refused on native realm.
         assert!(!rotw_refused(&Cmd::ConvertCharacter("ClassicHero".into()), false, true, &roster, None));
@@ -2037,6 +2056,54 @@ mod tests {
         }
         let notice = describe(&RealmError::Protocol(crate::ruleset::ROTW_UNAVAILABLE.into()));
         assert_eq!(notice, crate::ruleset::ROTW_UNAVAILABLE);
+    }
+
+    #[test]
+    fn create_char_flags_encodes_native_rotw_expansion_classic_and_legacy() {
+        let make = |class, expansion, rotw, hardcore, ladder| NewCharacter {
+            name: "Hero".into(),
+            class,
+            hardcore,
+            ladder,
+            expansion,
+            rotw,
+        };
+        let rotw_bit = crate::ruleset::NATIVE_FLAG_ROTW;
+        // Native 3.4 realm: RotW sets EXPANSION | NATIVE_FLAG_ROTW (0x20 | 0x2000), Expansion sets 0x20 only, Classic sets 0.
+        assert_eq!(
+            create_char_flags(&make(1, true, true, false, false), true),
+            mc::char_flags::EXPANSION | rotw_bit
+        );
+        assert_eq!(
+            create_char_flags(&make(7, true, true, true, true), true),
+            mc::char_flags::EXPANSION | rotw_bit | mc::char_flags::HARDCORE | mc::char_flags::LADDER
+        );
+        assert_eq!(
+            create_char_flags(&make(1, true, false, false, false), true),
+            mc::char_flags::EXPANSION
+        );
+        assert_eq!(
+            create_char_flags(&make(4, false, false, false, false), true),
+            mc::char_flags::CLASSIC
+        );
+        assert_eq!(
+            create_char_flags(&make(4, false, false, true, false), true),
+            mc::char_flags::HARDCORE
+        );
+
+        // Legacy 1.14d realm (!native_realm): never sends NATIVE_FLAG_ROTW.
+        assert_eq!(
+            create_char_flags(&make(1, true, true, false, false), false),
+            mc::char_flags::EXPANSION
+        );
+        assert_eq!(
+            create_char_flags(&make(1, true, false, true, true), false),
+            mc::char_flags::EXPANSION | mc::char_flags::HARDCORE | mc::char_flags::LADDER
+        );
+        assert_eq!(
+            create_char_flags(&make(4, false, false, false, false), false),
+            mc::char_flags::CLASSIC
+        );
     }
 
     #[test]

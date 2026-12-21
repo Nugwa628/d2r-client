@@ -623,7 +623,7 @@ mod gateway_pvpgn {
         let mut front = Frontend::default();
         front.reply(Reply::Characters(Vec::new()));
         front.on_select(SelectEvent::Create);
-        let request = NewCharacter { name: "ash".into(), class: 7, expansion: true, hardcore: false, ladder: false };
+        let request = NewCharacter { name: "ash".into(), class: 7, expansion: true, hardcore: false, ladder: false, rotw: false };
         front.on_create(CreateEvent::Create(request.clone()));
         assert!(matches!(front.outbox.pop(), Some(Cmd::CreateCharacter(c)) if c == request));
         front.reply(Reply::Characters(vec![(selected, max_difficulty(&rows[0]))]));

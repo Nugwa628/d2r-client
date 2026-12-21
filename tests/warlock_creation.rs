@@ -137,6 +137,7 @@ fn installed_warlock_selection_and_creation_routes() {
             hardcore: false,
             ladder: false,
             expansion: true,
+            rotw: false,
         }))
     );
 }

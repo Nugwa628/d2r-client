@@ -67,6 +67,7 @@ fn native_offline_requires_a_matching_warlock_writer_and_an_explicit_edition() {
         hardcore: false,
         ladder: false,
         expansion: true,
+        rotw: false,
     };
     assert!(accepts_form(&form, game_version::WARLOCK));
     assert!(!accepts_form(&form, game_version::EXPANSION));

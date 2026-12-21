@@ -398,6 +398,7 @@ impl RealmLoop {
                             expansion: true,
                             hardcore: false,
                             ladder: false,
+                            rotw: front.create.rotw_enabled && front.create.version == 2,
                         }));
                         eprintln!(
                             "REALM_LOOP: submitted CreateCharacter class={} name={:?}",
