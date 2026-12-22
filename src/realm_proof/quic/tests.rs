@@ -1539,4 +1539,245 @@ mod over_quic {
         }
         assert!(received > 0, "expected QUIC dial datagrams on sentinel");
     }
+
+    fn dual_stack_node() -> Node {
+        let identity = Identity::generate_self_signed(&["localhost".to_owned()]).unwrap();
+        let fingerprint = identity.fingerprint();
+        let config = ServerEndpointConfig::new(sock("[::]:0"), identity, vec![ALPN_GS.to_vec()]);
+        let (endpoint, listener) = QuicEndpoint::server(config).unwrap();
+        Node { addr: listener.local_addr().unwrap(), _endpoint: endpoint, listener, fingerprint }
+    }
+
+    fn udp_sentinel_v6() -> (std::net::UdpSocket, SocketAddr) {
+        let socket = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
+    fn sentinel_saw_verified_punch(
+        socket: &std::net::UdpSocket,
+        nonce_hash: &[u8; 32],
+        direction: d2_transport::quic::PunchDirection,
+    ) -> bool {
+        use d2_transport::quic::{PUNCH_PACKET_LEN, verify_punch_packet};
+
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+        let mut buf = [0u8; 1500];
+        let mut saw = false;
+        while let Ok((n, _)) = socket.recv_from(&mut buf) {
+            if n == PUNCH_PACKET_LEN && verify_punch_packet(&buf[..n], nonce_hash, direction) {
+                saw = true;
+                socket.set_nonblocking(true).unwrap();
+            }
+        }
+        saw
+    }
+
+    #[test]
+    fn compatible_punch_candidates_filters_v6_only_on_v4_sockets() {
+        let v4_local = sock("127.0.0.1:5000");
+        let v6_local = sock("[::]:5000");
+        let v6 = sock("[2001:db8::1]:4000");
+        let v4 = sock("192.0.2.10:4000");
+        let mapped_v4 = sock("[::ffff:192.0.2.10]:4000");
+
+        assert_eq!(compatible_punch_candidates(v4_local, &[v6, v4, mapped_v4]), vec![v4]);
+        assert_eq!(compatible_punch_candidates(v4_local, &[v6]), Vec::<SocketAddr>::new());
+        assert_eq!(compatible_punch_candidates(v6_local, &[v6, v4, mapped_v4]), vec![v6, v4]);
+        assert_eq!(compatible_punch_candidates(v6_local, &[v4, v6]), vec![v4, v6]);
+    }
+
+    #[test]
+    fn punch_reach_ipv6_loopback_exchanges_d2pn_and_connects_on_shared_dual_stack_socket() {
+        use d2_transport::JoinReach;
+        use d2_transport::quic::{PunchConfig, PunchDirection, PunchOutcome};
+
+        let node = dual_stack_node();
+        let endpoint = QuicEndpoint::client_default().unwrap();
+        let client_local = endpoint.local_addr().unwrap();
+        assert!(node.addr.is_ipv6() && client_local.is_ipv6(), "expected dual-stack [::]:0 endpoints");
+
+        let server_v6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), node.addr.port());
+        let client_v6 = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), client_local.port());
+        let ticket = v1_ticket_with_nonce([0xB2; 16]);
+        let nonce_hash = ticket_nonce_hash(&ticket).unwrap();
+
+        let server_ep = Arc::clone(&node._endpoint);
+        let listener = node.listener.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            let outcome = server_ep
+                .punch_and_wait(client_v6, &nonce_hash, PunchDirection::NodeToClient, PunchConfig::default())
+                .unwrap();
+            let (mut stream, peer_addr) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let binding = stream.channel_binding().unwrap();
+            let mut probe = [0u8; 10];
+            stream.read_exact(&mut probe).unwrap();
+            (outcome, binding, peer_addr, probe)
+        });
+
+        let mut punch_target = target(&node, &endpoint, vec![server_v6], Some(ticket));
+        punch_target.reach = JoinReach::Punch;
+        let started = std::time::Instant::now();
+        let (mut stream, client_binding) = open_game_stream(&punch_target, TIMEOUT).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "IPv6 loopback punch should finish quickly");
+        stream.write_all(b"punch-v6!!").unwrap();
+        drop(stream);
+
+        let (outcome, server_binding, peer_addr, probe) = server.join().unwrap();
+        assert_eq!(endpoint.local_addr().unwrap(), client_local);
+        assert!(
+            matches!(outcome, PunchOutcome::PeerVerified { from, packets_sent, .. } if from == client_v6 && packets_sent >= 1),
+            "expected server PeerVerified from {client_v6}, got {outcome:?}"
+        );
+        assert_eq!(d2_transport::udp::canonical_addr(peer_addr), client_v6);
+        assert_eq!(client_binding, server_binding);
+        assert_eq!(&probe, b"punch-v6!!");
+    }
+
+    #[test]
+    fn punch_reach_mixed_family_candidates_verify_and_connect_either_order() {
+        use d2_transport::JoinReach;
+        use d2_transport::quic::{PunchConfig, PunchDirection, PunchOutcome};
+
+        for live_is_v6 in [false, true] {
+            let node = dual_stack_node();
+            let endpoint = QuicEndpoint::client_default().unwrap();
+            let client_local = endpoint.local_addr().unwrap();
+            assert!(node.addr.is_ipv6() && client_local.is_ipv6(), "expected dual-stack [::]:0 endpoints");
+
+            let (dead_sentinel, dead_addr, live_addr, expected_client, payload) = if live_is_v6 {
+                let (sentinel, dead_v4) = udp_sentinel();
+                (
+                    sentinel,
+                    dead_v4,
+                    SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), node.addr.port()),
+                    SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), client_local.port()),
+                    *b"mixed-v6!!",
+                )
+            } else {
+                let (sentinel, dead_v6) = udp_sentinel_v6();
+                (
+                    sentinel,
+                    dead_v6,
+                    SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), node.addr.port()),
+                    SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), client_local.port()),
+                    *b"mixed-v4!!",
+                )
+            };
+
+            let ticket = v1_ticket_with_nonce(if live_is_v6 { [0xD4; 16] } else { [0xE5; 16] });
+            let nonce_hash = ticket_nonce_hash(&ticket).unwrap();
+
+            let server_ep = Arc::clone(&node._endpoint);
+            let listener = node.listener.try_clone().unwrap();
+            let server = thread::spawn(move || {
+                let outcome = server_ep
+                    .punch_and_wait(expected_client, &nonce_hash, PunchDirection::NodeToClient, PunchConfig::default())
+                    .unwrap();
+                let (mut stream, peer_addr) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+                let binding = stream.channel_binding().unwrap();
+                let mut probe = [0u8; 10];
+                stream.read_exact(&mut probe).unwrap();
+                (outcome, binding, peer_addr, probe)
+            });
+
+            let mut punch_target = target(&node, &endpoint, vec![dead_addr, live_addr], Some(ticket));
+            punch_target.reach = JoinReach::Punch;
+            let started = std::time::Instant::now();
+            let (mut stream, client_binding) = open_game_stream(&punch_target, TIMEOUT).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(1), "mixed-family punch should finish quickly");
+            stream.write_all(&payload).unwrap();
+            drop(stream);
+
+            let (outcome, server_binding, peer_addr, probe) = server.join().unwrap();
+            assert!(
+                matches!(outcome, PunchOutcome::PeerVerified { from, packets_sent, .. } if from == expected_client && packets_sent >= 1),
+                "expected server PeerVerified from {expected_client}, got {outcome:?}"
+            );
+            assert_eq!(d2_transport::udp::canonical_addr(peer_addr), expected_client);
+            assert_eq!(client_binding, server_binding);
+            assert_eq!(probe, payload);
+            assert!(
+                sentinel_saw_verified_punch(&dead_sentinel, &nonce_hash, PunchDirection::ClientToNode),
+                "expected client to punch primary dead candidate {dead_addr} alongside {live_addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn punch_reach_ipv4_only_client_skips_ipv6_and_punches_ipv4() {
+        use d2_transport::JoinReach;
+        use d2_transport::quic::{PunchConfig, PunchDirection, PunchOutcome};
+
+        let node = node();
+        let endpoint = QuicEndpoint::client(ClientEndpointConfig {
+            bind_addr: Some(sock("127.0.0.1:0")),
+            ..Default::default()
+        })
+        .unwrap();
+        let client_v4 = endpoint.local_addr().unwrap();
+        assert!(client_v4.is_ipv4(), "expected IPv4-only client socket, got {client_v4}");
+
+        let (v6_sentinel, v6_addr) = udp_sentinel_v6();
+        let ticket = v1_ticket_with_nonce([0xF6; 16]);
+        let nonce_hash = ticket_nonce_hash(&ticket).unwrap();
+
+        assert_eq!(
+            punch_candidates(&endpoint, &[v6_addr], &nonce_hash, PunchConfig::default()).unwrap(),
+            None,
+            "v4-only socket with only v6 candidates should return Ok(None) cleanly"
+        );
+
+        let server_ep = Arc::clone(&node._endpoint);
+        let listener = node.listener.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            let outcome = server_ep
+                .punch_and_wait(client_v4, &nonce_hash, PunchDirection::NodeToClient, PunchConfig::default())
+                .unwrap();
+            let (mut stream, peer_addr) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let binding = stream.channel_binding().unwrap();
+            let mut probe = [0u8; 9];
+            stream.read_exact(&mut probe).unwrap();
+            (outcome, binding, peer_addr, probe)
+        });
+
+        let mut punch_target = target(&node, &endpoint, vec![v6_addr, node.addr], Some(ticket));
+        punch_target.reach = JoinReach::Punch;
+        let started = std::time::Instant::now();
+        let (mut stream, client_binding) = open_game_stream(&punch_target, TIMEOUT).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "v4-only filtered punch should finish quickly");
+        stream.write_all(b"v4-only!!").unwrap();
+        drop(stream);
+
+        let (outcome, server_binding, peer_addr, probe) = server.join().unwrap();
+        assert!(
+            matches!(outcome, PunchOutcome::PeerVerified { from, packets_sent, .. } if from == client_v4 && packets_sent >= 1),
+            "expected server PeerVerified from {client_v4}, got {outcome:?}"
+        );
+        assert_eq!(d2_transport::udp::canonical_addr(peer_addr), client_v4);
+        assert_eq!(client_binding, server_binding);
+        assert_eq!(&probe, b"v4-only!!");
+        assert!(sentinel_is_silent(&v6_sentinel), "IPv4-only client must skip incompatible IPv6 candidate");
+    }
+
+    #[test]
+    fn alt_family_peer_filter_gates_by_socket_and_peer_family() {
+        let local_dual = sock("[::]:50000");
+        let local_v4 = sock("127.0.0.1:50000");
+        let gw_v6 = sock("[::1]:6112");
+        let gw_v4 = sock("127.0.0.1:6112");
+        let gw_v4_mapped = sock("[::ffff:127.0.0.1]:6112");
+        let gw_v4_zero = sock("127.0.0.1:0");
+
+        assert!(has_compatible_alt_family_peer(local_dual, gw_v6, &[gw_v6, gw_v4]));
+        assert!(has_compatible_alt_family_peer(local_dual, gw_v4_mapped, &[gw_v6, gw_v4]));
+        assert!(!has_compatible_alt_family_peer(local_dual, gw_v4, &[gw_v4]));
+        assert!(!has_compatible_alt_family_peer(local_dual, gw_v6, &[gw_v6, gw_v4_zero]));
+        assert!(!has_compatible_alt_family_peer(local_v4, gw_v4, &[gw_v6, gw_v4]));
+    }
 }

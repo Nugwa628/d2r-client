@@ -1022,6 +1022,7 @@ struct Realm {
     last_regions_emitted: Vec<RegionOption>,
     last_games: Vec<(String, u8)>,
     last_games_emitted: Vec<GameRow>,
+    last_alt_reach_at: Option<std::time::Instant>,
 }
 
 impl Realm {
@@ -1111,7 +1112,7 @@ impl Realm {
         )?;
         let preview_acts = RosterActs::new(realm.clone(), endpoint);
         let region_prober = RegionProber::from_config(&config);
-        Ok(Self {
+        let mut realm = Self {
             config,
             bncs,
             mcp: Some(mcp),
@@ -1134,7 +1135,10 @@ impl Realm {
             last_regions_emitted: Vec::new(),
             last_games: Vec::new(),
             last_games_emitted: Vec::new(),
-        }) // Lobby
+            last_alt_reach_at: None,
+        };
+        realm.maybe_register_alt_reach_addr(false);
+        Ok(realm) // Lobby
     }
 
     #[cfg_attr(not(d2r_private_overlay), allow(unused_variables))] // the overlay hook reads `config`
@@ -1196,6 +1200,7 @@ impl Realm {
         self.mcp = None;
         self.mcp_dropped = true;
         self.session_has_catalog = false;
+        self.last_alt_reach_at = None;
         let (mcp, realm, endpoint) = Self::realm_logon(
             &mut self.bncs,
             &self.config,
@@ -1209,6 +1214,7 @@ impl Realm {
         self.realm = realm;
         self.mcp_dropped = false;
         self.session_has_catalog = false;
+        self.last_alt_reach_at = None;
         Ok(())
     }
 
@@ -1253,6 +1259,7 @@ impl Realm {
                 self.mcp = None;
                 self.mcp_dropped = true;
                 self.session_has_catalog = false;
+                self.last_alt_reach_at = None;
                 Ok(())
             }
             Ok(()) => {
@@ -1324,6 +1331,27 @@ impl Realm {
                 measured.retain(|id, _| self.last_catalog.iter().any(|b| &b.region_id == id));
             }
             self.region_rtts = measured;
+        }
+        self.maybe_register_alt_reach_addr(false);
+    }
+
+    fn maybe_register_alt_reach_addr(&mut self, refresh_if_stale: bool) {
+        let due = match self.last_alt_reach_at {
+            None => true,
+            Some(at) => refresh_if_stale && at.elapsed() > crate::realm_proof::ALT_REACH_REFRESH_INTERVAL,
+        };
+        if !due {
+            return;
+        }
+        let Some(mcp) = self.mcp.as_mut() else {
+            return;
+        };
+        if crate::realm_proof::probe_and_register_alt_reach_addr(
+            mcp,
+            self.config.candidates(),
+            crate::realm_proof::ALT_REACH_PROBE_TIMEOUT,
+        ) {
+            self.last_alt_reach_at = Some(std::time::Instant::now());
         }
     }
 
@@ -1652,6 +1680,7 @@ impl Realm {
     fn join_game(&mut self, name: &str, password: &str, destination: ReturnTo, timing: Option<Commit>) -> RealmResult<Reply> {
         let (character, class) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("game join requires a selected character".into()))?;
         let game = self.game_returns.reserve(destination).ok_or_else(|| RealmError::Protocol("game handoff is unavailable".into()))?;
+        self.maybe_register_alt_reach_addr(true);
         let (mut ticket, quic) = join_with_target(self.mcp_mut()?, name, password)?;
         let timing = timing.map(Commit::mcp_accepted);
         // HYPOTHESIS: the client leaves chat before SID_NOTIFYJOIN and enters it again after the game

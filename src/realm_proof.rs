@@ -72,12 +72,13 @@ pub use gateway_identity::{complete_gateway_identity_with, complete_gateway_iden
 
 mod quic;
 pub use quic::{
-    ENV_CA_CERT, ENV_SPKI_PINS, ENV_TRANSPORT, EnvVar, HandoffQuicPlan, MAX_NODE_CANDIDATES, MAX_SPKI_PINS, PendingQuic, QuicCliOptions, QuicEnv, QuicPresetDefaults,
+    ALT_REACH_PROBE_TIMEOUT, ALT_REACH_REFRESH_INTERVAL, ENV_CA_CERT, ENV_SPKI_PINS, ENV_TRANSPORT, EnvVar,
+    HandoffQuicPlan, MAX_NODE_CANDIDATES, MAX_SPKI_PINS, PendingQuic, QuicCliOptions, QuicEnv, QuicPresetDefaults,
     QuicSettings, QuicTarget, RealmDial, activate_online as activate_online_quic,
     activate_online_with_preset as activate_online_quic_with_preset, child_args as quic_child_args,
     configure_gateway as configure_quic_gateway, connect_realm_classic_routed, connect_realm_d2r_routed,
     connect_realm_quic, finish_quic_bncs, finish_quic_leave, gateway_endpoint_lost, preflight_gateway,
-    plan_handoff_quic, preflight_gateway_with_preset, same_realm,
+    plan_handoff_quic, preflight_gateway_with_preset, probe_and_register_alt_reach_addr, same_realm,
     proof_wanted as quic_proof_wanted, realm_dial, recover_gateway_endpoint, settings as quic_settings,
     startup_target as quic_startup_target, TicketJoinError, ticket_join_error, transport_policy, with_settings_for_test,
 };

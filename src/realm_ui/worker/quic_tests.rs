@@ -24,9 +24,13 @@ use std::sync::{Arc, Mutex};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn server(alpn: &[u8]) -> (Arc<QuicEndpoint>, d2_transport::quic::QuicListener, SocketAddr, [u8; 32]) {
+    server_on("127.0.0.1:0".parse().unwrap(), alpn)
+}
+
+fn server_on(bind: SocketAddr, alpn: &[u8]) -> (Arc<QuicEndpoint>, d2_transport::quic::QuicListener, SocketAddr, [u8; 32]) {
     let identity = Identity::generate_self_signed(&["localhost".to_owned()]).unwrap();
     let fingerprint = identity.fingerprint();
-    let config = ServerEndpointConfig::new("127.0.0.1:0".parse().unwrap(), identity, vec![alpn.to_vec()]);
+    let config = ServerEndpointConfig::new(bind, identity, vec![alpn.to_vec()]);
     let (endpoint, listener) = QuicEndpoint::server(config).unwrap();
     let addr = listener.local_addr().unwrap();
     (endpoint, listener, addr, fingerprint)
@@ -68,6 +72,8 @@ struct Script {
     regions: Option<RegionScript>,
     /// Strictly closes the MCP stream if the client ever sends `0xE5` (`RealmRegions`).
     strict_no_regions: bool,
+    bind_addr: Option<SocketAddr>,
+    reach_echo_key: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Default)]
@@ -90,6 +96,11 @@ enum RegionMcpEvent {
     CreateGame {
         request_id: u16,
         game_name: String,
+    },
+    AltReachAddr {
+        observed_addr: SocketAddr,
+        issued_unix_secs: u64,
+        hmac: [u8; 16],
     },
 }
 
@@ -315,6 +326,17 @@ fn serve_regions_mcp(
                     client_rtts,
                 });
             }
+            McpClient::RealmRegions(mc::RealmRegions::AltReachAddr {
+                observed_addr,
+                issued_unix_secs,
+                hmac,
+            }) => {
+                events.lock().unwrap().push(RegionMcpEvent::AltReachAddr {
+                    observed_addr: observed_addr.addr(),
+                    issued_unix_secs,
+                    hmac,
+                });
+            }
             McpClient::CreateGame(m) => {
                 events.lock().unwrap().push(RegionMcpEvent::CreateGame {
                     request_id: m.request_id,
@@ -386,7 +408,11 @@ fn spawn_gateway(join_endpoint: Option<(Vec<SocketAddr>, [u8; 32])>, fixed_mcp_i
 }
 
 fn spawn_gateway_with(script: Script) -> Gateway {
-    let (endpoint, listener, addr, fingerprint) = server(ALPN_GATEWAY);
+    let bind = script.bind_addr.unwrap_or_else(|| "127.0.0.1:0".parse().unwrap());
+    let (endpoint, listener, addr, fingerprint) = server_on(bind, ALPN_GATEWAY);
+    if let Some(key) = script.reach_echo_key {
+        endpoint.enable_reach_echo(key);
+    }
     let connections = Arc::new(AtomicUsize::new(0));
     let (bncs_log, mcp_log) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
     let presented = Arc::new(Mutex::new(Vec::new()));
@@ -1461,4 +1487,251 @@ fn play_private_failed_game_logon_preserves_session_and_allows_immediate_rejoin(
             "2:JoinGame",
         ]
     );
+}
+
+#[test]
+fn dual_stack_client_probes_d2rc_and_registers_alt_reach_addr_on_startup_and_refresh() {
+    use d2_transport::quic::{
+        ECHO_DEFAULT_MAX_AGE_SECS, ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS, ReachEchoAttestation,
+        verify_echo_attestation,
+    };
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let echo_key = [0x42u8; 32];
+    let (_node_endpoint, node_addr, node_fp, _node) = game_node();
+    let gateway = spawn_gateway_with(Script {
+        bind_addr: Some("[::]:0".parse().unwrap()),
+        reach_echo_key: Some(echo_key),
+        join_endpoint: Some((vec![node_addr], node_fp)),
+        regions: Some(RegionScript {
+            catalog: vec![msrv::RegionBucket {
+                region_id: "us-east".into(),
+                label: "US East".into(),
+                tier: msrv::REGION_TIER_OFFICIAL,
+                player_hosted: false,
+                host_name: String::new(),
+                probe_addrs: Vec::new(),
+                active_games: 1,
+                free_seats: 15,
+            }],
+            push_catalog_on_startup: true,
+            ..RegionScript::default()
+        }),
+        ..Script::default()
+    });
+    assert!(gateway.addr.is_ipv6(), "expected dual-stack gateway [::]:0, got {}", gateway.addr);
+
+    let client = QuicEndpoint::client_default().unwrap();
+    let client_local = client.local_addr().unwrap();
+    assert!(client_local.is_ipv6(), "expected dual-stack client [::]:0, got {client_local}");
+
+    let gateway_v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), gateway.addr.port());
+    let gateway_v4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), gateway.addr.port());
+    let expected_client_v4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), client_local.port());
+
+    let mut config = Config::new(gateway_v6);
+    config.server_candidates = vec![gateway_v6, gateway_v4];
+    config.timeout = TIMEOUT;
+    config.policy = TransportPolicy::QuicOnly;
+    config.trust = Some(ServerTrust::Pinned { fingerprint: gateway.fingerprint });
+    config.quic_endpoint = Some(Arc::clone(&client));
+
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect over IPv6 to dual-stack gateway");
+    assert_eq!(
+        d2_transport::udp::canonical_addr(realm.mcp().unwrap().peer_addr().unwrap()),
+        gateway_v6
+    );
+
+    let _characters = realm.characters().expect("character list + pushed catalog");
+    assert!(realm.mcp().unwrap().supports_regions());
+    assert!(realm.last_alt_reach_at.is_some(), "startup catalog should trigger D2RC probe");
+
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose").is_none());
+
+    let alt_events = || -> Vec<ReachEchoAttestation> {
+        gateway
+            .region_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| match ev {
+                RegionMcpEvent::AltReachAddr { observed_addr, issued_unix_secs, hmac } => Some(ReachEchoAttestation {
+                    observed_addr: *observed_addr,
+                    issued_unix_secs: *issued_unix_secs,
+                    hmac: *hmac,
+                }),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let first = alt_events();
+    assert_eq!(first.len(), 1, "expected one AltReachAddr after startup catalog: {first:?}");
+    assert_eq!(first[0].observed_addr, expected_client_v4);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(verify_echo_attestation(
+        &echo_key,
+        &first[0],
+        now,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
+
+    let Reply::Joined(first_join) = realm.join_game("dual1", "", ReturnTo::Lobby, None).expect("first join") else {
+        panic!("expected Joined");
+    };
+    let _ = take_quic_target(first_join.generation);
+    assert_eq!(alt_events().len(), 1, "fresh (<60s) AltReachAddr must not re-probe on immediate join");
+
+    let returned = realm.game_ended(first_join.generation, None, &rx, &tx, &mut later).expect("return");
+    assert!(matches!(returned, Reply::GameReturned(_)));
+    realm.last_alt_reach_at = Some(std::time::Instant::now() - Duration::from_secs(61));
+    let Reply::Joined(second_join) = realm.join_game("dual2", "", ReturnTo::Lobby, None).expect("refreshed join") else {
+        panic!("expected Joined");
+    };
+    let _ = take_quic_target(second_join.generation);
+
+    let refreshed = alt_events();
+    assert_eq!(refreshed.len(), 2, "stale (>60s) AltReachAddr must refresh before join_game_ex");
+    assert_eq!(refreshed[1].observed_addr, expected_client_v4);
+    let now2 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(verify_echo_attestation(
+        &echo_key,
+        &refreshed[1],
+        now2,
+        ECHO_DEFAULT_MAX_AGE_SECS,
+        ECHO_DEFAULT_MAX_FUTURE_SKEW_SECS,
+    ));
+
+    let returned2 = realm.game_ended(second_join.generation, None, &rx, &tx, &mut later).expect("return 2");
+    assert!(matches!(returned2, Reply::GameReturned(_)));
+    realm.relogon_realm(&rx, &mut later).expect("relogon resets alt reach timer");
+    assert!(realm.last_alt_reach_at.is_none());
+    drop(realm);
+}
+
+#[test]
+fn phase_one_dual_stack_gateway_skips_d2rc_and_never_receives_alt_reach_addr() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let (_node_endpoint, node_addr, node_fp, _node) = game_node();
+    let gateway = spawn_gateway_with(Script {
+        bind_addr: Some("[::]:0".parse().unwrap()),
+        reach_echo_key: Some([0x77u8; 32]),
+        join_endpoint: Some((vec![node_addr], node_fp)),
+        strict_no_regions: true,
+        ..Script::default()
+    });
+    let client = QuicEndpoint::client_default().unwrap();
+    let gateway_v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), gateway.addr.port());
+    let gateway_v4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), gateway.addr.port());
+
+    let mut config = Config::new(gateway_v6);
+    config.server_candidates = vec![gateway_v6, gateway_v4];
+    config.timeout = TIMEOUT;
+    config.policy = TransportPolicy::QuicOnly;
+    config.trust = Some(ServerTrust::Pinned { fingerprint: gateway.fingerprint });
+    config.quic_endpoint = Some(client);
+
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect to dual-stack strict Phase 1 gateway");
+    let _characters = realm.characters().expect("characters");
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose").is_none());
+    assert!(!realm.mcp().unwrap().supports_regions());
+    assert!(realm.last_alt_reach_at.is_none());
+
+    let started = std::time::Instant::now();
+    assert!(!crate::realm_proof::probe_and_register_alt_reach_addr(
+        realm.mcp_mut().unwrap(),
+        &[gateway_v6, gateway_v4],
+        crate::realm_proof::ALT_REACH_PROBE_TIMEOUT,
+    ));
+    assert!(started.elapsed() < Duration::from_millis(100));
+
+    let Reply::Joined(joined) = realm.join_game("p1dual", "", ReturnTo::Lobby, None).expect("join without 0xE5") else {
+        panic!("expected Joined");
+    };
+    let _ = take_quic_target(joined.generation);
+    drop(realm);
+
+    let mcp = gateway.mcp_log.lock().unwrap().clone();
+    assert!(!mcp.iter().any(|m| m.contains("RealmRegions")), "Phase 1 gateway must never receive 0xE5: {mcp:?}");
+}
+
+#[test]
+fn phase_two_gateway_without_d2rc_times_out_cleanly_without_sending_alt_reach_addr() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let (_node_endpoint, node_addr, node_fp, _node) = game_node();
+    let gateway = spawn_gateway_with(Script {
+        bind_addr: Some("[::]:0".parse().unwrap()),
+        reach_echo_key: None,
+        join_endpoint: Some((vec![node_addr], node_fp)),
+        regions: Some(RegionScript {
+            catalog: vec![msrv::RegionBucket {
+                region_id: "us-east".into(),
+                label: "US East".into(),
+                tier: msrv::REGION_TIER_OFFICIAL,
+                player_hosted: false,
+                host_name: String::new(),
+                probe_addrs: Vec::new(),
+                active_games: 1,
+                free_seats: 15,
+            }],
+            push_catalog_on_startup: true,
+            ..RegionScript::default()
+        }),
+        ..Script::default()
+    });
+    let client = QuicEndpoint::client_default().unwrap();
+    let gateway_v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), gateway.addr.port());
+    let gateway_v4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), gateway.addr.port());
+
+    let mut config = Config::new(gateway_v6);
+    config.server_candidates = vec![gateway_v6, gateway_v4];
+    config.timeout = TIMEOUT;
+    config.policy = TransportPolicy::QuicOnly;
+    config.trust = Some(ServerTrust::Pinned { fingerprint: gateway.fingerprint });
+    config.quic_endpoint = Some(client);
+
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect to Phase 2 gateway without D2RC");
+    let _characters = realm.characters().expect("characters");
+    assert!(realm.mcp().unwrap().supports_regions());
+    assert!(realm.last_alt_reach_at.is_some(), "timed-out probe still records cooldown timestamp");
+
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose").is_none());
+
+    let join_started = std::time::Instant::now();
+    let Reply::Joined(joined) = realm.join_game("nod2rc", "", ReturnTo::Lobby, None).expect("join succeeds without D2RC") else {
+        panic!("expected Joined");
+    };
+    let _ = take_quic_target(joined.generation);
+    assert!(
+        join_started.elapsed() < Duration::from_millis(450),
+        "join within cooldown must not stall on D2RC timeout again (took {:?})",
+        join_started.elapsed()
+    );
+
+    let has_alt = gateway
+        .region_events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|ev| matches!(ev, RegionMcpEvent::AltReachAddr { .. }));
+    assert!(!has_alt, "gateway without D2RC must never receive 0xE5 AltReachAddr");
+    drop(realm);
 }
