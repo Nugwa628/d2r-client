@@ -91,11 +91,8 @@ impl Movie {
         self.pass.as_ref().map(|p| p.2)
     }
 
-    /// Steps the clock and draws the picture (black until the first one) into `target`, cleared. `epoch`: the window
-    /// device's (module note; a pass of another device is made again). False once the movie ended (the caller draws
-    /// its own screen from then on).
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, format: wgpu::TextureFormat, epoch: u64, [w, h]: [u32; 2]) -> bool {
+    /// Steps the player clock and returns true while the movie should render a frame.
+    fn advance(&mut self) -> bool {
         let Some(p) = self.player.as_mut() else { return false };
         let now = Instant::now();
         let dt = self.last.map_or(0., |t| (now - t).as_secs_f32().min(0.25));
@@ -109,6 +106,12 @@ impl Movie {
             self.stop();
             return false;
         }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_stepped(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, format: wgpu::TextureFormat, epoch: u64, [w, h]: [u32; 2]) {
+        let Some(p) = self.player.as_mut() else { return };
         if !pass_fits(self.pass.as_ref().map(|p| (p.1, p.2)), format, epoch) {
             self.pass = Some((MoviePass::new(device, format), format, epoch));
         }
@@ -116,6 +119,15 @@ impl Movie {
         if let Some((pass, ..)) = self.pass.as_mut() {
             pass.encode(device, queue, encoder, target, view.as_ref(), w, h);
         }
+    }
+
+    /// Steps the clock and draws the picture (black until the first one) into `target`, cleared.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, format: wgpu::TextureFormat, epoch: u64, [w, h]: [u32; 2]) -> bool {
+        if !self.advance() {
+            return false;
+        }
+        self.encode_stepped(device, queue, encoder, target, format, epoch, [w, h]);
         true
     }
 }
@@ -150,11 +162,8 @@ pub fn start_intro(s: &store::Shared) -> Movie {
     Movie::new(intro_on(s).then(|| Player::open(LOGO_ANIM.0, Some(LOGO_ANIM.1), 0, false)))
 }
 
-/// The realm window's frame HOOK: while the start-up movie plays, it is the whole frame (submitted here; the caller
-/// presents and asks for the next redraw). `epoch`: the window device's (its UI renderer's
-/// `device_epoch`, module note). `skip`: a key or a left click this frame. False: the realm screen draws.
-#[allow(clippy::too_many_arguments)]
-pub fn realm_frame(m: &mut Movie, device: &wgpu::Device, queue: &wgpu::Queue, swap: &wgpu::Texture, format: wgpu::TextureFormat, epoch: u64, skip: bool) -> bool {
+/// Steps the realm start-up movie before swapchain acquire; returns false once skipped or finished.
+pub fn realm_advance(m: &mut Movie, skip: bool) -> bool {
     if !m.active() {
         return false;
     }
@@ -162,12 +171,24 @@ pub fn realm_frame(m: &mut Movie, device: &wgpu::Device, queue: &wgpu::Queue, sw
         m.stop();
         return false;
     }
+    m.advance()
+}
+
+/// Encodes and submits the already-stepped realm start-up movie into `swap`.
+pub fn realm_encode(m: &mut Movie, device: &wgpu::Device, queue: &wgpu::Queue, swap: &wgpu::Texture, format: wgpu::TextureFormat, epoch: u64) {
     let view = swap.create_view(&wgpu::TextureViewDescriptor::default());
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("clientui intro") });
-    if !m.encode(device, queue, &mut encoder, &view, format, epoch, [swap.width(), swap.height()]) {
+    m.encode_stepped(device, queue, &mut encoder, &view, format, epoch, [swap.width(), swap.height()]);
+    queue.submit([encoder.finish()]);
+}
+
+/// Steps and encodes the realm start-up movie into `swap`; returns false once skipped or finished.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn realm_frame(m: &mut Movie, device: &wgpu::Device, queue: &wgpu::Queue, swap: &wgpu::Texture, format: wgpu::TextureFormat, epoch: u64, skip: bool) -> bool {
+    if !realm_advance(m, skip) {
         return false;
     }
-    queue.submit([encoder.finish()]);
+    realm_encode(m, device, queue, swap, format, epoch);
     true
 }
 

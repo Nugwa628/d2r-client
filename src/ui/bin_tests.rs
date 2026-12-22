@@ -79,7 +79,7 @@ fn movie_pass_follows_the_window_device() {
         }
     }
     assert!(ui.contains("format, w.hud.device(), size, (world_drawn && !covered) || corner || panel);"), "the loading movie takes the window's epoch"); // Corner and the loading panel stop it
-    assert!(realm.contains("g.config.format, g.renderer.device_epoch(), skip)"), "the realm movie takes its renderer's epoch");
+    assert!(realm.contains("g.config.format, g.renderer.device_epoch())"), "the realm movie takes its renderer's epoch");
 }
 
 /// Top-left summon portraits follow the classic `pets` rules. A synthetic table checks pettype row order,
