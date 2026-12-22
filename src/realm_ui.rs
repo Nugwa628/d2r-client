@@ -181,7 +181,7 @@ pub struct Frontend {
     /// a realm message over any screen (errors, the closed session)
     pub notice: Option<Modal>,
     private_play: Option<PrivatePlay>,
-    // Creator preference survives returns, roster changes and switching between Play and Host.
+    #[cfg_attr(not(test), allow(dead_code))]
     terror_zones: bool,
     realm_zones: realm_zones::State,
     pub joined: Option<JoinedGame>,
@@ -255,7 +255,7 @@ impl Default for Frontend {
             busy: true,
             notice: None,
             private_play: None,
-            terror_zones: true,
+            terror_zones: false,
             realm_zones: realm_zones::State::new(crate::ruleset::realm_terror_zones()),
             joined: None,
             #[cfg(d2r_world_host)]
@@ -1244,9 +1244,7 @@ impl Frontend {
                 let friends = FriendsView { me: &self.account, friends: &self.friends, recent: &[] }; // Recent
                 let ladder = LadderView { ladder: self.ladder_choice, entries: &self.ladder, complete: self.ladder_complete, me: &character.name };
                 let frame = LobbyFrame { character: &character, games: &self.games, details: self.details.as_ref(), max_difficulty, busy: busy || in_game, chat, friends, ladder, members: &self.lobby_ext.members, right_click }; // Members, right_click
-                let mask = self.realm_zone_mask(&character.name);
-                let zones = mask.map(|mask| (mask, &mut self.terror_zones));
-                let e = self.lobby.draw_with_zone_choice(ui, l, &frame, if in_game { &[] } else { screen_keys }, zones);
+                let e = self.lobby.draw_with_zone_choice(ui, l, &frame, if in_game { &[] } else { screen_keys }, None);
                 if let Some(e) = e.filter(|_| !in_game) {
                     self.on_lobby(e);
                 }
@@ -1265,9 +1263,9 @@ impl Frontend {
             if escape && region_dropdown_open {
                 ui.st.open_dropdown = None;
             }
-            let play = self.play_character(name).map(|(_, max)| (max, self.play_zone_mask(name)));
+            let play = self.play_character(name).map(|(_, max)| max);
             match play {
-                Some((max, zone_mask)) if !escape || region_dropdown_open => {
+                Some(max) if !escape || region_dropdown_open => {
                     let dropdown_open_before = show_regions && ui.st.open_dropdown == Some(play_region_id);
                     let clicked = if show_regions {
                         play_difficulty::draw_with_regions(ui, &l.play_difficulty, max, &mut self.play_difficulty)
@@ -1283,11 +1281,6 @@ impl Frontend {
                             play_difficulty::key_choice(difficulty_keys, max)
                         }
                     });
-                    if let Some(eligible) = zone_mask {
-                        ui.with_pointer_blocked(dropdown_open_before, |ui| {
-                            terror_choice::draw(ui, l, eligible, &mut self.terror_zones, show_regions);
-                        });
-                    }
                     if let Some(difficulty) = chosen {
                         if ui.st.open_dropdown == Some(play_region_id) {
                             ui.st.open_dropdown = None;
@@ -3616,6 +3609,7 @@ mod tests {
     #[test]
     fn terror_choice_off_survives_a_fenced_return_and_switch_to_host() {
         let mut f = Frontend::tcpip(false, tcpip::DEFAULT_PORT);
+        assert!(!f.terror_zones);
         let look = worker::Look {
             name: "Scout".into(), class: 1, appearance: [0xff; 11], colors: [0xff; 11],
             worn: Vec::new(), native_terror: Some([true; 3]), confirmed_act: None,
@@ -3623,8 +3617,8 @@ mod tests {
         let rows = vec![(row("Scout").0, 2)];
         f.reply(Reply::Looks(vec![look.clone()]));
         f.reply(Reply::Characters(rows.clone()));
+        assert_eq!(f.terror_difficulties("Scout"), None);
         f.on_select(SelectEvent::Play(0));
-        f.terror_zones = false;
         f.resolve_play_difficulty(Some(0));
         assert!(matches!(f.outbox.pop(), Some(Cmd::HostTcpip { public: false, terror_zones: false, .. })));
         let Reply::Joined(mut game) = joined_fixture(GameTicket {
@@ -3642,8 +3636,9 @@ mod tests {
         f.finish_worker_batch().expect("returned to the roster");
         f.select.tcpip = Some(TcpipMode { public: true, online: false });
         f.on_select(SelectEvent::EnterPlay(0));
-        assert_eq!(f.terror_difficulties("Scout"), Some([true; 3]));
+        assert_eq!(f.terror_difficulties("Scout"), None);
         assert!(!f.terror_zones);
+        f.terror_zones = true;
         f.resolve_play_difficulty(Some(2));
         assert!(matches!(f.outbox.as_slice(), [Cmd::HostTcpip { public: true, terror_zones: false, .. }]));
     }

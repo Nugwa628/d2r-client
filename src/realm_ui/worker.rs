@@ -380,6 +380,7 @@ pub struct Look {
     /// Last observed game act, falling back to the saved act from the optional Rust gateway.
     pub confirmed_act: Option<ConfirmedAct>,
     /// Local creator eligibility, refreshed with the roster, including fenced returns.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub native_terror: Option<[bool; 3]>,
 }
 

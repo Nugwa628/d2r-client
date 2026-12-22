@@ -209,16 +209,24 @@ fn online_game_settings_window_binds_the_installed_page() {
     let page = d2r_ui::jsonc::parse(&text).expect("page parses");
     let table = d2r_ui::jsonc::find(&page, "OptionsTable").expect("OptionsTable");
     let mut controls = Vec::new();
+    let mut control_rows = Vec::new();
     for row in table["children"].as_array().into_iter().flatten() {
+        let row_name = row["name"].as_str().unwrap_or("");
         for w in row["children"].as_array().into_iter().flatten() {
             let (ty, name) = (w["type"].as_str().unwrap_or(""), w["name"].as_str().unwrap_or(""));
-            println!("online page: {} {ty} {name} {}", row["name"].as_str().unwrap_or(""), w["fields"]);
+            println!("online page: {} {ty} {name} {}", row_name, w["fields"]);
             // a number field sits in a `Widget` container beside its background image
             let inner = w["children"].as_array().into_iter().flatten().find(|c| c["type"] == "NumericInputTextBoxWidget");
             match (ty, inner) {
                 ("TextBoxWidget", _) => {}
-                ("Widget", Some(n)) => controls.push(n["name"].as_str().unwrap_or("").to_string()),
-                _ => controls.push(name.to_string()),
+                ("Widget", Some(n)) => {
+                    controls.push(n["name"].as_str().unwrap_or("").to_string());
+                    control_rows.push(row_name.to_string());
+                }
+                _ => {
+                    controls.push(name.to_string());
+                    control_rows.push(row_name.to_string());
+                }
             }
         }
     }
@@ -236,7 +244,20 @@ fn online_game_settings_window_binds_the_installed_page() {
     println!("online game settings: {} quads, rows {:?}", out.list.quads.len(), o.options.listed);
     assert!(o.assets.layout(opts::ONLINE_SETTINGS).get("basedOn").is_none(), "the frame merged its base");
     assert_eq!(d2r_ui::options::tab_count(&o.assets), 6, "the options layout is untouched");
-    assert!(o.options.listed.len() >= controls.len(), "every control row is listed: {:?}", o.options.listed);
+    const HIDDEN_TERROR_ROWS: [&str; 3] = [
+        "Row DesecratedZonesEnabled",
+        "Row OfflineDesecratedZonesEnabled",
+        "Row OfflineNewGameSettingsEffectNote",
+    ];
+    let listed_names: Vec<&str> = o.options.listed.iter().map(|(n, _)| n.as_str()).collect();
+    for hidden in HIDDEN_TERROR_ROWS {
+        assert!(!listed_names.contains(&hidden), "{hidden} must be hidden: {listed_names:?}");
+    }
+    let expected_rows: Vec<&String> = control_rows.iter().filter(|r| !HIDDEN_TERROR_ROWS.contains(&r.as_str())).collect();
+    assert!(!expected_rows.is_empty());
+    for row_name in &expected_rows {
+        assert!(listed_names.contains(&row_name.as_str()), "missing control row {row_name}: {listed_names:?}");
+    }
     let missing: Vec<_> = o.assets.missing.borrow().clone();
     assert!(missing.iter().all(|m| !m.contains("onlinegame") && !m.contains("settingspanelhd")), "{missing:?}");
     // a change stays in RAM; Cancel returns it; the window's store is the realm's one store

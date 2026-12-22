@@ -93,16 +93,14 @@ impl Frontend {
         }))
     }
 
-    pub(super) fn play_zone_mask(&self, name: &str) -> Option<[bool; 3]> {
-        self.terror_difficulties(name)
-            .or_else(|| self.realm_zone_mask(name))
+    pub(super) fn play_zone_mask(&self, _name: &str) -> Option<[bool; 3]> {
+        None
     }
 
-    // Some(false) still uses the atomic command. Never encode a preference
-    // in the legacy request or save a flag for a later create.
+    // Some(false) keeps the atomic realm command while forcing Terror Zones off.
     pub(super) fn realm_choice(&self, name: &str, difficulty: u8) -> Option<bool> {
-        let mask = self.realm_zone_mask(name)?;
-        Some(self.terror_zones && *mask.get(usize::from(difficulty))?)
+        self.realm_zone_mask(name)
+            .and_then(|mask| mask.get(usize::from(difficulty)).map(|_| false))
     }
 }
 
@@ -138,18 +136,24 @@ mod tests {
 
     #[test]
     fn normal_only_both_inputs_and_explicit_off() {
-        for event in [SelectEvent::Play(0), SelectEvent::EnterPlay(0)] {
-            let mut f = front(0);
-            f.install_realm_zones(true, rows(7));
-            f.on_select(event);
-            assert!(matches!(f.private_play, Some(PrivatePlay::Picking(_))));
-            assert_eq!(f.play_zone_mask("Scout"), Some([true, false, false]));
-            f.terror_zones = false;
-            f.resolve_play_difficulty(Some(0));
-            f.terror_zones = true;
-            assert!(matches!(f.outbox.as_slice(),
-                [Cmd::PlayPrivateZones { character, difficulty: 0, terror_zones: false, .. }]
-                if character == "Scout"));
+        for mutated in [false, true] {
+            for event in [SelectEvent::Play(0), SelectEvent::EnterPlay(0)] {
+                let mut f = front(0);
+                assert!(!f.terror_zones);
+                f.terror_zones = mutated;
+                f.install_realm_zones(true, rows(7));
+                assert_eq!(f.play_zone_mask("Scout"), None);
+                f.on_select(event);
+                if d2r_ui::frontend::character_select::realm_keynav_polish_on() {
+                    assert!(matches!(f.private_play, Some(PrivatePlay::Starting(_))));
+                } else {
+                    assert!(matches!(f.private_play, Some(PrivatePlay::Picking(_))));
+                    f.resolve_play_difficulty(Some(0));
+                }
+                assert!(matches!(f.outbox.as_slice(),
+                    [Cmd::PlayPrivateZones { character, difficulty: 0, terror_zones: false, .. }]
+                    if character == "Scout"));
+            }
         }
     }
 
@@ -166,7 +170,7 @@ mod tests {
         let layouts = Layouts::load(&assets).unwrap();
         let mut fonts = Fonts::new(&assets).unwrap();
         let idle = Input { cursor: [-1.; 2], dt: 1. / 60., ..Default::default() };
-        for (difficulty, preference, enabled) in [(0, false, false), (1, true, false), (2, true, true)] {
+        for difficulty in [0u8, 1, 2] {
             let mut f = front(2);
             f.install_realm_zones(true, rows(0b101));
             f.chosen = Some(0);
@@ -196,52 +200,47 @@ mod tests {
                 }
             };
             let toggle = "DesecratedZonesCheckbox";
-            f.busy = true;
-            click(&mut f, toggle);
-            assert!(f.terror_zones && f.outbox.is_empty());
             f.busy = false;
             click(&mut f, toggle);
-            assert!(!f.terror_zones);
-            if preference {
-                click(&mut f, toggle);
-                assert!(f.terror_zones);
+            assert!(!f.terror_zones && f.outbox.is_empty());
+            if difficulty == 1 {
                 click(&mut f, "DifficultyNightmare");
-                assert_eq!(f.lobby.difficulty, 1);
-                click(&mut f, toggle);
-                assert!(f.terror_zones, "locked checkbox changed the preference");
-                if difficulty == 2 {
-                    click(&mut f, "DifficultyHell");
-                }
+            } else if difficulty == 2 {
+                click(&mut f, "DifficultyHell");
             }
-            assert_eq!((f.lobby.difficulty, f.terror_zones), (difficulty, preference));
+            assert_eq!((f.lobby.difficulty, f.terror_zones), (difficulty, false));
             assert!(f.outbox.is_empty());
             let request = f.lobby.create_request().unwrap();
             click(&mut f, "CreateGameButton");
             assert!(matches!(f.outbox.as_slice(),
-                [Cmd::CreateGameZones { character, game, terror_zones }]
-                if character == "Scout" && game == &request && *terror_zones == enabled));
+                [Cmd::CreateGameZones { character, game, terror_zones: false }]
+                if character == "Scout" && game == &request));
             assert!(f.busy && f.lobby.game_password.is_empty());
-            assert_eq!(f.terror_zones, preference);
+            assert!(!f.terror_zones);
         }
     }
 
     #[test]
     fn named_snapshots_committed_difficulty_and_leaves_join_alone() {
-        for (d, expected) in [(0, true), (1, false), (2, true)] {
-            let mut f = front(2);
-            f.install_realm_zones(true, rows(5));
-            f.chosen = Some(0);
-            f.reply(Reply::CharacterChosen);
-            f.outbox.clear();
-            f.lobby.game_name.set_text("fixture");
-            f.lobby.game_password.set_text("example");
-            let mut game = f.lobby.create_request().unwrap();
-            game.difficulty = d;
-            f.on_lobby(LobbyEvent::Create(game.clone()));
-            assert!(f.lobby.game_password.is_empty());
-            assert!(matches!(f.outbox.as_slice(),
-                [Cmd::CreateGameZones { character, game: sent, terror_zones }]
-                if character == "Scout" && *sent == game && *terror_zones == expected));
+        for mutated in [false, true] {
+            for d in [0u8, 1, 2] {
+                let mut f = front(2);
+                assert!(!f.terror_zones);
+                f.terror_zones = mutated;
+                f.install_realm_zones(true, rows(5));
+                f.chosen = Some(0);
+                f.reply(Reply::CharacterChosen);
+                f.outbox.clear();
+                f.lobby.game_name.set_text("fixture");
+                f.lobby.game_password.set_text("example");
+                let mut game = f.lobby.create_request().unwrap();
+                game.difficulty = d;
+                f.on_lobby(LobbyEvent::Create(game.clone()));
+                assert!(f.lobby.game_password.is_empty());
+                assert!(matches!(f.outbox.as_slice(),
+                    [Cmd::CreateGameZones { character, game: sent, terror_zones: false }]
+                    if character == "Scout" && *sent == game));
+            }
         }
         let mut f = front(2);
         f.install_realm_zones(true, rows(7));
@@ -322,10 +321,11 @@ mod tests {
         f.install_realm_zones(true, vec![("Scout".into(), 7), ("Scout".into(), 7)]);
         assert!(!f.realm_zones.bound());
         f.install_realm_zones(true, vec![("Other".into(), 2), ("Scout".into(), 1)]);
+        f.terror_zones = true;
         f.on_select(SelectEvent::Play(1));
         f.resolve_play_difficulty(Some(1));
         assert!(
-            matches!(f.outbox.as_slice(), [Cmd::PlayPrivateZones { character, difficulty: 1, terror_zones: true, .. }] if character == "Other")
+            matches!(f.outbox.as_slice(), [Cmd::PlayPrivateZones { character, difficulty: 1, terror_zones: false, .. }] if character == "Other")
         );
     }
 
@@ -393,12 +393,13 @@ mod tests {
             }
             assert_eq!((f.screen, f.chosen, f.select.selected), (Screen::Lobby, Some(1), Some(1)));
             assert_eq!(f.realm_zone_mask("Scout"), Some([true, true, false]));
+            assert_eq!(f.play_zone_mask("Scout"), None);
             f.outbox.clear();
             f.lobby.game_name.set_text("fixture");
             let mut game = f.lobby.create_request().unwrap();
             game.difficulty = 1;
             f.on_lobby(LobbyEvent::Create(game));
-            assert!(matches!(f.outbox.as_slice(), [Cmd::CreateGameZones { character, terror_zones: true, .. }] if character == "Scout"));
+            assert!(matches!(f.outbox.as_slice(), [Cmd::CreateGameZones { character, terror_zones: false, .. }] if character == "Scout"));
         }
     }
 

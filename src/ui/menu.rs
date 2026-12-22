@@ -52,6 +52,7 @@ pub fn configure(overlay: &mut Overlay) {
     } else {
         overlay.options.restrict_to_npc_speech();
     }
+    overlay.options.set_hide_terror_zones(true);
     let enabled = switch_on(PAUSE_ENV) && switch_on(BESTIARY_ENV);
     configure_bestiary(overlay, enabled, &MODULES, boot::start_modules);
 }
@@ -90,6 +91,7 @@ pub fn configure_realm(overlay: &mut Overlay) {
         overlay.options.set_host(support::CLIENT);
         register_skill_option_readers();
     }
+    overlay.options.set_hide_terror_zones(true);
 }
 
 /// Character select's Settings: the options window on its own layout.

@@ -6,28 +6,21 @@ use d2r_ui::text::{HAlign, VAlign};
 use d2r_ui::ui::id;
 
 impl Frontend {
-    pub(super) fn terror_difficulties(&self, name: &str) -> Option<[bool; 3]> {
-        self.select.tcpip?;
-        let (index, max) = self.play_character(name)?;
-        let row = &self.rows[index].0;
-        let look = self.looks.iter().find(|l| l.name == name && l.class == row.class)?;
-        let eligible = look.native_terror?;
-        Some(std::array::from_fn(|i| i <= usize::from(max) && eligible[i]))
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn terror_difficulties(&self, _name: &str) -> Option<[bool; 3]> {
+        None
     }
 
-    pub(super) fn creator_terror_zones(&self, name: &str, difficulty: u8) -> bool {
-        self.terror_zones
-            && self
-                .terror_difficulties(name)
-                .is_some_and(|d| d.get(usize::from(difficulty)) == Some(&true))
+    pub(super) fn creator_terror_zones(&self, _name: &str, _difficulty: u8) -> bool {
+        false
     }
 }
 
 // Clears d2r-ui play_difficulty's 12px gap + 124px region panel + 12px separation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const REGION_PANEL_CLEARANCE: f32 = 148.;
 
-// One preference for all unlocked difficulties. Name exactly the buttons it applies to.
-// A disabled row must never clear the preference for the next creator.
+#[allow(dead_code)]
 pub(super) fn draw(ui: &mut Ui<'_>, l: &Layouts, eligible: [bool; 3], preference: &mut bool, below_region_panel: bool) {
     let Some(toggle) = l.create_game.get("DesecratedZonesCheckbox") else {
         return;
@@ -127,22 +120,37 @@ mod tests {
     }
 
     #[test]
-    fn terror_choice_play_and_host_only_apply_to_completed_difficulties() {
-        for public in [false, true] {
-            for (difficulty, expected) in [(0, true), (1, false), (2, true)] {
-                let mut f = creator(public, 2, [true, false, true]);
-                f.on_select(SelectEvent::EnterPlay(0));
-                f.resolve_play_difficulty(Some(difficulty));
-                assert!(matches!(f.outbox.as_slice(),
-                    [Cmd::HostTcpip { difficulty: d, public: host, terror_zones, .. }]
-                    if (*d, *host, *terror_zones) == (difficulty, public, expected)));
+    fn terror_choice_play_and_host_always_disable_terror_zones() {
+        for mutated in [false, true] {
+            for public in [false, true] {
+                for difficulty in [0u8, 1, 2] {
+                    let mut f = creator(public, 2, [true, true, true]);
+                    assert!(!f.terror_zones);
+                    assert_eq!(f.terror_difficulties("Scout"), None);
+                    assert_eq!(f.play_zone_mask("Scout"), None);
+                    f.terror_zones = mutated;
+                    f.on_select(SelectEvent::EnterPlay(0));
+                    f.resolve_play_difficulty(Some(difficulty));
+                    assert!(matches!(f.outbox.as_slice(),
+                        [Cmd::HostTcpip { difficulty: d, public: host, terror_zones: false, .. }]
+                        if (*d, *host) == (difficulty, public)));
+                }
             }
         }
         let mut f = creator(false, 0, [true; 3]);
+        assert_eq!(f.terror_difficulties("Scout"), None);
+        assert_eq!(f.play_zone_mask("Scout"), None);
         f.on_select(SelectEvent::Play(0));
-        assert!(matches!(f.private_play, Some(PrivatePlay::Picking(_))));
-        assert_eq!(f.terror_difficulties("Scout"), Some([true, false, false]));
-        f.resolve_play_difficulty(None);
+        if d2r_ui::frontend::character_select::realm_keynav_polish_on() {
+            assert!(matches!(f.private_play, Some(PrivatePlay::Starting(_))));
+            assert!(matches!(
+                f.outbox.as_slice(),
+                [Cmd::HostTcpip { difficulty: 0, public: false, terror_zones: false, .. }]
+            ));
+        } else {
+            assert!(matches!(f.private_play, Some(PrivatePlay::Picking(_))));
+            f.resolve_play_difficulty(None);
+        }
         f.looks[0].native_terror = None;
         assert_eq!(f.terror_difficulties("Scout"), None);
     }
@@ -150,7 +158,7 @@ mod tests {
     #[test]
     fn terror_choice_join_never_overrides_the_host() {
         let mut f = creator(true, 2, [true; 3]);
-        f.terror_zones = false;
+        assert!(!f.terror_zones);
         f.on_select(SelectEvent::Join(0));
         f.on_tcpip_join(super::super::JoinEvent::Join("127.0.0.1:4000".into()));
         assert!(matches!(f.outbox.as_slice(), [Cmd::JoinTcpip { character, .. }] if character == "Scout"));
@@ -216,7 +224,7 @@ mod tests {
                 },
                 &[],
             );
-            assert!(f.terror_zones && f.outbox.is_empty());
+            assert!(!f.terror_zones && f.outbox.is_empty());
             frame(
                 &mut f,
                 &Input {
@@ -226,7 +234,7 @@ mod tests {
                 },
                 &[],
             );
-            assert_eq!(f.terror_zones, !eligible);
+            assert!(!f.terror_zones);
             assert!(f.outbox.is_empty());
             frame(&mut f, &idle, &[TextKey::Char('n')]);
             assert!(matches!(

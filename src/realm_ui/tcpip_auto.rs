@@ -264,7 +264,7 @@ mod tests {
         for ms in (2100..=4000).step_by(100) {
             d.tick(&mut f, at(ms), true);
         }
-        assert!(matches!(f.outbox.pop(), Some(Cmd::HostTcpip { character, port: 4000, difficulty: 0, public: true, .. }) if character == "AshHex"));
+        assert!(matches!(f.outbox.pop(), Some(Cmd::HostTcpip { character, port: 4000, difficulty: 0, public: true, terror_zones: false }) if character == "AshHex"));
     }
 
     /// The select does not draw while the game runs: the driver sees the game only through the join count, and a
