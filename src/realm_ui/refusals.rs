@@ -248,8 +248,16 @@ pub(crate) fn quic_logon_notice(error: &std::io::Error) -> Option<String> {
         Some(TicketJoinError::Refused) => Some(TICKET_REFUSED_NOTICE.to_owned()),
         Some(TicketJoinError::Invalid | TicketJoinError::NeedsProof) => Some(error.to_string()),
         // The proof's own rejection text (`format_proof_rejection`) already says what to do.
-        None => matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::WouldBlock)
-            .then(|| error.to_string()),
+        // Transport-level QUIC alerts (`"QUIC connection: ..."`, including TLS/certificate
+        // verification failures) fall through to `realm_logon_error_notice`.
+        None => {
+            if matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::WouldBlock) {
+                let message = error.to_string();
+                (!message.starts_with("QUIC connection:")).then_some(message)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -406,10 +414,17 @@ mod tests {
         for kind in [ErrorKind::PermissionDenied, ErrorKind::Unsupported, ErrorKind::WouldBlock] {
             assert_eq!(quic_logon_notice(&Error::new(kind, "no entitlement")).as_deref(), Some("no entitlement"));
         }
-        // transport faults and 0xB4 refusals are not ticket errors
+        // transport faults, QUIC TLS alerts, and 0xB4 refusals are not ticket/proof errors
         for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionRefused, ErrorKind::UnexpectedEof] {
             assert_eq!(quic_logon_notice(&Error::new(kind, "x")), None);
         }
+        assert_eq!(
+            quic_logon_notice(&Error::new(
+                ErrorKind::PermissionDenied,
+                "QUIC connection: the cryptographic handshake failed: error 42: invalid peer certificate: ApplicationVerificationFailure",
+            )),
+            None,
+        );
     }
 
     #[test]

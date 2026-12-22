@@ -212,6 +212,47 @@ impl<G: Copy + Ord, K: Copy + Eq> AttachedNetwork<G, K> {
             }
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn start_checked_realm_logon_failure(
+        &mut self,
+        id: G,
+        owner: K,
+        error: io::Error,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<(), CheckedNetworkStartError<G, K>> {
+        if self.poisoned {
+            return Err(CheckedNetworkStartError::Rejected(io::Error::other(
+                "attached network cleanup was not verified",
+            )));
+        }
+        match self.slot.start(id, error, wake, move |error, _control| {
+            let mut report = WorkerReport {
+                attempts: 1,
+                startup_sent: false,
+                cleanup: Cleanup::Unverified(NetworkUnverified::Logon),
+            };
+            report.cleanup = logon_failed(&LogonRoute::NativeRealm, None, &error);
+            (
+                AttachedNetworkOutcome::Failed {
+                    phase: AttachedNetworkPhase::Logon,
+                    error,
+                },
+                report,
+            )
+        }) {
+            Ok(()) => {
+                self.binding = Some((id, owner));
+                self.startup_seen = false;
+                Ok(())
+            }
+            Err(StartError::Rejected(error)) => Err(CheckedNetworkStartError::Rejected(error)),
+            Err(StartError::NoWorker { id, error }) => Err(CheckedNetworkStartError::NoWorker {
+                error,
+                receipt: NetworkReceipt { id, owner, kind: NetworkCloseKind::NeverSpawned },
+            }),
+        }
+    }
 }
 
 impl<G: Copy + Ord, K> AttachedNetwork<G, K> {
@@ -363,6 +404,15 @@ fn open_logon_failed(route: &LogonRoute<'_>, sink: &crate::open_game::SaveSink, 
         Cleanup::Complete
     } else {
         Cleanup::Unverified(NetworkUnverified::Logon)
+    }
+}
+
+/// Realm logons upload no local save, so any pre-session logon failure retires cleanly without poisoning.
+fn logon_failed(route: &LogonRoute<'_>, open: Option<&OpenGame>, error: &io::Error) -> Cleanup {
+    match (route, open) {
+        (LogonRoute::Realm | LogonRoute::NativeRealm, None) => Cleanup::Complete,
+        (_, Some(game)) => open_logon_failed(route, &game.sink, error),
+        (_, None) => Cleanup::Unverified(NetworkUnverified::Logon),
     }
 }
 
@@ -578,8 +628,8 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Cont
     };
     drop(upload);
     let _save_directories = admission.map(NativeAdmission::into_writeback);
-    if let (Some(game), Err(error)) = (&open, &connected) {
-        report.cleanup = open_logon_failed(&route, &game.sink, error);
+    if let Err(error) = &connected {
+        report.cleanup = logon_failed(&route, open.as_ref(), error);
     }
     let session = match connected {
         Ok(session) => session,
@@ -845,5 +895,260 @@ mod tests {
         assert_eq!(visible.get(), 0);
         assert!(join(Some(Profile::new(expected.build, REQUIRED_CAPABILITIES))).is_err());
         assert_eq!(visible.get(), 0);
+    }
+
+    #[test]
+    fn realm_logon_failures_verify_cleanup_without_poisoning() {
+        use d2_gs::system_error::{code, system_error_key};
+        use io::ErrorKind::{
+            ConnectionRefused, InvalidData, NotConnected, PermissionDenied, TimedOut, UnexpectedEof,
+        };
+
+        let mod_reject = crate::wire::mod_protocol::mod_negotiation_error_to_io(
+            d2_gs::d2r::ModNegotiationError::Rejected(d2_gs::d2r::ModReject::rejected(
+                "Required server mods missing or outdated: sample-mod (>= 1.0.0, missing)",
+                vec![d2_gs::d2r::ModRejectIssue {
+                    reason: d2_gs::d2r::ModRejectReason::Missing,
+                    mod_id: "sample-mod".into(),
+                    min_version: "1.0.0".into(),
+                    client_version: String::new(),
+                }],
+            )),
+        );
+        let d2gs_refusal = io::Error::new(
+            ConnectionRefused,
+            format!(
+                "D2GS refused the join with code {} ({}) while waiting for GameFlags",
+                code::GAME_FULL,
+                system_error_key(code::GAME_FULL, false)
+            ),
+        );
+        let errors = [
+            io::Error::new(TimedOut, "QUIC connect timed out"),
+            io::Error::new(ConnectionRefused, "connection refused"),
+            io::Error::new(UnexpectedEof, "eof during logon"),
+            io::Error::new(InvalidData, "bad D2RX header"),
+            io::Error::new(PermissionDenied, "identity refused"),
+            io::Error::new(NotConnected, "missing QUIC target"),
+            mod_reject,
+            d2gs_refusal,
+        ];
+        for route in [LogonRoute::Realm, LogonRoute::NativeRealm] {
+            for error in &errors {
+                assert!(
+                    matches!(logon_failed(&route, None, error), Cleanup::Complete),
+                    "{route:?} failed with {error:?}"
+                );
+            }
+        }
+        for route in [LogonRoute::ClassicOpen(b"save"), LogonRoute::NativeOpen(b"save")] {
+            for error in &errors {
+                assert!(
+                    matches!(
+                        logon_failed(&route, None, error),
+                        Cleanup::Unverified(NetworkUnverified::Logon)
+                    ),
+                    "{route:?} without open game must stay unverified for {error:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checked_realm_logon_failure_returns_receipt_and_allows_subsequent_join() {
+        use std::time::Instant;
+
+        let mut network = AttachedNetwork::<u32, u32>::default();
+        let poll_until_finished = |network: &mut AttachedNetwork<u32, u32>,
+                                   id: u32,
+                                   owner: u32,
+                                   expect_start: bool| {
+            let mut started = false;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "worker did not retire for join {id}");
+                match network.poll_checked(id, owner) {
+                    None => std::thread::park_timeout(Duration::from_millis(2)),
+                    Some(CheckedNetworkEvent::Started { id: got_id, owner: got_owner, .. }) => {
+                        assert_eq!((got_id, got_owner), (id, owner));
+                        assert!(expect_start && !started);
+                        started = true;
+                    }
+                    Some(CheckedNetworkEvent::Finished {
+                        id: got_id,
+                        owner: got_owner,
+                        outcome,
+                        d2gs_logon_attempts,
+                        close,
+                    }) => {
+                        assert_eq!((got_id, got_owner), (id, owner));
+                        assert_eq!(started, expect_start);
+                        return (outcome, d2gs_logon_attempts, close);
+                    }
+                }
+            }
+        };
+
+        let caller = std::thread::current();
+        network
+            .slot
+            .start(
+                1,
+                (),
+                move || caller.unpark(),
+                move |(), _control| {
+                    let error = io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "QUIC connect to [2001:db8::1]:4000 timed out",
+                    );
+                    let cleanup = logon_failed(&LogonRoute::NativeRealm, None, &error);
+                    (
+                        AttachedNetworkOutcome::Failed {
+                            phase: AttachedNetworkPhase::Logon,
+                            error,
+                        },
+                        WorkerReport { attempts: 1, startup_sent: false, cleanup },
+                    )
+                },
+            )
+            .unwrap();
+        network.binding = Some((1, 101));
+        network.startup_seen = false;
+        let (outcome, attempts, close) = poll_until_finished(&mut network, 1, 101, false);
+        assert!(matches!(
+            outcome,
+            AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Logon, error }
+                if error.kind() == io::ErrorKind::TimedOut
+        ));
+        assert_eq!(attempts, Some(1));
+        let receipt = close.expect("native realm logon timeout must not poison");
+        assert_eq!(receipt.key(), (1, 101));
+        assert_eq!(receipt.kind(), NetworkCloseKind::JoinedBeforeStartup);
+        assert!(!network.poisoned && !network.is_active() && network.binding.is_none());
+
+        let caller = std::thread::current();
+        network
+            .slot
+            .start(
+                2,
+                (),
+                move || caller.unpark(),
+                move |(), _control| {
+                    let error = io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused");
+                    let cleanup = logon_failed(&LogonRoute::Realm, None, &error);
+                    (
+                        AttachedNetworkOutcome::Failed {
+                            phase: AttachedNetworkPhase::Logon,
+                            error,
+                        },
+                        WorkerReport { attempts: 1, startup_sent: false, cleanup },
+                    )
+                },
+            )
+            .unwrap();
+        network.binding = Some((2, 102));
+        network.startup_seen = false;
+        let (outcome, attempts, close) = poll_until_finished(&mut network, 2, 102, false);
+        assert!(matches!(
+            outcome,
+            AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Logon, error }
+                if error.kind() == io::ErrorKind::ConnectionRefused
+        ));
+        assert_eq!(attempts, Some(1));
+        let receipt = close.expect("classic realm logon refusal must not poison");
+        assert_eq!(receipt.key(), (2, 102));
+        assert_eq!(receipt.kind(), NetworkCloseKind::JoinedBeforeStartup);
+        assert!(!network.poisoned && !network.is_active() && network.binding.is_none());
+
+        let caller = std::thread::current();
+        network
+            .slot
+            .start(
+                3,
+                (),
+                move || caller.unpark(),
+                move |(), control| {
+                    let (_, presenter, _) = crate::presentation::connected_channel();
+                    assert!(control.send_start((presenter, Config::default())));
+                    (
+                        AttachedNetworkOutcome::Ended { sent_leave: true },
+                        WorkerReport { attempts: 1, startup_sent: true, cleanup: Cleanup::Complete },
+                    )
+                },
+            )
+            .unwrap();
+        network.binding = Some((3, 103));
+        network.startup_seen = false;
+        let (outcome, attempts, close) = poll_until_finished(&mut network, 3, 103, true);
+        assert!(matches!(outcome, AttachedNetworkOutcome::Ended { sent_leave: true }));
+        assert_eq!(attempts, Some(1));
+        let receipt = close.expect("subsequent join after logon failures succeeds");
+        assert_eq!(receipt.key(), (3, 103));
+        assert_eq!(receipt.kind(), NetworkCloseKind::JoinedAfterStartup);
+        assert!(!network.poisoned && !network.is_active() && network.binding.is_none());
+    }
+
+    #[test]
+    fn run_attached_online_realm_logon_failure_verifies_cleanup_and_keeps_network_unpoisoned() {
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        });
+
+        let ticket = GameTicket {
+            address: Ipv4Addr::LOCALHOST,
+            port,
+            game_hash: 0x1234,
+            game_token: 0x5678,
+            game_name: "logon-fail-test".into(),
+            character: Some(("Hero".into(), 1)),
+        };
+
+        let mut network = AttachedNetwork::<u32, u32>::default();
+        let caller = std::thread::current();
+        network
+            .slot
+            .start(
+                1,
+                ticket,
+                move || caller.unpark(),
+                move |ticket, control| {
+                    let mut report = WorkerReport { attempts: 0, startup_sent: false, cleanup: Cleanup::Complete };
+                    let outcome = run_attached(ticket, None, control, false, &mut report);
+                    (outcome, report)
+                },
+            )
+            .unwrap();
+        network.binding = Some((1, 201));
+        network.startup_seen = false;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (outcome, attempts, close) = loop {
+            assert!(Instant::now() < deadline, "run_attached worker did not retire");
+            match network.poll_checked(1, 201) {
+                None => std::thread::park_timeout(Duration::from_millis(2)),
+                Some(CheckedNetworkEvent::Started { .. }) => panic!("failed logon must not emit Started"),
+                Some(CheckedNetworkEvent::Finished { outcome, d2gs_logon_attempts, close, .. }) => {
+                    break (outcome, d2gs_logon_attempts, close);
+                }
+            }
+        };
+        peer.join().unwrap();
+
+        assert!(matches!(
+            outcome,
+            AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Logon, .. }
+        ));
+        assert_eq!(attempts, Some(1));
+        let receipt = close.expect("run_attached realm logon failure must verify cleanup");
+        assert_eq!(receipt.key(), (1, 201));
+        assert_eq!(receipt.kind(), NetworkCloseKind::JoinedBeforeStartup);
+        assert!(!network.poisoned && !network.is_active() && network.binding.is_none());
+        assert_eq!(crate::ruleset::negotiated_caps(), 0);
     }
 }

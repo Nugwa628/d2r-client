@@ -1245,3 +1245,220 @@ fn transient_catalog_timeout_after_relogon_preserves_last_catalog_and_region_sup
     drop(realm);
     ping_ep.close();
 }
+
+#[test]
+fn lobby_failed_game_logon_preserves_session_and_allows_immediate_rejoin() {
+    let node_addr: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+    let node_fp = [0x42; 32];
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![node_addr], node_fp)),
+        identity: Some(RealmIdentityResult::Ok),
+        strict_no_regions: true,
+        ..Script::default()
+    });
+    let (config, client) = client_config(&gateway);
+    let mut realm = sign_in_with_test_identity(config, true).expect("sign in over QUIC");
+    let gateway_conn = realm.bncs.quic_conn().unwrap().conn_id();
+    let (tx, replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let characters = realm.characters().expect("character list");
+    realm.send(&tx, characters);
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("enter lobby").is_none());
+    let _ = replies.try_iter().count();
+
+    let first_reply = realm
+        .handle(
+            Cmd::CreateGame(NewGameRequest {
+                name: "LobbyFail1".into(),
+                password: String::new(),
+                description: String::new(),
+                difficulty: 0,
+                max_players: 8,
+                level_difference: 0xff,
+                preferred_region: None,
+                allow_community: false,
+            }),
+            &rx,
+            &tx,
+            &mut later,
+        )
+        .expect("first lobby game create");
+    let Some(Reply::Joined(first)) = first_reply else {
+        panic!("expected first Joined reply: {first_reply:?}");
+    };
+    assert_eq!(first.destination, ReturnTo::Lobby);
+    // Take and drop the stashed target without dialing D2GS to simulate a failed game-server logon.
+    let first_target = take_quic_target(first.generation).expect("first join stashes QUIC target");
+    assert_eq!((first_target.candidates.as_slice(), first_target.node_fp), ([node_addr].as_slice(), node_fp));
+    assert!(Arc::ptr_eq(&first_target.endpoint, &client));
+    assert!(take_quic_target(first.generation).is_none());
+    drop(first_target);
+    let _ = replies.try_iter().count();
+
+    let ended = realm
+        .handle(Cmd::GameEnded { generation: first.generation, confirmed_act: None }, &rx, &tx, &mut later)
+        .expect("return to lobby after failed game logon");
+    let Some(Reply::GameReturned(returned)) = ended else {
+        panic!("expected GameReturned after failed lobby logon: {ended:?}");
+    };
+    assert_eq!(returned.key(), (first.generation, ReturnTo::Lobby));
+    assert!(!realm.game_returns.active());
+    assert_eq!(realm.bncs.state(), BncsState::InChat);
+    assert_eq!(realm.channel.as_deref(), Some("Diablo II"));
+    assert!(realm.mcp().unwrap().is_quic());
+    assert_eq!(realm.mcp().unwrap().state(), McpState::CharacterChosen);
+    assert_eq!(realm.bncs.quic_conn().unwrap().conn_id(), gateway_conn);
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 1);
+
+    let emitted: Vec<Reply> = replies.try_iter().collect();
+    assert!(!emitted.iter().any(|r| matches!(r, Reply::Closed(..))), "failed logon must not close session: {emitted:?}");
+    assert!(emitted.iter().any(|r| matches!(r, Reply::Channel(ch) if ch == "Diablo II")), "lobby channel must be restored: {emitted:?}");
+    assert!(emitted.iter().any(|r| matches!(r, Reply::Users(users) if !users.is_empty())), "lobby users must be restored: {emitted:?}");
+
+    let second_reply = realm
+        .handle(
+            Cmd::JoinGame { name: "LobbyRetry2".into(), password: String::new(), timing: None },
+            &rx,
+            &tx,
+            &mut later,
+        )
+        .expect("immediate lobby rejoin after failed logon");
+    let Some(Reply::Joined(second)) = second_reply else {
+        panic!("expected second Joined reply: {second_reply:?}");
+    };
+    assert_eq!(second.destination, ReturnTo::Lobby);
+    assert_ne!(second.generation, first.generation);
+    let second_target = take_quic_target(second.generation).expect("second join stashes fresh QUIC target");
+    assert_eq!((second_target.candidates.as_slice(), second_target.node_fp), ([node_addr].as_slice(), node_fp));
+    assert!(Arc::ptr_eq(&second_target.endpoint, &client));
+    assert_eq!(realm.bncs.quic_conn().unwrap().conn_id(), gateway_conn);
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(gateway.presented.lock().unwrap().len(), 1, "identity proof must not re-run");
+    drop((second_target, realm, client));
+
+    let bncs = gateway.bncs_log.lock().unwrap().clone();
+    assert_eq!(bncs.iter().filter(|m| *m == "AuthInfo").count(), 1, "{bncs:?}");
+    assert_eq!(bncs.iter().filter(|m| *m == "AuthCheck").count(), 1, "{bncs:?}");
+    assert_eq!(bncs.iter().filter(|m| *m == "LogonResponse2").count(), 1, "{bncs:?}");
+    assert_eq!(bncs.iter().filter(|m| *m == "EnterChat").count(), 2, "{bncs:?}");
+    assert_eq!(bncs.iter().filter(|m| *m == "LeaveGame").count(), 1, "{bncs:?}");
+    let mcp = gateway.mcp_log.lock().unwrap().clone();
+    assert_eq!(mcp, ["1:Startup", "1:CharList2", "1:CharLogon", "1:Motd", "1:CreateGame", "1:JoinGame", "1:Motd", "1:JoinGame"]);
+}
+
+#[test]
+fn play_private_failed_game_logon_preserves_session_and_allows_immediate_rejoin() {
+    let node_addr: SocketAddr = "127.0.0.1:4000".parse().unwrap();
+    let node_fp = [0x43; 32];
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![node_addr], node_fp)),
+        identity: Some(RealmIdentityResult::Ok),
+        strict_no_regions: true,
+        ..Script::default()
+    });
+    let (config, client) = client_config(&gateway);
+    let mut realm = sign_in_with_test_identity(config, true).expect("sign in over QUIC");
+    let gateway_conn = realm.bncs.quic_conn().unwrap().conn_id();
+    let (tx, replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let characters = realm.characters().expect("character list");
+    realm.send(&tx, characters);
+    let _ = replies.try_iter().count();
+    let mut later = Vec::new();
+
+    let first_reply = realm
+        .handle(
+            Cmd::PlayPrivate {
+                character: "PleaseWork".into(),
+                difficulty: 0,
+                timing: None,
+                region: RegionPreference::default(),
+            },
+            &rx,
+            &tx,
+            &mut later,
+        )
+        .expect("first PlayPrivate");
+    let Some(Reply::Joined(first)) = first_reply else {
+        panic!("expected first Joined from PlayPrivate: {first_reply:?}");
+    };
+    assert_eq!(first.destination, ReturnTo::CharacterSelect);
+    // Take and drop the stashed target without dialing D2GS to simulate a failed game-server logon.
+    let first_target = take_quic_target(first.generation).expect("first PlayPrivate stashes QUIC target");
+    assert_eq!((first_target.candidates.as_slice(), first_target.node_fp), ([node_addr].as_slice(), node_fp));
+    assert!(Arc::ptr_eq(&first_target.endpoint, &client));
+    assert!(take_quic_target(first.generation).is_none());
+    drop(first_target);
+    let _ = replies.try_iter().count();
+
+    let ended = realm
+        .handle(Cmd::GameEnded { generation: first.generation, confirmed_act: None }, &rx, &tx, &mut later)
+        .expect("return to character select after failed PlayPrivate logon");
+    let Some(Reply::GameReturned(returned)) = ended else {
+        panic!("expected GameReturned after failed PlayPrivate logon: {ended:?}");
+    };
+    assert_eq!(returned.key(), (first.generation, ReturnTo::CharacterSelect));
+    let rows = returned.rows.as_ref().expect("CharacterSelect return carries roster rows");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0.name, "PleaseWork");
+    assert_eq!(rows[0].1, 0);
+    assert!(!realm.game_returns.active());
+    assert!(realm.chosen.is_none());
+    assert!(realm.mcp().unwrap().is_quic());
+    assert_eq!(realm.mcp().unwrap().state(), McpState::Started);
+    assert_eq!(realm.bncs.quic_conn().unwrap().conn_id(), gateway_conn);
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 1);
+
+    let emitted: Vec<Reply> = replies.try_iter().collect();
+    assert!(!emitted.iter().any(|r| matches!(r, Reply::Closed(..))), "failed logon must not close session: {emitted:?}");
+
+    let second_reply = realm
+        .handle(
+            Cmd::PlayPrivate {
+                character: "PleaseWork".into(),
+                difficulty: 0,
+                timing: None,
+                region: RegionPreference::default(),
+            },
+            &rx,
+            &tx,
+            &mut later,
+        )
+        .expect("immediate second PlayPrivate after failed logon");
+    let Some(Reply::Joined(second)) = second_reply else {
+        panic!("expected second Joined from PlayPrivate: {second_reply:?}");
+    };
+    assert_eq!(second.destination, ReturnTo::CharacterSelect);
+    assert_ne!(second.generation, first.generation);
+    let second_target = take_quic_target(second.generation).expect("second PlayPrivate stashes fresh QUIC target");
+    assert_eq!((second_target.candidates.as_slice(), second_target.node_fp), ([node_addr].as_slice(), node_fp));
+    assert!(Arc::ptr_eq(&second_target.endpoint, &client));
+    assert_eq!(realm.bncs.quic_conn().unwrap().conn_id(), gateway_conn);
+    assert_eq!(gateway.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(gateway.presented.lock().unwrap().len(), 1, "identity proof must not re-run");
+    drop((second_target, realm, client));
+
+    let bncs = gateway.bncs_log.lock().unwrap().clone();
+    assert_eq!(bncs.iter().filter(|m| *m == "AuthInfo").count(), 1, "{bncs:?}");
+    assert_eq!(bncs.iter().filter(|m| *m == "AuthCheck").count(), 1, "{bncs:?}");
+    assert_eq!(bncs.iter().filter(|m| *m == "LogonResponse2").count(), 1, "{bncs:?}");
+    assert_eq!(bncs.iter().filter(|m| *m == "LogonRealmEx").count(), 2, "{bncs:?}");
+    assert_eq!(bncs.iter().filter(|m| *m == "LeaveGame").count(), 1, "{bncs:?}");
+    let mcp = gateway.mcp_log.lock().unwrap().clone();
+    assert_eq!(
+        mcp,
+        [
+            "1:Startup",
+            "1:CharList2",
+            "1:CharLogon",
+            "1:CreateGame",
+            "1:JoinGame",
+            "2:Startup",
+            "2:CharList2",
+            "2:CharLogon",
+            "2:CreateGame",
+            "2:JoinGame",
+        ]
+    );
+}

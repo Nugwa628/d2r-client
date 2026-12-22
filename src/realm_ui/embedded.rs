@@ -103,8 +103,8 @@ impl GameExit {
 }
 
 /// A realm-route D2GS 0xB4 refusal before GameFlags as a notice in the classic
-/// game text of its code. An open (TCP/IP) game presents it from its save sink (`worker_tcpip::notices`); any other
-/// logon failure keeps the generic Cannot Connect modal.
+/// game text of its code. An open (TCP/IP) game presents it from its save sink (`worker_tcpip::notices`); other
+/// realm logon failures fall through to `quic_logon_notice` and `realm_logon_error_notice`.
 pub(super) fn logon_refusal(tcpip: bool, error: &std::io::Error, expansion: bool) -> Option<String> {
     if tcpip {
         return None;
@@ -114,6 +114,44 @@ pub(super) fn logon_refusal(tcpip: bool, error: &std::io::Error, expansion: bool
     }
     let code = crate::open_game::refusal_code(error)?;
     Some(super::refusals::system_error(code, expansion, &error.to_string()))
+}
+
+pub(super) fn realm_logon_error_notice(error: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+
+    let lower = error.to_string().to_ascii_lowercase();
+    if matches!(error.kind(), ErrorKind::InvalidData | ErrorKind::Other | ErrorKind::PermissionDenied) {
+        if ["certificate", "fingerprint", "x509", "cryptographic handshake"]
+            .iter()
+            .any(|needle| lower.contains(needle))
+        {
+            return "Failed to join game: TLS certificate verification failed".to_owned();
+        }
+        if lower.contains("tls") {
+            return "Failed to join game: TLS handshake failed".to_owned();
+        }
+    }
+    match error.kind() {
+        ErrorKind::TimedOut => "Failed to join game: connection timed out".to_owned(),
+        ErrorKind::ConnectionAborted if lower.contains("timed out") => {
+            "Failed to join game: connection timed out".to_owned()
+        }
+        ErrorKind::ConnectionRefused => "Failed to join game: connection refused".to_owned(),
+        ErrorKind::UnexpectedEof
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe => "Failed to join game: connection closed by game server".to_owned(),
+        ErrorKind::NotConnected => "Failed to join game: could not reach game server".to_owned(),
+        ErrorKind::InvalidData => "Failed to join game: incompatible or invalid server response".to_owned(),
+        ErrorKind::PermissionDenied => {
+            if error.to_string() == crate::ruleset::ROTW_UNAVAILABLE {
+                crate::ruleset::ROTW_UNAVAILABLE.to_owned()
+            } else {
+                "Failed to join game: connection rejected by game server".to_owned()
+            }
+        }
+        _ => "Failed to join game: unable to connect to game server".to_owned(),
+    }
 }
 
 /// What a finished game network needs to say why it ended.
@@ -135,7 +173,8 @@ pub(super) fn finished_notice(cx: &FinishedContext, outcome: AttachedNetworkOutc
         AttachedNetworkOutcome::FaultBeforeD2gs => Some("The diagnostic game connection stopped before logon.".into()),
         AttachedNetworkOutcome::Panicked => Some("the gameplay network worker stopped unexpectedly".into()),
         AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Logon, error } => logon_refusal(cx.tcpip, &error, cx.expansion)
-            .or_else(|| if realm_quic { super::refusals::quic_logon_notice(&error) } else { None }),
+            .or_else(|| if realm_quic { super::refusals::quic_logon_notice(&error) } else { None })
+            .or_else(|| (!cx.tcpip).then(|| realm_logon_error_notice(&error))),
         AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Session, error }
             if realm_quic && super::refusals::is_transport_loss(&error) =>
         {
@@ -392,6 +431,7 @@ impl Embedded {
     }
 
     fn restore_surface(&self, app: &mut App, game: Option<WitnessGame>) {
+        crate::loadscreen::clear_handoff(&mut app.overlay);
         app.clear_handoff_input();
         if app.gfx.is_none() {
             let window = self.session.window().clone();
@@ -1057,18 +1097,78 @@ mod finished_notice_tests {
         assert_eq!(logon(refused).as_deref(), Some(expected.as_str()));
         let mod_error = Error::new(ErrorKind::ConnectionRefused, "Required server mods missing or outdated: a");
         assert_eq!(logon(mod_error).as_deref(), Some("Required server mods missing or outdated: a"));
-        // a plain transport failure keeps Cannot Connect
-        assert_eq!(logon(Error::new(ErrorKind::TimedOut, "timed out")), None);
+        assert_eq!(
+            logon(Error::new(ErrorKind::TimedOut, "timed out")).as_deref(),
+            Some("Failed to join game: connection timed out")
+        );
+        assert_eq!(
+            logon(Error::new(ErrorKind::ConnectionAborted, "QUIC connection: timed out")).as_deref(),
+            Some("Failed to join game: connection timed out")
+        );
+        assert_eq!(
+            logon(Error::new(ErrorKind::ConnectionRefused, "connection refused")).as_deref(),
+            Some("Failed to join game: connection refused")
+        );
+        assert_eq!(
+            logon(Error::new(ErrorKind::UnexpectedEof, "eof")).as_deref(),
+            Some("Failed to join game: connection closed by game server")
+        );
+        assert_eq!(
+            logon(Error::new(
+                ErrorKind::PermissionDenied,
+                "QUIC connection: the cryptographic handshake failed: error 42: invalid peer certificate: ApplicationVerificationFailure",
+            ))
+            .as_deref(),
+            Some("Failed to join game: TLS certificate verification failed")
+        );
+        assert_eq!(
+            logon(Error::new(ErrorKind::InvalidData, "TLS certificate verification failed")).as_deref(),
+            Some("Failed to join game: TLS certificate verification failed")
+        );
+        assert_eq!(
+            logon(Error::new(ErrorKind::Other, "SPKI fingerprint mismatch")).as_deref(),
+            Some("Failed to join game: TLS certificate verification failed")
+        );
+        assert_eq!(
+            logon(Error::new(ErrorKind::Other, "TLS 1.3 client init failed")).as_deref(),
+            Some("Failed to join game: TLS handshake failed")
+        );
+        assert_eq!(
+            logon(Error::new(ErrorKind::NotConnected, "no QUIC target")).as_deref(),
+            Some("Failed to join game: could not reach game server")
+        );
+        assert_eq!(
+            logon(Error::new(ErrorKind::InvalidData, "invalid D2RX profile")).as_deref(),
+            Some("Failed to join game: incompatible or invalid server response")
+        );
+        assert_eq!(
+            finished_notice(
+                &cx(false, false),
+                failed(AttachedNetworkPhase::Logon, Error::new(ErrorKind::PermissionDenied, crate::ruleset::ROTW_UNAVAILABLE))
+            )
+            .as_deref(),
+            Some(crate::ruleset::ROTW_UNAVAILABLE)
+        );
     }
 
     #[test]
     fn tcpip_and_non_quic_realm_logon_failures_never_take_the_quic_notices() {
         let ticket = || Error::new(ErrorKind::UnexpectedEof, TicketJoinError::Refused);
         assert_eq!(finished_notice(&cx(true, true), failed(AttachedNetworkPhase::Logon, ticket())), None);
-        assert_eq!(finished_notice(&cx(false, false), failed(AttachedNetworkPhase::Logon, ticket())), None);
+        let non_quic_ticket = finished_notice(&cx(false, false), failed(AttachedNetworkPhase::Logon, ticket()));
+        assert_ne!(non_quic_ticket.as_deref(), Some(TICKET_REFUSED_NOTICE));
+        assert_eq!(
+            non_quic_ticket.as_deref(),
+            Some("Failed to join game: connection closed by game server")
+        );
         let proof = || Error::new(ErrorKind::PermissionDenied, "refused");
         assert_eq!(finished_notice(&cx(true, false), failed(AttachedNetworkPhase::Logon, proof())), None);
-        assert_eq!(finished_notice(&cx(false, false), failed(AttachedNetworkPhase::Logon, proof())), None);
+        let non_quic_proof = finished_notice(&cx(false, false), failed(AttachedNetworkPhase::Logon, proof()));
+        assert_ne!(non_quic_proof.as_deref(), Some("refused"));
+        assert_eq!(
+            non_quic_proof.as_deref(),
+            Some("Failed to join game: connection rejected by game server")
+        );
     }
 
     #[test]
@@ -1124,6 +1224,382 @@ mod finished_notice_tests {
             assert!(host.event(id, Event::NetworkDrained).complete.is_none());
             let done = host.event(id, Event::PresenterDrained).complete;
             assert!(matches!(done, Some(Completion::Return { origin: returned, .. }) if returned == origin), "{done:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod logon_failure_return_tests {
+    use super::*;
+    use super::super::device_lease::{AppDevice, CertifiedClose, Owner};
+    use super::super::worker::ReturnedGame;
+    use super::super::{Cmd, Frontend, GameGeneration, Reply, ReturnTo};
+    use d2_bnet::session::GameTicket;
+    use d2r_ui::frontend::CharacterRow;
+    use d2r_ui::frontend::character_select::SelectEvent;
+    use std::io::{Error, ErrorKind};
+    use std::time::Duration;
+
+    struct StageReceipt {
+        owner: Owner<SessionId>,
+        device: Arc<()>,
+        immutable: Arc<()>,
+    }
+
+    impl CertifiedClose<(), (), SessionId> for StageReceipt {
+        fn retired_owner(&self) -> Owner<SessionId> {
+            self.owner
+        }
+
+        fn device(&self) -> &Arc<()> {
+            &self.device
+        }
+
+        fn immutable(&self) -> &Arc<()> {
+            &self.immutable
+        }
+    }
+
+    impl checked_handoff::StageClose<(), (), SessionId> for StageReceipt {
+        fn was_live_stage(&self) -> bool {
+            true
+        }
+    }
+
+    struct NetworkCloseReceipt(NetworkReceipt<SessionId, (u8, GameKey)>);
+
+    impl checked_handoff::NetworkClose<u8, SessionId, GameKey> for NetworkCloseReceipt {
+        fn game_key(&self) -> checked_handoff::GameKey<u8, SessionId, GameKey> {
+            let (session, (window, worker)) = self.0.key();
+            checked_handoff::GameKey { window, session, worker }
+        }
+    }
+
+    fn hero_row(max_difficulty: u8) -> (CharacterRow, u8) {
+        (
+            CharacterRow {
+                name: "Hero".into(),
+                class: 1,
+                level: 1,
+                hardcore: false,
+                dead: false,
+                expansion: true,
+                ladder: false,
+                title: None,
+            },
+            max_difficulty,
+        )
+    }
+
+    fn poll_logon_failure(
+        network: &mut AttachedNetwork<SessionId, (u8, GameKey)>,
+        id: SessionId,
+        owner: (u8, GameKey),
+    ) -> (AttachedNetworkOutcome, NetworkReceipt<SessionId, (u8, GameKey)>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "checked network worker did not retire");
+            match network.poll_checked(id, owner) {
+                None => std::thread::park_timeout(Duration::from_millis(2)),
+                Some(CheckedNetworkEvent::Started { .. }) => panic!("logon failure must not emit Started"),
+                Some(CheckedNetworkEvent::Finished {
+                    id: got_id,
+                    owner: got_owner,
+                    outcome,
+                    d2gs_logon_attempts,
+                    close,
+                }) => {
+                    assert_eq!((got_id, got_owner), (id, owner));
+                    assert_eq!(d2gs_logon_attempts, Some(1));
+                    let receipt = close.expect("realm logon failure must return a verified receipt");
+                    assert!(!network.is_active());
+                    return (outcome, receipt);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn online_lobby_logon_timeout_and_refused_return_to_lobby_with_notice() {
+        let mut window_session = WindowSession::new(());
+        let mut network = AttachedNetwork::<SessionId, (u8, GameKey)>::default();
+        let (device, immutable) = (Arc::new(()), Arc::new(()));
+        let mut lease: AppDevice<(), (), SessionId> = AppDevice::new(device.clone(), immutable.clone());
+        let mut front = Frontend::default();
+        let rows = vec![hero_row(0)];
+        front.reply(Reply::Characters(rows.clone()));
+        front.on_select(SelectEvent::Lobby(0));
+        front.reply(Reply::CharacterChosen);
+        front.outbox.clear();
+        assert_eq!(front.screen, Screen::Lobby);
+
+        let mut step = 0u64;
+        for (error_kind, detail, expected_notice) in [
+            (
+                ErrorKind::TimedOut,
+                "QUIC connect to [2001:db8::1]:4000 timed out",
+                "Failed to join game: connection timed out",
+            ),
+            (
+                ErrorKind::ConnectionRefused,
+                "connection refused",
+                "Failed to join game: connection refused",
+            ),
+        ] {
+            for stage_first in [true, false] {
+                step += 1;
+                front.notice = None;
+                let generation = GameGeneration::fixture(step);
+                front.reply(Reply::Joined(JoinedGame {
+                    generation,
+                    destination: ReturnTo::Lobby,
+                    ticket: GameTicket {
+                        address: std::net::Ipv4Addr::LOCALHOST,
+                        port: 4000,
+                        game_hash: 1,
+                        game_token: 2,
+                        game_name: format!("lobby-test-{step}"),
+                        character: Some(("Hero".into(), 1)),
+                    },
+                    timing: None,
+                    direct_named_join: false,
+                }));
+                assert_eq!(front.screen, Screen::InGame);
+                let joined = front.joined.take().expect("joined game");
+                let key = GameKey::of(&joined);
+                let session_id = window_session.accept(joined.ticket, Origin::Lobby).expect("accept").id;
+                let realm_owner = lease.realm().unwrap().owner;
+                let surface = SurfaceKey { window: 1u8, owner: realm_owner, epoch: step };
+                let checked_key = checked_handoff::GameKey { window: 1u8, session: session_id, worker: key };
+                let mut flow = Handoff::start(&mut lease, checked_key, surface).expect("handoff start");
+                let released_surface = SurfaceOwner::new((), surface).release();
+                let stage_receipt = StageReceipt {
+                    owner: realm_owner,
+                    device: device.clone(),
+                    immutable: immutable.clone(),
+                };
+
+                let caller = std::thread::current();
+                network
+                    .start_checked_realm_logon_failure(
+                        session_id,
+                        (1u8, key),
+                        Error::new(error_kind, detail),
+                        move || caller.unpark(),
+                    )
+                    .expect("start checked realm logon failure");
+                let (outcome, net_receipt) = poll_logon_failure(&mut network, session_id, (1u8, key));
+
+                if stage_first {
+                    flow.stage_closed(&mut lease, released_surface, &stage_receipt).unwrap();
+                    assert!(!flow.poll_never_attached(&mut lease).unwrap());
+                    flow.network_closed(&NetworkCloseReceipt(net_receipt)).unwrap();
+                    let notice = finished_notice(
+                        &FinishedContext {
+                            tcpip: false,
+                            quic: true,
+                            expansion: true,
+                            requested_in_play: false,
+                            notice_set: front.notice.is_some(),
+                        },
+                        outcome,
+                    );
+                    if let Some(msg) = notice {
+                        front.notice = Some(Modal::message(msg));
+                    }
+                    assert!(window_session.event(session_id, Event::NetworkDrained).complete.is_none());
+                    assert_eq!(window_session.phase(), Phase::Draining);
+                    assert!(flow.poll_never_attached(&mut lease).unwrap());
+                } else {
+                    flow.network_closed(&NetworkCloseReceipt(net_receipt)).unwrap();
+                    let notice = finished_notice(
+                        &FinishedContext {
+                            tcpip: false,
+                            quic: true,
+                            expansion: true,
+                            requested_in_play: false,
+                            notice_set: front.notice.is_some(),
+                        },
+                        outcome,
+                    );
+                    if let Some(msg) = notice {
+                        front.notice = Some(Modal::message(msg));
+                    }
+                    assert!(window_session.event(session_id, Event::NetworkDrained).complete.is_none());
+                    assert_eq!(window_session.phase(), Phase::Draining);
+                    flow.stage_closed(&mut lease, released_surface, &stage_receipt).unwrap();
+                    assert!(flow.poll_never_attached(&mut lease).unwrap());
+                }
+
+                let done = window_session.event(session_id, Event::PresenterDrained).complete;
+                assert_eq!(
+                    done,
+                    Some(Completion::Return { id: session_id, origin: Origin::Lobby, connected: false })
+                );
+                assert_eq!(flow.take_realm_return_request(), Some(checked_key));
+
+                front.game_ended_with_preview_act(key.generation, false, None);
+                assert_eq!(front.screen, Screen::Lobby);
+                assert_eq!(front.notice.as_ref().map(|m| m.prompt.as_str()), Some(expected_notice));
+                assert!(front.join_wait.is_none());
+                assert!(matches!(
+                    front.outbox.as_slice(),
+                    [Cmd::GameEnded { generation: got, confirmed_act: None }] if *got == key.generation
+                ));
+                front.outbox.clear();
+
+                front.reply(Reply::GameReturned(ReturnedGame::fixture(
+                    key.generation,
+                    ReturnTo::Lobby,
+                    Vec::new(),
+                    rows.clone(),
+                )));
+                let committed = front.finish_worker_batch().expect("committed lobby return");
+                let reopened = flow.return_to_realm(&mut lease, &committed).expect("reopen realm");
+                assert_eq!(reopened.owner, Owner::Realm(step + 1));
+                window_session.event(session_id, Event::RealmReady);
+
+                assert_eq!(window_session.phase(), Phase::Realm);
+                assert!(!front.busy);
+                assert!(front.outbox.iter().any(|cmd| matches!(cmd, Cmd::ListGames)));
+                front.outbox.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn online_play_private_logon_failure_returns_to_char_select_with_notice() {
+        let mut window_session = WindowSession::new(());
+        let mut network = AttachedNetwork::<SessionId, (u8, GameKey)>::default();
+        let (device, immutable) = (Arc::new(()), Arc::new(()));
+        let mut lease: AppDevice<(), (), SessionId> = AppDevice::new(device.clone(), immutable.clone());
+        let mut front = Frontend::default();
+        front.realm_zones = super::super::realm_zones::State::new(false);
+        let rows = vec![hero_row(2)];
+        front.reply(Reply::Characters(rows.clone()));
+        assert_eq!(front.screen, Screen::Select);
+
+        for (index, stage_first) in [true, false].into_iter().enumerate() {
+            let step = (index + 1) as u64;
+            front.notice = None;
+            front.on_select(SelectEvent::Play(0));
+            front.resolve_play_difficulty(Some(0));
+            assert!(matches!(front.outbox.as_slice(), [Cmd::PlayPrivate { .. }]));
+            front.outbox.clear();
+
+            let generation = GameGeneration::fixture(step);
+            front.reply(Reply::Joined(JoinedGame {
+                generation,
+                destination: ReturnTo::CharacterSelect,
+                ticket: GameTicket {
+                    address: std::net::Ipv4Addr::LOCALHOST,
+                    port: 4000,
+                    game_hash: 1,
+                    game_token: 2,
+                    game_name: format!("private-test-{step}"),
+                    character: Some(("Hero".into(), 1)),
+                },
+                timing: None,
+                direct_named_join: false,
+            }));
+            assert_eq!(front.screen, Screen::InGame);
+            let joined = front.joined.take().expect("joined game");
+            let key = GameKey::of(&joined);
+            let session_id = window_session.accept(joined.ticket, Origin::PrivatePlay).expect("accept").id;
+            let realm_owner = lease.realm().unwrap().owner;
+            let surface = SurfaceKey { window: 1u8, owner: realm_owner, epoch: step };
+            let checked_key = checked_handoff::GameKey { window: 1u8, session: session_id, worker: key };
+            let mut flow = Handoff::start(&mut lease, checked_key, surface).expect("handoff start");
+            let released_surface = SurfaceOwner::new((), surface).release();
+            let stage_receipt = StageReceipt {
+                owner: realm_owner,
+                device: device.clone(),
+                immutable: immutable.clone(),
+            };
+
+            let caller = std::thread::current();
+            network
+                .start_checked_realm_logon_failure(
+                    session_id,
+                    (1u8, key),
+                    Error::new(ErrorKind::TimedOut, "QUIC connect to [2001:db8::1]:4000 timed out"),
+                    move || caller.unpark(),
+                )
+                .expect("start checked realm logon failure");
+            let (outcome, net_receipt) = poll_logon_failure(&mut network, session_id, (1u8, key));
+
+            if stage_first {
+                flow.stage_closed(&mut lease, released_surface, &stage_receipt).unwrap();
+                assert!(!flow.poll_never_attached(&mut lease).unwrap());
+                flow.network_closed(&NetworkCloseReceipt(net_receipt)).unwrap();
+                let notice = finished_notice(
+                    &FinishedContext {
+                        tcpip: false,
+                        quic: true,
+                        expansion: true,
+                        requested_in_play: false,
+                        notice_set: front.notice.is_some(),
+                    },
+                    outcome,
+                );
+                if let Some(msg) = notice {
+                    front.notice = Some(Modal::message(msg));
+                }
+                assert!(window_session.event(session_id, Event::NetworkDrained).complete.is_none());
+                assert!(flow.poll_never_attached(&mut lease).unwrap());
+            } else {
+                flow.network_closed(&NetworkCloseReceipt(net_receipt)).unwrap();
+                let notice = finished_notice(
+                    &FinishedContext {
+                        tcpip: false,
+                        quic: true,
+                        expansion: true,
+                        requested_in_play: false,
+                        notice_set: front.notice.is_some(),
+                    },
+                    outcome,
+                );
+                if let Some(msg) = notice {
+                    front.notice = Some(Modal::message(msg));
+                }
+                assert!(window_session.event(session_id, Event::NetworkDrained).complete.is_none());
+                flow.stage_closed(&mut lease, released_surface, &stage_receipt).unwrap();
+                assert!(flow.poll_never_attached(&mut lease).unwrap());
+            }
+
+            let done = window_session.event(session_id, Event::PresenterDrained).complete;
+            assert_eq!(
+                done,
+                Some(Completion::Return { id: session_id, origin: Origin::PrivatePlay, connected: false })
+            );
+            assert_eq!(flow.take_realm_return_request(), Some(checked_key));
+
+            front.game_ended_with_preview_act(key.generation, false, None);
+            assert_eq!(front.screen, Screen::Select);
+            assert_eq!(
+                front.notice.as_ref().map(|m| m.prompt.as_str()),
+                Some("Failed to join game: connection timed out")
+            );
+            assert!(front.join_wait.is_none());
+            assert!(matches!(
+                front.outbox.as_slice(),
+                [Cmd::GameEnded { generation: got, confirmed_act: None }] if *got == key.generation
+            ));
+            front.outbox.clear();
+
+            front.reply(Reply::GameReturned(ReturnedGame::fixture(
+                key.generation,
+                ReturnTo::CharacterSelect,
+                Vec::new(),
+                rows.clone(),
+            )));
+            let committed = front.finish_worker_batch().expect("committed private play return");
+            assert!(front.private_play.is_none());
+            assert!(!front.busy);
+            let reopened = flow.return_to_realm(&mut lease, &committed).expect("reopen realm");
+            assert_eq!(reopened.owner, Owner::Realm(step + 1));
+            window_session.event(session_id, Event::RealmReady);
+            assert_eq!(window_session.phase(), Phase::Realm);
         }
     }
 }
