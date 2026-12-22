@@ -129,6 +129,8 @@ pub fn skill_delay_on() -> bool {
 }
 pub const CHARGE: u16 = 107;
 pub const BASH: u16 = 126;
+pub const WHIRLWIND: u16 = 151;
+pub const DRAGON_FLIGHT: u16 = 275;
 /// classic monster unit type
 pub const UNIT_MONSTER: u8 = 1;
 /// classic item unit type (Iron Golem 90 `TargetItem = 1`, wire 0x0D with unit_type 4)
@@ -356,6 +358,9 @@ pub struct CostRow {
     pub param2: i64,
     /// Skills.txt `range` = `h2h` (a melee skill: the classic client walks into melee range first).
     pub melee: bool,
+    pub range_both: bool,
+    pub srvdofunc: u16,
+    pub target_friendly: bool,
     /// skills.txt `scroll` = 1 (Scroll / Book of Identify and Town Portal, 217-220): the skill spends a book or
     /// scroll use. A missing column reads 0.
     pub scroll: bool,
@@ -370,6 +375,27 @@ pub struct CostRow {
     /// Skills.txt weapon-class & ammo requirements (`weapsel`, `itypea1..3`, `etypea1..2`, `itypeb1..3`,
     /// `etypeb1..2`, `noammo`).
     pub weapon: WeaponReq,
+}
+
+impl CostRow {
+    pub fn is_melee_attack(&self, skill: u16, ranged_weapon: bool) -> bool {
+        if matches!(skill, TELEPORT | CHARGE | LEAP | LEAP_ATTACK | WHIRLWIND | DRAGON_FLIGHT)
+            || warlock_unit_skill(skill)
+            || matches!(self.srvdofunc, 19 | 27 | 52 | 67 | 76 | 77 | 78)
+            || self.passive
+            || self.aura
+            || self.repeat
+            || self.intown
+            || self.target_corpse
+            || self.target_item
+            || self.scroll
+            || self.target_friendly
+            || self.weapon.requires_only_missile()
+        {
+            return false;
+        }
+        self.melee || (self.range_both && !ranged_weapon)
+    }
 }
 
 /// 4-byte ASCII item type code (lowercase, space/NUL padded) so [`WeaponReq`] and [`CostRow`] stay `Copy`.
@@ -418,6 +444,17 @@ impl WeaponReq {
         self.itypea.iter().chain(&self.itypeb).flatten().any(|t| {
             matches!(t.as_str(), "thro" | "jave" | "ajav" | "tkni" | "taxe" | "tpot")
         })
+    }
+
+    fn requires_only_missile(&self) -> bool {
+        let mut any = false;
+        for t in self.itypea.iter().flatten() {
+            any = true;
+            if !matches!(t.as_str(), "bow" | "xbow" | "miss") {
+                return false;
+            }
+        }
+        any
     }
 }
 
@@ -543,6 +580,36 @@ pub fn hand_weapon_codes(items: &crate::live_items::LiveItems) -> [Option<String
         }
     }
     arms
+}
+
+pub fn ranged_weapon_equipped(items: &crate::live_items::LiveItems) -> Option<bool> {
+    use crate::live_items::Place;
+    use d2_items::items::{BodyLoc, ItemAction, ItemFlags};
+
+    if !items.inventory_loaded() {
+        return None;
+    }
+    let mut unknown = false;
+    for item in items.items().filter(|item| items.is_local(item)) {
+        let Place::Equipped(body) = item.place else { continue };
+        if body != BodyLoc::RightArm.raw() && body != BodyLoc::LeftArm.raw() {
+            continue;
+        }
+        if matches!(item.last_action, ItemAction::Unequip | ItemAction::AutoUnequip)
+            || item.flags.is_some_and(|f| f.has(ItemFlags::DELETED) || (f.0 & (ItemFlags::BROKEN | ItemFlags::NO_EQUIP) != 0))
+            || (crate::live_items::broken_equip_on() && items.is_item_broken(item))
+        {
+            continue;
+        }
+        let Some(e) = items.entry(item) else {
+            unknown = true;
+            continue;
+        };
+        if e.is_type("bow") || e.is_type("xbow") || e.is_type("miss") || e.is_type("tpot") {
+            return Some(true);
+        }
+    }
+    if unknown { None } else { Some(false) }
 }
 
 fn weapon_skills(costs: Option<&SkillCosts>, items: &crate::live_items::LiveItems, switching: bool) -> WeaponSkillAvailability {
@@ -733,6 +800,9 @@ impl SkillCosts {
         let targetable_only = col("TargetableOnly").ok();
         let (param1, param2) = (col("Param1").ok(), col("Param2").ok());
         let range = col("range").ok();
+        let srvdofunc = col("srvdofunc").ok();
+        let target_ally = col("TargetAlly").ok();
+        let target_pet = col("TargetPet").ok();
         let scroll = col("scroll").ok();
         let aura = col("aura").ok();
         let (delay, localdelay) = (col("delay").ok(), col("localdelay").ok());
@@ -774,7 +844,11 @@ impl SkillCosts {
                 c.and_then(|i| cell(i).parse::<u32>().ok()).unwrap_or(0)
             };
             let delay_ticks = parse_delay_ticks(delay).max(parse_delay_ticks(localdelay));
-            table.rows.insert(skill, CostRow { mana: num(mana)?, lvlmana: num(lvlmana)?, manashift, minmana: num(minmana)?, startmana: startmana_col.and_then(|c| num(c).ok()).unwrap_or(0), leftskill: num(left)? == 1, passive: num(passive)? == 1, repeat: num(repeat)? == 1, intown: intown.map(num).transpose()?.is_some_and(|v| v == 1), target_corpse: target_corpse.map(num).transpose()?.is_some_and(|v| v == 1), target_item: target_item.map(num).transpose()?.is_some_and(|v| v == 1), targetable_only: targetable_only.and_then(|column| num(column).ok()) != Some(0), param1: param1.and_then(|c| num(c).ok()).unwrap_or(0), param2: param2.and_then(|c| num(c).ok()).unwrap_or(0), melee: range.is_some_and(|c| cell(c) == "h2h"), scroll: scroll.and_then(|c| num(c).ok()) == Some(1), aura: aura.map(num).transpose()?.is_some_and(|v| v == 1), has_delay: non_zero_delay(delay) || non_zero_delay(localdelay), delay_ticks, weapon });
+            let range_cell = range.map(|c| cell(c)).unwrap_or("");
+            let srvdofunc_val = srvdofunc.and_then(|c| cell(c).parse::<u16>().ok()).unwrap_or(0);
+            let target_friendly = target_ally.and_then(|c| num(c).ok()) == Some(1)
+                || target_pet.and_then(|c| num(c).ok()) == Some(1);
+            table.rows.insert(skill, CostRow { mana: num(mana)?, lvlmana: num(lvlmana)?, manashift, minmana: num(minmana)?, startmana: startmana_col.and_then(|c| num(c).ok()).unwrap_or(0), leftskill: num(left)? == 1, passive: num(passive)? == 1, repeat: num(repeat)? == 1, intown: intown.map(num).transpose()?.is_some_and(|v| v == 1), target_corpse: target_corpse.map(num).transpose()?.is_some_and(|v| v == 1), target_item: target_item.map(num).transpose()?.is_some_and(|v| v == 1), targetable_only: targetable_only.and_then(|column| num(column).ok()) != Some(0), param1: param1.and_then(|c| num(c).ok()).unwrap_or(0), param2: param2.and_then(|c| num(c).ok()).unwrap_or(0), melee: range_cell == "h2h", range_both: range_cell == "both", srvdofunc: srvdofunc_val, target_friendly, scroll: scroll.and_then(|c| num(c).ok()) == Some(1), aura: aura.map(num).transpose()?.is_some_and(|v| v == 1), has_delay: non_zero_delay(delay) || non_zero_delay(localdelay), delay_ticks, weapon });
         }
         Ok(table)
     }
@@ -896,13 +970,13 @@ impl PointerHoldKind {
         }
         match (cast.hand, cast.skill) {
             (CastHand::Right, Some(FIRE_BOLT)) => Some(Self::RightFireBolt),
-            (CastHand::Right, Some(FIRE_BALL)) if cast.target.is_none() && cast.ground.is_some() => {
+            (CastHand::Right, Some(FIRE_BALL)) if !all_skills_hold && cast.target.is_none() && cast.ground.is_some() => {
                 Some(Self::RightFireBallGround)
             }
             (CastHand::Left, Some(FIRE_BALL)) if !(cast.stand && all_skills_hold) => {
                 Some(Self::LeftFireBall { target: cast.target?, stand: cast.stand })
             }
-            (CastHand::Right, Some(FIRE_BALL)) => {
+            (CastHand::Right, Some(FIRE_BALL)) if !all_skills_hold => {
                 Some(Self::RightFireBall { target: cast.target?, stand: cast.stand })
             }
             (CastHand::Right, Some(TELEPORT)) if teleport_hold_on() && cast.ground.is_some() => {
@@ -957,6 +1031,22 @@ impl PointerHoldKind {
             Self::LeftFireBall { stand, .. } | Self::RightFireBall { stand, .. } => stand == shift,
             Self::LeftGeneric { stand, .. } => if stand { shift } else { true },
         }
+    }
+
+    pub fn matches_repeat(self, repeat_cast: &PointerCast) -> bool {
+        let Some(repeat_kind) = Self::from_press(repeat_cast) else {
+            return false;
+        };
+        if repeat_kind == self {
+            return true;
+        }
+        matches!(
+            (self, repeat_kind),
+            (
+                Self::LeftGeneric { skill, target: Some(_), stand: false },
+                Self::LeftGeneric { skill: s2, target: None, stand: true },
+            ) if repeat_cast.stand && s2 == skill
+        )
     }
 
     /// Whether this hold gesture is restricted to Sorceress (class 1). Teleport (54), Charge (107), and generic holds work for any class/o-skill.
@@ -1177,7 +1267,7 @@ impl PointerCast {
         eligible: impl Fn(crate::monster_view::ActorKey) -> bool,
     ) -> PointerDispatch {
         // A unit from a stale frame cannot fall through to its old ground position.
-        if PointerHoldKind::from_press(&self) != Some(gesture.kind) || !self.target.is_none_or(&eligible) {
+        if !gesture.kind.matches_repeat(&self) || !self.target.is_none_or(&eligible) {
             return PointerDispatch::Ignore;
         }
         self.route(Some(gesture.kind.skill()), Some(gesture.world), eligible)
@@ -1846,6 +1936,10 @@ impl CastFeed {
         self.lock().fire_bolt_hold.is_some_and(|input| input.gesture == gesture && input.aim.is_some())
     }
 
+    pub fn fire_bolt_aim_stand(&self, gesture: PointerHoldGesture) -> bool {
+        self.lock().fire_bolt_hold.is_some_and(|input| input.gesture == gesture && input.aim.is_some_and(|c| c.stand))
+    }
+
     pub fn take_fire_bolt_aim(&self, gesture: PointerHoldGesture) -> Option<PointerCast> {
         let mut state = self.lock();
         let input = state.fire_bolt_hold.as_mut().filter(|input| input.gesture == gesture)?;
@@ -2330,7 +2424,7 @@ mod tests {
         for stand in [false, true] {
             let press = PointerCast::press(CastPress { free: true, right: true, shift: stand, ..Default::default() },
                 Some(key), Some(origin), Some(FIRE_BALL), None, None).unwrap();
-            let kind = PointerHoldKind::from_press(&press).expect("right Fire Ball unit kind");
+            let kind = PointerHoldKind::from_press_with(&press, false).expect("right Fire Ball unit kind");
             for repeat in [CastRepeat::Press, CastRepeat::Held] {
                 let mut facts = CastFacts {
                     player: Some(2), position: Some(origin), left_skill: None, right_skill: Some(FIRE_BALL),
@@ -3190,5 +3284,253 @@ mod tests {
             Some(PointerHoldKind::LeftGeneric { skill: 0, target: None, stand: true })
         );
         assert_eq!(PointerHoldKind::from_press(&atk_stand).unwrap().unit_bound(), None);
+    }
+
+    #[test]
+    fn fire_ball47_rmb_hold_continues_after_target_death() {
+        use crate::monster_view::ActorKey;
+        use d2_gs::monsters::ServerUnitId;
+
+        let world = crate::world_feed::WorldIdentity { act: 0, area: 2, seed: 11 };
+        let origin = Position { x: 5000, y: 5000 };
+        let cursor_ground = Position { x: 5012, y: 5006 };
+        let first = ActorKey { id: ServerUnitId(17), spawn: 1 };
+        let second = ActorKey { id: ServerUnitId(18), spawn: 1 };
+
+        let rmb = CastPress { right: true, free: true, ..CastPress::default() };
+        let initial = PointerCast::press(rmb, Some(first), Some(cursor_ground), Some(FIRE_BALL), Some(world), None).unwrap();
+        let kind = PointerHoldKind::from_press_with(&initial, true).expect("generic RMB Fire Ball hold");
+        assert_eq!(kind, PointerHoldKind::RightGeneric { skill: FIRE_BALL });
+        assert_eq!(kind.unit_bound(), None);
+        assert!(kind.matches_shift(false) && kind.matches_shift(true));
+        assert!(!kind.sorceress_only());
+
+        let legacy = PointerHoldKind::from_press_with(&initial, false).expect("legacy unit-bound Fire Ball");
+        assert_eq!(legacy, PointerHoldKind::RightFireBall { target: first, stand: false });
+        assert_eq!(legacy.unit_bound(), Some(first));
+
+        let mut cw = crate::world::ClientWorld::new("Sorc");
+        cw.apply(&d2_gs::d2gs::WorldEvent::PlayerAssigned { id: 2, class: 1, name: b"Sorc".to_vec(), position: origin });
+        let gesture = PointerHoldGesture {
+            kind,
+            edge: 5,
+            weapon_set: crate::presentation::WeaponSet::One,
+            owner: cw.hud.skill_owner.unwrap(),
+            world,
+            level: None,
+            quick_vk: None,
+        };
+
+        let after_kill_ground = PointerCast::press(rmb, None, Some(cursor_ground), Some(FIRE_BALL), Some(world), None).unwrap();
+        assert_eq!(
+            after_kill_ground.route_hold_repeat(gesture, |_| false),
+            PointerDispatch::Cast(CastAim::Point { x: cursor_ground.x, y: cursor_ground.y }),
+        );
+
+        let next_monster = PointerCast::press(rmb, Some(second), Some(cursor_ground), Some(FIRE_BALL), Some(world), None).unwrap();
+        assert_eq!(
+            next_monster.route_hold_repeat(gesture, |k| k == second),
+            PointerDispatch::Cast(CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: second.id.0 }),
+        );
+
+        let guard = CastGuard::new(None);
+        let skills = skills_with(&[(FIRE_BALL, 1)]);
+        let unit_at = |t, id| (t == UNIT_MONSTER && id == second.id.0).then_some(Position { x: 5010, y: 5005 });
+        let facts = CastFacts {
+            player: Some(2), position: Some(origin), left_skill: None, right_skill: Some(FIRE_BALL),
+            mana: Some(100), skills: &skills, unit_at: &unit_at, in_town: false, granted: &[], skill_delay: false,
+            charged_hand: [false; 2],
+        };
+        let p_ground = guard.plan_pointer_hold(&facts, kind, CastAim::Point { x: cursor_ground.x, y: cursor_ground.y }, false, CastRepeat::Held).unwrap();
+        assert_eq!(p_ground.command.opcode(), 0x0F);
+        let p_next = guard.plan_pointer_hold(&facts, kind, CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: second.id.0 }, false, CastRepeat::Held).unwrap();
+        assert_eq!(p_next.command.opcode(), 0x10);
+        let p_next_shift = guard.plan_pointer_hold(&facts, kind, CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: second.id.0 }, true, CastRepeat::Held).unwrap();
+        assert_eq!(p_next_shift.command.opcode(), 0x11);
+    }
+
+    #[test]
+    fn melee_attack_skill_classification_excludes_movement_and_non_melee_skills() {
+        let mut tsv = String::from(
+            "skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tInTown\trange\tsrvdofunc\taura\tTargetCorpse\tTargetItem\tTargetAlly\tTargetPet\tscroll\n"
+        );
+        let spec: HashMap<u16, (&str, &str, u8, u8, u8, u8, u8, u8, u8, u8, u8)> = [
+            (0, ("both", "1", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (1, ("h2h", "2", 0, 0, 1, 0, 0, 0, 0, 0, 0)),
+            (2, ("rng", "3", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (6, ("rng", "1", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (10, ("h2h", "7", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (13, ("h2h", "", 1, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (24, ("h2h", "11", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (36, ("none", "1", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (41, ("none", "1", 0, 1, 0, 0, 0, 0, 0, 0, 0)),
+            (47, ("none", "1", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (52, ("none", "24", 0, 0, 1, 0, 0, 0, 1, 1, 0)),
+            (54, ("none", "27", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (73, ("h2h", "32", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (90, ("none", "55", 0, 0, 0, 0, 0, 1, 0, 0, 0)),
+            (97, ("h2h", "150", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (98, ("none", "19", 0, 0, 1, 1, 0, 0, 0, 0, 0)),
+            (106, ("h2h", "13", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (107, ("none", "67", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (126, ("h2h", "2", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (130, ("none", "68", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (131, ("h2h", "69", 0, 0, 0, 0, 1, 0, 0, 0, 0)),
+            (132, ("none", "77", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (140, ("rng", "73", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (142, ("h2h", "72", 0, 0, 0, 0, 1, 0, 0, 0, 0)),
+            (143, ("none", "78", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (147, ("h2h", "9", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (150, ("h2h", "75", 0, 0, 0, 0, 1, 0, 0, 0, 0)),
+            (151, ("none", "76", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (220, ("none", "113", 0, 0, 1, 0, 0, 0, 0, 0, 1)),
+            (248, ("h2h", "13", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (255, ("h2h", "42", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (275, ("rng", "52", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (500, ("h2h", "2", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            (501, ("h2h", "67", 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+        ].into_iter().collect();
+        for id in 0..=501u16 {
+            let (range, df, pas, rep, town, aura, corpse, item, ally, pet, scroll) =
+                spec.get(&id).copied().unwrap_or(("none", "", 0, 0, 0, 0, 0, 0, 0, 0, 0));
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t{pas}\t{rep}\t{town}\t{range}\t{df}\t{aura}\t{corpse}\t{item}\t{ally}\t{pet}\t{scroll}\n"));
+        }
+        let costs = SkillCosts::parse(&tsv).unwrap();
+
+        for melee in [0, 10, 24, 73, 97, 106, 126, 147, 248, 255, 500] {
+            assert!(costs.row(melee).unwrap().is_melee_attack(melee, false), "skill {melee} should be melee");
+        }
+        assert!(!costs.row(0).unwrap().is_melee_attack(0, true), "Attack with bow/crossbow is ranged");
+        for excluded in [1, 2, 6, 13, 36, 41, 47, 52, 54, 90, 98, 107, 130, 131, 132, 140, 142, 143, 150, 151, 220, 275, 501] {
+            assert!(!costs.row(excluded).unwrap().is_melee_attack(excluded, false), "skill {excluded} must not be melee ground-walk");
+        }
+    }
+
+    #[test]
+    fn pointer_hold_kind_matches_repeat_accepts_mid_hold_shift_and_rejects_mismatches() {
+        use crate::monster_view::ActorKey;
+        use d2_gs::monsters::ServerUnitId;
+
+        let world = crate::world_feed::WorldIdentity { act: 0, area: 2, seed: 3 };
+        let ground = Position { x: 5008, y: 5004 };
+        let m1 = ActorKey { id: ServerUnitId(10), spawn: 1 };
+        let m2 = ActorKey { id: ServerUnitId(11), spawn: 1 };
+
+        let lmb = CastPress { left: true, free: true, ..CastPress::default() };
+        let lmb_shift = CastPress { left: true, shift: true, free: true, ..CastPress::default() };
+        let rmb_shift = CastPress { right: true, shift: true, free: true, ..CastPress::default() };
+
+        let kind = PointerHoldKind::LeftGeneric { skill: 0, target: Some(m1), stand: false };
+        let same_unit = PointerCast::press(lmb, Some(m1), Some(ground), Some(0), Some(world), None).unwrap();
+        let shift_ground = PointerCast::press(lmb_shift, None, Some(ground), Some(0), Some(world), None).unwrap();
+        let shift_unit = PointerCast::press(lmb_shift, Some(m1), Some(ground), Some(0), Some(world), None).unwrap();
+        let shift_other_skill = PointerCast::press(lmb_shift, None, Some(ground), Some(106), Some(world), None).unwrap();
+        let other_unit = PointerCast::press(lmb, Some(m2), Some(ground), Some(0), Some(world), None).unwrap();
+        let rmb_other = PointerCast::press(rmb_shift, None, Some(ground), Some(0), Some(world), None).unwrap();
+
+        assert!(kind.matches_repeat(&same_unit));
+        assert!(kind.matches_repeat(&shift_ground));
+        assert!(kind.matches_repeat(&shift_unit));
+        assert!(!kind.matches_repeat(&shift_other_skill));
+        assert!(!kind.matches_repeat(&other_unit));
+        assert!(!kind.matches_repeat(&rmb_other));
+
+        let stand_kind = PointerHoldKind::LeftGeneric { skill: 0, target: None, stand: true };
+        assert!(stand_kind.matches_repeat(&shift_ground));
+        assert!(!stand_kind.matches_repeat(&same_unit));
+
+        let fb_kind = PointerHoldKind::LeftFireBall { target: m1, stand: false };
+        let fb_shift = PointerCast::press(lmb_shift, None, Some(ground), Some(FIRE_BALL), Some(world), None).unwrap();
+        assert!(!fb_kind.matches_repeat(&fb_shift));
+
+        let mut cw = crate::world::ClientWorld::new("Pal");
+        cw.apply(&d2_gs::d2gs::WorldEvent::PlayerAssigned { id: 1, class: 3, name: b"Pal".to_vec(), position: Position { x: 5000, y: 5000 } });
+        let gesture = PointerHoldGesture {
+            kind,
+            edge: 1,
+            weapon_set: crate::presentation::WeaponSet::One,
+            owner: cw.hud.skill_owner.unwrap(),
+            world,
+            level: None,
+            quick_vk: None,
+        };
+        assert_eq!(
+            shift_ground.route_hold_repeat(gesture, |k| k == m1),
+            PointerDispatch::Cast(CastAim::Point { x: ground.x, y: ground.y }),
+        );
+        assert_eq!(
+            shift_unit.route_hold_repeat(gesture, |k| k == m1),
+            PointerDispatch::Cast(CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: m1.id.0 }),
+        );
+        assert_eq!(shift_other_skill.route_hold_repeat(gesture, |k| k == m1), PointerDispatch::Ignore);
+    }
+
+    #[test]
+    fn ranged_weapon_equipped_and_missile_only_melee_classification() {
+        use crate::live_items::{Holder, LiveItems};
+        use d2_items::items::{ItemAction, ItemFlags};
+        use d2r_assets::item_catalog::{CatalogFiles, ItemCatalog};
+
+        struct MemFiles<'a>(&'a [(&'a str, &'a [u8])]);
+        impl CatalogFiles for MemFiles<'_> {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.0.iter().find(|(p, _)| p.eq_ignore_ascii_case(rel)).map(|(_, b)| b.to_vec()).ok_or_else(|| rel.to_string())
+            }
+            fn contains(&self, rel: &str) -> bool {
+                self.0.iter().any(|(p, _)| p.eq_ignore_ascii_case(rel))
+            }
+        }
+        let weapons = b"name\tcode\ttype\tstackable\nShort Bow\tsbw\tbow\t0\nLight Crossbow\tlxb\txbow\t0\nSling\tslg\tmiss\t0\nShort Sword\tssd\tswor\t0\nGas Potion\tgps\ttpot\t1\n";
+        let itemtypes = b"ItemType\tCode\tEquiv1\tEquiv2\tThrowable\nWeapon\tweap\t\t\t0\nMelee\tmele\tweap\t\t0\nMissile\tmiss\tweap\t\t0\nThrown\tthro\tweap\t\t1\nBow\tbow\tmiss\t\t0\nCrossbow\txbow\tmiss\t\t0\nSword\tswor\tmele\t\t0\nMissilePotion\ttpot\tthro\t\t1\n";
+        let files = MemFiles(&[
+            ("data/global/excel/weapons.txt", weapons),
+            ("data/global/excel/itemtypes.txt", itemtypes),
+        ]);
+        let catalog = std::sync::Arc::new(ItemCatalog::load(&files, "enUS"));
+
+        let make_items = |cat: Option<std::sync::Arc<ItemCatalog>>, equipped: &[(u32, u8, &str)]| -> LiveItems {
+            let mut items = LiveItems::new(cat);
+            items.set_player(1);
+            items.confirm_inventory_loaded();
+            for &(id, body, code) in equipped {
+                items.test_insert_equipped(id, Holder::Unit { unit_type: 0, unit_id: 1 }, body, code, ItemFlags(0), ItemAction::Equip, None);
+            }
+            items
+        };
+
+        let unloaded = LiveItems::new(Some(catalog.clone()));
+        assert_eq!(ranged_weapon_equipped(&unloaded), None);
+        assert_eq!(ranged_weapon_equipped(&make_items(Some(catalog.clone()), &[])), Some(false));
+        assert_eq!(ranged_weapon_equipped(&make_items(Some(catalog.clone()), &[(1, 4, "ssd")])), Some(false));
+        assert_eq!(ranged_weapon_equipped(&make_items(Some(catalog.clone()), &[(1, 4, "sbw")])), Some(true));
+        assert_eq!(ranged_weapon_equipped(&make_items(Some(catalog.clone()), &[(1, 4, "lxb")])), Some(true));
+        assert_eq!(ranged_weapon_equipped(&make_items(Some(catalog.clone()), &[(1, 4, "slg")])), Some(true));
+        assert_eq!(ranged_weapon_equipped(&make_items(Some(catalog.clone()), &[(1, 4, "gps")])), Some(true));
+        assert_eq!(ranged_weapon_equipped(&make_items(Some(catalog.clone()), &[(1, 4, "zzz")])), None);
+        assert_eq!(ranged_weapon_equipped(&make_items(None, &[(1, 4, "ssd")])), None);
+        assert_eq!(ranged_weapon_equipped(&make_items(Some(catalog.clone()), &[(1, 4, "sbw"), (2, 5, "zzz")])), Some(true));
+
+        let mut tsv = String::from(
+            "skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tInTown\trange\tsrvdofunc\titypea1\titypea2\n"
+        );
+        let rows: HashMap<u16, (&str, &str, &str)> = [
+            (0, ("h2h", "bow", "")),
+            (1, ("h2h", "xbow", "")),
+            (2, ("h2h", "miss", "")),
+            (3, ("h2h", "bow", "xbow")),
+            (4, ("h2h", "mele", "bow")),
+            (5, ("h2h", "", "")),
+        ].into_iter().collect();
+        for id in 0..=5u16 {
+            let (range, it1, it2) = rows[&id];
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t0\t0\t{range}\t1\t{it1}\t{it2}\n"));
+        }
+        let costs = SkillCosts::parse(&tsv).unwrap();
+        for missile_only in [0, 1, 2, 3] {
+            assert!(!costs.row(missile_only).unwrap().is_melee_attack(missile_only, false));
+            assert!(!costs.row(missile_only).unwrap().is_melee_attack(missile_only, true));
+        }
+        assert!(costs.row(4).unwrap().is_melee_attack(4, false));
+        assert!(costs.row(5).unwrap().is_melee_attack(5, true));
     }
 }

@@ -43,7 +43,7 @@ use d2r_assets::item_catalog::WEAPONS;
 use d2r_game::skills::Tsv;
 use d2_gs::d2gs::Position;
 use d2_gs::monsters::{Aim, ServerUnitId, mode};
-use d2_gs::skill_casts::{CastHand, CastTarget};
+use d2_gs::skill_casts::{CastHand, CastRepeat, CastTarget};
 
 use crate::casts::{CastAim, PlannedCast, SKILLS, UNIT_MONSTER};
 use crate::presentation::Action;
@@ -55,7 +55,8 @@ use super::movement::units::PlaceKind;
 use super::movement::{LifeState, UnitTarget, move_trace_on};
 
 /// Check deferred actions at 25 Hz.
-const CLIENT_TICK_MS: u64 = 40;
+pub(super) const CLIENT_TICK_MS: u64 = 40;
+const RMB_WALK_THROTTLE_MS: u64 = 160;
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -282,6 +283,8 @@ pub(super) struct Pending {
     /// The server refused this skill so often (module note "the refused swing"): from the first refusal on the skill
     /// is written only when the hero touches the unit or its walk ended in reach.
     refused: u32,
+    hold: Option<crate::casts::PointerHoldGesture>,
+    hold_repeat: bool,
 }
 
 impl Pending {
@@ -365,7 +368,66 @@ impl Written {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RmbGroundWalk {
+    last_target: Position,
+    last_sent_ms: u64,
+    last_hero: [u16; 2],
+    last_run: bool,
+}
+
+impl RmbGroundWalk {
+    fn should_send(&self, target: Position, hero: [u16; 2], run: bool, hero_walks: bool, now: u64) -> bool {
+        if run != self.last_run {
+            return true;
+        }
+        if now.saturating_sub(self.last_sent_ms) >= RMB_WALK_THROTTLE_MS {
+            target != self.last_target || !hero_walks
+        } else {
+            !hero_walks && hero != self.last_hero
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MeleeCandidate {
+    unit_id: u32,
+    unit_pos: [u16; 2],
+    hero_pos: [u16; 2],
+}
+
+fn pick_best_melee_target(candidates: impl IntoIterator<Item = MeleeCandidate>, cursor: Position) -> Option<u32> {
+    candidates
+        .into_iter()
+        .min_by_key(|c| {
+            let cdx = i64::from(c.unit_pos[0]) - i64::from(cursor.x);
+            let cdy = i64::from(c.unit_pos[1]) - i64::from(cursor.y);
+            let hdx = i64::from(c.unit_pos[0]) - i64::from(c.hero_pos[0]);
+            let hdy = i64::from(c.unit_pos[1]) - i64::from(c.hero_pos[1]);
+            (cdx * cdx + cdy * cdy, hdx * hdx + hdy * hdy, c.unit_id)
+        })
+        .map(|c| c.unit_id)
+}
+
+fn is_attackable_hostile_monster(
+    unit: &crate::monsters::MonsterUnit,
+    pets: &[d2_gs::hirelings::PetEntry],
+    npc_interactable: bool,
+    pointer_eligible: bool,
+) -> bool {
+    unit.alive()
+        && unit.life.0 > 0
+        && !unit.class.npc
+        && !unit.class.interact
+        && unit.class.killable
+        && unit.class.selectable
+        && !npc_interactable
+        && pointer_eligible
+        && !pets.iter().any(|p| p.pet == unit.id.0)
+        && unit.unique_info().is_none_or(|i| i.hireling_owner.is_none())
+}
+
+#[derive(Debug)]
 pub(super) struct MeleeApproach {
     pending: Option<Pending>,
     /// The tick writes the queued skill now: the gate lets it through.
@@ -382,6 +444,26 @@ pub(super) struct MeleeApproach {
     pub casts: u32,
     /// Hero position when the active melee chase started, for 180° overshoot protection.
     last_chase_origin: Option<(u32, [f32; 2])>,
+    continuous_melee_attack: bool,
+    rmb_ground_walk: Option<RmbGroundWalk>,
+}
+
+impl Default for MeleeApproach {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            replaying: false,
+            run: None,
+            offered: None,
+            written: None,
+            refusals: 0,
+            approaches: 0,
+            casts: 0,
+            last_chase_origin: None,
+            continuous_melee_attack: true,
+            rmb_ground_walk: None,
+        }
+    }
 }
 
 impl MeleeApproach {
@@ -411,6 +493,88 @@ impl MeleeApproach {
         self.offered = None;
         self.written = None;
         self.last_chase_origin = None;
+        self.rmb_ground_walk = None;
+    }
+
+    pub(super) fn with_continuous_melee_attack(continuous_melee_attack: bool) -> Self {
+        Self { continuous_melee_attack, ..Self::default() }
+    }
+
+    pub(super) fn continuous_melee_attack(&self) -> bool {
+        self.continuous_melee_attack
+    }
+
+    pub(super) fn set_continuous_melee_attack(&mut self, enabled: bool) {
+        self.continuous_melee_attack = enabled;
+    }
+
+    pub(super) fn has_pending_for(&self, hand: CastHand, skill: u16) -> bool {
+        self.pending.is_some_and(|p| p.hand == hand && p.skill == skill)
+    }
+
+    pub(super) fn has_pending_hold(&self, gesture: crate::casts::PointerHoldGesture) -> bool {
+        self.pending.is_some_and(|p| p.hold == Some(gesture))
+    }
+
+    pub(super) fn attach_hold(&mut self, gesture: crate::casts::PointerHoldGesture, hold_repeat: bool) {
+        if let Some(p) = self.pending.as_mut()
+            && p.hand == gesture.kind.hand()
+            && p.skill == gesture.kind.skill()
+            && p.hold != Some(gesture)
+        {
+            p.hold = Some(gesture);
+            p.hold_repeat = hold_repeat;
+        }
+    }
+
+    pub(super) fn attach_written_hold(&mut self, gesture: crate::casts::PointerHoldGesture, hold_repeat: bool) {
+        if let Some(w) = self.written.as_mut()
+            && w.p.hand == gesture.kind.hand()
+            && w.p.skill == gesture.kind.skill()
+            && w.p.hold != Some(gesture)
+        {
+            w.p.hold = Some(gesture);
+            w.p.hold_repeat = hold_repeat;
+        }
+    }
+
+    pub(super) fn clear_pending_hold(&mut self) -> bool {
+        let Some(p) = self.pending.as_mut() else { return false };
+        let drop_repeat = p.hold_repeat;
+        p.hold = None;
+        p.hold_repeat = false;
+        if drop_repeat {
+            self.pending = None;
+        }
+        drop_repeat
+    }
+
+    pub(super) fn cancel_hold_repeat(&mut self, hand: CastHand) -> bool {
+        if self.pending.is_some_and(|p| p.hand == hand && p.hold_repeat) {
+            self.pending = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub(super) fn rmb_ground_target(&self) -> Option<Position> {
+        self.rmb_ground_walk.map(|w| w.last_target)
+    }
+
+    pub(super) fn rmb_ground_run(&self) -> Option<bool> {
+        self.rmb_ground_walk.map(|w| w.last_run)
+    }
+
+    pub(super) fn rmb_ground_walk(&self) -> Option<(Position, bool)> {
+        self.rmb_ground_walk.map(|w| (w.last_target, w.last_run))
+    }
+
+    pub(super) fn clear_rmb_ground_walk(&mut self) -> bool {
+        self.rmb_ground_walk.take().is_some()
     }
 
     /// A new command of the player (`cleared_by`) clears the queue; a queued skill gets its outcome line.
@@ -547,15 +711,120 @@ impl Network {
         Some(at)
     }
 
+    fn ranged_weapon_equipped(&self) -> Option<bool> {
+        if let Some((_, ranged)) = active_tables()
+            && let Some(code) = self.weapon_code()
+        {
+            return match code {
+                Some(c) => ranged.get(c.as_str()).copied(),
+                None => Some(false),
+            };
+        }
+        crate::casts::ranged_weapon_equipped(&self.world.items)
+    }
+
+    pub(super) fn is_rmb_melee_walk_skill(&self, skill: u16) -> bool {
+        let Some(row) = self.casts.row(skill) else { return false };
+        let ranged = if row.range_both {
+            let Some(r) = self.ranged_weapon_equipped() else { return false };
+            r
+        } else {
+            false
+        };
+        if !row.is_melee_attack(skill, ranged) {
+            return false;
+        }
+        self.skill_weapon_class(skill).is_none_or(|wc| wc == 1)
+    }
+
+    pub(super) fn acquire_melee_target(&self, cursor: Position, now: u64) -> Option<u32> {
+        if self.movement.life != LifeState::Alive
+            || crate::casts::hero_in_town_at(&self.world, self.movement.request_focus(now))
+        {
+            return None;
+        }
+        let pets = self.world.pets.entries();
+        let candidates = self.world.monsters.units().filter_map(|unit| {
+            let key = crate::monster_view::ActorKey { id: unit.id, spawn: unit.spawn };
+            let npc_interactable = crate::npc_pick::interact_target(&self.world, key).is_some();
+            let pointer_eligible = self.pointer.cast_position(&self.world, key, false).is_some();
+            if !is_attackable_hostile_monster(unit, pets, npc_interactable, pointer_eligible) {
+                return None;
+            }
+            let (m, _) = self.melee_measure(unit.id.0, now)?;
+            m.in_reach().then_some(MeleeCandidate { unit_id: unit.id.0, unit_pos: m.unit, hero_pos: m.hero })
+        });
+        pick_best_melee_target(candidates, cursor)
+    }
+
+    pub(super) fn rmb_melee_ground_walk(&mut self, target: Position, run: bool, now: u64, force: bool) -> bool {
+        if self.movement.life != LifeState::Alive
+            || crate::casts::hero_in_town_at(&self.world, self.movement.request_focus(now))
+        {
+            return false;
+        }
+        let Some(hero) = self.movement.predicted(now).or(self.world.position.map(|p| [f32::from(p.x), f32::from(p.y)])) else {
+            return false;
+        };
+        let hero_cell = [hero[0].floor().clamp(0., 65_535.) as u16, hero[1].floor().clamp(0., 65_535.) as u16];
+        if [target.x, target.y] == hero_cell {
+            if let Some(w) = self.melee.rmb_ground_walk.as_mut() {
+                w.last_target = target;
+                w.last_run = run;
+            } else {
+                self.melee.rmb_ground_walk = Some(RmbGroundWalk { last_target: target, last_sent_ms: now, last_hero: hero_cell, last_run: run });
+            }
+            return false;
+        }
+        let hero_walks = self.movement.drawn_moving(now);
+        if !force && self.melee.rmb_ground_walk.is_some_and(|w| !w.should_send(target, hero_cell, run, hero_walks, now)) {
+            if let Some(w) = self.melee.rmb_ground_walk.as_mut() {
+                w.last_target = target;
+                w.last_run = run;
+            }
+            return false;
+        }
+        self.movement_context();
+        let move_run = run && self.world.hud.stamina != Some(0);
+        let command = match self.movement.request_move(target, move_run, self.world.player_id, self.world.position, now) {
+            Ok(command) => command,
+            Err(_) => {
+                if let Some(w) = self.melee.rmb_ground_walk.as_mut() {
+                    w.last_target = target;
+                    w.last_run = run;
+                }
+                return false;
+            }
+        };
+        if let Err(e) = self.session.send_move(&command) {
+            eprintln!("melee: could not send RMB ground walk {command:?}: {e}");
+            return false;
+        }
+        if let Some(script) = self.movement_script.as_mut() {
+            script.sent(&command);
+        }
+        self.melee.rmb_ground_walk = Some(RmbGroundWalk { last_target: target, last_sent_ms: now, last_hero: hero_cell, last_run: run });
+        true
+    }
+
     /// The skill weapon class of `skill` with the equipped weapon; None while a table or the inventory is unknown.
     fn skill_weapon_class(&self, skill: u16) -> Option<u8> {
-        let (ranges, ranged) = active_tables()?;
-        let range = *ranges.get(&skill)?;
-        let ranged_weapon = match self.weapon_code()? {
-            Some(code) => *ranged.get(code.as_str())?,
-            None => false,
-        };
-        Some(weapon_class(range, ranged_weapon))
+        if let Some((ranges, ranged)) = active_tables() {
+            let range = *ranges.get(&skill)?;
+            let ranged_weapon = match self.weapon_code()? {
+                Some(code) => *ranged.get(code.as_str())?,
+                None => false,
+            };
+            return Some(weapon_class(range, ranged_weapon));
+        }
+        let row = self.casts.row(skill)?;
+        if row.melee {
+            return Some(1);
+        }
+        if row.range_both {
+            return Some(if self.ranged_weapon_equipped()? { 2 } else { 1 });
+        }
+        None
     }
 
     /// A planned cast before it is written. True: the
@@ -608,7 +877,7 @@ impl Network {
             }
             if on() && m.in_reach() {
                 let run = self.melee.run.unwrap_or(self.approach.run);
-                let fresh = Pending { hand, skill: planned.skill, unit: unit_id, spawn, world: self.pointer.identity(), run, started_ms: now, walked: None, tick_ms: now, walks: 0, refused: 0 };
+                let fresh = Pending { hand, skill: planned.skill, unit: unit_id, spawn, world: self.pointer.identity(), run, started_ms: now, walked: None, tick_ms: now, walks: 0, refused: 0, hold: None, hold_repeat: false };
                 self.melee.offered = Some(same.unwrap_or(fresh));
             }
             return false;
@@ -619,7 +888,7 @@ impl Network {
             return true;
         }
         let run = self.melee.run.unwrap_or(self.approach.run);
-        let mut p = Pending { hand, skill: planned.skill, unit: unit_id, spawn, world: self.pointer.identity(), run, started_ms: now, walked: None, tick_ms: now, walks: 0, refused: 0 };
+        let mut p = Pending { hand, skill: planned.skill, unit: unit_id, spawn, world: self.pointer.identity(), run, started_ms: now, walked: None, tick_ms: now, walks: 0, refused: 0, hold: None, hold_repeat: false };
         if !self.melee_walk(&mut p, &m, now) {
             return false;
         }
@@ -673,6 +942,16 @@ impl Network {
     pub(super) fn tick_melee(&mut self, now: u64) {
         self.melee_refused(now);
         let Some(mut p) = self.melee.pending.take() else { return };
+        if let Some(gesture) = p.hold
+            && self.cast_feed.as_ref().is_some_and(|feed| feed.fire_bolt_aim_stand(gesture))
+        {
+            if let Some(hold) = self.fire_bolt_hold.as_mut().filter(|h| h.gesture == gesture)
+                && now >= self.cast_lock_until
+            {
+                hold.cadence = crate::casts::FireBoltCadence::at(now);
+            }
+            return;
+        }
         if now.saturating_sub(p.tick_ms) < CLIENT_TICK_MS {
             self.melee.pending = Some(p);
             return;
@@ -687,6 +966,11 @@ impl Network {
             eprintln!("melee: queued {:?} skill {} at unit {} dropped after {waited} ms: the hero, the level or the hand's skill changed", p.hand, p.skill, p.unit);
             return;
         }
+        if p.hold_repeat
+            && (!self.melee.continuous_melee_attack() || p.hold.is_some_and(|g| !self.hold_still_active(g)))
+        {
+            return;
+        }
         let Some((m, _)) = self.melee_measure(p.unit, now).filter(|&(_, spawn)| spawn == p.spawn) else {
             eprintln!("melee: queued {:?} skill {} at unit {} dropped after {waited} ms: the target is gone or dead", p.hand, p.skill, p.unit);
             return;
@@ -695,14 +979,29 @@ impl Network {
         if p.writes(&m, hero_walks) {
             eprintln!("melee: queued {:?} skill {} at unit {} written after {waited} ms and {} walk command(s){}: {}", p.hand, p.skill, p.unit, p.walks,
                 if p.refused > 0 { format!(", refused {} time(s) before", p.refused) } else { String::new() }, measure_text(&m));
+            let active_gesture = p.hold
+                .or_else(|| {
+                    self.fire_bolt_hold
+                        .as_ref()
+                        .filter(|h| h.gesture.kind.hand() == p.hand && h.gesture.kind.skill() == p.skill)
+                        .map(|h| h.gesture)
+                })
+                .filter(|&g| self.melee.continuous_melee_attack() && self.hold_still_active(g));
+            let hold_arg = active_gesture.map(|g| (g.kind, if p.hold_repeat { CastRepeat::Held } else { CastRepeat::Press }));
             self.melee.casts += 1;
             self.melee.replaying = true;
             self.melee.offered = Some(p);
             let before = self.session.commands_written();
-            self.cast(p.hand, CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: p.unit }, false, now, true);
+            if active_gesture.is_none() {
+                self.fire_bolt_hold = None;
+            }
+            self.end_left_ground_hold(now);
+            let cast = self.cast_command(p.hand, CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: p.unit }, false, now, true, hold_arg, None);
             self.melee.replaying = false;
             self.melee.offered = None;
-            if self.session.commands_written() == before {
+            if let (Some(gesture), Some((cast, sent_at))) = (active_gesture, cast) {
+                self.arm_fire_bolt(gesture, cast, sent_at);
+            } else if self.session.commands_written() == before {
                 let skill_delay = self.world.resistance.player_state(crate::casts::STATE_SKILLDELAY) == Some(true);
                 if chase_fix_on() && skill_delay && waited < EXPIRE_MS {
                     self.melee.pending = Some(p);
@@ -859,7 +1158,7 @@ mod tests {
     #[test]
     fn the_walk_is_written_again_when_the_target_moved_or_the_walk_ended_elsewhere() {
         let m = |hero: [f32; 2], unit: [u16; 2]| Measure::new(hero, unit, 2, Some(PlaceKind::Walks), true, 1);
-        let mut p = Pending { hand: CastHand::Left, skill: 0, unit: 7, spawn: 1, world: None, run: true, started_ms: 0, walked: None, tick_ms: 0, walks: 0, refused: 0 };
+        let mut p = Pending { hand: CastHand::Left, skill: 0, unit: 7, spawn: 1, world: None, run: true, started_ms: 0, walked: None, tick_ms: 0, walks: 0, refused: 0, hold: None, hold_repeat: false };
         assert!(p.walks_again(&m([5000., 5000.], [5020, 5000]), false), "nothing written yet");
         p.walked = Some(([5020, 5000], [5000, 5000]));
         // the hero walks, the target keeps its sub-tile: nothing new
@@ -875,7 +1174,7 @@ mod tests {
     #[test]
     fn a_refused_skill_is_written_again_only_at_the_monster() {
         let m = |hero: [f32; 2]| Measure::new(hero, [5008, 5000], 2, Some(PlaceKind::Walks), true, 3);
-        let mut p = Pending { hand: CastHand::Left, skill: 0, unit: 7, spawn: 1, world: None, run: true, started_ms: 0, walked: None, tick_ms: 0, walks: 0, refused: 0 };
+        let mut p = Pending { hand: CastHand::Left, skill: 0, unit: 7, spawn: 1, world: None, run: true, started_ms: 0, walked: None, tick_ms: 0, walks: 0, refused: 0, hold: None, hold_repeat: false };
         let (edge, touching) = (m([5003., 5000.]), m([5005., 5000.]));
         assert_eq!((edge.distance, edge.reach, touching.distance), (4, 4, 0));
         // never refused: the classic rule, at the edge of the reach
@@ -894,7 +1193,7 @@ mod tests {
     /// the same point again is no refusal, another point is.
     #[test]
     fn a_hero_that_moves_on_after_the_command_arrived_was_refused() {
-        let p = Pending { hand: CastHand::Left, skill: 0, unit: 21, spawn: 1, world: None, run: true, started_ms: 0, walked: None, tick_ms: 0, walks: 1, refused: 0 };
+        let p = Pending { hand: CastHand::Left, skill: 0, unit: 21, spawn: 1, world: None, run: true, started_ms: 0, walked: None, tick_ms: 0, walks: 1, refused: 0, hold: None, hold_repeat: false };
         let at = |x, y| Position { x, y };
         let mut w = Written { p, at_ms: 1000, stop: [4687., 4643.], server: Some(at(4685, 4643)), after: None };
         assert!(!w.moved_on(None), "no server point after the arrival yet");
@@ -906,7 +1205,7 @@ mod tests {
 
     #[test]
     fn a_server_point_that_did_not_move_is_no_refusal() {
-        let p = Pending { hand: CastHand::Left, skill: 0, unit: 21, spawn: 1, world: None, run: true, started_ms: 0, walked: None, tick_ms: 0, walks: 0, refused: 0 };
+        let p = Pending { hand: CastHand::Left, skill: 0, unit: 21, spawn: 1, world: None, run: true, started_ms: 0, walked: None, tick_ms: 0, walks: 0, refused: 0, hold: None, hold_repeat: false };
         let at = |x, y| Position { x, y };
         // Model a server run from (4685, 4643) to (4694, 4642) after the first command.
         let w = Written { p, at_ms: 22_224, stop: [4687., 4643.], server: Some(at(4685, 4643)), after: None };
@@ -954,7 +1253,7 @@ mod tests {
         assert_eq!((moving_edge.distance, moving_edge.reach), (2, 2));
         assert_eq!((moving_close.distance, moving_close.reach, moving_close.touches()), (1, 2, false));
 
-        let mut p = Pending { hand: CastHand::Left, skill: 0, unit: 7, spawn: 1, world: None, run: true, started_ms: 0, walked: Some(([5004, 5000], [4995, 5000])), tick_ms: 0, walks: 1, refused: 0 };
+        let mut p = Pending { hand: CastHand::Left, skill: 0, unit: 7, spawn: 1, world: None, run: true, started_ms: 0, walked: Some(([5004, 5000], [4995, 5000])), tick_ms: 0, walks: 1, refused: 0, hold: None, hold_repeat: false };
         // Actively running at exact `+1` edge: holds swing 1 sub-tile to cover client lead
         assert!(!p.writes_with_chase(&moving_edge, true, true));
         // 1 sub-tile closer while running, or once drawn walk ends: swings immediately
@@ -1002,5 +1301,147 @@ mod tests {
         // Case 3: exact overlap -> projects forward along chase heading.
         let overlap = resolve_melee_face([5010.0, 5000.0], [5010.0, 5000.0], Some([5000.0, 5000.0]));
         assert!(overlap[0] > 5010.0, "overlap must face forward along chase heading, got {overlap:?}");
+    }
+
+    #[test]
+    fn melee_target_auto_acquire_prioritizes_cursor_then_hero_then_unit_id() {
+        let cursor = Position { x: 5005, y: 5000 };
+        let hero = [5000, 5000];
+        let cands = [
+            MeleeCandidate { unit_id: 30, unit_pos: [5001, 5000], hero_pos: hero },
+            MeleeCandidate { unit_id: 10, unit_pos: [5004, 5000], hero_pos: hero },
+        ];
+        assert_eq!(pick_best_melee_target(cands, cursor), Some(10), "closest to cursor wins");
+
+        let cursor_tie = Position { x: 5002, y: 5000 };
+        let tie_cursor = [
+            MeleeCandidate { unit_id: 20, unit_pos: [5003, 5000], hero_pos: hero },
+            MeleeCandidate { unit_id: 25, unit_pos: [5001, 5000], hero_pos: hero },
+        ];
+        assert_eq!(pick_best_melee_target(tie_cursor, cursor_tie), Some(25), "tie breaks by closest to hero");
+
+        let tie_both = [
+            MeleeCandidate { unit_id: 42, unit_pos: [5002, 5001], hero_pos: hero },
+            MeleeCandidate { unit_id: 19, unit_pos: [5002, 4999], hero_pos: hero },
+        ];
+        assert_eq!(pick_best_melee_target(tie_both, cursor_tie), Some(19), "full tie breaks by lowest unit_id");
+    }
+
+    #[test]
+    fn hostile_melee_candidate_excludes_dead_corpse_npc_pet_hireling_and_unselectable() {
+        use d2_gs::hirelings::PetEntry;
+        use d2_gs::monsters::{MonsterPacket, OP_ASSIGN, decode};
+        use d2r_assets::monster_catalog::{self as cat, EntityFolder, MonsterCatalog, MonsterFiles};
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        struct Fake(HashMap<&'static str, Vec<u8>>, HashSet<String>);
+        impl MonsterFiles for Fake {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.0.get(rel).cloned().ok_or_else(|| rel.to_string())
+            }
+            fn contains(&self, rel: &str) -> bool {
+                self.1.contains(rel)
+            }
+        }
+        let monstats = "Id\t*hcIdx\tBaseId\tNameStr\tMonStatsEx\tCode\tenabled\tnpc\tinteract\tinTown\tkillable\n\
+            fallen1\t19\tfallen1\tFallen\tfallen1\tFA\t1\t\t\t\t1\n\
+            akara\t148\takara\tAkara\takara\tPS\t1\t1\t1\t1\t\n\
+            statue\t537\tstatue\tStatue\tstatue\tST\t1\t\t1\t\t1\n\
+            critter\t200\tcritter\tCritter\tcritter\tCR\t1\t\t\t\t0\n";
+        let monstats2 = "Id\tSizeX\tisSel\talSel\tnoSel\tshiftSel\tcorpseSel\n\
+            fallen1\t2\t1\t0\t0\t0\t1\n\
+            akara\t2\t1\t0\t0\t0\t0\n\
+            statue\t2\t1\t0\t0\t0\t0\n\
+            critter\t1\t0\t0\t1\t0\t0\n";
+        let strings = br#"[{"Key":"Fallen","enUS":"Fallen"},{"Key":"Akara","enUS":"Akara"},{"Key":"Statue","enUS":"Statue"},{"Key":"Critter","enUS":"Critter"}]"#;
+        let hd = br#"{"fallen1":"fallen1","akara":"akara","statue":"statue","critter":"critter"}"#;
+        let mut files = HashMap::new();
+        files.insert(cat::MONSTATS, monstats.as_bytes().to_vec());
+        files.insert(cat::MONSTATS2, monstats2.as_bytes().to_vec());
+        files.insert(cat::HD_MONSTERS, hd.to_vec());
+        files.insert(cat::STRING_FILES[0], strings.to_vec());
+        let exists = [cat::entity_path(EntityFolder::Enemy, "fallen1")].into_iter().collect();
+        let mut reg = crate::monsters::MonsterRegistry::new(Some(Arc::new(MonsterCatalog::load(&Fake(files, exists), cat::DEFAULT_LANGUAGE))));
+
+        let assign = |id: u32, class: u16, life: u8, monmode: u8| {
+            let mut p = vec![OP_ASSIGN];
+            p.extend_from_slice(&id.to_le_bytes());
+            p.extend_from_slice(&class.to_le_bytes());
+            p.extend_from_slice(&5002u16.to_le_bytes());
+            p.extend_from_slice(&5000u16.to_le_bytes());
+            p.push(life);
+            p.push(14);
+            p.push(monmode);
+            let (pkt, _): (MonsterPacket, usize) = decode(&p).unwrap().unwrap();
+            pkt
+        };
+        reg.apply(&assign(1, 19, 100, mode::NEUTRAL));
+        reg.apply(&assign(2, 19, 0, mode::DEAD));
+        reg.apply(&assign(3, 19, 100, mode::DEATH));
+        reg.apply(&assign(4, 148, 100, mode::NEUTRAL));
+        reg.apply(&assign(5, 537, 100, mode::NEUTRAL));
+        reg.apply(&assign(6, 200, 100, mode::NEUTRAL));
+        reg.apply(&assign(7, 19, 100, mode::NEUTRAL));
+        reg.apply(&assign(8, 19, 100, mode::NEUTRAL));
+
+        let pets = [
+            PetEntry { pet_type: 7, monster_class: 19, pet: 7, owner: 1, name: None },
+            PetEntry { pet_type: 1, monster_class: 19, pet: 8, owner: 99, name: None },
+        ];
+
+        assert!(is_attackable_hostile_monster(reg.get(ServerUnitId(1)).unwrap(), &pets, false, true));
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(1)).unwrap(), &pets, true, true), "town/side NPC interactable excluded");
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(1)).unwrap(), &pets, false, false), "pointer-ineligible excluded");
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(2)).unwrap(), &pets, false, true), "dead corpse excluded");
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(3)).unwrap(), &pets, false, true), "dying monster excluded");
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(4)).unwrap(), &pets, false, true), "NPC excluded");
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(5)).unwrap(), &pets, false, true), "interactable statue excluded");
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(6)).unwrap(), &pets, false, true), "unkillable/unselectable excluded");
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(7)).unwrap(), &pets, false, true), "own pet/hireling excluded");
+        assert!(!is_attackable_hostile_monster(reg.get(ServerUnitId(8)).unwrap(), &pets, false, true), "party pet/minion excluded");
+    }
+
+    #[test]
+    fn rmb_ground_walk_throttle_and_pending_hold_state_machine() {
+        let w = RmbGroundWalk { last_target: Position { x: 5010, y: 5000 }, last_sent_ms: 1000, last_hero: [5000, 5000], last_run: true };
+        assert!(!w.should_send(Position { x: 5012, y: 5000 }, [5001, 5000], true, true, 1100), "throttled while walking");
+        assert!(w.should_send(Position { x: 5010, y: 5000 }, [5001, 5000], false, true, 1050), "gait change sends immediately");
+        assert!(w.should_send(Position { x: 5012, y: 5000 }, [5002, 5000], true, true, 1160), "new target after throttle window");
+        assert!(!w.should_send(Position { x: 5010, y: 5000 }, [5002, 5000], true, true, 1200), "same target while still walking");
+        assert!(w.should_send(Position { x: 5010, y: 5000 }, [5004, 5000], true, false, 1050), "walk ended at new cell");
+
+        let mut m = MeleeApproach::default();
+        assert!(m.continuous_melee_attack());
+        assert!(!MeleeApproach::cleared_by(&Action::SetContinuousMeleeAttack(false)));
+
+        let mut cw = crate::world::ClientWorld::new("Hero");
+        cw.apply(&d2_gs::d2gs::WorldEvent::PlayerAssigned { id: 1, class: 3, name: b"Hero".to_vec(), position: Position { x: 5000, y: 5000 } });
+        let gesture = crate::casts::PointerHoldGesture {
+            kind: crate::casts::PointerHoldKind::RightGeneric { skill: 106 },
+            edge: 1,
+            weapon_set: crate::presentation::WeaponSet::One,
+            owner: cw.hud.skill_owner.unwrap(),
+            world: WorldIdentity { act: 0, area: 2, seed: 1 },
+            level: None,
+            quick_vk: None,
+        };
+        m.pending = Some(Pending {
+            hand: CastHand::Right, skill: 106, unit: 9, spawn: 1, world: None, run: true,
+            started_ms: 0, walked: None, tick_ms: 0, walks: 1, refused: 0, hold: None, hold_repeat: false,
+        });
+        m.attach_hold(gesture, false);
+        assert_eq!(m.pending.unwrap().hold, Some(gesture));
+        assert!(!m.pending.unwrap().hold_repeat);
+        m.attach_hold(gesture, true);
+        assert!(!m.pending.unwrap().hold_repeat, "same gesture keeps initial-press flag");
+        assert!(!m.cancel_hold_repeat(CastHand::Right), "single-click initial press survives release");
+        assert!(!m.clear_pending_hold(), "toggling OFF preserves single-click swing but clears hold");
+        assert_eq!(m.pending.unwrap().hold, None);
+
+        m.attach_hold(gesture, true);
+        assert!(m.pending.unwrap().hold_repeat);
+        assert!(m.cancel_hold_repeat(CastHand::Right), "held-repeat chase cancels on release");
+        assert!(m.pending.is_none());
     }
 }

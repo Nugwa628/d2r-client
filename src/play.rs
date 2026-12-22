@@ -1216,11 +1216,17 @@ fn cast_cycle_ms(skill: u16, class: Option<u8>, family: &str, fcr: Option<u32>, 
 
 #[cfg(feature = "world")]
 fn pointer_hold_cycle_ms(kind: crate::casts::PointerHoldKind, class: Option<u8>, family: &str, fcr: Option<u32>, ias: Option<i32>) -> Option<u64> {
-    use crate::casts::{FIRE_BALL, PointerHoldKind};
+    use crate::casts::PointerHoldKind;
     if matches!(kind, PointerHoldKind::RightCharge | PointerHoldKind::LeftCharge) {
         return Some(160);
     }
-    if kind.skill() == FIRE_BALL && fcr.is_none() {
+    if matches!(
+        kind,
+        PointerHoldKind::RightFireBall { .. }
+            | PointerHoldKind::RightFireBallGround
+            | PointerHoldKind::LeftFireBall { .. }
+    ) && fcr.is_none()
+    {
         return None;
     }
     let exact = match kind {
@@ -3274,6 +3280,7 @@ impl Network {
             }
             Action::SelectWeaponSet(set) => {
                 self.fire_bolt_hold = None;
+                self.melee.clear_rmb_ground_walk();
                 let busy = self.inventory.busy() || self.belt.busy();
                 match self.weapon_swap.request(&mut self.ui, set, busy, now) {
                     Ok(Some(command)) => {
@@ -3854,6 +3861,9 @@ impl Network {
                 };
                 if self.fire_bolt_hold.as_ref().is_some_and(|hold| hold.gesture.kind.hand() == selected_hand) {
                     self.fire_bolt_hold = None;
+                    if selected_hand == CastHand::Right {
+                        self.melee.clear_rmb_ground_walk();
+                    }
                 }
                 if selected_hand == CastHand::Left {
                     self.end_left_ground_hold(now);
@@ -3953,6 +3963,7 @@ impl Network {
                     match dispatch {
                         PointerDispatch::Cast(aim) => {
                             self.fire_bolt_hold = None;
+                            self.melee.clear_rmb_ground_walk();
                             self.end_left_ground_hold(now);
                             // Prevent rapid discrete clicks
                             // from emitting overlapping C2S packets / cast animations / sounds during an active cast
@@ -4002,6 +4013,33 @@ impl Network {
                                 }
                                 return Ok(true);
                             }
+                            let mut aim = aim;
+                            if self.melee.continuous_melee_attack()
+                                && press.hand == CastHand::Right
+                                && !press.stand
+                                && let crate::casts::CastAim::Point { x, y } = aim
+                                && let Some(skill) = current_skill
+                                && self.is_rmb_melee_walk_skill(skill)
+                                && !crate::casts::hero_in_town_at(&self.world, self.movement.request_focus(now))
+                            {
+                                let cursor = d2_gs::d2gs::Position { x, y };
+                                if let Some(unit_id) = self.acquire_melee_target(cursor, now) {
+                                    aim = crate::casts::CastAim::Unit { unit_type: crate::casts::UNIT_MONSTER, unit_id };
+                                } else if self.rmb_melee_walk_eligible(skill) {
+                                    let run = press.run.unwrap_or(self.approach.run);
+                                    self.rmb_melee_ground_walk(cursor, run, now, true);
+                                    if let Some(gesture) = gesture
+                                        && self.pointer_hold_context(gesture)
+                                    {
+                                        self.fire_bolt_hold = Some(crate::casts::ActiveFireBoltHold {
+                                            gesture,
+                                            weapons: self.fire_bolt_weapons(),
+                                            cadence: crate::casts::FireBoltCadence::after_send(now, melee_approach::CLIENT_TICK_MS),
+                                        });
+                                    }
+                                    return Ok(true);
+                                }
+                            }
                             let bash_target = press.target.zip(press.bash_run);
                             self.melee.press_run(press.run);
                             // A Fire Ball unit tap released before this drain is still bounded like the armed press.
@@ -4011,6 +4049,24 @@ impl Network {
                             let cast = self.cast_command(press.hand, aim, press.stand, now, true, hold_press, bash_target);
                             if let (Some(gesture), Some((cast, sent_at))) = (gesture, cast) {
                                 self.arm_fire_bolt(gesture, cast, sent_at);
+                                if self.melee.continuous_melee_attack()
+                                    && self.fire_bolt_hold.as_ref().is_some_and(|h| h.gesture == gesture)
+                                {
+                                    self.melee.attach_written_hold(gesture, false);
+                                }
+                            } else if cast.is_none()
+                                && self.melee.continuous_melee_attack()
+                                && let Some(gesture) = gesture
+                                && self.melee.has_pending_for(press.hand, gesture.kind.skill())
+                            {
+                                self.melee.attach_hold(gesture, false);
+                                if self.pointer_hold_context(gesture) {
+                                    self.fire_bolt_hold = Some(crate::casts::ActiveFireBoltHold {
+                                        gesture,
+                                        weapons: self.fire_bolt_weapons(),
+                                        cadence: crate::casts::FireBoltCadence::after_send(now, melee_approach::CLIENT_TICK_MS),
+                                    });
+                                }
                             }
                             if let Some(gesture) = press.left_ground_gesture
                                 && press.hand == CastHand::Left
@@ -4103,6 +4159,16 @@ impl Network {
             },
             Action::SetDifficultyScaling(scaling) => {
                 self.send_difficulty_scaling(scaling);
+            }
+            Action::SetContinuousMeleeAttack(enabled) => {
+                self.melee.set_continuous_melee_attack(enabled);
+                if !enabled {
+                    let was_walking = self.melee.clear_rmb_ground_walk();
+                    self.melee.clear_pending_hold();
+                    if was_walking {
+                        self.fire_bolt_hold = None;
+                    }
+                }
             }
             Action::CastHeld(step) => self.cast_held(step, now),
             Action::BindHotkey { slot, side, skill, source } => {
@@ -4737,6 +4803,28 @@ impl Network {
         totals.iter().find(|&&(stat, _)| stat == 93).map(|&(_, value)| value)
     }
 
+    pub(super) fn hold_still_active(&self, gesture: crate::casts::PointerHoldGesture) -> bool {
+        self.cast_feed.as_ref().is_some_and(|feed| feed.fire_bolt_gesture() == Some(gesture))
+            && self.pointer_hold_context(gesture)
+    }
+
+    fn rmb_melee_walk_eligible(&self, skill: u16) -> bool {
+        if self.world.player_id.is_none()
+            || self.world.position.is_none()
+            || !self.world.skills.list_received()
+            || self.casts.is_passive(skill)
+            || self.weapon_skill_availability().blocks(skill)
+        {
+            return false;
+        }
+        let charged = self.charged_hand_skills()[1] && crate::casts::charged_cast_on();
+        let usable = self.world.skills.skill(skill).is_some_and(|s| {
+            matches!(s.hard, d2_gs::skill_packets::HardRank::Known(r) if r > 0)
+                || matches!(s.bonus, d2_gs::skill_packets::Bonus::Reported { value, may_be_stale: false } if value > 0)
+        });
+        skill == 0 || charged || usable || self.granted_hand_skills().contains(&skill)
+    }
+
     fn arm_fire_bolt(&mut self, gesture: crate::casts::PointerHoldGesture, cast: crate::casts::PresentedCast, sent_at: u64) {
         if cast.skill != u32::from(gesture.kind.skill()) || !self.pointer_hold_context(gesture) {
             return;
@@ -4753,20 +4841,30 @@ impl Network {
     }
 
     fn tick_fire_bolt(&mut self, now: u64) {
-        use crate::casts::{FireBoltCadence, PointerDispatch, PointerHoldKind};
-        use d2_gs::skill_casts::CastRepeat;
+        use crate::casts::{CastAim, FireBoltCadence, PointerDispatch, PointerHoldKind, UNIT_MONSTER};
+        use d2_gs::skill_casts::{CastHand, CastRepeat};
         let Some(mut hold) = self.fire_bolt_hold.take() else { return };
         let Some(feed) = self.cast_feed.as_ref() else { return };
         if feed.fire_bolt_gesture() != Some(hold.gesture) || !self.pointer_hold_context(hold.gesture)
             || self.fire_bolt_weapons() != hold.weapons
         {
+            self.melee.clear_rmb_ground_walk();
+            self.melee.cancel_hold_repeat(hold.gesture.kind.hand());
             return;
         }
         let kind = hold.gesture.kind;
+        let stand_override = feed.fire_bolt_aim_stand(hold.gesture);
+        if stand_override && self.melee.has_pending_hold(hold.gesture) {
+            self.melee.clear_pending();
+            if now >= self.cast_lock_until {
+                hold.cadence = FireBoltCadence::at(now);
+            }
+        }
         let charge_busy = matches!(kind, PointerHoldKind::RightCharge | PointerHoldKind::LeftCharge)
             && self.movement.spinning()
             && !self.movement.travel_drawn_out(now);
-        if (kind.unit_bound().is_some() && self.movement.moving()) || charge_busy {
+        let unit_approaching = !stand_override && kind.unit_bound().is_some() && self.melee.has_pending_for(kind.hand(), kind.skill());
+        if (!stand_override && kind.unit_bound().is_some() && self.movement.moving()) || unit_approaching || charge_busy {
             feed.take_fire_bolt_aim(hold.gesture);
         } else if hold.cadence.due(now) {
             let pick = feed.take_fire_bolt_aim(hold.gesture);
@@ -4799,20 +4897,89 @@ impl Network {
                     && let Some(object) = press.object_target
                     && self.pointer.object_telekinesis_live(object, &self.world)
                 {
-                    PointerDispatch::Cast(crate::casts::CastAim::Unit { unit_type: crate::casts::UNIT_OBJECT, unit_id: object.guid })
+                    PointerDispatch::Cast(CastAim::Unit { unit_type: crate::casts::UNIT_OBJECT, unit_id: object.guid })
                 } else {
                     press.route_hold_repeat_for_world(hold.gesture, &self.pointer, &self.world, corpse)
                 };
                 if let PointerDispatch::Cast(aim) = aim {
+                    let mut aim = aim;
+                    let rmb_melee_ground = self.melee.continuous_melee_attack()
+                        && kind.hand() == CastHand::Right
+                        && !press.stand
+                        && matches!(aim, CastAim::Point { .. })
+                        && self.is_rmb_melee_walk_skill(kind.skill())
+                        && !crate::casts::hero_in_town_at(&self.world, self.movement.request_focus(now));
+                    if rmb_melee_ground && let CastAim::Point { x, y } = aim {
+                        let cursor = d2_gs::d2gs::Position { x, y };
+                        if let Some(unit_id) = self.acquire_melee_target(cursor, now) {
+                            self.melee.clear_rmb_ground_walk();
+                            self.melee.clear_pending();
+                            aim = CastAim::Unit { unit_type: UNIT_MONSTER, unit_id };
+                        } else if self.rmb_melee_walk_eligible(kind.skill()) {
+                            self.melee.clear_pending();
+                            let run = press.run.or_else(|| self.melee.rmb_ground_run()).unwrap_or(self.approach.run);
+                            self.rmb_melee_ground_walk(cursor, run, now, false);
+                            hold.cadence = FireBoltCadence::after_send(now, melee_approach::CLIENT_TICK_MS);
+                            self.fire_bolt_hold = Some(hold);
+                            return;
+                        }
+                    } else {
+                        self.melee.clear_rmb_ground_walk();
+                        if press.stand {
+                            self.melee.clear_pending();
+                        }
+                    }
                     let rate = self.world.resistance.faster_cast_rate(&self.world.hud.attributes, &self.world.items, self.world.hud.class);
                     let family = active_weapon_family(&self.world.items, self.world.hud.class);
                     let ias = self.player_ias();
                     self.note_attack_rate();
                     let Some(cycle_ms) = pointer_hold_cycle_ms(kind, self.world.hud.class, family, rate, ias) else { return };
                     let attempted = self.cast_command(kind.hand(), aim, press.stand, now, true, Some((kind, CastRepeat::Held)), None);
-                    // A refused cast retries at the same cadence. A late tick starts one new cycle.
+                    if attempted.is_none()
+                        && self.melee.continuous_melee_attack()
+                        && self.melee.has_pending_for(kind.hand(), kind.skill())
+                    {
+                        self.melee.attach_hold(hold.gesture, true);
+                        hold.cadence = FireBoltCadence::after_send(now, melee_approach::CLIENT_TICK_MS);
+                    } else {
+                        if attempted.is_some() && self.melee.continuous_melee_attack() {
+                            self.melee.attach_written_hold(hold.gesture, true);
+                        }
+                        let at = attempted.map_or_else(|| self.now_ms(), |(_, sent_at)| sent_at);
+                        hold.cadence = FireBoltCadence::after_send(at, cycle_ms);
+                    }
+                }
+            } else if let Some((last_ground, last_run)) = self.melee.rmb_ground_walk()
+                && self.melee.continuous_melee_attack()
+                && kind.hand() == CastHand::Right
+                && crate::casts::os_key_down(0x10) != Some(true)
+                && self.is_rmb_melee_walk_skill(kind.skill())
+                && !crate::casts::hero_in_town_at(&self.world, self.movement.request_focus(now))
+            {
+                if let Some(unit_id) = self.acquire_melee_target(last_ground, now) {
+                    self.melee.clear_rmb_ground_walk();
+                    let rate = self.world.resistance.faster_cast_rate(&self.world.hud.attributes, &self.world.items, self.world.hud.class);
+                    let family = active_weapon_family(&self.world.items, self.world.hud.class);
+                    let ias = self.player_ias();
+                    self.note_attack_rate();
+                    let Some(cycle_ms) = pointer_hold_cycle_ms(kind, self.world.hud.class, family, rate, ias) else { return };
+                    let attempted = self.cast_command(
+                        CastHand::Right,
+                        CastAim::Unit { unit_type: UNIT_MONSTER, unit_id },
+                        false,
+                        now,
+                        true,
+                        Some((kind, CastRepeat::Held)),
+                        None,
+                    );
+                    if attempted.is_some() && self.melee.continuous_melee_attack() {
+                        self.melee.attach_written_hold(hold.gesture, true);
+                    }
                     let at = attempted.map_or_else(|| self.now_ms(), |(_, sent_at)| sent_at);
                     hold.cadence = FireBoltCadence::after_send(at, cycle_ms);
+                } else if self.rmb_melee_walk_eligible(kind.skill()) {
+                    self.rmb_melee_ground_walk(last_ground, last_run, now, false);
+                    hold.cadence = FireBoltCadence::after_send(now, melee_approach::CLIENT_TICK_MS);
                 }
             }
         }
@@ -4868,6 +5035,7 @@ impl Network {
     /// guarded sends.
     fn cast(&mut self, hand: d2_gs::skill_casts::CastHand, aim: crate::casts::CastAim, stand: bool, now: u64, pointer: bool) {
         self.fire_bolt_hold = None;
+        self.melee.clear_rmb_ground_walk();
         self.end_left_ground_hold(now);
         self.cast_command(hand, aim, stand, now, pointer, None, None);
     }
@@ -5002,6 +5170,13 @@ impl Network {
         let (hand, aim, stand, busy) = match step {
             HeldStep::Hold { hand, aim, stand, busy } => (hand, aim, stand, busy),
             HeldStep::Release { hand } => {
+                if self.fire_bolt_hold.as_ref().is_some_and(|h| h.gesture.kind.hand() == hand) {
+                    self.fire_bolt_hold = None;
+                    if hand == d2_gs::skill_casts::CastHand::Right {
+                        self.melee.clear_rmb_ground_walk();
+                    }
+                }
+                self.melee.cancel_hold_repeat(hand);
                 let sent = self.casts.held_end();
                 if let Some(feed) = &self.cast_feed {
                     feed.set_held(None);
@@ -9817,7 +9992,7 @@ impl PlayNetwork {
                 // Installed charstats velocities, D2R_MOVE_PREDICT, the game's hardcore flag.
                 movement: movement::MovementLane::from_env(d2_gs::party_roster::hardcore_game(&party_game)),
                 bash_approach: None,
-                melee: Default::default(),
+                melee: melee_approach::MeleeApproach::with_continuous_melee_attack(d2r_ui::options::continuous_melee_attack()),
                 approach: approach::Approach::default(),
                 states: load_state_skills().map(crate::state_fx::StateWatch::new),
                 char_bindings_scope: crate::ui::char_bindings::resolve_scope(None),
@@ -11324,5 +11499,694 @@ fn npc_plan_spot(name: &str) -> Option<(u16, u16)> {
     {
         let _ = name;
         None
+    }
+}
+
+#[cfg(all(test, feature = "world"))]
+mod melee_hold_tests {
+    use super::*;
+    use crate::casts::{CastFeed, CastPress, FIRE_BALL, FireBoltHoldInput, PointerCast, PointerHoldGesture, PointerHoldKind, SkillCosts};
+    use crate::monster_view::ActorKey;
+    use d2_gs::d2gs::{GameLogon, Position, WorldEvent, decode_world};
+    use d2_gs::monsters::{OP_ASSIGN, ServerUnitId, mode};
+    use d2_gs::skill_casts::CastHand;
+    use d2_gs::skill_packets::{SkillEntry, SkillPacket};
+    use d2r_assets::monster_catalog::{self as cat, EntityFolder, MonsterCatalog, MonsterFiles};
+    use d2r_ui::monster_target::selection_table;
+    use std::collections::HashSet;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    const HERO: u32 = 7;
+    const WORLD_ID: crate::world_feed::WorldIdentity = crate::world_feed::WorldIdentity { act: 0, area: 2, seed: 42 };
+    const ZEAL: u16 = 106;
+    const CHARGE: u16 = 107;
+    const LEAP: u16 = 132;
+    const LEAP_ATTACK: u16 = 143;
+    const WHIRLWIND: u16 = 151;
+    const TELEPORT: u16 = 54;
+    const DRAGON_FLIGHT: u16 = 275;
+    const TEST_MONSTATS: &str = "Id\t*hcIdx\tBaseId\tNameStr\tMonStatsEx\tCode\tenabled\tnpc\tinteract\tinTown\tkillable\n\
+        fallen1\t19\tfallen1\tFallen\tfallen1\tFA\t1\t\t\t\t1\n\
+        akara\t148\takara\tAkara\takara\tPS\t1\t1\t1\t1\t\n";
+    const TEST_MONSTATS2: &str = "Id\tSizeX\tisSel\talSel\tnoSel\tshiftSel\tcorpseSel\n\
+        fallen1\t2\t1\t0\t0\t0\t1\n\
+        akara\t2\t1\t0\t0\t0\t0\n";
+
+    struct MemFiles(HashMap<&'static str, Vec<u8>>, HashSet<String>);
+    impl MonsterFiles for MemFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            self.0.get(rel).cloned().ok_or_else(|| rel.to_string())
+        }
+        fn contains(&self, rel: &str) -> bool {
+            self.1.contains(rel)
+        }
+    }
+
+    fn skill_costs() -> SkillCosts {
+        let mut tsv = String::from(
+            "skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tInTown\trange\tsrvdofunc\taura\tTargetCorpse\tTargetItem\tTargetAlly\tTargetPet\tscroll\n"
+        );
+        let rows: HashMap<u16, (&str, &str, u8, u8)> = [
+            (0, ("both", "1", 0, 0)),
+            (2, ("rng", "3", 0, 0)),
+            (47, ("none", "1", 0, 0)),
+            (54, ("none", "27", 0, 0)),
+            (98, ("none", "19", 1, 1)),
+            (106, ("h2h", "13", 0, 0)),
+            (107, ("none", "67", 0, 0)),
+            (130, ("none", "68", 0, 0)),
+            (132, ("none", "77", 0, 0)),
+            (143, ("none", "78", 0, 0)),
+            (151, ("none", "76", 0, 0)),
+            (275, ("rng", "52", 0, 0)),
+        ].into_iter().collect();
+        for id in 0..=275u16 {
+            let (range, df, intown, aura) = rows.get(&id).copied().unwrap_or(("none", "", 0, 0));
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t0\t{intown}\t{range}\t{df}\t{aura}\t0\t0\t0\t0\t0\n"));
+        }
+        SkillCosts::parse(&tsv).unwrap()
+    }
+
+    fn monster_catalog() -> Arc<MonsterCatalog> {
+        let strings = br#"[{"Key":"Fallen","enUS":"Fallen"},{"Key":"Akara","enUS":"Akara"}]"#;
+        let hd = br#"{"fallen1":"fallen1","akara":"akara"}"#;
+        let mut files = HashMap::new();
+        files.insert(cat::MONSTATS, TEST_MONSTATS.as_bytes().to_vec());
+        files.insert(cat::MONSTATS2, TEST_MONSTATS2.as_bytes().to_vec());
+        files.insert(cat::HD_MONSTERS, hd.to_vec());
+        files.insert(cat::STRING_FILES[0], strings.to_vec());
+        let exists = [cat::entity_path(EntityFolder::Enemy, "fallen1")].into_iter().collect();
+        Arc::new(MonsterCatalog::load(&MemFiles(files, exists), cat::DEFAULT_LANGUAGE))
+    }
+
+    struct Harness {
+        net: Box<Network>,
+        peer: TcpStream,
+        feed: CastFeed,
+    }
+
+    impl Harness {
+        fn new(in_town: bool) -> Self {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let timeout = Duration::from_secs(2);
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(timeout)).unwrap();
+                sock.set_write_timeout(Some(timeout)).unwrap();
+                sock.write_all(&[0xaf, 0, 0x01, 0, 0, 0, 0, 0, 1, 0, 0, 2]).unwrap();
+                let mut join = [0; 38];
+                sock.read_exact(&mut join).unwrap();
+                sock
+            });
+            let logon = GameLogon { game_hash: 0, game_token: 0, character_class: 3, locale: 0, character_name: "Pal".into() };
+            let session = Session::connect(addr, &logon, timeout).unwrap();
+            let peer = server.join().unwrap();
+            peer.set_nonblocking(true).unwrap();
+
+            let mut world = ClientWorld::new("Pal");
+            world.monsters = crate::monsters::MonsterRegistry::new(Some(monster_catalog()));
+            let hero_pos = Position { x: 5000, y: 5000 };
+            let level: u8 = if in_town { 1 } else { 2 };
+            let act_event = WorldEvent::ActLoaded { act: 0, area: 2, seed: 42 };
+            world.apply(&act_event);
+            world.apply(&WorldEvent::Room(d2_gs::area_state::RoomMessage { added: true, level, tile_x: 996, tile_y: 996 }));
+            world.apply(&WorldEvent::Room(d2_gs::area_state::RoomMessage { added: true, level, tile_x: 1000, tile_y: 1000 }));
+            world.apply(&WorldEvent::PlayerAssigned { id: HERO, class: 3, name: b"Pal".to_vec(), position: hero_pos });
+            world.items.confirm_inventory_loaded();
+            world.apply(&WorldEvent::Attribute { id: 12, raw: 10 });
+            world.apply(&WorldEvent::Attribute { id: 8, raw: 100 << 8 });
+            let list_bytes = SkillPacket::List {
+                unit_id: HERO,
+                entries: [0, 2, FIRE_BALL, TELEPORT, 98, ZEAL, CHARGE, 130, LEAP, LEAP_ATTACK, WHIRLWIND, DRAGON_FLIGHT]
+                    .into_iter()
+                    .map(|skill| SkillEntry { skill, hard: 1 })
+                    .collect(),
+            }.encode();
+            let (list_evt, _) = decode_world(&list_bytes).unwrap().unwrap();
+            world.apply(&list_evt);
+
+            let selection = selection_table(TEST_MONSTATS, TEST_MONSTATS2);
+            let mut pointer = crate::world_pointer::PointerProducer::new(selection, crate::stash_pick::StashBinding::new(None), None);
+            pointer.on_event(&act_event, &world);
+
+            let feed = CastFeed::default();
+            let mut ui = UiCommandGuard::new();
+            ui.set_expansion(true);
+            ui.set_player(HERO);
+            ui.on_load_complete();
+            let party_game = session.flags;
+            let mut net = Box::new(Network {
+                fury_observer: None,
+                whirlwind: whirlwind_intake::Intake::new(),
+                session,
+                world,
+                inventory: InventoryActions::new(),
+                belt: BeltGuard::new(),
+                sounds: ItemSounds::silent("melee hold test"),
+                monster_sounds: Default::default(),
+                andariel_death: Default::default(),
+                boss_deaths: Default::default(),
+                quest_setpieces: Default::default(),
+                cast_missile_sounds: Default::default(),
+                remote_whirlwind: Default::default(),
+                hero_combat: Default::default(),
+                ui,
+                rules: None,
+                skill_rules: None,
+                sockets_filled: HashMap::new(),
+                requirement_views: Default::default(),
+                started: Instant::now() - Duration::from_secs(10),
+                player: Some(HERO),
+                stash: StashSession::default(),
+                stash_views: StashViews::default(),
+                stash_open: Default::default(),
+                cube: CubeSession::default(),
+                cube_views: CubeViews::default(),
+                cube_buttons: CubeButtons::default(),
+                stash_guard: StashGuard::new(),
+                stash_grid: [10, 10],
+                quest_views: QuestViews::default(),
+                object_scroll_owner: Default::default(),
+                altar_awakening: Default::default(),
+                altar_display: Default::default(),
+                load_complete: true,
+                last_quest_chime_ms: None,
+                area_voice: Default::default(),
+                cast_sound_gate_until_ms: 0,
+                party_views: crate::party_feed::PartyViews::for_game(&party_game),
+                wire: crate::wire::Wire::for_window(&party_game),
+                wire_frame: Vec::new(),
+                difficulty_scaling: None,
+                party_requests: d2_gs::party_roster::PartyRequests::new(),
+                party_loot_requests: Default::default(),
+                waypoint_views: Default::default(),
+                waypoint_guard: WaypointGuard::new(),
+                waypoint_press: Default::default(),
+                waypoint_levels: None,
+                merchant: MerchantStock::new(),
+                vendor_trade_owner: None,
+                merchant_views: Default::default(),
+                npc_menu: NpcMenuSession::new(),
+                npc_menu_views: Default::default(),
+                npc_close_deferrals: 0,
+                npc_after_close: None,
+                npc_press: Default::default(),
+                npc_binding: Default::default(),
+                npc_greeting: None,
+                cain_identify_sent: None,
+                gamble_refresh: None,
+                npc_revive: Default::default(),
+                revive_requests: Default::default(),
+                trade: TradeDesk::new(),
+                town_npcs: Default::default(),
+                sentries: Default::default(),
+                pointer,
+                vendor_views: Default::default(),
+                price_feed: Default::default(),
+                buy_gold_sent: Vec::new(),
+                vendor_prices: Default::default(),
+                price_wire: Default::default(),
+                casts: crate::casts::CastGuard::new(Some(skill_costs())),
+                cast_feed: Some(feed.clone()),
+                fire_bolt_hold: None,
+                state_holds: Default::default(),
+                teleport_lock_until: 0,
+                weapon_swap: Default::default(),
+                stash_gold_pair: Default::default(),
+                spend_all: None,
+                pending_onto_item: None,
+                full_bag_refusal: Default::default(),
+                cast_lock_until: 0,
+                skill_delay_until: 0,
+                server_skill_delay_seen: false,
+                skill_delay_confirm_by: 0,
+                left_ground_hold: None,
+                hydra: Default::default(),
+                script: None,
+                gold: None,
+                movement_script: None,
+                circle: None,
+                item_script: None,
+                seen_messages: Default::default(),
+                portal_script: None,
+                portal_den: None,
+                duo_script: None,
+                movement: movement::MovementLane::new(None, false, false),
+                bash_approach: None,
+                melee: melee_approach::MeleeApproach::with_continuous_melee_attack(d2r_ui::options::continuous_melee_attack()),
+                approach: approach::Approach::default(),
+                states: None,
+                char_bindings_scope: Default::default(),
+                char_bindings_loaded_owner: None,
+                char_bindings_restore_hands: None,
+            });
+            net.world.hud.left_skill = Some(0);
+            net.world.hud.right_skill = Some(ZEAL);
+            net.movement.observe(
+                &WorldEvent::PlayerAssigned { id: HERO, class: 3, name: b"Pal".to_vec(), position: hero_pos },
+                Some(hero_pos),
+                Some(HERO),
+                0,
+            );
+            Self { net, peer, feed }
+        }
+
+        fn spawn_monster(&mut self, id: u32, class: u16, x: u16, y: u16, life: u8, monmode: u8) -> ActorKey {
+            let mut p = vec![OP_ASSIGN];
+            p.extend_from_slice(&id.to_le_bytes());
+            p.extend_from_slice(&class.to_le_bytes());
+            p.extend_from_slice(&x.to_le_bytes());
+            p.extend_from_slice(&y.to_le_bytes());
+            p.push(life);
+            p.push(14);
+            p.push(monmode);
+            let (evt, _) = decode_world(&p).unwrap().unwrap();
+            self.net.world.apply(&evt);
+            self.net.pointer.on_event(&evt, &self.net.world);
+            let spawn = self.net.world.monsters.get(ServerUnitId(id)).unwrap().spawn;
+            ActorKey { id: ServerUnitId(id), spawn }
+        }
+
+        fn kill_monster(&mut self, id: u32, x: u16, y: u16) {
+            let mut p = [0u8; 12];
+            p[0] = 0x69;
+            p[1..5].copy_from_slice(&id.to_le_bytes());
+            p[5] = 9; // 0x69 action 9 = DEAD
+            p[6..8].copy_from_slice(&x.to_le_bytes());
+            p[8..10].copy_from_slice(&y.to_le_bytes());
+            let (evt, _) = decode_world(&p).unwrap().unwrap();
+            self.net.world.apply(&evt);
+            self.net.pointer.on_event(&evt, &self.net.world);
+            assert!(!self.net.world.monsters.get(ServerUnitId(id)).unwrap().alive());
+        }
+
+        fn move_hero(&mut self, x: u16, y: u16) {
+            let pos = Position { x, y };
+            let evt = WorldEvent::WalkVerified { position: pos, stamina: 100, target_offset: [0, 0] };
+            self.net.world.apply(&evt);
+            let now = self.net.now_ms();
+            self.net.movement.observe(&evt, Some(pos), Some(HERO), now);
+        }
+
+        fn advance_ms(&mut self, ms: u64) {
+            self.net.started -= Duration::from_millis(ms);
+        }
+
+        fn drain_opcodes(&mut self) -> Vec<u8> {
+            let mut buf = [0u8; 512];
+            let mut raw = Vec::new();
+            while let Ok(n) = self.peer.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let mut ops = Vec::new();
+            let mut i = 0;
+            while i < raw.len() {
+                let op = raw[i];
+                let len = match op {
+                    0x01 | 0x03 | 0x05 | 0x08 | 0x0c | 0x0f => 5,
+                    0x02 | 0x04 | 0x06 | 0x07 | 0x09 | 0x0a | 0x0d | 0x0e | 0x10 | 0x11 => 9,
+                    _ => break,
+                };
+                if i + len > raw.len() {
+                    break;
+                }
+                ops.push(op);
+                i += len;
+            }
+            ops
+        }
+
+        fn gesture(&self, kind: PointerHoldKind, edge: u64) -> PointerHoldGesture {
+            PointerHoldGesture {
+                kind,
+                edge,
+                weapon_set: presentation::WeaponSet::One,
+                owner: self.net.world.hud.skill_owner.unwrap(),
+                world: WORLD_ID,
+                level: None,
+                quick_vk: None,
+            }
+        }
+
+        fn press(&self, hand: CastHand, skill: u16, target: Option<ActorKey>, ground: Option<Position>, stand: bool, gesture: Option<PointerHoldGesture>) -> PointerCast {
+            let cp = CastPress {
+                right: hand == CastHand::Right,
+                left: hand == CastHand::Left,
+                shift: stand,
+                free: true,
+                ..CastPress::default()
+            };
+            let mut cast = PointerCast::press(cp, target, ground, Some(skill), Some(WORLD_ID), None).unwrap();
+            cast.fire_bolt_gesture = gesture;
+            cast.run = Some(true);
+            cast
+        }
+    }
+
+    #[test]
+    fn out_of_range_hold_continues_after_arrival_and_stops_on_release() {
+        for hand in [CastHand::Left, CastHand::Right] {
+            let mut h = Harness::new(false);
+            let skill = if hand == CastHand::Left { 0 } else { ZEAL };
+            let m = h.spawn_monster(10, 19, 5012, 5000, 100, mode::NEUTRAL);
+            let kind = if hand == CastHand::Left {
+                PointerHoldKind::LeftGeneric { skill, target: Some(m), stand: false }
+            } else {
+                PointerHoldKind::RightGeneric { skill }
+            };
+            let g = h.gesture(kind, 1);
+            let p = h.press(hand, skill, Some(m), Some(Position { x: 5012, y: 5000 }), false, Some(g));
+            h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p) }));
+            assert!(h.net.on_action(Action::PointerCast(p)).unwrap());
+            let initial_ops = h.drain_opcodes();
+            assert_eq!(initial_ops, vec![0x04], "out-of-range starts run-to-unit ({hand:?})");
+            assert!(h.net.fire_bolt_hold.is_some());
+
+            // Walk into reach; tick_melee swings and keeps hold alive.
+            h.move_hero(5010, 5000);
+            h.advance_ms(60);
+            let now = h.net.now_ms();
+            h.net.tick_melee(now);
+            let arrival_ops = h.drain_opcodes();
+            let expected_press = if hand == CastHand::Left { 0x06 } else { 0x0d };
+            assert_eq!(arrival_ops, vec![expected_press], "swings on arrival ({hand:?})");
+            assert!(h.net.fire_bolt_hold.is_some(), "hold must remain armed after arrival ({hand:?})");
+
+            // After swing cycle, held repeat fires continuously.
+            h.advance_ms(800);
+            h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p) }));
+            let now = h.net.now_ms();
+            h.net.tick_fire_bolt(now);
+            let expected_held = if hand == CastHand::Left { 0x09 } else { 0x10 };
+            assert_eq!(h.drain_opcodes(), vec![expected_held], "continues attacking after arrival ({hand:?})");
+
+            // Releasing mouse button immediately stops further attacks.
+            h.feed.publish_fire_bolt_hold(None);
+            h.advance_ms(800);
+            let now = h.net.now_ms();
+            h.net.tick_fire_bolt(now);
+            assert!(h.drain_opcodes().is_empty());
+            assert!(h.net.fire_bolt_hold.is_none());
+        }
+
+        // Single-click out-of-range approach still finishes its single swing after button release.
+        let mut h = Harness::new(false);
+        let m = h.spawn_monster(11, 19, 5012, 5000, 100, mode::NEUTRAL);
+        let p = h.press(CastHand::Left, 0, Some(m), Some(Position { x: 5012, y: 5000 }), false, None);
+        assert!(h.net.on_action(Action::PointerCast(p)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x04]);
+        h.move_hero(5010, 5000);
+        h.advance_ms(60);
+        let now = h.net.now_ms();
+        h.net.tick_melee(now);
+        assert_eq!(h.drain_opcodes(), vec![0x06]);
+        assert!(h.net.fire_bolt_hold.is_none());
+    }
+
+    #[test]
+    fn rmb_melee_auto_acquires_walks_and_chains_second_out_of_range_monster() {
+        let mut h = Harness::new(false);
+        let m1 = h.spawn_monster(10, 19, 5002, 5000, 100, mode::NEUTRAL);
+        let _m2 = h.spawn_monster(11, 19, 5000, 5002, 100, mode::NEUTRAL);
+        let m3 = h.spawn_monster(12, 19, 5015, 5000, 100, mode::NEUTRAL);
+        let kind = PointerHoldKind::RightGeneric { skill: ZEAL };
+        let g = h.gesture(kind, 1);
+
+        // Press RMB on m1 in melee range -> swings 0x0D and arms hold.
+        let p1 = h.press(CastHand::Right, ZEAL, Some(m1), Some(Position { x: 5002, y: 5000 }), false, Some(g));
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p1) }));
+        assert!(h.net.on_action(Action::PointerCast(p1)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x0d]);
+
+        // m1 dies; cursor over ground near m2 -> auto-acquires adjacent hostile m2 (0x10).
+        h.kill_monster(10, 5002, 5000);
+        h.advance_ms(800);
+        let p_ground = h.press(CastHand::Right, ZEAL, None, Some(Position { x: 5000, y: 5003 }), false, None);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p_ground) }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x10], "auto-acquired adjacent m2");
+
+        // m2 dies too; no monster in reach -> walks toward cursor (0x03) without air-swinging.
+        h.kill_monster(11, 5000, 5002);
+        h.advance_ms(800);
+        let p_walk = h.press(CastHand::Right, ZEAL, None, Some(Position { x: 5010, y: 5000 }), false, None);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p_walk) }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x03], "walks toward cursor on empty ground");
+
+        // Hover out-of-range m3 while holding RMB -> approaches m3 and keeps hold alive on arrival.
+        h.advance_ms(60);
+        let p3 = h.press(CastHand::Right, ZEAL, Some(m3), Some(Position { x: 5015, y: 5000 }), false, None);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p3) }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x04], "approaches hovered out-of-range m3");
+        assert!(h.net.fire_bolt_hold.is_some());
+
+        h.move_hero(5013, 5000);
+        h.advance_ms(60);
+        let now = h.net.now_ms();
+        h.net.tick_melee(now);
+        assert_eq!(h.drain_opcodes(), vec![0x10], "swings held 0x10 on m3 arrival");
+        assert!(h.net.fire_bolt_hold.is_some(), "hold survives chaining to 2nd out-of-range monster");
+    }
+
+    #[test]
+    fn town_corpse_npc_and_pet_are_never_auto_targeted() {
+        // In town: RMB on empty ground neither walks nor auto-attacks.
+        let mut town = Harness::new(true);
+        let _ = town.spawn_monster(10, 19, 5002, 5000, 100, mode::NEUTRAL);
+        assert_eq!(town.net.acquire_melee_target(Position { x: 5002, y: 5000 }, town.net.now_ms()), None);
+
+        // Out of town: dead corpse, town NPC, and pet/minion in reach are all ignored; hero walks instead of attacking them.
+        let mut h = Harness::new(false);
+        let _corpse = h.spawn_monster(20, 19, 5001, 5000, 0, mode::DEAD);
+        let _npc = h.spawn_monster(21, 148, 5002, 5000, 100, mode::NEUTRAL);
+        let _pet = h.spawn_monster(22, 19, 5000, 5001, 100, mode::NEUTRAL);
+        h.net.world.apply(&WorldEvent::Pet(d2_gs::hirelings::PetPacket::Update {
+            added: true, pet_type: 7, monster_class: 19, pet: 22, owner: HERO,
+        }));
+        assert_eq!(h.net.acquire_melee_target(Position { x: 5001, y: 5000 }, h.net.now_ms()), None);
+
+        let kind = PointerHoldKind::RightGeneric { skill: ZEAL };
+        let g = h.gesture(kind, 1);
+        let p = h.press(CastHand::Right, ZEAL, None, Some(Position { x: 5008, y: 5000 }), false, Some(g));
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p) }));
+        assert!(h.net.on_action(Action::PointerCast(p)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x03], "walks instead of attacking corpse/NPC/pet");
+    }
+
+    #[test]
+    fn shift_rmb_stands_still_and_movement_or_non_melee_skills_are_not_hijacked() {
+        let mut h = Harness::new(false);
+        let kind = PointerHoldKind::RightGeneric { skill: ZEAL };
+        let g = h.gesture(kind, 1);
+        let shift_press = h.press(CastHand::Right, ZEAL, None, Some(Position { x: 5008, y: 5000 }), true, Some(g));
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(shift_press) }));
+        assert!(h.net.on_action(Action::PointerCast(shift_press)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x0c], "Shift+RMB swings in place without walking");
+
+        for skill in [CHARGE, WHIRLWIND, LEAP, LEAP_ATTACK, TELEPORT, DRAGON_FLIGHT, 2, FIRE_BALL, 130, 98] {
+            let mut s = Harness::new(false);
+            s.net.world.hud.right_skill = Some(skill);
+            assert!(!s.net.is_rmb_melee_walk_skill(skill), "skill {skill} must not be hijacked");
+            let press = s.press(CastHand::Right, skill, None, Some(Position { x: 5008, y: 5000 }), false, None);
+            assert!(s.net.on_action(Action::PointerCast(press)).unwrap());
+            let ops = s.drain_opcodes();
+            assert!(!ops.contains(&0x01) && !ops.contains(&0x03), "skill {skill} must not emit ground walk: {ops:?}");
+        }
+    }
+
+    #[test]
+    fn toggling_continuous_melee_attack_off_disables_ground_walk_but_keeps_single_click_approach() {
+        let mut h = Harness::new(false);
+        let kind = PointerHoldKind::RightGeneric { skill: ZEAL };
+        let g = h.gesture(kind, 1);
+
+        // Start RMB ground walk while ON, then toggle OFF mid-hold -> stops ground walk and drops hold.
+        let p_ground = h.press(CastHand::Right, ZEAL, None, Some(Position { x: 5010, y: 5000 }), false, Some(g));
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p_ground) }));
+        assert!(h.net.on_action(Action::PointerCast(p_ground)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x03]);
+        assert!(h.net.fire_bolt_hold.is_some());
+
+        assert!(h.net.on_action(Action::SetContinuousMeleeAttack(false)).unwrap());
+        assert!(h.net.fire_bolt_hold.is_none());
+        assert_eq!(h.net.melee.rmb_ground_target(), None);
+
+        // With toggle OFF, RMB press on empty ground casts 0x0C in place (previous behavior).
+        h.advance_ms(800);
+        let p_ground2 = h.press(CastHand::Right, ZEAL, None, Some(Position { x: 5010, y: 5000 }), false, None);
+        assert!(h.net.on_action(Action::PointerCast(p_ground2)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x0c]);
+
+        // Single-click melee approach on an out-of-range monster still works when toggle is OFF.
+        h.advance_ms(800);
+        let m = h.spawn_monster(30, 19, 5012, 5000, 100, mode::NEUTRAL);
+        let p_click = h.press(CastHand::Right, ZEAL, Some(m), Some(Position { x: 5012, y: 5000 }), false, Some(g));
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p_click) }));
+        assert!(h.net.on_action(Action::PointerCast(p_click)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x04]);
+        h.move_hero(5010, 5000);
+        h.advance_ms(60);
+        let now = h.net.now_ms();
+        h.net.tick_melee(now);
+        assert_eq!(h.drain_opcodes(), vec![0x0d]);
+        assert!(h.net.fire_bolt_hold.is_none(), "toggle OFF does not auto-continue after arrival");
+    }
+
+    #[test]
+    fn fire_ball47_rmb_hold_continues_casting_after_initial_target_dies() {
+        let mut h = Harness::new(false);
+        h.net.world.hud.right_skill = Some(FIRE_BALL);
+        let m1 = h.spawn_monster(40, 19, 5010, 5000, 100, mode::NEUTRAL);
+        let m2 = h.spawn_monster(41, 19, 5012, 5004, 100, mode::NEUTRAL);
+        let kind = PointerHoldKind::RightGeneric { skill: FIRE_BALL };
+        let g = h.gesture(kind, 1);
+
+        let p1 = h.press(CastHand::Right, FIRE_BALL, Some(m1), Some(Position { x: 5010, y: 5000 }), false, Some(g));
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p1) }));
+        assert!(h.net.on_action(Action::PointerCast(p1)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x0d]);
+        assert!(h.net.fire_bolt_hold.is_some());
+
+        // Initial target dies; RMB hold keeps firing Fire Ball toward cursor ground (0x0F).
+        h.kill_monster(40, 5010, 5000);
+        h.advance_ms(800);
+        let p_ground = h.press(CastHand::Right, FIRE_BALL, None, Some(Position { x: 5010, y: 5000 }), false, None);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p_ground) }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x0f]);
+        assert!(h.net.fire_bolt_hold.is_some());
+
+        // Hovering a 2nd monster switches Fire Ball hold smoothly onto m2 (0x10).
+        h.advance_ms(800);
+        let p2 = h.press(CastHand::Right, FIRE_BALL, Some(m2), Some(Position { x: 5012, y: 5004 }), false, None);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p2) }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x10]);
+        assert!(h.net.fire_bolt_hold.is_some());
+    }
+
+    #[test]
+    fn melee_refused_on_edge_of_reach_hold_reapproaches_and_keeps_hold_alive() {
+        for hand in [CastHand::Left, CastHand::Right] {
+            let mut h = Harness::new(false);
+            let skill = if hand == CastHand::Left { 0 } else { ZEAL };
+            let m = h.spawn_monster(50, 19, 5004, 5000, 100, mode::WALK);
+            let kind = if hand == CastHand::Left {
+                PointerHoldKind::LeftGeneric { skill, target: Some(m), stand: false }
+            } else {
+                PointerHoldKind::RightGeneric { skill }
+            };
+            let g = h.gesture(kind, 1);
+            let p = h.press(hand, skill, Some(m), Some(Position { x: 5004, y: 5000 }), false, Some(g));
+            h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p) }));
+            assert!(h.net.on_action(Action::PointerCast(p)).unwrap());
+            let expected_press = if hand == CastHand::Left { 0x06 } else { 0x0d };
+            assert_eq!(h.drain_opcodes(), vec![expected_press]);
+            assert!(h.net.fire_bolt_hold.is_some());
+
+            h.advance_ms(60);
+            h.move_hero(5000, 5005);
+            let now = h.net.now_ms();
+            h.net.tick_melee(now);
+            assert_eq!(h.net.melee.refusals, 1);
+            assert_eq!(h.drain_opcodes(), vec![0x04]);
+            assert!(h.net.fire_bolt_hold.is_some());
+
+            h.move_hero(5003, 5000);
+            h.advance_ms(60);
+            let now = h.net.now_ms();
+            h.net.tick_melee(now);
+            assert_eq!(h.drain_opcodes(), vec![expected_press]);
+            assert!(h.net.fire_bolt_hold.is_some());
+
+            h.advance_ms(800);
+            h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p) }));
+            let now = h.net.now_ms();
+            h.net.tick_fire_bolt(now);
+            let expected_held = if hand == CastHand::Left { 0x09 } else { 0x10 };
+            assert_eq!(h.drain_opcodes(), vec![expected_held]);
+        }
+    }
+
+    #[test]
+    fn shift_pressed_mid_chase_during_lmb_monster_hold_cancels_chase_and_swings_in_place() {
+        let mut h = Harness::new(false);
+        let m = h.spawn_monster(60, 19, 5012, 5000, 100, mode::NEUTRAL);
+        let kind = PointerHoldKind::LeftGeneric { skill: 0, target: Some(m), stand: false };
+        let g = h.gesture(kind, 1);
+        let p = h.press(CastHand::Left, 0, Some(m), Some(Position { x: 5012, y: 5000 }), false, Some(g));
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p) }));
+        assert!(h.net.on_action(Action::PointerCast(p)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x04]);
+        assert!(h.net.melee.has_pending_hold(g));
+
+        let shift_ground = h.press(CastHand::Left, 0, None, Some(Position { x: 5008, y: 5000 }), true, None);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(shift_ground) }));
+        h.advance_ms(20);
+        let now = h.net.now_ms();
+        h.net.tick_melee(now);
+        assert!(!h.net.melee.has_pending_for(CastHand::Left, 0));
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x08]);
+        assert!(h.net.fire_bolt_hold.is_some());
+
+        h.advance_ms(800);
+        let shift_unit = h.press(CastHand::Left, 0, Some(m), Some(Position { x: 5012, y: 5000 }), true, None);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(shift_unit) }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x0a]);
+        assert!(!h.net.melee.has_pending_for(CastHand::Left, 0));
+    }
+
+    #[test]
+    fn rmb_ground_walk_preserves_last_run_across_fallback_ticks() {
+        let mut h = Harness::new(false);
+        h.net.approach.run = true;
+        let kind = PointerHoldKind::RightGeneric { skill: ZEAL };
+        let g = h.gesture(kind, 1);
+
+        let mut p_walk = h.press(CastHand::Right, ZEAL, None, Some(Position { x: 5010, y: 5000 }), false, Some(g));
+        p_walk.run = Some(false);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p_walk) }));
+        assert!(h.net.on_action(Action::PointerCast(p_walk)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x01]);
+        assert_eq!(h.net.melee.rmb_ground_walk(), Some((Position { x: 5010, y: 5000 }, false)));
+
+        h.move_hero(5002, 5000);
+        h.advance_ms(200);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: None }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x01]);
+
+        let mut p_run = h.press(CastHand::Right, ZEAL, None, Some(Position { x: 5014, y: 5000 }), false, None);
+        p_run.run = Some(true);
+        h.advance_ms(200);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: Some(p_run) }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x03]);
+        assert_eq!(h.net.melee.rmb_ground_walk(), Some((Position { x: 5014, y: 5000 }, true)));
+
+        h.net.approach.run = false;
+        h.move_hero(5004, 5000);
+        h.advance_ms(200);
+        h.feed.publish_fire_bolt_hold(Some(FireBoltHoldInput { gesture: g, aim: None }));
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert_eq!(h.drain_opcodes(), vec![0x03]);
     }
 }
