@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use d2_bnet::session::{BncsSession, Config, DEFAULT_BNCS_PORT};
+use d2_bnet::session::{BncsSession, Config, DEFAULT_BNCS_PORT, McpSession};
 use super::RealmProofProfileMode;
 use d2_gs::d2gs::{GameLogon, Session};
 use d2_gs::d2r::{ClientModEntry, ModNegotiationError, Profile, ProofChallenge, ProofNegotiationError, ProofPresentation};
@@ -32,6 +32,10 @@ const FAILED_JOIN_DRAIN: Duration = Duration::from_secs(2);
 
 /// How long a graceful QUIC exit may wait for the peer to take its final command before the stream is dropped.
 const EXIT_DRAIN: Duration = Duration::from_secs(2);
+/// Per-attempt timeout for a dual-family `D2RC` reflexive address probe against the gateway.
+pub const ALT_REACH_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+/// Interval after which `0xE5 AltReachAddr` is refreshed before a game join.
+pub const ALT_REACH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The QUIC join target: the shared endpoint, the node candidates, its pinned fingerprint and the join ticket.
 #[cfg(feature = "quic")]
@@ -692,6 +696,61 @@ pub fn gateway_endpoint_lost(_: &Config) -> bool {
     false
 }
 
+#[cfg(feature = "quic")]
+fn has_compatible_alt_family_peer(
+    local_addr: SocketAddr,
+    connected_peer: SocketAddr,
+    gateway_addrs: &[SocketAddr],
+) -> bool {
+    let current_is_ipv6 = d2_transport::udp::canonical_addr(connected_peer).is_ipv6();
+    gateway_addrs.iter().any(|&addr| {
+        let canonical = d2_transport::udp::canonical_addr(addr);
+        canonical.port() != 0
+            && canonical.is_ipv6() != current_is_ipv6
+            && !(local_addr.is_ipv4() && canonical.is_ipv6())
+    })
+}
+
+/// Probes an alternate-family gateway address via `D2RC` and registers `0xE5 AltReachAddr` when supported.
+#[cfg(feature = "quic")]
+pub fn probe_and_register_alt_reach_addr(
+    mcp: &mut McpSession,
+    gateway_addrs: &[SocketAddr],
+    timeout: Duration,
+) -> bool {
+    if !mcp.is_quic() || !mcp.supports_regions() {
+        return false;
+    }
+    let Some(endpoint) = mcp.quic_endpoint().cloned() else {
+        return false;
+    };
+    let Some(connected_peer) = mcp.peer_addr() else {
+        return false;
+    };
+    let Ok(local_addr) = endpoint.local_addr() else {
+        return false;
+    };
+    if !has_compatible_alt_family_peer(local_addr, connected_peer, gateway_addrs) {
+        return false;
+    }
+    let current_is_ipv6 = d2_transport::udp::canonical_addr(connected_peer).is_ipv6();
+    if let Some(att) = endpoint.probe_alt_family_echo(gateway_addrs, current_is_ipv6, timeout) {
+        if let Err(err) = mcp.register_alt_reach_addr(att.observed_addr, att.issued_unix_secs, att.hmac) {
+            eprintln!("realm: alt reach address registration (MCP 0xE5) failed: {err}");
+        }
+    }
+    true
+}
+
+#[cfg(not(feature = "quic"))]
+pub fn probe_and_register_alt_reach_addr(
+    _mcp: &mut McpSession,
+    _gateway_addrs: &[SocketAddr],
+    _timeout: Duration,
+) -> bool {
+    false
+}
+
 /// Recreates a lost shared endpoint (keeping its token store) so the next sign-in dials a live one.
 #[cfg(feature = "quic")]
 pub fn recover_gateway_endpoint(config: &mut Config) -> io::Result<()> {
@@ -935,6 +994,13 @@ fn prioritize_candidates(candidates: &[SocketAddr], verified: SocketAddr) -> Vec
 }
 
 #[cfg(feature = "quic")]
+fn compatible_punch_candidates(local: SocketAddr, candidates: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut unique = dedup_candidates(candidates);
+    unique.retain(|addr| addr.port() != 0 && (!local.is_ipv4() || addr.is_ipv4()));
+    unique
+}
+
+#[cfg(feature = "quic")]
 fn punch_candidates(
     endpoint: &d2_transport::quic::QuicEndpoint,
     candidates: &[SocketAddr],
@@ -944,9 +1010,9 @@ fn punch_candidates(
     use d2_transport::quic::{PunchDirection, PunchOutcome, encode_punch_packet};
     use std::sync::{Condvar, Mutex};
 
-    let unique = dedup_candidates(candidates);
+    let unique = compatible_punch_candidates(endpoint.local_addr()?, candidates);
     let Some((&primary, rest)) = unique.split_first() else {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "no candidate addresses"));
+        return Ok(None);
     };
     if rest.is_empty() {
         return match endpoint.punch_and_wait(primary, nonce_hash, PunchDirection::ClientToNode, config)? {
@@ -969,22 +1035,30 @@ fn punch_candidates(
                 (stopped, _) =
                     cv.wait_timeout_while(stopped, initial_wait, |s| !*s).unwrap_or_else(|p| p.into_inner());
             }
+            let mut any_sent = false;
+            let mut last_err = None;
             for burst in 0..config.burst_count {
                 if *stopped {
-                    return Ok(());
+                    break;
                 }
                 drop(stopped);
                 for &addr in rest {
-                    socket.send_punch_datagram(addr, &packet)?;
+                    match socket.send_punch_datagram(addr, &packet) {
+                        Ok(()) => any_sent = true,
+                        Err(error) => last_err = Some(error),
+                    }
                 }
                 stopped = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if *stopped || burst + 1 == config.burst_count {
-                    return Ok(());
+                    break;
                 }
                 (stopped, _) =
                     cv.wait_timeout_while(stopped, config.interval, |s| !*s).unwrap_or_else(|p| p.into_inner());
             }
-            Ok::<(), io::Error>(())
+            match (any_sent, last_err) {
+                (false, Some(error)) => Err(error),
+                _ => Ok(any_sent),
+            }
         });
 
         let outcome = endpoint.punch_and_wait(primary, nonce_hash, PunchDirection::ClientToNode, config);
@@ -996,8 +1070,8 @@ fn punch_candidates(
         let sender_res = sender.join().unwrap_or_else(|_| Err(io::Error::other("punch sender panicked")));
         match (outcome, sender_res) {
             (Ok(PunchOutcome::PeerVerified { from, .. }), _) => Ok(Some(from)),
-            (Ok(PunchOutcome::BurstCompleted { .. }), Ok(())) => Ok(None),
-            (Ok(PunchOutcome::BurstCompleted { .. }), Err(error)) => Err(error),
+            (Ok(PunchOutcome::BurstCompleted { .. }), _) => Ok(None),
+            (Err(_), Ok(true)) => Ok(None),
             (Err(error), _) => Err(error),
         }
     })
@@ -1017,7 +1091,13 @@ fn open_game_stream(target: &QuicTarget, timeout: Duration) -> io::Result<(d2_tr
                 io::Error::new(ErrorKind::InvalidInput, "hole punching requires a v1 join ticket")
             })?;
             let nonce_hash = ticket_nonce_hash(ticket)?;
-            let verified = punch_candidates(&target.endpoint, &target.candidates, &nonce_hash, PunchConfig::default())?;
+            let verified = match punch_candidates(&target.endpoint, &target.candidates, &nonce_hash, PunchConfig::default()) {
+                Ok(peer) => peer,
+                Err(err) => {
+                    eprintln!("warning: UDP hole punch failed ({err}); falling back to direct QUIC candidates");
+                    None
+                }
+            };
             match verified {
                 Some(peer) => {
                     let ordered = prioritize_candidates(&target.candidates, peer);
