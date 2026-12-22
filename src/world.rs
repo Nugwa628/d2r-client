@@ -340,6 +340,128 @@ mod tests {
     }
 
     #[test]
+    fn join_delta_experience_anchors_on_load_complete() {
+        use crate::presentation::{Snapshot, model::{BeltParts, OpenPanels, character_sheet, lower_hud}, tables::sample};
+        use d2_gs::{d2gs::decode_world, d2gs_send};
+
+        let assigned = || {
+            let mut world = ClientWorld::new("Sage");
+            world.apply(&WorldEvent::PlayerAssigned {
+                id: 9,
+                class: 1,
+                name: b"Sage".to_vec(),
+                position: Position { x: 5646, y: 5524 },
+            });
+            world
+        };
+        let wire = |world: &mut ClientWorld, bytes: Vec<u8>| {
+            let (event, consumed) = decode_world(&bytes).unwrap().unwrap();
+            assert_eq!(consumed, bytes.len());
+            world.apply(&event);
+            event
+        };
+        let tables = sample();
+        let belt = BeltParts::new(None, &tables);
+        let labels = Default::default();
+        let skills = (None, None);
+
+        // Level 3 joining with 0x1B saved XP anchors on LoadComplete, then accumulates kill XP and levels up.
+        let mut mid = assigned();
+        mid.apply(&WorldEvent::Attribute { id: 12, raw: 3 });
+        let join_xp = wire(&mut mid, d2gs_send::experience(3200, 0));
+        assert_eq!(join_xp, WorldEvent::ExperienceGain(3200));
+        assert_eq!(mid.hud.attributes.get(&13), None);
+        mid.apply(&WorldEvent::LoadComplete);
+        assert_eq!(mid.hud.attributes.get(&13), Some(&3200));
+        assert_eq!(mid.pending_exp_gain, 0);
+
+        let before_kill = Snapshot { hud: mid.hud.clone(), ..Default::default() };
+        let sheet_before = character_sheet(&before_kill, &tables, &skills);
+        assert_eq!(sheet_before.experience, Some(3200));
+        assert!(sheet_before.level_progress().is_some_and(|p| (p - (1700.0 / 2250.0)).abs() < 1e-6));
+        let hud_before = lower_hud(&before_kill, &tables, &belt, &labels, OpenPanels::default());
+        assert_eq!(hud_before.experience_points, Some([3200, 3750]));
+
+        let kill_xp = wire(&mut mid, d2gs_send::experience(4100, 3200));
+        assert_eq!(kill_xp, WorldEvent::ExperienceGain(900));
+        mid.apply(&WorldEvent::Attribute { id: 12, raw: 4 });
+        assert_eq!(mid.hud.attributes.get(&13), Some(&4100));
+        let after_level = Snapshot { hud: mid.hud.clone(), ..Default::default() };
+        let sheet_after = character_sheet(&after_level, &tables, &skills);
+        assert_eq!(sheet_after.level, Some(4));
+        assert_eq!(sheet_after.experience, Some(4100));
+        assert_eq!(sheet_after.level_progress(), Some(1.0));
+
+        // Act-switch LoadComplete leaves already-anchored XP untouched.
+        mid.apply(&WorldEvent::UnloadComplete);
+        mid.apply(&WorldEvent::ActLoaded { act: 1, seed: 1, area: 40 });
+        mid.apply(&WorldEvent::LoadComplete);
+        assert_eq!(mid.hud.attributes.get(&13), Some(&4100));
+        assert_eq!(mid.pending_exp_gain, 0);
+
+        // Pre-LoadComplete 0x1A arriving before stat 12 anchors cleanly on LoadComplete.
+        let mut byte_join = assigned();
+        let join_byte = wire(&mut byte_join, d2gs_send::experience(200, 0));
+        assert_eq!(join_byte, WorldEvent::ExperienceGain(200));
+        byte_join.apply(&WorldEvent::Attribute { id: 12, raw: 2 });
+        assert_eq!(byte_join.hud.attributes.get(&13), None);
+        byte_join.apply(&WorldEvent::LoadComplete);
+        assert_eq!(byte_join.hud.attributes.get(&13), Some(&200));
+        assert_eq!(byte_join.pending_exp_gain, 0);
+
+        // 0x1B boundary (65534) anchors on LoadComplete; 0x1C boundary (65535) anchors immediately.
+        let mut word_max = assigned();
+        word_max.apply(&WorldEvent::Attribute { id: 12, raw: 8 });
+        assert_eq!(wire(&mut word_max, d2gs_send::experience(65_534, 0)), WorldEvent::ExperienceGain(65_534));
+        assert_eq!(word_max.hud.attributes.get(&13), None);
+        word_max.apply(&WorldEvent::LoadComplete);
+        assert_eq!(word_max.hud.attributes.get(&13), Some(&65_534));
+        assert_eq!(word_max.pending_exp_gain, 0);
+
+        let mut dword_min = assigned();
+        dword_min.apply(&WorldEvent::Attribute { id: 12, raw: 8 });
+        assert_eq!(
+            wire(&mut dword_min, d2gs_send::experience(65_535, 0)),
+            WorldEvent::Attribute { id: 13, raw: 65_535 },
+        );
+        assert_eq!(dword_min.hud.attributes.get(&13), Some(&65_535));
+        assert_eq!(dword_min.pending_exp_gain, 0);
+        dword_min.apply(&WorldEvent::LoadComplete);
+        assert_eq!(dword_min.hud.attributes.get(&13), Some(&65_535));
+
+        // Post-LoadComplete 0x1C replaces an anchored join delta without double-adding it.
+        let mut override_after = assigned();
+        override_after.apply(&WorldEvent::Attribute { id: 12, raw: 3 });
+        wire(&mut override_after, d2gs_send::experience(3200, 0));
+        override_after.apply(&WorldEvent::LoadComplete);
+        assert_eq!(override_after.hud.attributes.get(&13), Some(&3200));
+        wire(&mut override_after, d2gs_send::experience(70_000, 0));
+        assert_eq!(override_after.hud.attributes.get(&13), Some(&70_000));
+        assert_eq!(override_after.pending_exp_gain, 0);
+
+        // Fresh level 1 at 0 XP stays unset at LoadComplete and anchors on first kill.
+        let mut fresh_l1 = assigned();
+        fresh_l1.apply(&WorldEvent::Attribute { id: 12, raw: 1 });
+        fresh_l1.apply(&WorldEvent::LoadComplete);
+        assert_eq!(fresh_l1.hud.attributes.get(&13), None);
+        assert_eq!(fresh_l1.pending_exp_gain, 0);
+        fresh_l1.apply(&WorldEvent::ExperienceGain(40));
+        assert_eq!(fresh_l1.hud.attributes.get(&13), Some(&40));
+
+        // A second LoadComplete during an act switch never promotes a post-load kill delta when stat 13 was never anchored.
+        let mut unanchored = assigned();
+        unanchored.apply(&WorldEvent::Attribute { id: 12, raw: 50 });
+        unanchored.apply(&WorldEvent::LoadComplete);
+        assert_eq!(unanchored.hud.attributes.get(&13), None);
+        unanchored.apply(&WorldEvent::ExperienceGain(75));
+        unanchored.apply(&WorldEvent::UnloadComplete);
+        unanchored.apply(&WorldEvent::ActLoaded { act: 1, seed: 1, area: 40 });
+        unanchored.apply(&WorldEvent::LoadComplete);
+        assert_eq!(unanchored.hud.attributes.get(&13), None);
+        assert_eq!(unanchored.pending_exp_gain, 75);
+    }
+
+    #[test]
     fn wire_s2c21_retires_only_the_confirmed_permanent_hand() {
         use d2_gs::skill_packets::SkillPacket;
 
@@ -1395,7 +1517,17 @@ impl ClientWorld {
             // The first 0x04 after the local 0x59 without a 0x94 proves a newbie join: no class skill learned
             // (d2_gs::skill_packets module note).
             WorldEvent::LoadComplete => {
+                let first_join_load = !self.hand_join_complete && self.player_id.is_some();
                 self.hand_join_complete |= self.player_id.is_some();
+                // D2GS sends saved join XP in 1..=0xFFFE as 0x1A/0x1B deltas from zero; anchor them once initial load completes.
+                if first_join_load
+                    && exp_tracking_on()
+                    && !self.hud.attributes.contains_key(&13)
+                    && self.pending_exp_gain > 0
+                {
+                    let pending = std::mem::take(&mut self.pending_exp_gain);
+                    self.hud.attributes.insert(13, pending);
+                }
                 self.items.confirm_inventory_loaded();
                 if self.skills.on_load_complete() {
                     eprintln!("skills: new character, no skill learned (no skill list before the load completed)");
