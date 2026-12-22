@@ -128,11 +128,66 @@ use crate::world_feed::{CommandInbox, UnitCommand, WorldIdentity};
 /// `PRIME_LIMIT`). The pipelines and windows the first frames create are then made on this thread, not in
 /// window-thread frames (a first start of a new build on a PC: 6-7 s single frames on the window thread).
 /// `D2R_CLIENT_PRIME_ON_OPEN=0`: no priming here, the window's frames prime as before.
+fn on_health_error(msg: &str) {
+    use d2r_client_core::diag::{self, Category, Level};
+    let clean = msg.replace(['\r', '\n'], " ");
+    diag::emit_stderr(Category::Gpu, Level::Error, &format!("906HEALTH {clean}"));
+    if diag::perf_log::is_enabled() {
+        diag::perf_log::write_line(format!(
+            "{} +{}ms EVENT 906HEALTH {clean}",
+            diag::utc_iso_now(),
+            diag::uptime_ms(),
+        ));
+    }
+}
+
+fn install_health_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        d2r_render::world_host::scene::Health::set_hook(on_health_error);
+    });
+}
+
+const PORTAL_ANOMALY_MAX_SUBTILES: f32 = 25.0;
+
+fn portal_in_visible_frustum(pos: [f32; 2], focus: [f32; 2], vp: &[f32; 16]) -> bool {
+    let inv_subtile = 1.0 / d2r_game::units::HD_UNITS_PER_SUBTILE;
+    let dx_sub = (pos[0] - focus[0]) * inv_subtile;
+    let dz_sub = (pos[1] - focus[1]) * inv_subtile;
+    if dx_sub * dx_sub + dz_sub * dz_sub > PORTAL_ANOMALY_MAX_SUBTILES * PORTAL_ANOMALY_MAX_SUBTILES {
+        return false;
+    }
+    let [px, py, pz, pw] = d2r_render::map_viewer::transform([pos[0], 0.0, pos[1], 1.0], vp);
+    if ![px, py, pz, pw].into_iter().all(f32::is_finite) || pw <= 0.0 || pz < 0.0 || pz > pw {
+        return false;
+    }
+    let [fx, fy, _, fw] = d2r_render::map_viewer::transform([focus[0], 0.0, focus[1], 1.0], vp);
+    if ![fx, fy, fw].into_iter().all(f32::is_finite) || fw <= 0.0 {
+        return false;
+    }
+    let ndc_x = px / pw - fx / fw;
+    let ndc_y = py / pw - fy / fw;
+    ndc_x.abs() <= 0.95 && ndc_y.abs() <= 0.95
+}
+
+fn emit_perf_event(tag: &str, detail: &str) {
+    use d2r_client_core::diag;
+    if diag::perf_log::is_enabled() {
+        let clean = detail.replace(['\r', '\n'], " ");
+        diag::perf_log::write_line(format!(
+            "{} +{}ms EVENT {tag} {clean}",
+            diag::utc_iso_now(),
+            diag::uptime_ms(),
+        ));
+    }
+}
+
 #[cfg(d2r_world_host)]
 fn open_host(open: WorldOpenOptions, prime: Option<Prime>, inputs: crate::world_pointer::ObjectInput,
     ticket: Option<crate::realm_ui::game_lease::WorldTicket>,
 ) -> Result<Box<dyn GroundWorldHost + Send>, String> {
     use d2r_render::world_host::client::WorldScene;
+    install_health_hook();
     // The confirmed hero's avatar loads beside the scene build
     let class = prime.as_ref().and_then(|p| p.hero).map(|h| h.class);
     // Start loading Held + Items beside Scene::new (~2.6 s earlier than priming)
@@ -160,7 +215,14 @@ fn open_host(open: WorldOpenOptions, prime: Option<Prime>, inputs: crate::world_
         .map(|a| d2r_render::world_frame::WorldKind { monstats: a.monstats.into(), hd_token: a.hd_dir.into() })
         .collect();
     match host.install_monsters(&kinds, d2r_render::map_monsters::DRAW_UNITS_MAX as u32) {
-        Ok(m) => eprintln!("world monsters loaded {:?}, withheld {:?}, without human approval {:?}", m.loaded, m.withheld, m.unapproved),
+        Ok(m) => {
+            eprintln!("world monsters loaded {:?}, withheld {:?}, without human approval {:?}", m.loaded, m.withheld, m.unapproved);
+            if !m.withheld.is_empty() {
+                let msg = format!("monsters withheld: {:?}", m.withheld);
+                d2r_client_core::diag::record(d2r_client_core::diag::Category::Gpu, d2r_client_core::diag::Level::Warn, &msg);
+                emit_perf_event("monsters_withheld", &msg);
+            }
+        }
         Err(e) => eprintln!("world monsters not loaded: {e}"),
     }
     // Every monster kind of the plan levels starts loading now, off the frame thread, so the units the server
@@ -844,22 +906,35 @@ pub(super) struct DeferredAcquire {
     pub(super) failed: Option<(wgpu::CurrentSurfaceTexture, Option<String>)>,
     pub(super) t_pre_acq: Option<std::time::Instant>,
     pub(super) t_acq: Option<std::time::Instant>,
+    pub(super) acq_duration: Option<std::time::Duration>,
+    pub(super) deferred_ran: bool,
 }
 
 impl DeferredAcquire {
     pub(super) fn new(scoped: bool) -> Self {
-        Self { scoped, frame: None, failed: None, t_pre_acq: None, t_acq: None }
+        Self { scoped, frame: None, failed: None, t_pre_acq: None, t_acq: None, acq_duration: None, deferred_ran: false }
     }
 
-    pub(super) fn with_frame(frame: wgpu::SurfaceTexture, current: bool, t_pre_acq: Option<std::time::Instant>, t_acq: Option<std::time::Instant>) -> Self {
-        Self { scoped: false, frame: Some((frame, current)), failed: None, t_pre_acq, t_acq }
+    pub(super) fn with_frame(
+        frame: wgpu::SurfaceTexture,
+        current: bool,
+        t_pre_acq: Option<std::time::Instant>,
+        t_acq: Option<std::time::Instant>,
+        acq_duration: Option<std::time::Duration>,
+    ) -> Self {
+        Self { scoped: false, frame: Some((frame, current)), failed: None, t_pre_acq, t_acq, acq_duration, deferred_ran: false }
     }
 
     pub(super) fn acquire(&mut self, surface: &wgpu::Surface<'_>, device: &wgpu::Device) -> Option<&wgpu::Texture> {
         if self.frame.is_none() && self.failed.is_none() {
+            let t0 = d2r_client_core::diag::perf_log::is_enabled().then(std::time::Instant::now);
             self.t_pre_acq = super::ui_frame_trace_now();
             let (acquired, err) = crate::surface::acquire_fast(surface, device, self.scoped);
             self.t_acq = super::ui_frame_trace_now();
+            if let Some(t0) = t0 {
+                self.acq_duration = Some(t0.elapsed());
+                self.deferred_ran = true;
+            }
             match acquired {
                 wgpu::CurrentSurfaceTexture::Success(t) => self.frame = Some((t, true)),
                 wgpu::CurrentSurfaceTexture::Suboptimal(t) => self.frame = Some((t, false)),
@@ -1272,6 +1347,12 @@ pub(super) struct WorldView {
     last_hero_motion: Option<d2r_render::locomotion::HeroMotion>,
     last_hero_life: Option<crate::play::movement::LifeState>,
     last_other_players: Vec<d2r_render::world_frame::OtherPlayer>,
+    anomaly_frames: u32,
+    anomaly_area: Option<(u8, u16)>,
+    portal_missing_checks: std::collections::HashMap<u64, u8>,
+    portal_anomalies_logged: std::collections::HashSet<u64>,
+    area_missing_logged: bool,
+    area_withheld_logged: bool,
 }
 
 /// How long after an item first appears a trailing drop source can still make it
@@ -1618,6 +1699,7 @@ impl App {
     /// Opens the scene after the server confirms the act, the player's placement and level, and the difficulty.
     /// Returns true when the window was rebuilt on the host's device.
     pub(super) fn attach_world(&mut self) -> Result<bool, PresentationError> {
+        install_health_hook();
         let units = self.config.world_units.clone();
         let (Some(g), Some(ui)) = (self.gfx.as_mut(), self.ui.as_ref()) else {
             return Ok(false);
@@ -1703,6 +1785,9 @@ impl App {
                     LevelChange::Refused(e) => {
                         if !v.level_logged {
                             eprintln!("d2r-client world: the server loaded {identity:?}; the open world {:?} stays: {e}", v.identity);
+                            let msg = format!("level_change refused: {e}");
+                            d2r_client_core::diag::record(d2r_client_core::diag::Category::Portal, d2r_client_core::diag::Level::Warn, &msg);
+                            emit_perf_event("portal_refused", &msg);
                             v.level_logged = true;
                         }
                         // The named world has no eligible host. Drop only its commands; a newer reset stays queued.
@@ -1884,7 +1969,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new() };
+        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new(), anomaly_frames: 0, anomaly_area: None, portal_missing_checks: Default::default(), portal_anomalies_logged: Default::default(), area_missing_logged: false, area_withheld_logged: false };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(mut gfx) => {
                 gfx.window_state.sync_occluded(self.occluded);
@@ -2243,6 +2328,7 @@ pub(super) struct WorldDraw {
     pub entry_ready: Option<(u64, bool)>,
     /// The loading screen may end on this frame (`reveal`): the world was revealed on a complete frame.
     pub revealed: bool,
+    pub telemetry: Option<d2r_render::world_frame::WorldFrameTelemetry>,
 }
 
 // Reveal timeout uncovers the world even if the player avatar look is withheld.
@@ -2415,6 +2501,7 @@ impl Gfx {
     fn with_world(window: Arc<Window>, mut world: WorldView,
         #[cfg(d2r_world_host)] lease: Option<&crate::realm_ui::game_lease::GameLease>,
     ) -> Result<Self, (PresentationError, WorldView)> {
+        install_health_hook();
         let surface_parts = (|| -> Result<_, PresentationError> {
             let (instance, device, queue) = world.host.device();
             let (instance, device, queue) = (instance.clone(), device.clone(), queue.clone());
@@ -2440,6 +2527,10 @@ impl Gfx {
             #[cfg(not(d2r_world_host))]
             let adapter = standalone_adapter()?;
             let (shown, drawn) = (adapter.get_info(), device.adapter_info());
+            d2r_client_core::diag::update_context(|ctx| {
+                ctx.gpu_adapter = drawn.name.clone();
+                ctx.gpu_backend = format!("{:?}", drawn.backend);
+            });
             if shown.name != drawn.name || shown.backend != drawn.backend {
                 return Err(PresentationError(format!(
                     "world: the surface adapter {} ({:?}) is not the world device's {} ({:?})",
@@ -2942,6 +3033,7 @@ impl Gfx {
                     #[cfg(d2r_world_host)]
                     entry_ready: None,
                     revealed: true,
+                    telemetry: None,
                 });
             }
             world.legacy_target = None;
@@ -3035,6 +3127,9 @@ impl Gfx {
             Err(e) => {
                 if !world.frame_logged {
                     eprintln!("d2r-client world: frame failed (logged once): {e}");
+                    let msg = format!("world_frame failed: {e}");
+                    d2r_client_core::diag::record(d2r_client_core::diag::Category::Gpu, d2r_client_core::diag::Level::Error, &msg);
+                    emit_perf_event("world_frame_error", &msg);
                     world.frame_logged = true;
                 }
                 // loadperf dynfix: a sticky device health error fails every later frame; show it on the
@@ -3094,6 +3189,76 @@ impl Gfx {
         });
         let bounds = bounds_ready.then(|| {
             let raw_objects = world.objects.drawn(world.host.object_bounds());
+            if world.ready && resident && d2r_client_core::diag::perf_log::is_enabled() {
+                world.anomaly_frames = world.anomaly_frames.wrapping_add(1);
+                if world.anomaly_frames % 30 == 0 {
+                    let area_id = current_level.unwrap_or(world.identity.area);
+                    let area_key = (world.identity.act, area_id);
+                    if world.anomaly_area != Some(area_key) {
+                        world.anomaly_area = Some(area_key);
+                        world.area_missing_logged = false;
+                        world.area_withheld_logged = false;
+                        world.portal_missing_checks.clear();
+                        world.portal_anomalies_logged.clear();
+                    }
+                    if frame.telemetry.onscreen_missing > 0 && !world.area_missing_logged {
+                        world.area_missing_logged = true;
+                        let msg = format!(
+                            "onscreen_missing={} uploads_pending={} act={} area={}",
+                            frame.telemetry.onscreen_missing,
+                            frame.telemetry.uploads_pending,
+                            u32::from(world.identity.act) + 1,
+                            area_id,
+                        );
+                        d2r_client_core::diag::record(d2r_client_core::diag::Category::Gpu, d2r_client_core::diag::Level::Warn, &msg);
+                        emit_perf_event("onscreen_missing", &msg);
+                    }
+                    if !world.area_withheld_logged {
+                        let withheld = world.host.unit_stage().held.get(&d2r_render::world_frame::UnitHeld::KindNotLoaded).copied().unwrap_or(0);
+                        if withheld > 0 {
+                            world.area_withheld_logged = true;
+                            let msg = format!(
+                                "withheld_units={withheld} act={} area={}",
+                                u32::from(world.identity.act) + 1,
+                                area_id,
+                            );
+                            d2r_client_core::diag::record(d2r_client_core::diag::Category::Gpu, d2r_client_core::diag::Level::Warn, &msg);
+                            emit_perf_event("withheld_units", &msg);
+                        }
+                    }
+                    world.portal_missing_checks.retain(|k, _| world.object_positions.contains_key(k));
+                    let vp = world.host.view_projection();
+                    let portal_frame = source.frame();
+                    for region in &portal_frame.regions {
+                        if region.warp {
+                            continue;
+                        }
+                        let Some(key) = region.key.supplier_key() else { continue };
+                        let Some(&pos) = world.object_positions.get(&key) else { continue };
+                        if !portal_in_visible_frustum(pos, focus, &vp) {
+                            continue;
+                        }
+                        if raw_objects.iter().any(|(drawn, _)| *drawn == key) {
+                            world.portal_missing_checks.remove(&key);
+                        } else if !world.portal_anomalies_logged.contains(&key) {
+                            let checks = world.portal_missing_checks.entry(key).or_insert(0);
+                            *checks = checks.saturating_add(1);
+                            if *checks >= 2 {
+                                world.portal_anomalies_logged.insert(key);
+                                world.portal_missing_checks.remove(&key);
+                                let label = region.label.as_ref().map_or("-", |(_, s)| s.as_str());
+                                let msg = format!(
+                                    "portal undrawn key={key:#x} act={} area={} label={label}",
+                                    u32::from(world.identity.act) + 1,
+                                    area_id,
+                                );
+                                d2r_client_core::diag::record(d2r_client_core::diag::Category::Portal, d2r_client_core::diag::Level::Warn, &msg);
+                                emit_perf_event("portal_undrawn", &msg);
+                            }
+                        }
+                    }
+                }
+            }
             let objects: Vec<(u64, [f32; 4])> = raw_objects.iter().map(|&(k, r)| (k, map_rect(r))).collect();
             let hidden_doors = if hidden_door_frame(frame.presented, resident, revealed,
                 crate::ui::spawn_waiting(), refused.is_some())
@@ -3172,7 +3337,7 @@ impl Gfx {
             Some(CopiedScene { frame: frame.frame, sample, body_owner, npc_ticket_and_source,
                 world: world.identity, confirmed_hero, surface_image, source: source.clone() })
         });
-        Some(WorldDraw { copied_scene, settlement_sample, bounds, body_frame, war_cry_travel, #[cfg(d2r_world_host)] entry_ready, revealed })
+        Some(WorldDraw { copied_scene, settlement_sample, bounds, body_frame, war_cry_travel, #[cfg(d2r_world_host)] entry_ready, revealed, telemetry: Some(frame.telemetry) })
     }
 }
 
@@ -3964,5 +4129,21 @@ mod tests {
         let unsupported_mb = select_world_present_mode(Some("mailbox"), &fifo_only);
         assert_eq!(unsupported_mb, WorldPresentChoice::Unsupported(wgpu::PresentMode::Mailbox));
         assert_eq!(unsupported_mb.mode(), wgpu::PresentMode::Fifo);
+    }
+
+    #[test]
+    fn portal_anomaly_frustum_rejects_far_and_offscreen_portals() {
+        // Ortho column-major VP mapping +/-40 HD units in X and +/-24 HD units in Z to NDC +/-1.
+        let vp = [
+            1.0 / 40.0, 0.0, 0.0, 0.0,
+            0.0, 1.0 / 24.0, 0.0, 0.0,
+            0.0, 1.0 / 24.0, 0.0, 0.0,
+            0.0, 0.0, 0.5, 1.0,
+        ];
+        let focus = [0.0, 0.0];
+        assert!(portal_in_visible_frustum([10.0, 6.0], focus, &vp));
+        assert!(!portal_in_visible_frustum([60.0, 0.0], focus, &vp), "30 subtiles exceeds 25-subtile cap");
+        assert!(!portal_in_visible_frustum([0.0, 30.0], focus, &vp), "15 subtiles in Z falls outside vertical frustum");
+        assert!(!portal_in_visible_frustum([0.0, 0.0], focus, &[0.0; 16]), "degenerate zero VP rejected");
     }
 }

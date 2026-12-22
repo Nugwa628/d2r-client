@@ -6,6 +6,7 @@
 //! and the window parts the library modules use live in `play` and `presentation::window` here; play.rs and
 //! window.rs re-export them under their old paths.
 
+pub mod diag;
 pub mod ruleset;
 pub mod realm_proof;
 pub mod mods;

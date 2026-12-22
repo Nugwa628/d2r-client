@@ -3259,6 +3259,10 @@ struct App {
     extent_reopen: Option<[u32; 2]>,
     /// Tracks world area enter/leave and frame ticks for mod lifecycle hooks (zero overhead unmodded).
     mod_lifecycle: crate::mods::WorldLifecycleTracker,
+    perf_window: PerfWindow,
+    perf_header_key: Option<PerfHeaderKey>,
+    last_diag_area: Option<(u32, u32)>,
+    last_diag_display_key: Option<(u32, u32, wgpu::PresentMode)>,
 }
 
 #[derive(Clone, Copy)]
@@ -4119,6 +4123,10 @@ impl App {
             #[cfg(d2r_world_host)]
             surface_replacements: Vec::new(),
             mod_lifecycle: crate::mods::WorldLifecycleTracker::new(),
+            perf_window: PerfWindow::new(perf_log_interval()),
+            perf_header_key: None,
+            last_diag_area: None,
+            last_diag_display_key: None,
         }
     }
 
@@ -4138,6 +4146,31 @@ impl App {
             let act = snapshot.world_identity.map_or(0, |w| w.act);
             let difficulty = snapshot.difficulty.unwrap_or(0).min(usize::from(u8::MAX)) as u8;
             self.mod_lifecycle.on_world_snapshot(area_id, act, difficulty);
+            if let Some(area) = area_id {
+                let act_num = snapshot.world_identity.map_or(0, |w| u32::from(w.act) + 1);
+                if self.last_diag_area != Some((act_num, area)) {
+                    self.last_diag_area = Some((act_num, area));
+                    let name = ui.tables.level_name(area as u16).unwrap_or("");
+                    self.perf_window.set_area(act_num, area, name);
+                    d2r_client_core::diag::set_area(act_num, area, name);
+                    let msg = format!("act={act_num} area={area} name={name}");
+                    d2r_client_core::diag::record(
+                        d2r_client_core::diag::Category::Area,
+                        d2r_client_core::diag::Level::Info,
+                        &msg,
+                    );
+                    if d2r_client_core::diag::perf_log::is_enabled() {
+                        d2r_client_core::diag::perf_log::write_line(format!(
+                            "{} +{}ms EVENT area_change {msg}",
+                            d2r_client_core::diag::utc_iso_now(),
+                            d2r_client_core::diag::uptime_ms(),
+                        ));
+                    }
+                }
+            } else if self.last_diag_area.is_some() {
+                self.last_diag_area = None;
+                self.perf_window.set_area(0, 0, "");
+            }
             ui.accept_snapshot(snapshot);
             #[cfg(feature = "world")]
             if ui.ground_sample().is_none() && let Some(gfx) = &mut self.gfx {
@@ -4292,6 +4325,7 @@ impl App {
         let mut ui_window = crate::ui::Window::default();
         ui_window.cursor.set_legacy_mode(initial_legacy_active);
         ui_window.keys_seen = Some(overlay.options.bindings().slots.clone());
+        ui_window.live.sync_diag_logs(&overlay.options.store);
         Ok(UiState {
             chronicle: Default::default(),
             #[cfg(d2r_world_host)]
@@ -4553,6 +4587,12 @@ impl App {
         let (Some(g), Some(ui)) = (self.gfx.as_mut(), self.ui.as_mut()) else {
             return Ok(());
         };
+        let perf_on = d2r_client_core::diag::perf_log::is_enabled();
+        if !perf_on && self.perf_window.was_active() {
+            self.perf_window.reset();
+            self.perf_header_key = None;
+        }
+        let t_perf_draw0 = perf_on.then(Instant::now);
         trace::begin();
         self.mod_lifecycle.on_frame_tick(Instant::now());
         let t_draw0 = ui_frame_trace_now();
@@ -4560,6 +4600,26 @@ impl App {
         let reconfigured = ui.ui.live.window_rows(&mut ui.overlay, &g.window, &g.surface, &g.device, &mut g.config); // VSync, Display Mode, VRAM bar
         if reconfigured {
             self.surface_healthy = false;
+        }
+        let disp_key = (g.config.width, g.config.height, g.config.present_mode);
+        if self.last_diag_display_key != Some(disp_key) {
+            self.last_diag_display_key = Some(disp_key);
+            let mode = ui
+                .overlay
+                .options
+                .store
+                .read()
+                .ok()
+                .map(|s| d2r_ui::options::store::display::WindowMode::from_store(&s));
+            d2r_client_core::diag::update_context(|ctx| {
+                ctx.display_mode = match mode {
+                    Some(m) => format!("{}x{} {m:?} {:?}", g.config.width, g.config.height, g.config.present_mode),
+                    None => format!("{}x{} {:?}", g.config.width, g.config.height, g.config.present_mode),
+                };
+            });
+        }
+        if perf_on && (!self.perf_window.was_active() || self.perf_header_key.as_ref().is_none_or(|k| k.device_epoch != g.device_epoch)) {
+            sync_perf_header(&mut self.perf_header_key, g, ui, false);
         }
         if !crate::surface::extent_valid(g.config.width, g.config.height) || !g.window_state.frame_visible() {
             return Ok(());
@@ -4574,12 +4634,14 @@ impl App {
         ) {
             world_host::DeferredAcquire::new(acquire_scoped)
         } else {
+            let t_perf_acq0 = perf_on.then(Instant::now);
             let t_pre = ui_frame_trace_now();
             let (acquired, acquire_error) = crate::surface::acquire_fast(&g.surface, &g.device, acquire_scoped);
             let t_post = ui_frame_trace_now();
+            let acq_dur = t_perf_acq0.map(|t| t.elapsed());
             match acquired {
-                wgpu::CurrentSurfaceTexture::Success(t) => world_host::DeferredAcquire::with_frame(t, true, t_pre, t_post),
-                wgpu::CurrentSurfaceTexture::Suboptimal(t) => world_host::DeferredAcquire::with_frame(t, false, t_pre, t_post),
+                wgpu::CurrentSurfaceTexture::Success(t) => world_host::DeferredAcquire::with_frame(t, true, t_pre, t_post, acq_dur),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => world_host::DeferredAcquire::with_frame(t, false, t_pre, t_post, acq_dur),
                 other => {
                     return handle_acquire_failure(
                         other, acquire_error, input_ready, g, ui, &self.config,
@@ -4589,13 +4651,15 @@ impl App {
             }
         };
         #[cfg(not(feature = "world"))]
-        let (frame, _surface_current, t_pre_acq, t_acq) = {
+        let (frame, _surface_current, t_pre_acq, t_acq, perf_acq_ms) = {
+            let t_perf_acq0 = perf_on.then(Instant::now);
             let t_pre = ui_frame_trace_now();
             let (acquired, acquire_error) = crate::surface::acquire_fast(&g.surface, &g.device, acquire_scoped);
             let t_post = ui_frame_trace_now();
+            let acq_ms = t_perf_acq0.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
             match acquired {
-                wgpu::CurrentSurfaceTexture::Success(t) => (t, true, t_pre, t_post),
-                wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, false, t_pre, t_post),
+                wgpu::CurrentSurfaceTexture::Success(t) => (t, true, t_pre, t_post, acq_ms),
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, false, t_pre, t_post, acq_ms),
                 other => {
                     return handle_acquire_failure(
                         other, acquire_error, input_ready, g, ui, &self.config,
@@ -4606,9 +4670,11 @@ impl App {
         };
         #[cfg(not(feature = "world"))]
         {
-            if let Some(loss) = self.surface_loss.take() {
+            if let Some(mut loss) = self.surface_loss.take() {
+                let now = Instant::now();
+                loss.record_recovery(now);
                 eprintln!("d2r-client presentation pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
-                    loss.elapsed(Instant::now()).as_millis(), loss.tries());
+                    loss.elapsed(now).as_millis(), loss.tries());
             }
             self.surface_healthy = true;
             self.surface_occluded = false;
@@ -4661,7 +4727,7 @@ impl App {
         // frame come from what it drew (`super::world_view`, grassref rule) and serve only this frame's press and
         // hover. No host: the cleared frame, and only the offline `=pick` fixture's snapshot picks.
         #[cfg(feature = "world")]
-        let (world, motion_sample) = {
+        let (world, motion_sample, t_perf_world0, t_perf_world1, deferred_acq_in_world) = {
             // The predicted focus of this frame (`play::movement`), else the server position.
             // ZIP 44 (`D2R_PANEL_VIEWPORT_SHIFT`): shift the camera focus horizontally when one side panel is
             // open while keeping `predicted_hero` at the hero's unshifted subtile.
@@ -4758,6 +4824,7 @@ impl App {
             let frame_cursor_px = (ui.cursor[0] >= 0.0 && ui.cursor[1] >= 0.0).then(|| {
                 super::world_view::frame_cursor(ui.cursor, [win_sz.width, win_sz.height], [w, h])
             });
+            let t_perf_world0 = perf_on.then(Instant::now);
             let world = g.world_frame(
                 ui.snapshot.world_identity,
                 &ui.snapshot.object_input,
@@ -4784,6 +4851,8 @@ impl App {
                 ui.snapshot.world_level,
                 frame_cursor_px,
             );
+            let t_perf_world1 = perf_on.then(Instant::now);
+            let deferred_acq_in_world = deferred_acquire.deferred_ran;
             ui.world_legacy_ui_mode = if legacy_opts.active { g.legacy_ui_mode() } else { None };
             ui.world_legacy_ui_inputs = ui
                 .world_legacy_ui_mode
@@ -4791,10 +4860,10 @@ impl App {
             if let Some(feed) = &self.config.world_casts {
                 feed.publish_fitted(world.as_ref().and_then(|_| g.fitted_whirlwind()));
             }
-            (world, motion_sample)
+            (world, motion_sample, t_perf_world0, t_perf_world1, deferred_acq_in_world)
         };
         #[cfg(feature = "world")]
-        let (frame, _surface_current, t_pre_acq, t_acq) = {
+        let (frame, _surface_current, t_pre_acq, t_acq, perf_acq_ms) = {
             if deferred_acquire.frame.is_none() && deferred_acquire.failed.is_none() {
                 let _ = deferred_acquire.acquire(&g.surface, &g.device);
             }
@@ -4805,14 +4874,17 @@ impl App {
                 );
             }
             let (frame, current) = deferred_acquire.frame.take().expect("swapchain frame acquired");
-            if let Some(loss) = self.surface_loss.take() {
+            if let Some(mut loss) = self.surface_loss.take() {
+                let now = Instant::now();
+                loss.record_recovery(now);
                 eprintln!("d2r-client presentation pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
-                    loss.elapsed(Instant::now()).as_millis(), loss.tries());
+                    loss.elapsed(now).as_millis(), loss.tries());
             }
             self.surface_healthy = true;
             self.surface_occluded = false;
             trace::mark(trace::Mark::Acquired);
-            (frame, current, deferred_acquire.t_pre_acq, deferred_acquire.t_acq)
+            let acq_ms = deferred_acquire.acq_duration.map_or(0.0, |d| d.as_secs_f32() * 1000.0);
+            (frame, current, deferred_acquire.t_pre_acq, deferred_acquire.t_acq, acq_ms)
         };
         #[cfg(d2r_world_host)]
         let entry_world = world.as_ref().and_then(|frame| {
@@ -4830,11 +4902,17 @@ impl App {
         #[cfg(not(feature = "world"))]
         let world_revealed = false;
         #[cfg(feature = "world")]
-        let (world_drawn, world_bounds, body_frame, copied_scene) = world.map_or((false, None, None, None), |draw| {
-            (true, draw.bounds, draw.body_frame, draw.copied_scene)
+        let (world_drawn, world_bounds, body_frame, copied_scene, world_telemetry) = world.map_or((false, None, None, None, None), |draw| {
+            (true, draw.bounds, draw.body_frame, draw.copied_scene, draw.telemetry)
         });
         #[cfg(not(feature = "world"))]
         let (world_drawn, world_bounds) = (false, None::<super::world_view::FrameBounds>);
+        let perf_mon_count = world_bounds
+            .as_ref()
+            .map(|b| b.units.len() as u32)
+            .or_else(|| ui.snapshot.world_pointer.as_ref().map(|p| p.units.len() as u32))
+            .unwrap_or(0);
+        let t_perf_ui0 = perf_on.then(Instant::now);
         #[cfg(feature = "world")]
         let first_world = !input_ready && world_bounds.is_some() && g.attached_world_ready();
         #[cfg(d2r_world_host)]
@@ -5018,10 +5096,62 @@ impl App {
         world_host::finish_ui();
         trace::mark(trace::Mark::Submitted);
         let t_ui_gpu = ui_frame_trace_now();
+        let t_perf_ui_end = perf_on.then(Instant::now);
         let peer_extent_matches = [frame.texture.width(), frame.texture.height()] == [w, h];
         crate::display::pre_present_notify(&g.window, focus::window_focused(&g.window));
         g.queue.present(frame);
         let t_present = ui_frame_trace_now();
+        if perf_on && d2r_client_core::diag::perf_log::is_enabled() {
+            let now = Instant::now();
+            let cpu_ms = t_perf_draw0.zip(t_perf_ui_end).map_or(0.0, |(a, b)| b.saturating_duration_since(a).as_secs_f32() * 1000.0);
+            let ui_ms = t_perf_ui0.zip(t_perf_ui_end).map_or(0.0, |(a, b)| b.saturating_duration_since(a).as_secs_f32() * 1000.0);
+            let pres_ms = t_perf_ui_end.map_or(0.0, |a| now.saturating_duration_since(a).as_secs_f32() * 1000.0);
+            #[cfg(feature = "world")]
+            let world_ms = {
+                let raw = t_perf_world0.zip(t_perf_world1).map_or(0.0, |(a, b)| b.saturating_duration_since(a).as_secs_f32() * 1000.0);
+                if deferred_acq_in_world { (raw - perf_acq_ms).max(0.0) } else { raw }
+            };
+            #[cfg(not(feature = "world"))]
+            let world_ms = 0.0;
+            let mut sample = PerfFrameSample {
+                frame_dt_ms: 0.0,
+                cpu_ms,
+                acq_ms: perf_acq_ms,
+                world_ms,
+                ui_ms,
+                pres_ms,
+                world_drawn,
+                monsters: perf_mon_count,
+                missiles: None,
+                portals: ui.snapshot.wire.as_ref().map_or(0, |w| w.portals.len() as u32),
+                ping_ms: ui.snapshot.ping_ms,
+                ..Default::default()
+            };
+            #[cfg(feature = "world")]
+            if let Some(t) = world_telemetry {
+                sample.has_world_telemetry = true;
+                sample.t_stream_us = t.t_stream_us;
+                sample.t_stage_us = t.t_stage_us;
+                sample.t_encode_us = t.t_encode_us;
+                sample.t_submit_us = t.t_submit_us;
+                sample.gpu_us = t.gpu_us;
+                sample.model_draws = t.model_draws;
+                sample.foliage_draws = t.foliage_draws;
+                sample.particle_draws = t.particle_draws;
+                sample.point_lights = t.point_lights;
+                sample.onscreen_missing = t.onscreen_missing;
+                sample.uploads_pending = t.uploads_pending;
+            }
+            let flushed = self.perf_window.record_frame(
+                now,
+                sample,
+                || query_perf_vram_mb(&g.device),
+                d2r_client_core::diag::perf_log::write_line,
+            );
+            if flushed {
+                sync_perf_header(&mut self.perf_header_key, g, ui, true);
+            }
+        }
         #[cfg(d2r_world_host)]
         if direct_world && _surface_current && peer_extent_matches && world_drawn
             && !_covered && !self.occluded && self.stop_intent.is_none()
@@ -10570,9 +10700,13 @@ impl Gfx {
     ) -> Result<Self, PresentationError> {
         let size = window_state.inner_size();
         let [width, height] = [size.width.max(1), size.height.max(1)];
+        let info = adapter.get_info();
+        d2r_client_core::diag::update_context(|ctx| {
+            ctx.gpu_adapter = info.name.clone();
+            ctx.gpu_backend = format!("{:?}", info.backend);
+        });
         #[cfg(windows)]
         {
-            let info = adapter.get_info();
             eprintln!("d2r-client presentation: UI backend={:?} adapter={}", info.backend, info.name);
         }
         let mut config = surface
@@ -15009,6 +15143,579 @@ fn ui_frame_trace_record_outer(
             );
             *s = UiFrameTraceAcc { area, ..Default::default() };
         }
+    }
+}
+
+const PERF_WINDOW_CAP: usize = 512;
+const PERF_INTERVAL_DEFAULT_MS: u64 = 2000;
+const PERF_INTERVAL_MIN_MS: u64 = 500;
+const PERF_INTERVAL_MAX_MS: u64 = 10_000;
+const PERF_SPIKE_THRESHOLD_MS: f32 = 50.0;
+const PERF_SPIKE_MAX_PER_SEC: u32 = 5;
+
+fn perf_log_interval_ms_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(PERF_INTERVAL_DEFAULT_MS)
+        .clamp(PERF_INTERVAL_MIN_MS, PERF_INTERVAL_MAX_MS)
+}
+
+fn perf_log_interval() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(
+        *MS.get_or_init(|| perf_log_interval_ms_from(std::env::var("D2R_PERF_LOG_INTERVAL_MS").ok().as_deref())),
+    )
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PerfHeaderKey {
+    device_epoch: u64,
+    width: u32,
+    height: u32,
+    dpi_centi: u32,
+    present_mode: wgpu::PresentMode,
+    window_mode: d2r_ui::options::store::display::WindowMode,
+    resolution_scale: i64,
+    vsync: bool,
+    fg_cap: i64,
+    bg_cap: i64,
+    preset: &'static str,
+    shadow: String,
+    aa: String,
+    ao: String,
+    dlss: String,
+    perspective: bool,
+    legacy: bool,
+}
+
+fn build_perf_header(g: &Gfx, ui: &UiState) -> (PerfHeaderKey, String) {
+    use d2r_ui::options::store::{display, video};
+    let info = g.device.adapter_info();
+    let dpi = g.window.scale_factor();
+    let dpi_centi = (dpi * 100.0).round() as u32;
+    let s = ui.overlay.options.store.read().unwrap_or_else(|e| e.into_inner());
+    let window_mode = display::WindowMode::from_store(&s);
+    let resolution_scale = s.get_i64(display::ids::RESOLUTION_SCALE);
+    let vsync = s.get_bool(video::ids::VSYNC);
+    let fg_cap = s.get_i64(video::ids::FRAMERATE_CAP);
+    let bg_cap = s.get_i64(display::ids::BACKGROUND_FRAMERATE_CAP);
+    let preset = video::detect_graphics_preset(&s);
+    let shadow = s.get(video::ids::SHADOW_QUALITY).as_str().unwrap_or("-").to_owned();
+    let aa = s.get(video::ids::ANTI_ALIASING).as_str().unwrap_or("-").to_owned();
+    let ao = s.get(video::ids::AMBIENT_OCCLUSION).as_str().unwrap_or("-").to_owned();
+    let dlss = s.get(video::ids::DLSS_SR).as_str().unwrap_or("-").to_owned();
+    let perspective = s.get_bool(video::ids::PERSPECTIVE);
+    let legacy = display::LegacyVideoOptions::from_store(&s).active;
+    drop(s);
+    let key = PerfHeaderKey {
+        device_epoch: g.device_epoch,
+        width: g.config.width,
+        height: g.config.height,
+        dpi_centi,
+        present_mode: g.config.present_mode,
+        window_mode,
+        resolution_scale,
+        vsync,
+        fg_cap,
+        bg_cap,
+        preset,
+        shadow: shadow.clone(),
+        aa: aa.clone(),
+        ao: ao.clone(),
+        dlss: dlss.clone(),
+        perspective,
+        legacy,
+    };
+    let features = match (cfg!(feature = "world"), cfg!(feature = "quic")) {
+        (true, true) => "world,quic",
+        (true, false) => "world",
+        (false, true) => "quic",
+        (false, false) => "default",
+    };
+    let driver = if info.driver.is_empty() { "-" } else { info.driver.as_str() };
+    let driver_info = if info.driver_info.is_empty() { "-" } else { info.driver_info.as_str() };
+    let header = format!(
+        "# SESSION version={} os={}/{} features={features}\n\
+         # GPU adapter={} backend={:?} driver={driver} driver_info={driver_info}\n\
+         # DISPLAY size={}x{} dpi={dpi:.2} mode={window_mode:?} present={:?}\n\
+         # VIDEO preset={preset} scale={resolution_scale}% vsync={} fg_cap={fg_cap} bg_cap={bg_cap} shadow={shadow} aa={aa} ao={ao} dlss={dlss} persp={} legacy={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        info.name,
+        info.backend,
+        g.config.width,
+        g.config.height,
+        g.config.present_mode,
+        if vsync { "on" } else { "off" },
+        if perspective { "on" } else { "off" },
+        if legacy { "on" } else { "off" },
+    );
+    (key, header)
+}
+
+fn sync_perf_header(slot: &mut Option<PerfHeaderKey>, g: &Gfx, ui: &UiState, emit_change_event: bool) {
+    let (key, header) = build_perf_header(g, ui);
+    let changed = slot.as_ref() != Some(&key);
+    if !changed {
+        return;
+    }
+    let had_prev = slot.is_some();
+    *slot = Some(key.clone());
+    d2r_client_core::diag::perf_log::set_header(header);
+    if emit_change_event && had_prev && d2r_client_core::diag::perf_log::is_enabled() {
+        d2r_client_core::diag::perf_log::write_line(format!(
+            "{} +{}ms EVENT config_change size={}x{} mode={:?} present={:?} scale={}% vsync={} fg_cap={} preset={} shadow={} aa={} ao={} dlss={} legacy={}",
+            d2r_client_core::diag::utc_iso_now(),
+            d2r_client_core::diag::uptime_ms(),
+            key.width,
+            key.height,
+            key.window_mode,
+            key.present_mode,
+            key.resolution_scale,
+            if key.vsync { "on" } else { "off" },
+            key.fg_cap,
+            key.preset,
+            key.shadow,
+            key.aa,
+            key.ao,
+            key.dlss,
+            if key.legacy { "on" } else { "off" },
+        ));
+    }
+}
+
+#[cfg(feature = "world")]
+fn query_perf_vram_mb(device: &wgpu::Device) -> Option<(u32, u32)> {
+    use d2r_render::vram_tracking;
+    let bar = vram_tracking::query_bar_for(vram_tracking::adapter_key(device, &device.adapter_info()))?;
+    Some(((bar.usage / (1024 * 1024)) as u32, (bar.budget / (1024 * 1024)) as u32))
+}
+
+#[cfg(not(feature = "world"))]
+fn query_perf_vram_mb(_: &wgpu::Device) -> Option<(u32, u32)> {
+    None
+}
+
+#[derive(Clone, Copy, Default)]
+struct PerfFrameSample {
+    frame_dt_ms: f32,
+    cpu_ms: f32,
+    acq_ms: f32,
+    world_ms: f32,
+    ui_ms: f32,
+    pres_ms: f32,
+    world_drawn: bool,
+    has_world_telemetry: bool,
+    t_stream_us: u32,
+    t_stage_us: u32,
+    t_encode_us: u32,
+    t_submit_us: u32,
+    gpu_us: Option<u32>,
+    model_draws: u32,
+    foliage_draws: u32,
+    particle_draws: u32,
+    point_lights: u32,
+    onscreen_missing: u32,
+    uploads_pending: u32,
+    monsters: u32,
+    missiles: Option<u32>,
+    portals: u32,
+    ping_ms: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PerfPercentiles {
+    mean: f32,
+    p95: f32,
+    p99: f32,
+    max: f32,
+}
+
+struct PerfWindow {
+    active: bool,
+    interval: Duration,
+    window_start: Option<Instant>,
+    last_frame_at: Option<Instant>,
+    frame_ms: [f32; PERF_WINDOW_CAP],
+    sample_len: usize,
+    frame_count: u64,
+    frame_ms_sum: f64,
+    frame_ms_max: f32,
+    cpu_ms_sum: f64,
+    acq_ms_sum: f64,
+    world_ms_sum: f64,
+    world_drawn_frames: u64,
+    ui_ms_sum: f64,
+    pres_ms_sum: f64,
+    telemetry_frames: u64,
+    t_stream_us_sum: u64,
+    t_stage_us_sum: u64,
+    t_encode_us_sum: u64,
+    t_submit_us_sum: u64,
+    gpu_us_sum: u64,
+    gpu_frames: u64,
+    model_draws_sum: u64,
+    foliage_draws_sum: u64,
+    particle_draws_sum: u64,
+    point_lights_sum: u64,
+    onscreen_missing_max: u32,
+    uploads_pending_max: u32,
+    monsters_last: u32,
+    missiles_last: Option<u32>,
+    portals_last: u32,
+    ping_last: Option<u32>,
+    act: u32,
+    area_id: u32,
+    area_name: String,
+    spike_sec_start: Option<Instant>,
+    spike_sec_emitted: u32,
+    spike_suppressed: u64,
+}
+
+impl PerfWindow {
+    fn new(interval: Duration) -> Self {
+        Self {
+            active: false,
+            interval,
+            window_start: None,
+            last_frame_at: None,
+            frame_ms: [0.0; PERF_WINDOW_CAP],
+            sample_len: 0,
+            frame_count: 0,
+            frame_ms_sum: 0.0,
+            frame_ms_max: 0.0,
+            cpu_ms_sum: 0.0,
+            acq_ms_sum: 0.0,
+            world_ms_sum: 0.0,
+            world_drawn_frames: 0,
+            ui_ms_sum: 0.0,
+            pres_ms_sum: 0.0,
+            telemetry_frames: 0,
+            t_stream_us_sum: 0,
+            t_stage_us_sum: 0,
+            t_encode_us_sum: 0,
+            t_submit_us_sum: 0,
+            gpu_us_sum: 0,
+            gpu_frames: 0,
+            model_draws_sum: 0,
+            foliage_draws_sum: 0,
+            particle_draws_sum: 0,
+            point_lights_sum: 0,
+            onscreen_missing_max: 0,
+            uploads_pending_max: 0,
+            monsters_last: 0,
+            missiles_last: None,
+            portals_last: 0,
+            ping_last: None,
+            act: 0,
+            area_id: 0,
+            area_name: String::new(),
+            spike_sec_start: None,
+            spike_sec_emitted: 0,
+            spike_suppressed: 0,
+        }
+    }
+
+    fn was_active(&self) -> bool {
+        self.active
+    }
+
+    fn set_area(&mut self, act: u32, area_id: u32, name: &str) {
+        self.act = act;
+        self.area_id = area_id;
+        self.area_name.clear();
+        self.area_name.push_str(name);
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.window_start = None;
+        self.last_frame_at = None;
+        self.clear_accumulators();
+        self.spike_sec_start = None;
+        self.spike_sec_emitted = 0;
+        self.spike_suppressed = 0;
+    }
+
+    fn clear_accumulators(&mut self) {
+        self.sample_len = 0;
+        self.frame_count = 0;
+        self.frame_ms_sum = 0.0;
+        self.frame_ms_max = 0.0;
+        self.cpu_ms_sum = 0.0;
+        self.acq_ms_sum = 0.0;
+        self.world_ms_sum = 0.0;
+        self.world_drawn_frames = 0;
+        self.ui_ms_sum = 0.0;
+        self.pres_ms_sum = 0.0;
+        self.telemetry_frames = 0;
+        self.t_stream_us_sum = 0;
+        self.t_stage_us_sum = 0;
+        self.t_encode_us_sum = 0;
+        self.t_submit_us_sum = 0;
+        self.gpu_us_sum = 0;
+        self.gpu_frames = 0;
+        self.model_draws_sum = 0;
+        self.foliage_draws_sum = 0;
+        self.particle_draws_sum = 0;
+        self.point_lights_sum = 0;
+        self.onscreen_missing_max = 0;
+        self.uploads_pending_max = 0;
+    }
+
+    fn percentiles(&self) -> PerfPercentiles {
+        let n = self.sample_len;
+        if n == 0 || self.frame_count == 0 {
+            return PerfPercentiles { mean: 0.0, p95: 0.0, p99: 0.0, max: 0.0 };
+        }
+        let mut sorted = [0.0f32; PERF_WINDOW_CAP];
+        sorted[..n].copy_from_slice(&self.frame_ms[..n]);
+        sorted[..n].sort_by(f32::total_cmp);
+        let idx = |p: f32| (((n - 1) as f32) * p).round() as usize;
+        PerfPercentiles {
+            mean: (self.frame_ms_sum / self.frame_count as f64) as f32,
+            p95: sorted[idx(0.95)],
+            p99: sorted[idx(0.99)],
+            max: self.frame_ms_max,
+        }
+    }
+
+    fn record_frame(
+        &mut self,
+        now: Instant,
+        mut sample: PerfFrameSample,
+        query_vram: impl FnOnce() -> Option<(u32, u32)>,
+        mut emit: impl FnMut(String),
+    ) -> bool {
+        self.active = true;
+        let Some(prev) = self.last_frame_at.replace(now) else {
+            self.window_start = Some(now);
+            return false;
+        };
+        sample.frame_dt_ms = now.saturating_duration_since(prev).as_secs_f32() * 1000.0;
+        self.push_sample(now, sample, query_vram, &mut emit)
+    }
+
+    fn push_sample(
+        &mut self,
+        now: Instant,
+        sample: PerfFrameSample,
+        query_vram: impl FnOnce() -> Option<(u32, u32)>,
+        emit: &mut impl FnMut(String),
+    ) -> bool {
+        self.active = true;
+        let start = *self.window_start.get_or_insert(now);
+        let dt = sample.frame_dt_ms;
+        if self.sample_len < PERF_WINDOW_CAP {
+            self.frame_ms[self.sample_len] = dt;
+            self.sample_len += 1;
+        } else {
+            let slot = (self.frame_count as usize) % PERF_WINDOW_CAP;
+            self.frame_ms[slot] = dt;
+        }
+        self.frame_count += 1;
+        self.frame_ms_sum += f64::from(dt);
+        if dt > self.frame_ms_max {
+            self.frame_ms_max = dt;
+        }
+        self.cpu_ms_sum += f64::from(sample.cpu_ms);
+        self.acq_ms_sum += f64::from(sample.acq_ms);
+        if sample.world_drawn {
+            self.world_ms_sum += f64::from(sample.world_ms);
+            self.world_drawn_frames += 1;
+        }
+        self.ui_ms_sum += f64::from(sample.ui_ms);
+        self.pres_ms_sum += f64::from(sample.pres_ms);
+        if sample.has_world_telemetry {
+            self.telemetry_frames += 1;
+            self.t_stream_us_sum += u64::from(sample.t_stream_us);
+            self.t_stage_us_sum += u64::from(sample.t_stage_us);
+            self.t_encode_us_sum += u64::from(sample.t_encode_us);
+            self.t_submit_us_sum += u64::from(sample.t_submit_us);
+            if let Some(gpu) = sample.gpu_us {
+                self.gpu_us_sum += u64::from(gpu);
+                self.gpu_frames += 1;
+            }
+            self.model_draws_sum += u64::from(sample.model_draws);
+            self.foliage_draws_sum += u64::from(sample.foliage_draws);
+            self.particle_draws_sum += u64::from(sample.particle_draws);
+            self.point_lights_sum += u64::from(sample.point_lights);
+            self.onscreen_missing_max = self.onscreen_missing_max.max(sample.onscreen_missing);
+            self.uploads_pending_max = self.uploads_pending_max.max(sample.uploads_pending);
+        }
+        self.monsters_last = sample.monsters;
+        self.missiles_last = sample.missiles;
+        self.portals_last = sample.portals;
+        self.ping_last = sample.ping_ms;
+
+        if dt > PERF_SPIKE_THRESHOLD_MS {
+            let new_sec = self
+                .spike_sec_start
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
+            if new_sec {
+                self.spike_sec_start = Some(now);
+                self.spike_sec_emitted = 0;
+            }
+            if self.spike_sec_emitted < PERF_SPIKE_MAX_PER_SEC {
+                self.spike_sec_emitted += 1;
+                let suppressed = std::mem::take(&mut self.spike_suppressed);
+                emit(self.format_spike(sample, suppressed));
+            } else {
+                self.spike_suppressed = self.spike_suppressed.saturating_add(1);
+            }
+        }
+
+        if now.saturating_duration_since(start) >= self.interval {
+            let vram = query_vram();
+            let suppressed = std::mem::take(&mut self.spike_suppressed);
+            emit(self.format_summary(vram, suppressed));
+            self.clear_accumulators();
+            self.window_start = Some(now);
+            return true;
+        }
+        false
+    }
+
+    fn area_label(&self) -> &str {
+        if self.area_name.is_empty() { "-" } else { &self.area_name }
+    }
+
+    fn format_spike(&self, s: PerfFrameSample, suppressed: u64) -> String {
+        use std::fmt::Write as _;
+        let mut line = String::with_capacity(220);
+        let _ = write!(
+            line,
+            "{} +{}ms SPIKE act={} area={}(\"{}\") dt={:.2}ms cpu={:.2} acq={:.2}",
+            d2r_client_core::diag::utc_iso_now(),
+            d2r_client_core::diag::uptime_ms(),
+            self.act,
+            self.area_id,
+            self.area_label(),
+            s.frame_dt_ms,
+            s.cpu_ms,
+            s.acq_ms,
+        );
+        if s.world_drawn {
+            let _ = write!(line, " world={:.2}", s.world_ms);
+        } else {
+            line.push_str(" world=-");
+        }
+        if s.has_world_telemetry {
+            let _ = write!(
+                line,
+                " (st={:.2} sg={:.2} en={:.2} sb={:.2})",
+                f64::from(s.t_stream_us) / 1000.0,
+                f64::from(s.t_stage_us) / 1000.0,
+                f64::from(s.t_encode_us) / 1000.0,
+                f64::from(s.t_submit_us) / 1000.0,
+            );
+        } else {
+            line.push_str(" (st=- sg=- en=- sb=-)");
+        }
+        let _ = write!(line, " ui={:.2} pres={:.2}", s.ui_ms, s.pres_ms);
+        match s.gpu_us {
+            Some(us) => {
+                let _ = write!(line, " gpu={:.2}", f64::from(us) / 1000.0);
+            }
+            None => line.push_str(" gpu=-"),
+        }
+        if s.has_world_telemetry {
+            let _ = write!(line, " miss={}/{}", s.onscreen_missing, s.uploads_pending);
+        } else {
+            line.push_str(" miss=-/-");
+        }
+        if suppressed > 0 {
+            let _ = write!(line, " suppressed={suppressed}");
+        }
+        line
+    }
+
+    fn format_summary(&self, vram: Option<(u32, u32)>, suppressed: u64) -> String {
+        use std::fmt::Write as _;
+        let pct = self.percentiles();
+        let fps = if pct.mean > 0.0 { 1000.0 / pct.mean } else { 0.0 };
+        let n = self.frame_count.max(1) as f64;
+        let cpu = self.cpu_ms_sum / n;
+        let acq = self.acq_ms_sum / n;
+        let ui = self.ui_ms_sum / n;
+        let pres = self.pres_ms_sum / n;
+        let mut line = String::with_capacity(280);
+        let _ = write!(
+            line,
+            "{} +{}ms PERF act={} area={}(\"{}\") fps={fps:.1} ms={:.2}/{:.2}/{:.2}/{:.2} cpu={cpu:.2} acq={acq:.2}",
+            d2r_client_core::diag::utc_iso_now(),
+            d2r_client_core::diag::uptime_ms(),
+            self.act,
+            self.area_id,
+            self.area_label(),
+            pct.mean,
+            pct.p95,
+            pct.p99,
+            pct.max,
+        );
+        if self.world_drawn_frames > 0 {
+            let _ = write!(line, " world={:.2}", self.world_ms_sum / self.world_drawn_frames as f64);
+        } else {
+            line.push_str(" world=-");
+        }
+        if self.telemetry_frames > 0 {
+            let tn = self.telemetry_frames as f64;
+            let _ = write!(
+                line,
+                " (st={:.2} sg={:.2} en={:.2} sb={:.2})",
+                self.t_stream_us_sum as f64 / tn / 1000.0,
+                self.t_stage_us_sum as f64 / tn / 1000.0,
+                self.t_encode_us_sum as f64 / tn / 1000.0,
+                self.t_submit_us_sum as f64 / tn / 1000.0,
+            );
+        } else {
+            line.push_str(" (st=- sg=- en=- sb=-)");
+        }
+        let _ = write!(line, " ui={ui:.2} pres={pres:.2}");
+        if self.gpu_frames > 0 {
+            let _ = write!(line, " gpu={:.2}", self.gpu_us_sum as f64 / self.gpu_frames as f64 / 1000.0);
+        } else {
+            line.push_str(" gpu=-");
+        }
+        let _ = write!(line, " mon={}", self.monsters_last);
+        match self.missiles_last {
+            Some(m) => {
+                let _ = write!(line, " mis={m}");
+            }
+            None => line.push_str(" mis=-"),
+        }
+        if self.telemetry_frames > 0 {
+            let tn = self.telemetry_frames;
+            let ptc = self.particle_draws_sum / tn;
+            let lgt = self.point_lights_sum / tn;
+            let mdl = self.model_draws_sum / tn;
+            let fol = self.foliage_draws_sum / tn;
+            let _ = write!(
+                line,
+                " ptc={ptc} lgt={lgt} prt={} drw={mdl}/{fol}/{ptc} miss={}/{}",
+                self.portals_last,
+                self.onscreen_missing_max,
+                self.uploads_pending_max,
+            );
+        } else {
+            let _ = write!(line, " ptc=- lgt=- prt={} drw=-/-/- miss=-/-", self.portals_last);
+        }
+        match self.ping_last {
+            Some(p) => {
+                let _ = write!(line, " ping={p}ms");
+            }
+            None => line.push_str(" ping=-"),
+        }
+        match vram {
+            Some((used, budget)) => {
+                let _ = write!(line, " vram={used}/{budget}MB");
+            }
+            None => line.push_str(" vram=-"),
+        }
+        if suppressed > 0 {
+            let _ = write!(line, " suppressed={suppressed}");
+        }
+        line
     }
 }
 
@@ -21025,5 +21732,137 @@ mod controls_keybinds_tests {
         ui.overlay.options.apply();
         ui.follow_character_keys();
         assert_eq!(ui.keys.inputs(G::Skill(1))[0], Some(KeyInput::Key(0x47)));
+    }
+
+    #[test]
+    fn perf_log_interval_ms_clamps_within_bounds() {
+        assert_eq!(perf_log_interval_ms_from(None), 2000);
+        assert_eq!(perf_log_interval_ms_from(Some("bad")), 2000);
+        assert_eq!(perf_log_interval_ms_from(Some("0")), 500);
+        assert_eq!(perf_log_interval_ms_from(Some("499")), 500);
+        assert_eq!(perf_log_interval_ms_from(Some("500")), 500);
+        assert_eq!(perf_log_interval_ms_from(Some(" 3500 ")), 3500);
+        assert_eq!(perf_log_interval_ms_from(Some("10000")), 10_000);
+        assert_eq!(perf_log_interval_ms_from(Some("60000")), 10_000);
+    }
+
+    #[test]
+    fn perf_window_computes_percentiles_and_emits_summary_fields() {
+        let t0 = Instant::now();
+        let mut pw = PerfWindow::new(Duration::from_millis(2000));
+        pw.set_area(1, 1, "Rogue Encampment");
+        let mut out = Vec::new();
+        for i in 1..=100u32 {
+            let at = t0 + Duration::from_millis(if i == 100 { 2020 } else { u64::from(i) * 20 });
+            let sample = PerfFrameSample {
+                frame_dt_ms: i as f32,
+                cpu_ms: 4.0,
+                acq_ms: 0.25,
+                world_ms: 2.5,
+                ui_ms: 0.75,
+                pres_ms: 0.10,
+                world_drawn: true,
+                has_world_telemetry: true,
+                t_stream_us: 200,
+                t_stage_us: 800,
+                t_encode_us: 1200,
+                t_submit_us: 300,
+                gpu_us: Some(4500),
+                model_draws: 120,
+                foliage_draws: 40,
+                particle_draws: 8,
+                point_lights: 6,
+                onscreen_missing: 1,
+                uploads_pending: 3,
+                monsters: 14,
+                missiles: None,
+                portals: 2,
+                ping_ms: Some(28),
+            };
+            if i == 100 {
+                let pct_before = {
+                    let mut clone_pw = PerfWindow::new(Duration::from_millis(5000));
+                    for j in 1..=100u32 {
+                        let mut ignored = Vec::new();
+                        clone_pw.push_sample(
+                            t0 + Duration::from_millis(u64::from(j)),
+                            PerfFrameSample { frame_dt_ms: j as f32, ..Default::default() },
+                            || None,
+                            &mut |s| ignored.push(s),
+                        );
+                    }
+                    clone_pw.percentiles()
+                };
+                assert!((pct_before.mean - 50.5).abs() < 0.01, "{pct_before:?}");
+                assert_eq!(pct_before.p95, 95.0);
+                assert_eq!(pct_before.p99, 99.0);
+                assert_eq!(pct_before.max, 100.0);
+            }
+            pw.push_sample(at, sample, || Some((2048, 14336)), &mut |s| out.push(s));
+        }
+
+        let summary = out.iter().find(|l| l.contains(" PERF ")).expect("summary line emitted");
+        assert!(summary.contains("act=1 area=1(\"Rogue Encampment\")"), "{summary}");
+        assert!(summary.contains("ms=50.50/95.00/99.00/100.00"), "{summary}");
+        assert!(summary.contains("cpu=4.00 acq=0.25 world=2.50 (st=0.20 sg=0.80 en=1.20 sb=0.30) ui=0.75 pres=0.10 gpu=4.50"), "{summary}");
+        assert!(summary.contains("mon=14 mis=- ptc=8 lgt=6 prt=2 drw=120/40/8 miss=1/3 ping=28ms vram=2048/14336MB"), "{summary}");
+    }
+
+    #[test]
+    fn perf_window_spike_threshold_and_rate_limit_report_suppressed() {
+        let t0 = Instant::now();
+        let mut pw = PerfWindow::new(Duration::from_millis(5000));
+        pw.set_area(2, 40, "Lut Gholein");
+        let mut out = Vec::new();
+
+        // Exactly 50.0ms does not trigger SPIKE; strictly > 50.0ms does.
+        pw.push_sample(
+            t0,
+            PerfFrameSample { frame_dt_ms: 50.0, ..Default::default() },
+            || None,
+            &mut |s| out.push(s),
+        );
+        assert!(out.is_empty(), "50.0ms must not emit SPIKE: {out:?}");
+
+        // 8 spikes within the same second emit 5 and suppress 3.
+        for i in 0..8u64 {
+            pw.push_sample(
+                t0 + Duration::from_millis(i * 100),
+                PerfFrameSample { frame_dt_ms: 65.0 + i as f32, cpu_ms: 60.0, ..Default::default() },
+                || None,
+                &mut |s| out.push(s),
+            );
+        }
+        assert_eq!(out.len(), 5, "at most 5 spikes/sec: {out:?}");
+        assert!(out.iter().all(|l| l.contains(" SPIKE ") && !l.contains("suppressed=")), "{out:?}");
+
+        // Next second's spike reports suppressed=3 and resets the counter.
+        pw.push_sample(
+            t0 + Duration::from_millis(1050),
+            PerfFrameSample { frame_dt_ms: 80.0, cpu_ms: 75.0, ..Default::default() },
+            || None,
+            &mut |s| out.push(s),
+        );
+        assert_eq!(out.len(), 6, "{out:?}");
+        assert!(out[5].contains("suppressed=3"), "{}", out[5]);
+
+        // Suppress 2 more in the second window, then flush summary and verify suppressed=2 on summary.
+        for i in 0..6u64 {
+            pw.push_sample(
+                t0 + Duration::from_millis(1100 + i * 50),
+                PerfFrameSample { frame_dt_ms: 70.0, ..Default::default() },
+                || None,
+                &mut |s| out.push(s),
+            );
+        }
+        let flushed = pw.push_sample(
+            t0 + Duration::from_millis(5100),
+            PerfFrameSample { frame_dt_ms: 16.0, ..Default::default() },
+            || None,
+            &mut |s| out.push(s),
+        );
+        assert!(flushed);
+        let summary = out.last().unwrap();
+        assert!(summary.contains(" PERF ") && summary.contains("suppressed=2"), "{summary}");
     }
 }

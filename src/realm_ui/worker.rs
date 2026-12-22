@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use d2r_client_core::diag;
 use d2r_ui::frontend::character_create::NewCharacter;
 use d2r_ui::frontend::chat::ChatLine;
 use d2r_ui::frontend::friends::FriendRow;
@@ -147,9 +148,105 @@ pub(super) fn gateway_config(server: &str, classic: ClassicAuth) -> RealmResult<
     Ok(config)
 }
 
+macro_rules! net_log {
+    ($($arg:tt)*) => {
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} +{}ms {}",
+                diag::utc_iso_now(),
+                diag::uptime_ms(),
+                format_args!($($arg)*)
+            ));
+        }
+    };
+}
+
+fn redact_addrs(addrs: &[SocketAddr]) -> String {
+    let mut out = String::new();
+    for (i, addr) in addrs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&diag::redact_socket_addr(*addr));
+    }
+    out
+}
+
+fn format_region_rtts(rtts: &BTreeMap<String, u16>) -> String {
+    let mut out = String::new();
+    for (i, (id, ms)) in rtts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        use std::fmt::Write as _;
+        let _ = write!(out, "{id}={ms}ms");
+    }
+    out
+}
+
+fn best_region_rtt(rtts: &BTreeMap<String, u16>) -> Option<(&str, u16)> {
+    rtts.iter()
+        .min_by(|(id_a, ms_a), (id_b, ms_b)| (ms_a, id_a).cmp(&(ms_b, id_b)))
+        .map(|(id, &ms)| (id.as_str(), ms))
+}
+
 /// A short gateway session for one account request, on the transport the process policy allows.
 pub(super) fn connect_gateway(server: &str, classic: ClassicAuth) -> RealmResult<BncsSession> {
-    BncsSession::connect(gateway_config(server, classic)?)
+    let config = gateway_config(server, classic)?;
+    let peer = diag::redact_socket_addr(config.server);
+    let started = std::time::Instant::now();
+    diag::record(
+        diag::Category::Net,
+        diag::Level::Info,
+        &format!("gateway account dial start peer={peer} policy={:?}", config.policy),
+    );
+    net_log!(
+        "gateway account dial start peer={} candidates=[{}] timeout_ms={} policy={:?}",
+        peer,
+        redact_addrs(config.candidates()),
+        config.timeout.as_millis(),
+        config.policy
+    );
+    match BncsSession::connect(config) {
+        Ok(bncs) => {
+            let transport = if bncs.is_quic() { "quic" } else { "tcp" };
+            diag::record(
+                diag::Category::Net,
+                diag::Level::Info,
+                &format!(
+                    "gateway account connected transport={transport} peer={peer} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                ),
+            );
+            net_log!(
+                "gateway account connected transport={} peer={} elapsed_ms={} logon_type={}",
+                transport,
+                peer,
+                started.elapsed().as_millis(),
+                bncs.logon_type()
+            );
+            Ok(bncs)
+        }
+        Err(e) => {
+            let cause = CloseCause::of(&e);
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Warn,
+                &format!(
+                    "gateway account dial failed peer={peer} cause={cause:?} elapsed_ms={} err={e}",
+                    started.elapsed().as_millis()
+                ),
+            );
+            net_log!(
+                "gateway account dial failed peer={} cause={:?} elapsed_ms={} err={}",
+                peer,
+                cause,
+                started.elapsed().as_millis(),
+                e
+            );
+            Err(e)
+        }
+    }
 }
 
 fn session_lost(error: &RealmError) -> bool {
@@ -215,12 +312,24 @@ fn retry_realm_logon<S, T>(
             Ok(value) => {
                 if retries > 0 {
                     eprintln!("realm: realm logon succeeded after {retries} retry attempt(s)");
+                    diag::emit_stderr(
+                        diag::Category::Net,
+                        diag::Level::Info,
+                        &format!("realm logon succeeded after {retries} retry attempt(s)"),
+                    );
+                    net_log!("realm logon retry succeeded attempts={}", retries);
                 }
                 return Ok(value);
             }
             Err(error) if realm_logon_busy(&error) => {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
+                    diag::emit_stderr(
+                        diag::Category::Net,
+                        diag::Level::Error,
+                        &format!("realm logon retry budget exhausted after {retries} attempt(s)"),
+                    );
+                    net_log!("realm logon retry exhausted attempts={}", retries);
                     return Err(error);
                 }
                 if retries == 0 {
@@ -228,9 +337,25 @@ fn retry_realm_logon<S, T>(
                         "realm: realm logon temporarily unavailable (0x{:08x}); retrying",
                         bs::realm_logon::UNAVAILABLE
                     );
+                    diag::emit_stderr(
+                        diag::Category::Net,
+                        diag::Level::Warn,
+                        &format!(
+                            "realm logon busy (0x{:08x}); retrying up to {}ms",
+                            bs::realm_logon::UNAVAILABLE,
+                            budget.as_millis()
+                        ),
+                    );
                 }
                 retries += 1;
-                wait_realm_logon_retry(rx, later.as_deref_mut(), interval.min(remaining))?;
+                let wait = interval.min(remaining);
+                net_log!(
+                    "realm logon retry attempt={} wait_ms={} remaining_ms={}",
+                    retries,
+                    wait.as_millis(),
+                    remaining.as_millis()
+                );
+                wait_realm_logon_retry(rx, later.as_deref_mut(), wait)?;
                 pump(state, Duration::from_millis(10))?;
             }
             Err(error) => return Err(error),
@@ -489,6 +614,12 @@ impl CloseCause {
 fn closed(e: &RealmError, subject: &Subject) -> Reply {
     let cause = CloseCause::of(e);
     eprintln!("d2r-client realm: the realm session closes after {e} ({cause:?})");
+    diag::emit_stderr(
+        diag::Category::Net,
+        diag::Level::Error,
+        &format!("realm session closed cause={cause:?} err={e}"),
+    );
+    net_log!("realm session closed cause={:?} err={}", cause, e);
     Reply::Closed(super::refusals::notice(e, subject), cause)
 }
 
@@ -902,6 +1033,12 @@ fn needs_reopen(dropped: bool, probe: impl FnOnce() -> RealmResult<()>) -> Realm
         Ok(()) => Ok(false),
         Err(e) if session_lost(&e) => {
             eprintln!("realm: the realm closed the MCP connection ({e})");
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Warn,
+                &format!("mcp probe detected drop: {e}"),
+            );
+            net_log!("mcp probe detected drop err={}", e);
             Ok(true)
         }
         Err(e) => Err(e),
@@ -1092,12 +1229,115 @@ impl Realm {
         identity: impl FnOnce(&mut BncsSession) -> RealmResult<()>,
     ) -> RealmResult<Self> {
         let _ = tx.send(Reply::Status(format!("Connecting to {server}")));
-        let mut bncs = BncsSession::connect(config.clone())?;
+        let peer = diag::redact_socket_addr(config.server);
+        let gateway_ctx = diag::redact_text(server);
+        let policy_ctx = format!("{:?}", config.policy);
+        diag::update_context(|ctx| {
+            ctx.gateway = gateway_ctx;
+            ctx.transport = policy_ctx;
+        });
+        let dial_started = std::time::Instant::now();
+        diag::emit_stderr(
+            diag::Category::Net,
+            diag::Level::Info,
+            &format!(
+                "gateway dial start peer={peer} candidates={} policy={:?}",
+                config.candidates().len(),
+                config.policy
+            ),
+        );
+        net_log!(
+            "gateway dial start peer={} candidates=[{}] timeout_ms={} policy={:?}",
+            peer,
+            redact_addrs(config.candidates()),
+            config.timeout.as_millis(),
+            config.policy
+        );
+        let mut bncs = match BncsSession::connect(config.clone()) {
+            Ok(bncs) => {
+                let transport = if bncs.is_quic() { "quic" } else { "tcp" };
+                let elapsed_ms = dial_started.elapsed().as_millis();
+                diag::update_context(|ctx| ctx.transport = transport.to_owned());
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Info,
+                    &format!("gateway connected transport={transport} peer={peer} elapsed_ms={elapsed_ms}"),
+                );
+                net_log!(
+                    "gateway connected transport={} peer={} elapsed_ms={} logon_type={}",
+                    transport,
+                    peer,
+                    elapsed_ms,
+                    bncs.logon_type()
+                );
+                bncs
+            }
+            Err(e) => {
+                let cause = CloseCause::of(&e);
+                let elapsed_ms = dial_started.elapsed().as_millis();
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Error,
+                    &format!("gateway dial failed peer={peer} cause={cause:?} elapsed_ms={elapsed_ms} err={e}"),
+                );
+                net_log!(
+                    "gateway dial failed peer={} cause={:?} elapsed_ms={} err={}",
+                    peer,
+                    cause,
+                    elapsed_ms,
+                    e
+                );
+                return Err(e);
+            }
+        };
+        let auth_started = std::time::Instant::now();
         let created = if create_account { bncs.create_account(account, &password).map(|_| ()) } else { Ok(()) };
         let signed_in = created.and_then(|()| bncs.logon(account, &password));
         drop(password);
+        match &signed_in {
+            Ok(()) => {
+                let elapsed_ms = auth_started.elapsed().as_millis();
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Info,
+                    &format!("gateway auth ok create_account={create_account} elapsed_ms={elapsed_ms}"),
+                );
+                net_log!(
+                    "gateway auth ok create_account={} logon_type={} elapsed_ms={}",
+                    create_account,
+                    bncs.logon_type(),
+                    elapsed_ms
+                );
+            }
+            Err(e) => {
+                let cause = CloseCause::of(e);
+                let elapsed_ms = auth_started.elapsed().as_millis();
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Warn,
+                    &format!("gateway auth failed create_account={create_account} cause={cause:?} elapsed_ms={elapsed_ms} err={e}"),
+                );
+                net_log!(
+                    "gateway auth failed create_account={} cause={:?} elapsed_ms={} err={}",
+                    create_account,
+                    cause,
+                    elapsed_ms,
+                    e
+                );
+            }
+        }
         signed_in?;
-        identity(&mut bncs)?;
+        if let Err(e) = identity(&mut bncs) {
+            let cause = CloseCause::of(&e);
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Warn,
+                &format!("gateway identity failed cause={cause:?} err={e}"),
+            );
+            net_log!("gateway identity failed cause={:?} err={}", cause, e);
+            return Err(e);
+        }
+        net_log!("gateway identity ok");
         super::account::email_request(&mut bncs, rx, tx, require_email, initial_email)?; // The e-mail address request
         // Request the news after logon.
         // SOURCE (public documentation, BNETDocs SID_NEWS_INFO): the entry with timestamp 0 is the message of the day.
@@ -1168,7 +1408,49 @@ impl Realm {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/realm_ui/worker/_hook_worker_stmt.rs"));
         // Stream IDs 4, 8, 12... of the gateway's QUIC connection, or the ticket's TCP address.
         let endpoint = session_endpoint(bncs, &ticket);
-        Ok((McpSession::connect_via(bncs, &ticket)?, realm, endpoint))
+        let peer = diag::redact_socket_addr(endpoint);
+        let started = std::time::Instant::now();
+        net_log!(
+            "mcp connect start realm={} peer={} quic={}",
+            realm,
+            peer,
+            bncs.is_quic()
+        );
+        match McpSession::connect_via(bncs, &ticket) {
+            Ok(mcp) => {
+                let transport = if mcp.is_quic() { "quic" } else { "tcp" };
+                let elapsed_ms = started.elapsed().as_millis();
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Info,
+                    &format!("mcp connected realm={realm} transport={transport} peer={peer} elapsed_ms={elapsed_ms}"),
+                );
+                net_log!(
+                    "mcp connected realm={} transport={} peer={} elapsed_ms={}",
+                    realm,
+                    transport,
+                    peer,
+                    elapsed_ms
+                );
+                Ok((mcp, realm, endpoint))
+            }
+            Err(e) => {
+                let elapsed_ms = started.elapsed().as_millis();
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Error,
+                    &format!("mcp connect failed realm={realm} peer={peer} elapsed_ms={elapsed_ms} err={e}"),
+                );
+                net_log!(
+                    "mcp connect failed realm={} peer={} elapsed_ms={} err={}",
+                    realm,
+                    peer,
+                    elapsed_ms,
+                    e
+                );
+                Err(e)
+            }
+        }
     }
 
     fn select_again(&mut self, rx: &Receiver<Cmd>, later: &mut Vec<Cmd>) -> RealmResult<Reply> {
@@ -1198,6 +1480,16 @@ impl Realm {
         retry_interval: Duration,
     ) -> RealmResult<()> {
         self.zones.clear();
+        diag::emit_stderr(
+            diag::Category::Net,
+            diag::Level::Info,
+            &format!("mcp reconnect start realm={}", self.realm),
+        );
+        net_log!(
+            "mcp reconnect start realm={} retry_budget_ms={}",
+            self.realm,
+            retry_budget.as_millis()
+        );
         // Drop the previous MCP connection before requesting a new realm ticket so a gateway that
         // allows only one active MCP lease per account can release it before SID_LOGONREALMEX.
         self.mcp = None;
@@ -1218,6 +1510,20 @@ impl Realm {
         self.mcp_dropped = false;
         self.session_has_catalog = false;
         self.last_alt_reach_at = None;
+        diag::emit_stderr(
+            diag::Category::Net,
+            diag::Level::Info,
+            &format!(
+                "mcp reconnected realm={} peer={}",
+                self.realm,
+                diag::redact_socket_addr(endpoint)
+            ),
+        );
+        net_log!(
+            "mcp reconnected realm={} peer={}",
+            self.realm,
+            diag::redact_socket_addr(endpoint)
+        );
         Ok(())
     }
 
@@ -1238,8 +1544,22 @@ impl Realm {
         }
         let (hero, _) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("the realm logon after a game requires the game's character".into()))?;
         eprintln!("realm: logging on to the realm again after the game (SID_LOGONREALMEX, MCP_STARTUP, MCP_CHARLOGON {hero})");
+        diag::emit_stderr(diag::Category::Net, diag::Level::Info, "mcp post-game reconnect");
+        net_log!("mcp post-game reconnect realm={}", self.realm);
         self.relogon_realm(rx, later)?;
-        self.mcp_mut()?.char_logon(&hero)
+        let res = self.mcp_mut()?.char_logon(&hero);
+        match &res {
+            Ok(()) => net_log!("mcp post-game char_logon ok"),
+            Err(e) => {
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Warn,
+                    &format!("mcp post-game char_logon failed: {e}"),
+                );
+                net_log!("mcp post-game char_logon failed err={}", e);
+            }
+        }
+        res
     }
 
     /// One idle step of the worker: Battle.net and MCP traffic. realm-classic: an MCP close while a game is
@@ -1249,6 +1569,12 @@ impl Realm {
             // The shared QUIC endpoint's driver is gone: recreate it for the next sign-in and end this session.
             crate::realm_proof::recover_gateway_endpoint(&mut self.config)?;
             eprintln!("realm: the QUIC endpoint stopped; the realm session closes and the next sign-in dials a new one");
+            diag::emit_stderr(
+                diag::Category::Quic,
+                diag::Level::Error,
+                "quic gateway endpoint stopped; closing realm session",
+            );
+            net_log!("quic gateway endpoint stopped; recovered endpoint for next sign-in");
             return Err(RealmError::Closed);
         }
         self.bncs.pump(Duration::from_millis(20))?;
@@ -1259,6 +1585,12 @@ impl Realm {
         match result {
             Err(e) if session_lost(&e) && self.game_returns.active() => {
                 eprintln!("realm: the realm closed the MCP connection during the game ({e}); the realm logon follows after the game");
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Warn,
+                    &format!("mcp dropped during active game: {e}"),
+                );
+                net_log!("mcp dropped during active game (deferred reconnect) err={}", e);
                 self.mcp = None;
                 self.mcp_dropped = true;
                 self.session_has_catalog = false;
@@ -1298,12 +1630,17 @@ impl Realm {
         match result {
             Ok(_) => {
                 self.session_has_catalog = true;
+                net_log!("mcp regions_catalog request ok");
                 Ok(())
             }
-            Err(RealmError::Timeout { .. }) => Ok(()),
+            Err(RealmError::Timeout { .. }) => {
+                net_log!("mcp regions_catalog request timeout wait_ms={}", wait.as_millis());
+                Ok(())
+            }
             Err(e) if session_lost(&e) => Err(e),
             Err(e) => {
                 eprintln!("realm: regions catalog (MCP 0xE5) unavailable: {e}");
+                net_log!("mcp regions_catalog unavailable err={}", e);
                 Ok(())
             }
         }
@@ -1321,6 +1658,43 @@ impl Realm {
             if (self.session_has_catalog || !catalog.is_empty()) && catalog != self.last_catalog.as_slice() {
                 self.last_catalog = catalog.to_vec();
                 self.region_rtts.retain(|id, _| self.last_catalog.iter().any(|b| &b.region_id == id));
+                let community = self
+                    .last_catalog
+                    .iter()
+                    .filter(|b| b.tier == ms::REGION_TIER_COMMUNITY || b.player_hosted)
+                    .count();
+                let official = self.last_catalog.len().saturating_sub(community);
+                diag::emit_stderr(
+                    diag::Category::Net,
+                    diag::Level::Info,
+                    &format!(
+                        "region catalog updated: buckets={} official={} community={}",
+                        self.last_catalog.len(),
+                        official,
+                        community
+                    ),
+                );
+                if diag::net_log::is_enabled() {
+                    let ts = diag::utc_iso_now();
+                    let up = diag::uptime_ms();
+                    diag::net_log::write_line(format!(
+                        "{ts} +{up}ms region catalog buckets={} official={} community={}",
+                        self.last_catalog.len(),
+                        official,
+                        community
+                    ));
+                    for b in &self.last_catalog {
+                        diag::net_log::write_line(format!(
+                            "{ts} +{up}ms region bucket id={} tier={} player_hosted={} active_games={} free_seats={} probes=[{}]",
+                            b.region_id,
+                            b.tier,
+                            b.player_hosted,
+                            b.active_games,
+                            b.free_seats,
+                            redact_addrs(&b.probe_addrs)
+                        ));
+                    }
+                }
                 let targets = self
                     .last_catalog
                     .iter()
@@ -1333,7 +1707,33 @@ impl Realm {
             if !self.last_catalog.is_empty() {
                 measured.retain(|id, _| self.last_catalog.iter().any(|b| &b.region_id == id));
             }
+            let prev_empty = self.region_rtts.is_empty();
+            let prev_best = best_region_rtt(&self.region_rtts).map(|(id, _)| id.to_owned());
+            let changed = measured != self.region_rtts;
             self.region_rtts = measured;
+            if changed {
+                let next_best = best_region_rtt(&self.region_rtts);
+                let msg = match next_best {
+                    Some((id, ms)) => format!(
+                        "region rtt probe: measured={} best={} rtt_ms={ms}",
+                        self.region_rtts.len(),
+                        id
+                    ),
+                    None => format!("region rtt probe: measured={}", self.region_rtts.len()),
+                };
+                let best_changed = prev_empty
+                    || next_best.map(|(id, _)| id) != prev_best.as_deref();
+                if best_changed {
+                    diag::emit_stderr(diag::Category::Net, diag::Level::Info, &msg);
+                } else {
+                    diag::record(diag::Category::Net, diag::Level::Info, &msg);
+                }
+                net_log!(
+                    "region rtt probe measured={} rtts=[{}]",
+                    self.region_rtts.len(),
+                    format_region_rtts(&self.region_rtts)
+                );
+            }
         }
         self.maybe_register_alt_reach_addr(false);
     }
@@ -1355,6 +1755,7 @@ impl Realm {
             crate::realm_proof::ALT_REACH_PROBE_TIMEOUT,
         ) {
             self.last_alt_reach_at = Some(std::time::Instant::now());
+            net_log!("alt_reach_addr registered refresh_if_stale={}", refresh_if_stale);
         }
     }
 
@@ -1402,6 +1803,13 @@ impl Realm {
             return Ok(());
         }
         let request_id = mcp.next_request_id();
+        net_log!(
+            "mcp create_game_preference request_id={} preferred={} allow_community={} rtt_count={}",
+            request_id,
+            preferred_region.as_deref().unwrap_or("auto"),
+            allow_community,
+            client_rtts.len()
+        );
         mcp.send_create_game_preference(request_id, preferred_region, allow_community, client_rtts)
     }
 
@@ -1684,13 +2092,66 @@ impl Realm {
         let (character, class) = self.chosen.clone().ok_or_else(|| RealmError::Protocol("game join requires a selected character".into()))?;
         let game = self.game_returns.reserve(destination).ok_or_else(|| RealmError::Protocol("game handoff is unavailable".into()))?;
         self.maybe_register_alt_reach_addr(true);
-        let (mut ticket, quic) = join_with_target(self.mcp_mut()?, name, password)?;
+        let join_started = std::time::Instant::now();
+        diag::emit_stderr(
+            diag::Category::Net,
+            diag::Level::Info,
+            &format!("d2gs join request dest={destination:?}"),
+        );
+        net_log!(
+            "d2gs join request dest={:?} has_password={}",
+            destination,
+            !password.is_empty()
+        );
+        let (mut ticket, quic) = match join_with_target(self.mcp_mut()?, name, password) {
+            Ok(ok) => ok,
+            Err(e) => {
+                let elapsed_ms = join_started.elapsed().as_millis();
+                match &e {
+                    RealmError::Timeout { step } => {
+                        diag::emit_stderr(
+                            diag::Category::Net,
+                            diag::Level::Warn,
+                            &format!("d2gs join timeout step={step} dest={destination:?} elapsed_ms={elapsed_ms}"),
+                        );
+                    }
+                    RealmError::Refused { step, code, .. } => {
+                        diag::emit_stderr(
+                            diag::Category::Net,
+                            diag::Level::Warn,
+                            &format!("d2gs join refused step={step} code=0x{code:02x} dest={destination:?} elapsed_ms={elapsed_ms}"),
+                        );
+                    }
+                    _ => {
+                        diag::emit_stderr(
+                            diag::Category::Net,
+                            diag::Level::Error,
+                            &format!("d2gs join failed dest={destination:?} elapsed_ms={elapsed_ms} err={e}"),
+                        );
+                    }
+                }
+                net_log!(
+                    "d2gs join failed dest={:?} elapsed_ms={} err={}",
+                    destination,
+                    elapsed_ms,
+                    e
+                );
+                return Err(e);
+            }
+        };
+        let gs_peer = diag::redact_socket_addr(SocketAddr::new(std::net::IpAddr::V4(ticket.address), ticket.port));
         let timing = timing.map(Commit::mcp_accepted);
         // HYPOTHESIS: the client leaves chat before SID_NOTIFYJOIN and enters it again after the game
         if let Err(e) = self.leave_chat().and_then(|()| self.bncs.notify_join(name, password)) {
             if let Some(mcp) = self.mcp.as_mut() {
                 mcp.left_game();
             }
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Warn,
+                &format!("d2gs join notify_join failed peer={gs_peer} err={e}"),
+            );
+            net_log!("d2gs join notify_join failed peer={} err={}", gs_peer, e);
             return Err(e);
         }
         if destination == ReturnTo::CharacterSelect {
@@ -1698,13 +2159,66 @@ impl Realm {
         }
         ticket.character = Some((character, class));
         let generation = self.game_returns.handoff(game);
+        let elapsed_ms = join_started.elapsed().as_millis();
         #[cfg(feature = "quic")]
         if let Some(target) = quic {
+            let candidates_len = target.candidates.len();
+            let ticket_bytes = target.ticket.as_ref().map_or(0, Vec::len);
+            let region_id = target.region_id.clone();
+            let reach = target.reach;
+            let player_hosted = target.player_hosted;
+            if let Some(ref rid) = region_id {
+                diag::update_context(|ctx| ctx.region = rid.clone());
+            }
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Info,
+                &format!(
+                    "d2gs join handoff transport=quic peer={gs_peer} dest={destination:?} region={} candidates={candidates_len} ticket_bytes={ticket_bytes} elapsed_ms={elapsed_ms}",
+                    region_id.as_deref().unwrap_or("-")
+                ),
+            );
+            net_log!(
+                "d2gs join handoff transport=quic peer={} dest={:?} region={} reach={:?} player_hosted={} candidates=[{}] ticket_bytes={} elapsed_ms={}",
+                gs_peer,
+                destination,
+                region_id.as_deref().unwrap_or("-"),
+                reach,
+                player_hosted,
+                redact_addrs(&target.candidates),
+                ticket_bytes,
+                elapsed_ms
+            );
             stash_quic_target(generation, target);
+        } else {
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Info,
+                &format!("d2gs join handoff transport=tcp peer={gs_peer} dest={destination:?} elapsed_ms={elapsed_ms}"),
+            );
+            net_log!(
+                "d2gs join handoff transport=tcp peer={} dest={:?} elapsed_ms={}",
+                gs_peer,
+                destination,
+                elapsed_ms
+            );
         }
         #[cfg(not(feature = "quic"))]
-        if let Some(target) = quic {
-            match target {}
+        {
+            if let Some(target) = quic {
+                match target {}
+            }
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Info,
+                &format!("d2gs join handoff transport=tcp peer={gs_peer} dest={destination:?} elapsed_ms={elapsed_ms}"),
+            );
+            net_log!(
+                "d2gs join handoff transport=tcp peer={} dest={:?} elapsed_ms={}",
+                gs_peer,
+                destination,
+                elapsed_ms
+            );
         }
         self.last_games.clear();
         self.last_games_emitted.clear();
@@ -1868,17 +2382,35 @@ impl Realm {
                     return Ok(None);
                 }
             }
-            if self.mcp_mut()?.poll_create_game(request_id, IDLE)?.is_some() {
-                // The realm may accept creation while Esc is in flight. Once creation
-                // has completed, cancellation suppresses the join without cancelling it again.
-                return Ok(matches!(create_input(rx, later), CreateInput::Continue).then_some(()));
+            match self.mcp_mut()?.poll_create_game(request_id, IDLE) {
+                Ok(Some(_)) => {
+                    net_log!("mcp create_game accepted request_id={}", request_id);
+                    // The realm may accept creation while Esc is in flight. Once creation
+                    // has completed, cancellation suppresses the join without cancelling it again.
+                    return Ok(matches!(create_input(rx, later), CreateInput::Continue).then_some(()));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if let RealmError::Refused { step, code, .. } = &e {
+                        diag::emit_stderr(
+                            diag::Category::Net,
+                            diag::Level::Warn,
+                            &format!("game creation refused step={step} code=0x{code:02x}"),
+                        );
+                    }
+                    net_log!("mcp create_game failed request_id={} err={}", request_id, e);
+                    return Err(e);
+                }
             }
             let position = self.mcp()?.queue_position();
             if position != shown {
                 shown = position;
+                net_log!("mcp create_game queue position={:?}", position);
                 let _ = tx.send(Reply::Queued(position));
             }
             if shown.is_none() && std::time::Instant::now() >= deadline {
+                diag::emit_stderr(diag::Category::Net, diag::Level::Warn, "game creation timeout");
+                net_log!("mcp create_game timeout request_id={}", request_id);
                 return Err(RealmError::Timeout { step: "game creation" });
             }
             self.bncs.pump(Duration::from_millis(20))?;
@@ -1906,12 +2438,21 @@ impl Realm {
             Ok(reply.is_some())
         });
         if matches!(outcome, Err(RealmError::Timeout { .. })) {
+            diag::emit_stderr(diag::Category::Net, diag::Level::Warn, "game creation (zones) timeout");
+            net_log!("mcp create_zones timeout nonce={}", nonce);
             // The nonce can still be outstanding. Require a fresh roster before another create.
             self.zones.clear();
             let _ = tx.send(Reply::RealmTerrorZones(Vec::new()));
             if cancelled {
                 return Ok(None);
             }
+        } else if let Err(RealmError::Refused { step, code, .. }) = &outcome {
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Warn,
+                &format!("game creation (zones) refused step={step} code=0x{code:02x}"),
+            );
+            net_log!("mcp create_zones refused nonce={} step={} code=0x{:02x}", nonce, step, code);
         }
         outcome
     }
@@ -2247,9 +2788,13 @@ fn run(
     loop {
         if keep_alive_due(keep_alive.elapsed()) {
             keep_alive = std::time::Instant::now();
-            if let Err(e) = realm.bncs.send(d2_bnet::bncs_client::KeepAlive {}.into()) {
-                let _ = tx.send(closed(&e, &Default::default()));
-                return;
+            match realm.bncs.send(d2_bnet::bncs_client::KeepAlive {}.into()) {
+                Ok(()) => net_log!("bncs keepalive SID_NULL sent"),
+                Err(e) => {
+                    net_log!("bncs keepalive SID_NULL failed err={}", e);
+                    let _ = tx.send(closed(&e, &Default::default()));
+                    return;
+                }
             }
         }
         let next = if later.is_empty() { rx.recv_timeout(IDLE) } else { Ok(later.remove(0)) };
@@ -3253,5 +3798,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn diag_helpers_redact_non_loopback_addrs_and_pick_best_rtt() {
+        let addrs = [
+            "127.0.0.1:6112".parse::<SocketAddr>().unwrap(),
+            "203.0.113.42:4000".parse::<SocketAddr>().unwrap(),
+        ];
+        let redacted = redact_addrs(&addrs);
+        assert!(redacted.contains("loopback:6112"), "{redacted}");
+        assert!(redacted.contains("v4:peer#"), "{redacted}");
+        assert!(!redacted.contains("203.0.113.42"), "{redacted}");
+
+        let mut rtts = BTreeMap::new();
+        rtts.insert("eu-west".into(), 65);
+        rtts.insert("us-east".into(), 18);
+        assert_eq!(best_region_rtt(&rtts), Some(("us-east", 18)));
+        assert_eq!(format_region_rtts(&rtts), "eu-west=65ms,us-east=18ms");
     }
 }

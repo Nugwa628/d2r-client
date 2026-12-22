@@ -64,11 +64,80 @@ pub fn step(last: Seen, stored: i64, live: i64, env_start: bool) -> Step {
     }
 }
 
+/// Tracks last-synced diagnostic log options so steady frames are zero-cost.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagLogSync {
+    perf_log: Option<bool>,
+    network_log: Option<bool>,
+}
+
+/// Reads `(gameplay.perf_log, gameplay.network_log)` from an options store.
+pub fn diag_log_flags(s: &store::Store) -> (bool, bool) {
+    (
+        s.get_bool(store::gameplay::ids::PERF_LOG),
+        s.get_bool(store::gameplay::ids::NETWORK_LOG),
+    )
+}
+
+/// Syncs `gameplay.perf_log` and `gameplay.network_log` from a loaded options store.
+pub fn sync_diag_options_store(store: &store::Store) {
+    let (perf, net) = diag_log_flags(store);
+    sync_diag_flags(&mut None, &mut None, perf, net);
+}
+
+/// Syncs diagnostic log options into an explicit directory without mutating global `SETTINGS_DIR`.
+pub fn sync_diag_options_store_in(store: &store::Store, dir: &std::path::Path) {
+    let (perf, net) = diag_log_flags(store);
+    sync_diag_flags_with(
+        &mut None,
+        &mut None,
+        perf,
+        net,
+        |on| crate::diag::perf_log::set_enabled_in(on, dir),
+        |on| crate::diag::net_log::set_enabled_in(on, dir),
+    );
+}
+
+impl DiagLogSync {
+    pub fn sync_flags(&mut self, perf: bool, net: bool) {
+        sync_diag_flags(&mut self.perf_log, &mut self.network_log, perf, net);
+    }
+
+    pub fn sync_store(&mut self, s: &store::Store) {
+        let (perf, net) = diag_log_flags(s);
+        self.sync_flags(perf, net);
+    }
+
+    pub fn sync_shared(&mut self, s: &store::Shared) {
+        let (perf, net) = {
+            let Ok(guard) = s.read() else { return };
+            diag_log_flags(&guard)
+        };
+        self.sync_flags(perf, net);
+    }
+
+    pub fn sync_shared_in(&mut self, s: &store::Shared, dir: &std::path::Path) {
+        let (perf, net) = {
+            let Ok(guard) = s.read() else { return };
+            diag_log_flags(&guard)
+        };
+        sync_diag_flags_with(
+            &mut self.perf_log,
+            &mut self.network_log,
+            perf,
+            net,
+            |on| crate::diag::perf_log::set_enabled_in(on, dir),
+            |on| crate::diag::net_log::set_enabled_in(on, dir),
+        );
+    }
+}
+
 /// The per-window state of the live rows.
 #[derive(Default)]
 #[cfg_attr(not(feature = "world"), allow(dead_code))] // the world rows and the VRAM bar need the world host
 pub struct Live {
     rows: [Seen; ROWS],
+    diag_logs: DiagLogSync,
     vsync: Option<bool>,
     window: Option<store::display::WindowMode>,
     /// Cached DX12 backend check so `device.adapter_info()` is not queried every frame.
@@ -221,42 +290,83 @@ impl Live {
         self.vsync == Some(false)
     }
 
-    /// The store rows (module note), every window frame.
-    #[cfg(feature = "world")]
-    pub fn store_rows(&mut self, s: &store::Shared) {
+    pub fn sync_diag_logs(&mut self, s: &store::Shared) {
         if !enabled() {
             return;
         }
-        let Ok(mut s) = s.write() else { return };
-        static ROW_ENV_START: std::sync::OnceLock<[bool; ROWS]> = std::sync::OnceLock::new();
-        let env_starts = *ROW_ENV_START.get_or_init(|| {
-            let mut flags = [false; ROWS];
-            for (i, row) in rows().iter().enumerate() {
-                flags[i] = !row.env.is_empty() && std::env::var_os(row.env).is_some_and(|_| !exported(row.env));
-            }
-            flags
-        });
-        for (i, row) in rows().iter().enumerate() {
-            let (stored, live) = ((row.read)(&s), (row.live)());
-            let env_start = env_starts[i];
-            let live = match step(self.rows[i], stored, live, env_start) {
-                Step::Set(v) => {
-                    (row.set)(v);
-                    println!("d2r-client options: {} {v} (live)", row.label);
-                    v
-                }
-                Step::Store(v) => {
-                    (row.write)(&mut s, v);
-                    v
-                }
-                Step::Keep => live,
-            };
-            self.rows[i] = Some(((row.read)(&s), live));
+        self.diag_logs.sync_shared(s);
+    }
+
+    /// The store rows (module note), every window frame.
+    #[cfg(feature = "world")]
+    pub fn store_rows(&mut self, s: &store::Shared) {
+        self.store_rows_with_diag(s, crate::diag::perf_log::set_enabled, crate::diag::net_log::set_enabled);
+    }
+
+    #[cfg(feature = "world")]
+    fn store_rows_with_diag(
+        &mut self,
+        s: &store::Shared,
+        set_perf: impl FnOnce(bool),
+        set_net: impl FnOnce(bool),
+    ) {
+        if !enabled() {
+            return;
         }
+        let (perf, net) = {
+            let Ok(mut s) = s.write() else { return };
+            let diag_flags = diag_log_flags(&s);
+            static ROW_ENV_START: std::sync::OnceLock<[bool; ROWS]> = std::sync::OnceLock::new();
+            let env_starts = *ROW_ENV_START.get_or_init(|| {
+                let mut flags = [false; ROWS];
+                for (i, row) in rows().iter().enumerate() {
+                    flags[i] = !row.env.is_empty() && std::env::var_os(row.env).is_some_and(|_| !exported(row.env));
+                }
+                flags
+            });
+            for (i, row) in rows().iter().enumerate() {
+                let (stored, live) = ((row.read)(&s), (row.live)());
+                let env_start = env_starts[i];
+                let live = match step(self.rows[i], stored, live, env_start) {
+                    Step::Set(v) => {
+                        (row.set)(v);
+                        println!("d2r-client options: {} {v} (live)", row.label);
+                        v
+                    }
+                    Step::Store(v) => {
+                        (row.write)(&mut s, v);
+                        v
+                    }
+                    Step::Keep => live,
+                };
+                self.rows[i] = Some(((row.read)(&s), live));
+            }
+            diag_flags
+        };
+        sync_diag_flags_with(&mut self.diag_logs.perf_log, &mut self.diag_logs.network_log, perf, net, set_perf, set_net);
     }
 
     #[cfg(not(feature = "world"))]
-    pub fn store_rows(&mut self, _: &store::Shared) {}
+    pub fn store_rows(&mut self, s: &store::Shared) {
+        self.store_rows_with_diag(s, crate::diag::perf_log::set_enabled, crate::diag::net_log::set_enabled);
+    }
+
+    #[cfg(not(feature = "world"))]
+    fn store_rows_with_diag(
+        &mut self,
+        s: &store::Shared,
+        set_perf: impl FnOnce(bool),
+        set_net: impl FnOnce(bool),
+    ) {
+        if !enabled() {
+            return;
+        }
+        let (perf, net) = {
+            let Ok(guard) = s.read() else { return };
+            diag_log_flags(&guard)
+        };
+        sync_diag_flags_with(&mut self.diag_logs.perf_log, &mut self.diag_logs.network_log, perf, net, set_perf, set_net);
+    }
 
     /// The window rows (module note), before the frame's swap image is acquired. Returns whether the surface was
     /// reconfigured.
@@ -325,6 +435,71 @@ impl Live {
 #[cfg(feature = "world")]
 fn exported(var: &str) -> bool {
     super::boot::exported_vars().iter().any(|v| v == var)
+}
+
+fn sync_diag_flags(last_perf: &mut Option<bool>, last_net: &mut Option<bool>, perf: bool, net: bool) {
+    sync_diag_flags_with(
+        last_perf,
+        last_net,
+        perf,
+        net,
+        crate::diag::perf_log::set_enabled,
+        crate::diag::net_log::set_enabled,
+    );
+}
+
+fn sync_diag_flags_with(
+    last_perf: &mut Option<bool>,
+    last_net: &mut Option<bool>,
+    perf: bool,
+    net: bool,
+    set_perf: impl FnOnce(bool),
+    set_net: impl FnOnce(bool),
+) {
+    sync_diag_toggle(
+        last_perf,
+        perf,
+        crate::diag::perf_log::is_enabled(),
+        set_perf,
+        |on| {
+            crate::diag::emit_stderr(
+                crate::diag::Category::Perf,
+                crate::diag::Level::Info,
+                if on { "perf_log enabled" } else { "perf_log disabled" },
+            );
+        },
+    );
+    sync_diag_toggle(
+        last_net,
+        net,
+        crate::diag::net_log::is_enabled(),
+        set_net,
+        |on| {
+            crate::diag::emit_stderr(
+                crate::diag::Category::Net,
+                crate::diag::Level::Info,
+                if on { "network_log enabled" } else { "network_log disabled" },
+            );
+        },
+    );
+}
+
+fn sync_diag_toggle(
+    last: &mut Option<bool>,
+    stored: bool,
+    live: bool,
+    set_enabled: impl FnOnce(bool),
+    emit: impl FnOnce(bool),
+) -> Option<bool> {
+    let changed = *last != Some(stored);
+    *last = Some(stored);
+    if changed && stored != live {
+        set_enabled(stored);
+        emit(stored);
+        Some(stored)
+    } else {
+        None
+    }
 }
 
 /// The present mode of the Vertical Sync row.
@@ -688,5 +863,128 @@ mod tests {
         assert_eq!(options.get_i64(id), 125);
         options.restore(&snap);
         assert_eq!(options.get_i64(id), 75);
+    }
+
+    #[test]
+    fn diag_toggle_only_applies_on_change_or_initial_true() {
+        let mut last = None;
+        let mut applied = Vec::new();
+        let mut emitted = Vec::new();
+        let mut live = false;
+
+        assert_eq!(
+            super::sync_diag_toggle(&mut last, false, live, |v| { live = v; applied.push(v); }, |v| emitted.push(v)),
+            None
+        );
+        assert_eq!(last, Some(false));
+        assert!(applied.is_empty());
+        assert!(emitted.is_empty());
+
+        assert_eq!(
+            super::sync_diag_toggle(&mut last, false, live, |v| { live = v; applied.push(v); }, |v| emitted.push(v)),
+            None
+        );
+        assert!(applied.is_empty());
+
+        assert_eq!(
+            super::sync_diag_toggle(&mut last, true, live, |v| { live = v; applied.push(v); }, |v| emitted.push(v)),
+            Some(true)
+        );
+        assert_eq!(applied, [true]);
+        assert_eq!(emitted, [true]);
+
+        assert_eq!(
+            super::sync_diag_toggle(&mut last, true, live, |v| { live = v; applied.push(v); }, |v| emitted.push(v)),
+            None
+        );
+        assert_eq!(applied, [true]);
+
+        assert_eq!(
+            super::sync_diag_toggle(&mut last, false, live, |v| { live = v; applied.push(v); }, |v| emitted.push(v)),
+            Some(false)
+        );
+        assert_eq!(applied, [true, false]);
+        assert_eq!(emitted, [true, false]);
+
+        let mut init_true = None;
+        let mut init_calls = Vec::new();
+        assert_eq!(
+            super::sync_diag_toggle(&mut init_true, true, false, |v| init_calls.push(v), |_| {}),
+            Some(true)
+        );
+        assert_eq!(init_calls, [true]);
+
+        // Already enabled at startup: initial sync records state without redundant set_enabled.
+        let mut already_on = None;
+        let mut dup_calls = Vec::new();
+        assert_eq!(
+            super::sync_diag_toggle(&mut already_on, true, true, |v| dup_calls.push(v), |_| {}),
+            None
+        );
+        assert_eq!(already_on, Some(true));
+        assert!(dup_calls.is_empty());
+    }
+
+    #[test]
+    fn store_rows_syncs_perf_and_network_log_toggles() {
+        use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+        static DIAG_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _serial = DIAG_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!("d2r-live-diag-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::diag::perf_log::set_enabled(false);
+                crate::diag::net_log::set_enabled(false);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        crate::diag::perf_log::set_enabled(false);
+        crate::diag::net_log::set_enabled(false);
+
+        let before_settings_dir = crate::diag::settings_dir();
+        let shared: store::Shared = Arc::new(RwLock::new(store::Store::memory()));
+        let mut live = super::Live::default();
+
+        let sync = |live: &mut super::Live, shared: &store::Shared, dir: &std::path::Path| {
+            live.store_rows_with_diag(
+                shared,
+                |on| {
+                    assert!(shared.try_write().is_ok(), "options.store lock must be dropped before perf_log::set_enabled");
+                    crate::diag::perf_log::set_enabled_in(on, dir);
+                },
+                |on| {
+                    assert!(shared.try_write().is_ok(), "options.store lock must be dropped before net_log::set_enabled");
+                    crate::diag::net_log::set_enabled_in(on, dir);
+                },
+            );
+        };
+
+        sync(&mut live, &shared, &dir);
+        assert!(!crate::diag::perf_log::is_enabled());
+        assert!(!crate::diag::net_log::is_enabled());
+        assert!(!dir.join("perf-log.txt").exists());
+        assert!(!dir.join("net-log.txt").exists());
+
+        shared.write().unwrap().set(store::gameplay::ids::PERF_LOG, true.into());
+        shared.write().unwrap().set(store::gameplay::ids::NETWORK_LOG, true.into());
+        sync(&mut live, &shared, &dir);
+        assert!(crate::diag::perf_log::is_enabled());
+        assert!(crate::diag::net_log::is_enabled());
+        assert!(dir.join("perf-log.txt").exists());
+        assert!(dir.join("net-log.txt").exists());
+
+        shared.write().unwrap().set(store::gameplay::ids::PERF_LOG, false.into());
+        shared.write().unwrap().set(store::gameplay::ids::NETWORK_LOG, false.into());
+        sync(&mut live, &shared, &dir);
+        assert!(!crate::diag::perf_log::is_enabled());
+        assert!(!crate::diag::net_log::is_enabled());
+        assert_eq!(crate::diag::settings_dir(), before_settings_dir);
     }
 }

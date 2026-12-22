@@ -203,6 +203,7 @@ pub struct SurfaceLoss {
     tries: u32,
     next_try: std::time::Instant,
     named: Vec<String>,
+    recovered: bool,
 }
 
 impl SurfaceLoss {
@@ -210,7 +211,19 @@ impl SurfaceLoss {
     const CAP: std::time::Duration = std::time::Duration::from_secs(2);
 
     pub fn new(now: std::time::Instant) -> Self {
-        Self { since: now, tries: 0, next_try: now, named: Vec::new() }
+        crate::diag::emit_stderr(
+            crate::diag::Category::Surface,
+            crate::diag::Level::Warn,
+            "surface_loss begin",
+        );
+        if crate::diag::perf_log::is_enabled() {
+            crate::diag::perf_log::write_line(format!(
+                "{} +{}ms EVENT surface_loss begin",
+                crate::diag::utc_iso_now(),
+                crate::diag::uptime_ms(),
+            ));
+        }
+        Self { since: now, tries: 0, next_try: now, named: Vec::new(), recovered: false }
     }
     /// The wait after `tries` failed reconfigurations.
     pub(crate) fn backoff(tries: u32) -> std::time::Duration {
@@ -237,7 +250,29 @@ impl SurfaceLoss {
             return false;
         }
         self.named.push(text.to_string());
+        crate::diag::record(
+            crate::diag::Category::Surface,
+            crate::diag::Level::Warn,
+            &format!("surface_loss error: {text}"),
+        );
         true
+    }
+    pub fn record_recovery(&mut self, now: std::time::Instant) {
+        if self.recovered {
+            return;
+        }
+        self.recovered = true;
+        let ms = self.elapsed(now).as_millis();
+        let tries = self.tries;
+        let msg = format!("surface_loss recovered after {ms}ms tries={tries}");
+        crate::diag::emit_stderr(crate::diag::Category::Surface, crate::diag::Level::Info, &msg);
+        if crate::diag::perf_log::is_enabled() {
+            crate::diag::perf_log::write_line(format!(
+                "{} +{}ms EVENT {msg}",
+                crate::diag::utc_iso_now(),
+                crate::diag::uptime_ms(),
+            ));
+        }
     }
     pub fn tries(&self) -> u32 {
         self.tries
@@ -321,5 +356,26 @@ mod loss_tests {
         }
         assert!(!loss.first_time("another"), "at most 8 distinct texts are named");
         assert_eq!(loss.elapsed(t0 + Duration::from_secs(3)), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn surface_loss_records_begin_and_recovery_breadcrumbs() {
+        let t0 = Instant::now();
+        let mut loss = SurfaceLoss::new(t0);
+        loss.failed(t0);
+        loss.record_recovery(t0 + Duration::from_millis(250));
+        loss.record_recovery(t0 + Duration::from_millis(500));
+
+        let mut dump = String::new();
+        for _ in 0..32 {
+            dump.clear();
+            crate::diag::try_dump_state(&mut dump);
+            if !dump.contains("breadcrumbs: <locked>") {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(dump.contains("SURFACE surface_loss begin"), "{dump}");
+        assert!(dump.contains("SURFACE surface_loss recovered after 250ms tries=1"), "{dump}");
     }
 }
