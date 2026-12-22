@@ -26,6 +26,14 @@ pub(crate) fn warlock(
     native_character(directory, writer, 7, game_version::WARLOCK, request, refresh)
 }
 
+fn check_edition_and_class(edition: u8, class: u8) -> Result<()> {
+    crate::warlock_writer::check_edition_class(edition, class)?;
+    if !crate::ruleset::edition_available(edition) {
+        return Err(crate::ruleset::ROTW_UNAVAILABLE.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn native_character(
     directory: &Path,
     writer: &Writer,
@@ -37,7 +45,7 @@ pub(crate) fn native_character(
     if !crate::ruleset::d2r() || d2r_assets::gamefiles::active().is_none() {
         return Err("Character creation requires offline TCP/IP with 3.4 rules and installed game data.".into());
     }
-    crate::warlock_writer::check_edition_class(edition, class)?;
+    check_edition_and_class(edition, class)?;
     crate::ruleset::bind_installed_profile()?;
     let profile = crate::ruleset::d2r_profile();
     if writer.profile() != profile {
@@ -56,7 +64,31 @@ pub(crate) fn native_character(
     )
 }
 
-/// Publishes a starter the warm server built from the mod tables (edition three only) after the usual native checks.
+fn publish_served(
+    directory: &Path,
+    profile: Profile,
+    class: u8,
+    edition: u8,
+    request: Request<'_>,
+    refresh: impl FnMut() -> Result<Rows>,
+    serve: impl FnOnce(&str) -> Result<Vec<u8>>,
+    validate: impl Fn(&[u8], &str) -> Result<()>,
+) -> Result<PathBuf> {
+    check_edition_and_class(edition, class)?;
+    if !profile.data_profile().is_extended() {
+        return Err("Starter data does not match the installed profile.".into());
+    }
+    create(
+        directory,
+        profile,
+        request,
+        refresh,
+        |_| serve(check_new_name(request.name, &[])?),
+        validate,
+    )
+}
+
+/// Publishes a starter the warm server built from the mod tables for any available edition after the usual native checks.
 pub(crate) fn served_character(
     directory: &Path,
     class: u8,
@@ -68,21 +100,17 @@ pub(crate) fn served_character(
     if !crate::ruleset::d2r() || d2r_assets::gamefiles::active().is_none() {
         return Err("Character creation requires offline TCP/IP with 3.4 rules and installed game data.".into());
     }
-    crate::warlock_writer::check_edition_class(edition, class)?;
-    if edition != game_version::WARLOCK {
-        return Err("Modded characters are created for Reign of the Warlock only.".into());
-    }
+    check_edition_and_class(edition, class)?;
     crate::ruleset::bind_installed_profile()?;
     let profile = crate::ruleset::d2r_profile();
-    if !profile.data_profile().is_extended() {
-        return Err("Starter data does not match the installed profile.".into());
-    }
-    create(
+    publish_served(
         directory,
         profile,
+        class,
+        edition,
         request,
         refresh,
-        |_| serve(check_new_name(request.name, &[])?),
+        serve,
         |bytes, name| super::validate_upload(bytes, name, class, Some(edition)),
     )
 }
@@ -967,5 +995,210 @@ mod tests {
         }
         assert_eq!(fs::read_dir(real.join("d2r-saves")).unwrap().count(), 0);
         assert_eq!(fs::read_dir(real).unwrap().count(), 1);
+    }
+
+    struct RotwOverrideGuard;
+
+    impl RotwOverrideGuard {
+        fn set(available: bool) -> Self {
+            crate::ruleset::override_rotw_for_thread(Some(available));
+            Self
+        }
+    }
+
+    impl Drop for RotwOverrideGuard {
+        fn drop(&mut self) {
+            crate::ruleset::override_rotw_for_thread(None);
+        }
+    }
+
+    fn synthetic_extended(class: u8, edition: u8) -> Vec<u8> {
+        let mut b = vec![0u8; 833];
+        b[..4].copy_from_slice(&d2_save::save_header::MAGIC);
+        b[4..8].copy_from_slice(&d2_save::d2r::EXTENDED_VERSION.to_le_bytes());
+        if edition != game_version::CLASSIC {
+            b[0x14] = 0x20;
+        }
+        b[0x18..0x1c].copy_from_slice(&[class, 16, 30, 1]);
+        b[0x1c..0x20].copy_from_slice(&123456u32.to_le_bytes());
+        b[0xf8] = edition;
+        b[0x12b..0x12f].copy_from_slice(b"Hero");
+        b[403..413].copy_from_slice(b"Woo!\x06\0\0\0\x2a\x01");
+        b[701..709].copy_from_slice(b"WS\x01\0\0\0\x50\0");
+        b[781..785].copy_from_slice(b"\x01\x77\x34\0");
+        b.extend_from_slice(b"gf\xff\x03if");
+        b.extend_from_slice(&[0; 30]);
+        match edition {
+            game_version::CLASSIC => b.extend_from_slice(b"JM\0\0JM\0\0"),
+            game_version::EXPANSION => b.extend_from_slice(b"JM\0\0JM\0\0jfkf\0"),
+            game_version::WARLOCK => b.extend_from_slice(b"JM\0\0JM\0\0jfkf\0\x01\0lf\0\0"),
+            _ => unreachable!(),
+        }
+        let len = b.len() as u32;
+        b[8..12].copy_from_slice(&len.to_le_bytes());
+        let sum = d2_save::save_header::checksum(&b);
+        b[12..16].copy_from_slice(&sum.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn served_character_gates_editions_and_classes_by_rotw_availability() {
+        let extended_profile = profile().with_data_profile(d2_tables::DataProfile::D2r34Extended);
+        let tables = d2_tables::TxtSaveTables::default().with_profile(d2_tables::DataProfile::D2r34Extended);
+        let err = served_character(
+            &Sandbox::new().dir(),
+            0,
+            game_version::CLASSIC,
+            request(b"Hero"),
+            || panic!("unexpected refresh"),
+            |_| panic!("unexpected serve"),
+        )
+        .unwrap_err();
+        assert!(err.contains("3.4 rules"), "{err}");
+
+        let _rotw_off = RotwOverrideGuard::set(false);
+        assert!(
+            publish_served(
+                &Sandbox::new().dir(),
+                profile(),
+                0,
+                game_version::CLASSIC,
+                request(b"Hero"),
+                || panic!("unexpected refresh"),
+                |_| panic!("unexpected serve"),
+                |_, _| unreachable!(),
+            )
+            .is_err()
+        );
+        for (edition, classes) in [
+            (game_version::CLASSIC, 0u8..=4),
+            (game_version::EXPANSION, 0u8..=6),
+        ] {
+            for class in classes {
+                let tmp = Sandbox::new();
+                let dir = tmp.dir();
+                let expected = synthetic_extended(class, edition);
+                let created = publish_served(
+                    &dir,
+                    extended_profile,
+                    class,
+                    edition,
+                    request(b"Hero"),
+                    || listed(&dir, "Hero"),
+                    |name| {
+                        assert_eq!(name, "Hero");
+                        Ok(expected.clone())
+                    },
+                    |bytes, name| super::super::validate_with_tables(bytes, name, class, edition, &tables),
+                )
+                .unwrap();
+                assert_eq!(fs::read(&created).unwrap(), expected);
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            }
+        }
+        for class in 0u8..=7 {
+            let tmp = Sandbox::new();
+            let dir = tmp.dir();
+            let err = publish_served(
+                &dir,
+                extended_profile,
+                class,
+                game_version::WARLOCK,
+                request(b"Hero"),
+                || panic!("unexpected refresh"),
+                |_| panic!("unexpected serve"),
+                |_, _| unreachable!(),
+            )
+            .unwrap_err();
+            assert_eq!(err, crate::ruleset::ROTW_UNAVAILABLE);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        for (edition, class) in [
+            (game_version::CLASSIC, 5),
+            (game_version::CLASSIC, 6),
+            (game_version::CLASSIC, 7),
+            (game_version::EXPANSION, 7),
+            (game_version::WARLOCK, 8),
+            (0, 0),
+            (4, 0),
+        ] {
+            let tmp = Sandbox::new();
+            let dir = tmp.dir();
+            let err = publish_served(
+                &dir,
+                extended_profile,
+                class,
+                edition,
+                request(b"Hero"),
+                || panic!("unexpected refresh"),
+                |_| panic!("unexpected serve"),
+                |_, _| unreachable!(),
+            )
+            .unwrap_err();
+            assert!(err.contains("unsupported class"), "{edition}/{class}: {err}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        for smuggled in [
+            synthetic_extended(6, game_version::WARLOCK),
+            synthetic_extended(7, game_version::WARLOCK),
+        ] {
+            let tmp = Sandbox::new();
+            let dir = tmp.dir();
+            assert!(
+                publish_served(
+                    &dir,
+                    extended_profile,
+                    6,
+                    game_version::EXPANSION,
+                    request(b"Hero"),
+                    || listed(&dir, "Hero"),
+                    |_| Ok(smuggled),
+                    |bytes, name| super::super::validate_with_tables(
+                        bytes,
+                        name,
+                        6,
+                        game_version::EXPANSION,
+                        &tables,
+                    ),
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+
+        drop(_rotw_off);
+        let _rotw_on = RotwOverrideGuard::set(true);
+        for class in 0u8..=7 {
+            let tmp = Sandbox::new();
+            let dir = tmp.dir();
+            let expected = synthetic_extended(class, game_version::WARLOCK);
+            let created = publish_served(
+                &dir,
+                extended_profile,
+                class,
+                game_version::WARLOCK,
+                request(b"Hero"),
+                || listed(&dir, "Hero"),
+                |_| Ok(expected.clone()),
+                |bytes, name| {
+                    super::super::validate_with_tables(bytes, name, class, game_version::WARLOCK, &tables)
+                },
+            )
+            .unwrap();
+            assert_eq!(fs::read(&created).unwrap(), expected);
+        }
+        assert!(
+            publish_served(
+                &Sandbox::new().dir(),
+                extended_profile,
+                8,
+                game_version::WARLOCK,
+                request(b"Hero"),
+                || panic!("unexpected refresh"),
+                |_| panic!("unexpected serve"),
+                |_, _| unreachable!(),
+            )
+            .is_err()
+        );
     }
 }

@@ -311,7 +311,7 @@ impl Creator {
         let root = root.prepare_for_publish()?;
         let slot = if served(profile) {
             let warm = &mut worker.warm;
-            let ask = |name: &str| warm.create_character(name, class, SERVED_WAIT);
+            let ask = |name: &str| warm.create_character(name, class, edition, SERVED_WAIT);
             create_new::served_character(root.directory(), class, edition, request, || root.refresh(), ask)?
         } else {
             let writer = self.writer.as_ref().ok_or(UNAVAILABLE)?;
@@ -598,17 +598,57 @@ mod tests {
         }
     }
 
+    struct RotwOverrideGuard;
+
+    impl Drop for RotwOverrideGuard {
+        fn drop(&mut self) {
+            crate::ruleset::override_rotw_for_thread(None);
+        }
+    }
+
     #[test]
     fn without_rotw_the_worker_refuses_edition_three_and_the_warlock() {
         let listed = [hero("Already", "old.d2s")];
-        let p = profile_93847();
+        let retail = profile_93847();
+        let extended = retail.with_data_profile(d2_tables::DataProfile::D2r34Extended);
+        let _guard = RotwOverrideGuard;
         crate::ruleset::override_rotw_for_thread(Some(false));
-        assert_eq!(selected(p, 7, 3, "Qa-Hero", &listed), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
-        assert_eq!(selected(p, 1, 3, "Qa-Hero", &listed), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
-        assert!(selected(p, 6, 2, "Qa-Hero", &listed).is_ok());
-        assert!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok());
-        crate::ruleset::override_rotw_for_thread(None);
-        assert!(selected(p, 7, 3, "Qa-Hero", &listed).is_ok());
+        for p in [retail, extended] {
+            assert_eq!(selected(p, 7, 3, "Qa-Hero", &listed), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
+            assert_eq!(selected(p, 1, 3, "Qa-Hero", &listed), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
+            assert!(selected(p, 7, 2, "Qa-Hero", &listed).is_err());
+            assert!(selected(p, 7, 1, "Qa-Hero", &listed).is_err());
+            assert!(selected(p, 6, 2, "Qa-Hero", &listed).is_ok());
+            assert!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok());
+        }
+        crate::ruleset::override_rotw_for_thread(Some(true));
+        for p in [retail, extended] {
+            assert!(selected(p, 7, 3, "Qa-Hero", &listed).is_ok());
+            assert!(selected(p, 1, 3, "Qa-Hero", &listed).is_ok());
+            assert!(selected(p, 6, 2, "Qa-Hero", &listed).is_ok());
+            assert!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok());
+        }
+    }
+
+    #[test]
+    fn reconcile_accepts_classic_and_expansion_starters_and_rejects_edition_mismatch() {
+        let old = hero("Zed", "before.d2s");
+        let listed = std::slice::from_ref(&old);
+        for (class, edition, expansion) in [(4u8, CLASSIC, false), (6, d2_save::d2r::game_version::EXPANSION, true)] {
+            let mut added = hero("Hero", "new.d2s");
+            added.row.class = class;
+            added.row.expansion = expansion;
+            added.native_edition = Some(edition);
+            let current = vec![old.clone(), added.clone()];
+            let saves = reconcile(listed, current.clone(), "Hero", class, edition, &added.path).unwrap();
+            assert_eq!(saves, [added.clone(), old.clone()]);
+            let mut wrong_flag = current.clone();
+            wrong_flag[1].row.expansion = !expansion;
+            assert!(reconcile(listed, wrong_flag, "Hero", class, edition, &added.path).is_err());
+            let mut wrong_edition = current;
+            wrong_edition[1].native_edition = Some(WARLOCK);
+            assert!(reconcile(listed, wrong_edition, "Hero", class, edition, &added.path).is_err());
+        }
     }
 
     #[test]

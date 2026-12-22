@@ -14,8 +14,8 @@
 //! `status {id, state, addr, players}`, `bye` (the last line before exit 0).
 //!
 //! Commands: `host {id, listen, seats, game_seed, game}`, `stop-host {id}`, `status {id}`, `create-character {id,
-//! name, class, hardcore, ladder}` (native data; answered by `created {id, name, class, bytes, save}`, the save as
-//! lower-case hex, or by an `error` with the code `create`), `shutdown`.
+//! name, class, edition, hardcore, ladder}` (native data; answered by `created {id, name, class, bytes, save}`, the
+//! save as lower-case hex, or by an `error` with the code `create`), `shutdown`.
 //!
 //! The draft protocol for test debug commands uses the same stdin when `serve-control --debug-commands` is enabled.
 //! The server would answer `{"cmd":"debug","id":..,"op":..}` with
@@ -220,6 +220,17 @@ pub(in crate::realm_ui) fn difficulty_name(d: u8) -> &'static str {
     ["normal", "nightmare", "hell"][usize::from(d.min(2))]
 }
 
+pub(in crate::realm_ui) fn create_character_command(name: &str, class: u8, edition: u8) -> Value {
+    json!({
+        "cmd": "create-character",
+        "name": name,
+        "class": class,
+        "edition": edition,
+        "hardcore": false,
+        "ladder": false,
+    })
+}
+
 /// One command line (without the newline).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::realm_ui) enum Command {
@@ -383,5 +394,14 @@ mod tests {
         let line = debug.line();
         assert!(!line.contains('\n'), "{line}");
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"cmd":"debug","id":"c1","op":"spawn-item","code":"hp1","note":"a\nb"}));
+        for (class, edition) in [(4u8, 1u8), (6, 2), (7, 3)] {
+            let create = Command::Raw(create_character_command("Hero", class, edition));
+            let line = create.line();
+            assert!(!line.contains('\n'), "{line}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"cmd":"create-character","name":"Hero","class":class,"edition":edition,"hardcore":false,"ladder":false})
+            );
+        }
     }
 }

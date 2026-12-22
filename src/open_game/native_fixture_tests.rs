@@ -529,3 +529,51 @@ fn installed_extended_mod_tables_list_a_served_save_and_hide_a_retail_one() {
     assert!(super::validate_with_tables(&retail, "TestWarlock", 7, game_version::WARLOCK, tables).is_err());
     assert!(super::peek_native_edition(&retail).is_err());
 }
+
+/// Needs `D2R_GAME=d2r`, `D2R_GAME_FILES`, `D2R_EXT_MOD_DIR`, and an edition-2 served save
+/// `D2R_EXT_SAVE` (name `D2R_EXT_NAME`, optional `D2R_EXT_CLASS` defaulting to 2).
+#[test]
+#[ignore = "requires the installed game, an extended mod package and an edition-2 save from the server"]
+fn installed_extended_mod_base_tables_validate_an_edition2_served_save() {
+    use d2_tables::DataProfile;
+
+    struct RotwReset;
+    impl Drop for RotwReset {
+        fn drop(&mut self) {
+            crate::ruleset::override_rotw_for_thread(None);
+        }
+    }
+
+    let package = PathBuf::from(std::env::var_os("D2R_EXT_MOD_DIR").expect("D2R_EXT_MOD_DIR"));
+    let manifest = d2_mod::ModManifest::load_from_file(&package.join("mod.toml")).unwrap();
+    let roots = d2_mod::resolve_asset_overlays([(package.as_path(), &manifest)]).unwrap();
+    let files = d2r_assets::gamefiles::init_from_env().unwrap().expect("D2R_GAME_FILES");
+    files.mount_overlays(&roots).unwrap();
+    crate::native_profile::set_data_profile(DataProfile::D2r34Extended).unwrap();
+    crate::ruleset::override_rotw_for_thread(Some(false));
+    let _reset = RotwReset;
+
+    let served = fs::read(std::env::var_os("D2R_EXT_SAVE").expect("D2R_EXT_SAVE")).unwrap();
+    let name = std::env::var("D2R_EXT_NAME").expect("D2R_EXT_NAME");
+    let class: u8 = std::env::var("D2R_EXT_CLASS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+
+    let tables = super::native_tables_for_edition(game_version::EXPANSION)
+        .expect("extended base tables for edition 2");
+    assert_eq!(tables.profile(), DataProfile::D2r34Extended);
+    super::validate_with_tables(&served, &name, class, game_version::EXPANSION, tables)
+        .expect("edition-2 served save validates against extended base tables");
+    assert_eq!(super::peek_native_edition(&served), Ok(game_version::EXPANSION));
+    assert!(
+        !crate::ruleset::edition_available(game_version::WARLOCK),
+        "edition 3 remains gated while RotW is unavailable"
+    );
+
+    let rotw_tables = super::native_tables_for_edition(game_version::WARLOCK)
+        .expect("extended rotw tables for edition 3");
+    assert_eq!(rotw_tables.profile(), DataProfile::D2r34Extended);
+    let converted = super::convert_edition2_bytes_with(&served, tables, rotw_tables)
+        .expect("extended edition-2 served save converts cleanly to edition 3");
+    super::validate_with_tables(&converted, &name, class, game_version::WARLOCK, rotw_tables)
+        .expect("converted extended save validates against edition-3 tables");
+    assert_eq!(super::peek_native_edition(&converted), Ok(game_version::WARLOCK));
+}

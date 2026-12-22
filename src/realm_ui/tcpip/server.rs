@@ -31,8 +31,6 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-
 use super::control::{self, Command, Event, GameSpec, ParseError};
 
 /// Ephemeral TLS 1.3 realm-proof credentials passed to `d2-server serve-control`.
@@ -802,7 +800,11 @@ impl<L: Launch> Warm<L> {
     }
 
     /// Asks the warm server (started when down) for a level-one starter built from its loaded mod tables.
-    pub fn create_character(&mut self, name: &str, class: u8, wait: Duration) -> Result<Vec<u8>, String> {
+    pub fn create_character(&mut self, name: &str, class: u8, edition: u8, wait: Duration) -> Result<Vec<u8>, String> {
+        crate::warlock_writer::check_edition_class(edition, class)?;
+        if !crate::ruleset::edition_available(edition) {
+            return Err(crate::ruleset::ROTW_UNAVAILABLE.into());
+        }
         self.drain();
         if matches!(self.phase, Phase::Down(_)) {
             self.start();
@@ -810,7 +812,7 @@ impl<L: Launch> Warm<L> {
         if let Phase::Down(down) = &self.phase {
             return Err(format!("The game server is not running ({down:?})."));
         }
-        let command = json!({"cmd": "create-character", "name": name, "class": class, "hardcore": false, "ladder": false});
+        let command = control::create_character_command(name, class, edition);
         let id = self.command(command).map_err(|e| format!("The game server did not take the request: {e}"))?;
         let answered = |warm: &Self| warm.replies.iter().any(|e| e.id() == Some(id.as_str()));
         if !self.wait_until(wait, |warm, _| answered(warm)) {

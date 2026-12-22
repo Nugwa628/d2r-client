@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::ruleset::D2R_SAVE_VERSION;
 use d2_gs::d2gs_messages::{ServerMessage, s2c};
 use d2_gs::open_game::{D2R_UPLOAD_LIMIT, ReturnAssembler};
 use d2_gs::system_error::code::BAD_FILE;
@@ -102,6 +101,140 @@ fn native_tables() -> Result<&'static TxtSaveTables, String> {
     Ok(TABLES.get_or_init(|| tables))
 }
 
+#[derive(Debug, Default)]
+struct OverlayExcelLayer {
+    root: PathBuf,
+    has_base_bank: bool,
+    base_tables: std::collections::BTreeMap<String, PathBuf>,
+    top_tables: std::collections::BTreeMap<String, PathBuf>,
+}
+
+/// Mirror `d2-server`'s `AssetOverlays::resolve_native_base` rule for edition 1 & 2 save tables:
+/// walk overlay layers from highest to lowest priority; a dual-bank layer (`has_base_bank`) only
+/// resolves `data/global/excel/base/<name>.txt`, while a single-bank layer falls back to
+/// `data/global/excel/<name>.txt` at its own priority rank.
+///
+/// Returns the exact winning `(virtual_path, layer_root, file_path)` so callers read the winning
+/// layer directly instead of re-entering the flattened overlay map, or `None` when no overlay layer
+/// matches (falling through to `GameFiles::read("data/global/excel/base/<name>.txt")`).
+fn resolve_native_base_table_override<'a>(
+    layers: &'a [OverlayExcelLayer],
+    table_name: &str,
+) -> Option<(String, &'a Path, &'a Path)> {
+    let key = table_name.to_ascii_lowercase();
+    for layer in layers.iter().rev() {
+        if let Some(path) = layer.base_tables.get(&key) {
+            return Some((
+                format!("data/global/excel/base/{table_name}.txt"),
+                layer.root.as_path(),
+                path.as_path(),
+            ));
+        }
+        if !layer.has_base_bank
+            && let Some(path) = layer.top_tables.get(&key)
+        {
+            return Some((
+                format!("data/global/excel/{table_name}.txt"),
+                layer.root.as_path(),
+                path.as_path(),
+            ));
+        }
+    }
+    None
+}
+
+fn scan_overlay_excel_layer(root: &Path, virtual_prefix: &str) -> OverlayExcelLayer {
+    fn walk(
+        bound: &Path,
+        dir: &Path,
+        prefix: &str,
+        ancestors: &mut Vec<PathBuf>,
+        layer: &mut OverlayExcelLayer,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        ancestors.push(dir.to_path_buf());
+        for entry in entries.flatten() {
+            let Ok(path) = entry.path().canonicalize() else { continue };
+            if !path.starts_with(bound) || ancestors.iter().any(|a| a == &path) {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let candidate = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            let Ok(key) = d2_mod::normalize_virtual_asset_path(&candidate) else { continue };
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if meta.is_dir() {
+                const EXCEL: &str = "data/global/excel";
+                let leads_to_excel = key == EXCEL
+                    || EXCEL.strip_prefix(key.as_str()).is_some_and(|rest| rest.starts_with('/'))
+                    || key == "data/global/excel/base"
+                    || key.starts_with("data/global/excel/base/");
+                if leads_to_excel {
+                    walk(bound, &path, &key, ancestors, layer);
+                }
+            } else if meta.is_file() {
+                if let Some(rest) = key.strip_prefix("data/global/excel/base/") {
+                    layer.has_base_bank = true;
+                    if !rest.contains('/')
+                        && let Some(stem) = rest.strip_suffix(".txt")
+                    {
+                        layer.base_tables.insert(stem.to_owned(), path);
+                    }
+                } else if let Some(rest) = key.strip_prefix("data/global/excel/")
+                    && !rest.contains('/')
+                    && let Some(stem) = rest.strip_suffix(".txt")
+                {
+                    layer.top_tables.insert(stem.to_owned(), path);
+                }
+            }
+        }
+        ancestors.pop();
+    }
+
+    let mut layer = OverlayExcelLayer::default();
+    let Ok(bound) = root.canonicalize() else { return layer };
+    layer.root = bound.clone();
+    let prefix = d2_mod::normalize_virtual_asset_path(virtual_prefix).unwrap_or_default();
+    walk(&bound, &bound, &prefix, &mut Vec::new(), &mut layer);
+    layer
+}
+
+fn active_overlay_excel_layers() -> Vec<OverlayExcelLayer> {
+    d2r_client_core::mods::with_manager(|manager| {
+        let dirs: std::collections::HashMap<_, _> = manager
+            .statuses()
+            .into_iter()
+            .filter_map(|status| match status.source {
+                d2_mod::ModSource::Directory(dir) => Some((status.id, dir)),
+                _ => None,
+            })
+            .collect();
+        let mut mods = Vec::new();
+        for id in manager.enabled_mods() {
+            let Some(dir) = dirs.get(id) else { continue };
+            let Ok(manifest) = d2_mod::ModManifest::load_from_file(&dir.join("mod.toml")) else { continue };
+            if manifest.id != id.as_str() {
+                continue;
+            }
+            mods.push((dir.as_path(), manifest));
+        }
+        let Ok(roots) = d2_mod::resolve_asset_overlays(mods.iter().map(|(dir, m)| (*dir, m))) else {
+            return Vec::new();
+        };
+        roots
+            .iter()
+            .filter_map(|root| {
+                let base = mods[root.mod_order].0.canonicalize().ok()?;
+                let dir = root.dir.canonicalize().ok()?;
+                if !dir.starts_with(&base) {
+                    return None;
+                }
+                Some(scan_overlay_excel_layer(&dir, &root.virtual_prefix))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// Read installed `data/global/excel/base/` widths once for Classic (edition 1) and
 /// Expansion (edition 2) native v105 saves.
 fn native_base_tables() -> Result<&'static TxtSaveTables, String> {
@@ -121,7 +254,28 @@ fn native_base_tables() -> Result<&'static TxtSaveTables, String> {
         Some(files) => files,
         None => gamefiles::init_from_env().map_err(|e| e.to_string())?.ok_or("no active D2R game files")?,
     };
+    let overlay_layers = if files.has_overlays() {
+        active_overlay_excel_layers()
+    } else {
+        Vec::new()
+    };
     let read = |name: &str| {
+        if let Some((virtual_path, root, file_path)) =
+            resolve_native_base_table_override(&overlay_layers, name)
+        {
+            let checked = file_path
+                .canonicalize()
+                .map_err(|e| format!("{virtual_path}: {e}"))?;
+            if !checked.starts_with(root) {
+                return Err(format!("{virtual_path}: overlay file escapes layer root"));
+            }
+            let raw = std::fs::read(&checked).map_err(|e| format!("{virtual_path}: {e}"))?;
+            let (bytes, _) = d2r_assets::mod_hooks::apply_global_asset_hooks(&virtual_path, raw);
+            return Ok::<_, String>(Table::parse(
+                &virtual_path,
+                bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
+            ));
+        }
         let path = format!("data/global/excel/base/{name}.txt");
         let bytes = files.read(&path).map_err(|e| format!("{path}: {e}"))?;
         Ok::<_, String>(Table::parse(&path, bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)))
@@ -497,8 +651,9 @@ pub(crate) fn convert_edition1_bytes(bytes: &[u8], tables: &TxtSaveTables) -> Re
     use d2_save::layout::d2r_head::HeaderLadder;
 
     let mut save = D2rSave::parse_native(bytes, tables).map_err(|e| format!("Cannot parse edition 1 save: {e}"))?;
-    if save.version() != D2R_SAVE_VERSION {
-        return Err(format!("Expected save version {D2R_SAVE_VERSION}, found {}.", save.version()));
+    let expected = crate::ruleset::save_version_for(tables.profile());
+    if save.version() != expected {
+        return Err(format!("Expected save version {expected}, found {}.", save.version()));
     }
     if save.game_version() != game_version::CLASSIC {
         return Err(format!("Expected Classic save (edition 1), found edition {}.", save.game_version()));
@@ -594,8 +749,12 @@ fn convert_edition2_bytes_with(
     use d2_save::layout::{d2r_head::HeaderLadder, d2r_item_lists::DemonSection};
 
     let mut save = D2rSave::parse_native(bytes, base_tables).map_err(|e| format!("Cannot parse edition 2 save: {e}"))?;
-    if save.version() != D2R_SAVE_VERSION {
-        return Err(format!("Expected save version {D2R_SAVE_VERSION}, found {}.", save.version()));
+    let expected = crate::ruleset::save_version_for(base_tables.profile());
+    if save.version() != expected {
+        return Err(format!("Expected save version {expected}, found {}.", save.version()));
+    }
+    if rotw_tables.profile() != base_tables.profile() {
+        return Err("Edition 2 and edition 3 tables must share the same data profile.".into());
     }
     if save.game_version() != game_version::EXPANSION {
         return Err(format!("Expected Lord of Destruction save (edition 2), found edition {}.", save.game_version()));
@@ -628,6 +787,9 @@ fn convert_edition2_bytes_with(
 pub(crate) fn convert_edition2_file(path: &Path, expected_name: &str, expected_class: u8) -> Result<PathBuf, String> {
     use d2_save::d2r::game_version;
 
+    if !crate::ruleset::edition_available(game_version::WARLOCK) {
+        return Err(crate::ruleset::ROTW_UNAVAILABLE.into());
+    }
     if !d2r_client_core::save_path::ordinary(path) {
         return Err("Refused to convert save: unsafe save path.".into());
     }
@@ -1840,6 +2002,92 @@ mod tests {
     }
 
     #[test]
+    fn convert_edition_bytes_support_extended_saves_and_reject_mismatched_versions() {
+        use d2_save::d2r::{D2rSave, EXTENDED_VERSION, game_version};
+        use d2_save::save_header::{MAGIC, checksum};
+        use d2_tables::DataProfile;
+
+        let build = |version: u32, edition: u8, class: u8, name: &[u8], extended: bool| {
+            let mut bytes = vec![0u8; 833];
+            bytes[..4].copy_from_slice(&MAGIC);
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            if edition != game_version::CLASSIC {
+                bytes[0x14] = 0x20;
+            }
+            bytes[0x18..0x1c].copy_from_slice(&[class, 16, 30, 12]);
+            bytes[0xf8] = edition;
+            bytes[0x12b..0x12b + name.len()].copy_from_slice(name);
+            bytes[403..413].copy_from_slice(b"Woo!\x06\0\0\0\x2a\x01");
+            bytes[701..709].copy_from_slice(b"WS\x01\0\0\0\x50\0");
+            bytes[781..785].copy_from_slice(b"\x01\x77\x34\0");
+            bytes.extend_from_slice(if extended { b"gf\xff\x03if" } else { b"gf\xff\x01if" });
+            bytes.extend_from_slice(&[0; 30]);
+            match edition {
+                game_version::CLASSIC => bytes.extend_from_slice(b"JM\0\0JM\0\0"),
+                game_version::EXPANSION => bytes.extend_from_slice(b"JM\0\0JM\0\0jfkf\0"),
+                _ => unreachable!(),
+            }
+            let size = bytes.len() as u32;
+            bytes[8..12].copy_from_slice(&size.to_le_bytes());
+            let sum = checksum(&bytes);
+            bytes[12..16].copy_from_slice(&sum.to_le_bytes());
+            bytes
+        };
+
+        let vanilla = TxtSaveTables::default();
+        let extended = TxtSaveTables::default().with_profile(DataProfile::D2r34Extended);
+        let vanilla_ver = crate::ruleset::save_version_for(DataProfile::D2r34Vanilla);
+        let extended_ver = crate::ruleset::save_version_for(DataProfile::D2r34Extended);
+        assert_eq!(extended_ver, EXTENDED_VERSION);
+
+        let ext_ed1 = build(extended_ver, game_version::CLASSIC, 3, b"Paladin", true);
+        let ext_ed2_from_1 = convert_edition1_bytes(&ext_ed1, &extended).unwrap();
+        let parsed_ed2 = D2rSave::parse_native(&ext_ed2_from_1, &extended).unwrap();
+        assert_eq!(parsed_ed2.version(), EXTENDED_VERSION);
+        assert_eq!(parsed_ed2.name(), "Paladin");
+        assert_eq!(parsed_ed2.class(), 3);
+        assert!(parsed_ed2.expansion());
+        assert_eq!(parsed_ed2.game_version(), game_version::EXPANSION);
+        assert!(parsed_ed2.items.tail.as_ref().is_some_and(|t| t.demon.is_none()));
+        validate_with_tables(&ext_ed2_from_1, "Paladin", 3, game_version::EXPANSION, &extended).unwrap();
+        assert!(convert_edition1_bytes(&ext_ed2_from_1, &extended).is_err());
+
+        let ext_ed3_from_1 = convert_edition2_bytes_with(&ext_ed2_from_1, &extended, &extended).unwrap();
+        let parsed_ed3 = D2rSave::parse_native(&ext_ed3_from_1, &extended).unwrap();
+        assert_eq!(parsed_ed3.version(), EXTENDED_VERSION);
+        assert_eq!(parsed_ed3.game_version(), game_version::WARLOCK);
+        assert!(parsed_ed3.items.tail.as_ref().and_then(|t| t.demon.as_ref()).is_some_and(|d| d.section_version == 1 && d.present == 0));
+        validate_with_tables(&ext_ed3_from_1, "Paladin", 3, game_version::WARLOCK, &extended).unwrap();
+        assert!(convert_edition2_bytes_with(&ext_ed3_from_1, &extended, &extended).is_err());
+
+        let ext_ed2 = build(extended_ver, game_version::EXPANSION, 6, b"Assassin", true);
+        let ext_ed3 = convert_edition2_bytes_with(&ext_ed2, &extended, &extended).unwrap();
+        let parsed_assassin = D2rSave::parse_native(&ext_ed3, &extended).unwrap();
+        assert_eq!((parsed_assassin.version(), parsed_assassin.name().as_str(), parsed_assassin.class(), parsed_assassin.game_version()), (EXTENDED_VERSION, "Assassin", 6, game_version::WARLOCK));
+        validate_with_tables(&ext_ed3, "Assassin", 6, game_version::WARLOCK, &extended).unwrap();
+
+        let vanilla_ed1 = build(vanilla_ver, game_version::CLASSIC, 3, b"Paladin", false);
+        let vanilla_ed2 = build(vanilla_ver, game_version::EXPANSION, 6, b"Assassin", false);
+        assert!(convert_edition1_bytes(&vanilla_ed1, &extended).is_err());
+        assert!(convert_edition1_bytes(&ext_ed1, &vanilla).is_err());
+        assert!(convert_edition2_bytes_with(&vanilla_ed2, &extended, &extended).is_err());
+        assert!(convert_edition2_bytes_with(&ext_ed2, &vanilla, &vanilla).is_err());
+        assert!(convert_edition2_bytes_with(&vanilla_ed2, &vanilla, &extended).is_err());
+        assert!(convert_edition2_bytes_with(&ext_ed2, &extended, &vanilla).is_err());
+
+        struct ResetRotw;
+        impl Drop for ResetRotw {
+            fn drop(&mut self) {
+                crate::ruleset::override_rotw_for_thread(None);
+            }
+        }
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        let _reset = ResetRotw;
+        let err = convert_edition2_file(Path::new("/tmp/nonexistent.d2s"), "Assassin", 6).unwrap_err();
+        assert_eq!(err, crate::ruleset::ROTW_UNAVAILABLE);
+    }
+
+    #[test]
     fn delete_local_save_removes_plain_d2s_and_rejects_traversal() {
         let d = dir("delete-local");
         let save = d.join("TempHero.d2s");
@@ -1848,6 +2096,64 @@ mod tests {
         assert!(delete_local_save(&d.join("TempHero.txt")).is_err());
         delete_local_save(&save).unwrap();
         assert!(!save.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn resolve_native_base_table_override_matches_server_overlay_precedence() {
+        let d = dir("native-base-overlay-layers");
+        let dual_root = d.join("dual");
+        let single_root = d.join("single");
+        let dual_rotw_weapons_root = d.join("dual-rotw-weapons");
+        let write = |base: &Path, rel: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"Code\r\n").unwrap();
+            p.canonicalize().unwrap()
+        };
+        write(&dual_root, "data/global/excel/weapons.txt");
+        let dual_base_weapons = write(&dual_root, "data/global/excel/base/weapons.txt");
+        write(&dual_root, "data/global/excel/armor.txt");
+        let single_weapons = write(&single_root, "data/global/excel/weapons.txt");
+        write(&dual_rotw_weapons_root, "data/global/excel/base/colors.txt");
+        write(&dual_rotw_weapons_root, "data/global/excel/weapons.txt");
+
+        let dual = scan_overlay_excel_layer(&dual_root, "");
+        let single = scan_overlay_excel_layer(&single_root, "");
+        let dual_rotw_weapons = scan_overlay_excel_layer(&dual_rotw_weapons_root, "");
+        assert!(dual.has_base_bank);
+        assert!(!single.has_base_bank);
+        assert!(dual_rotw_weapons.has_base_bank);
+
+        assert!(resolve_native_base_table_override(&[], "weapons").is_none());
+
+        // Dual-bank only -> selects its base/weapons.txt and returns None for top-level-only armor.txt.
+        let (vpath, _, fpath) = resolve_native_base_table_override(std::slice::from_ref(&dual), "weapons").unwrap();
+        assert_eq!(vpath, "data/global/excel/base/weapons.txt");
+        assert_eq!(fpath, dual_base_weapons.as_path());
+        assert!(resolve_native_base_table_override(std::slice::from_ref(&dual), "armor").is_none());
+
+        // Single-bank only -> falls back to top-level excel/weapons.txt, None for untouched misc.txt.
+        let (vpath, _, fpath) = resolve_native_base_table_override(std::slice::from_ref(&single), "weapons").unwrap();
+        assert_eq!(vpath, "data/global/excel/weapons.txt");
+        assert_eq!(fpath, single_weapons.as_path());
+        assert!(resolve_native_base_table_override(std::slice::from_ref(&single), "misc").is_none());
+
+        // Stacked [dual (low), single (high)] -> higher-priority single-bank wins.
+        let stacked_single_top = [dual, single];
+        let (vpath, _, fpath) = resolve_native_base_table_override(&stacked_single_top, "weapons").unwrap();
+        assert_eq!(vpath, "data/global/excel/weapons.txt");
+        assert_eq!(fpath, single_weapons.as_path());
+        assert!(resolve_native_base_table_override(&stacked_single_top, "armor").is_none());
+
+        // Stacked [single (low), dual_rotw_weapons (high)] -> higher dual-bank skips its RotW-only
+        // weapons.txt and resolves directly to lower single-bank's exact file path.
+        let single_low = scan_overlay_excel_layer(&single_root, "");
+        let stacked_dual_top = [single_low, dual_rotw_weapons];
+        let (vpath, _, fpath) = resolve_native_base_table_override(&stacked_dual_top, "weapons").unwrap();
+        assert_eq!(vpath, "data/global/excel/weapons.txt");
+        assert_eq!(fpath, single_weapons.as_path());
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -81,7 +81,8 @@ impl Fake {
             "shutdown" => self.end(sim),
             "create-character" if v["name"] == "Bad" => emit(sim, serde_json::json!({"event":"error","id":id,"code":"create","message":"invalid new character name or class"})),
             "create-character" => {
-                let save = [&[0xd2, v["class"].as_u64().unwrap() as u8][..], v["name"].as_str().unwrap().as_bytes()].concat();
+                let edition = v["edition"].as_u64().and_then(|e| u8::try_from(e).ok()).unwrap();
+                let save = [&[0xd2, v["class"].as_u64().unwrap() as u8, edition][..], v["name"].as_str().unwrap().as_bytes()].concat();
                 let hex: String = save.iter().map(|b| format!("{b:02x}")).collect();
                 emit(sim, serde_json::json!({"event":"created","id":id,"name":v["name"],"class":v["class"],"bytes":save.len(),"save":hex}));
             }
@@ -637,12 +638,15 @@ fn a_character_is_created_by_the_warm_server_once_it_is_ready() {
     let launcher = Launcher::new(vec![Script { ready_after: Duration::from_millis(30), ..Default::default() }]);
     let mut w = warm(&launcher);
     w.start();
-    assert_eq!(w.create_character("Hero", 7, Duration::from_secs(2)), Ok(vec![0xd2, 7, b'H', b'e', b'r', b'o']));
+    assert_eq!(w.create_character("Hero", 7, 3, Duration::from_secs(2)), Ok(vec![0xd2, 7, 3, b'H', b'e', b'r', b'o']));
     let sent = launcher.fake(0).cmds();
     assert_eq!(sent, ["create-character"]);
     let line = launcher.fake(0).log().remove(0);
     let v: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!((&v["name"], &v["class"], &v["hardcore"], &v["ladder"]), (&"Hero".into(), &7.into(), &false.into(), &false.into()));
+    assert_eq!(
+        (&v["name"], &v["class"], &v["edition"], &v["hardcore"], &v["ladder"]),
+        (&"Hero".into(), &7.into(), &3.into(), &false.into(), &false.into())
+    );
     assert_eq!(w.phase(), &Phase::Idle, "creating needs no game");
 }
 
@@ -651,12 +655,12 @@ fn a_refused_creation_reports_the_servers_message_and_a_down_server_is_started_a
     let launcher = Launcher::new(vec![Script::default()]);
     let mut w = warm(&launcher);
     assert!(matches!(w.phase(), Phase::Down(Down::NotStarted)));
-    assert_eq!(w.create_character("Bad", 1, Duration::from_secs(2)), Err("invalid new character name or class".into()));
+    assert_eq!(w.create_character("Bad", 1, 2, Duration::from_secs(2)), Err("invalid new character name or class".into()));
     assert_eq!(launcher.count(), 1, "started by the request");
     launcher.fake(0).crash();
     w.tick();
-    let again = w.create_character("Hero", 0, Duration::from_secs(2)).unwrap();
-    assert_eq!(again[..2], [0xd2, 0]);
+    let again = w.create_character("Hero", 0, 1, Duration::from_secs(2)).unwrap();
+    assert_eq!(again[..3], [0xd2, 0, 1]);
     assert_eq!(launcher.count(), 2);
 }
 
@@ -665,9 +669,64 @@ fn a_creation_that_gets_no_answer_times_out_and_a_failed_start_is_reported() {
     let launcher = Launcher::new(vec![Script { ready_after: Duration::from_secs(30), ..Default::default() }]);
     let mut w = warm(&launcher);
     w.start();
-    let error = w.create_character("Hero", 7, Duration::from_millis(60)).unwrap_err();
+    let error = w.create_character("Hero", 7, 3, Duration::from_millis(60)).unwrap_err();
     assert_eq!(error, "The game server did not answer in time.");
     let refused = Launcher { refuse: true, ..Launcher::default() };
-    let error = warm(&refused).create_character("Hero", 7, Duration::from_millis(60)).unwrap_err();
+    let error = warm(&refused).create_character("Hero", 7, 3, Duration::from_millis(60)).unwrap_err();
     assert!(error.starts_with("The game server is not running (Spawn("), "{error}");
+}
+
+#[test]
+fn create_character_serializes_editions_and_enforces_rotw_gating() {
+    use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+
+    struct RotwOverrideGuard;
+    impl Drop for RotwOverrideGuard {
+        fn drop(&mut self) {
+            crate::ruleset::override_rotw_for_thread(None);
+        }
+    }
+
+    let _guard = RotwOverrideGuard;
+    crate::ruleset::override_rotw_for_thread(Some(true));
+    let launcher = Launcher::new(vec![Script::default()]);
+    let mut w = warm(&launcher);
+    for (name, class, edition) in [
+        ("Barb", 4u8, CLASSIC),
+        ("Sin", 6, EXPANSION),
+        ("Sorc", 1, WARLOCK),
+        ("Lock", 7, WARLOCK),
+    ] {
+        let mut expected = vec![0xd2, class, edition];
+        expected.extend_from_slice(name.as_bytes());
+        assert_eq!(w.create_character(name, class, edition, Duration::from_secs(2)), Ok(expected));
+        let line = launcher.fake(0).log().pop().unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (&v["cmd"], &v["name"], &v["class"], &v["edition"], &v["hardcore"], &v["ladder"]),
+            (&"create-character".into(), &name.into(), &class.into(), &edition.into(), &false.into(), &false.into())
+        );
+    }
+
+    crate::ruleset::override_rotw_for_thread(Some(false));
+    let gated_launcher = Launcher::new(vec![Script::default()]);
+    let mut gated = warm(&gated_launcher);
+    assert_eq!(gated.create_character("Lock", 7, WARLOCK, Duration::from_secs(2)), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
+    assert_eq!(gated.create_character("Sorc", 1, WARLOCK, Duration::from_secs(2)), Err(crate::ruleset::ROTW_UNAVAILABLE.into()));
+    assert!(gated.create_character("Lock", 7, EXPANSION, Duration::from_secs(2)).is_err());
+    assert!(gated.create_character("Lock", 7, CLASSIC, Duration::from_secs(2)).is_err());
+    assert!(gated.create_character("Druid", 5, CLASSIC, Duration::from_secs(2)).is_err());
+    assert!(gated.create_character("Zero", 0, 0, Duration::from_secs(2)).is_err());
+    assert!(gated.create_character("Four", 0, 4, Duration::from_secs(2)).is_err());
+    assert_eq!(gated_launcher.count(), 0, "refused requests must not launch the warm server");
+
+    for (name, class, edition) in [("Barb", 4u8, CLASSIC), ("Sin", 6, EXPANSION)] {
+        let mut expected = vec![0xd2, class, edition];
+        expected.extend_from_slice(name.as_bytes());
+        assert_eq!(gated.create_character(name, class, edition, Duration::from_secs(2)), Ok(expected));
+        let line = gated_launcher.fake(0).log().pop().unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((&v["name"], &v["class"], &v["edition"]), (&name.into(), &class.into(), &edition.into()));
+    }
+    assert_eq!(gated_launcher.count(), 1);
 }
