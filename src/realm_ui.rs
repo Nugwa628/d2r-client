@@ -2618,55 +2618,60 @@ impl App {
         self.stage_resize = None;
         self.last = Instant::now();
     }
+}
 
-    fn draw(&mut self) {
-        // the last frame's ribbon buttons (the options window opens one frame after the click)
-        for e in std::mem::take(&mut self.front.host_events) {
-            self.host_event(e);
-        }
-        self.front.sync_tcpip(&self.overlay.options.store);
-        #[cfg(d2r_world_host)]
-        {
-            self.stage_tick();
-            if self.refresh_gateway_stage() { return; }
-            self.front.stage_entry_blocked = self.render_lease.is_some() && self.stage.gpu().is_none();
-        }
-        #[cfg(d2r_world_host)]
-        if let Some(driver) = self.realm_loop.as_mut() {
-            let stage_open = self.stage.is_open();
-            let returning = self.front.return_fence.returning();
-            driver.tick(&mut self.front, stage_open, returning);
-        }
-        if let Some(driver) = self.tcpip_auto.as_mut() {
-            // tcpip-mp 1212: as the Play / Host button, no entry while the select's 3D stage is not open and ready
-            #[cfg(d2r_world_host)]
-            let stage_ready = self.stage.is_open() && !self.front.stage_entry_blocked;
-            #[cfg(not(d2r_world_host))]
-            let stage_ready = !self.front.stage_entry_blocked;
-            driver.tick(&mut self.front, Instant::now(), stage_ready);
-        }
-        let Some(g) = self.gfx.as_mut() else { return };
-        if !g.ready() {
-            return;
-        }
+struct PreparedUiFrame {
+    w: u32,
+    h: u32,
+    #[cfg(d2r_world_host)]
+    dt: f32,
+    fullscreen: bool,
+    list: d2r_ui::draw::DrawList,
+}
+
+fn should_defer_realm_present(fullscreen: bool, next_fullscreen: bool, roster_changed: bool) -> bool {
+    (fullscreen && !next_fullscreen) || roster_changed
+}
+
+// Vulkan swapchain `discard_texture` is a no-op in wgpu-hal, so defer before acquiring a frame.
+fn run_deferred_acquire_frame<S, Prepared, Frame>(
+    state: &mut S,
+    prepare: impl FnOnce(&mut S) -> (Prepared, bool),
+    on_defer: impl FnOnce(&mut S),
+    acquire: impl FnOnce(&mut S) -> Option<Frame>,
+    present: impl FnOnce(&mut S, Prepared, Frame),
+) -> bool {
+    let (prepared, defer) = prepare(state);
+    if defer {
+        on_defer(state);
+        return false;
+    }
+    let Some(frame) = acquire(state) else {
+        return false;
+    };
+    present(state, prepared, frame);
+    true
+}
+
+impl App {
+    fn acquire_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
+        let g = self.gfx.as_mut()?;
         let (acquired, acquire_error) = crate::surface::acquire_named(&g.surface, &g.device);
         let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 self.next_frame = Some(Instant::now() + crate::display::OCCLUDED_RETRY);
-                return;
+                return None;
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 g.configured |= crate::surface::configure(&g.surface, &g.device, &g.config);
-                return;
+                return None;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 if !crate::surface::recover_on() {
                     self.error = Some("surface texture validation error".into());
-                    return;
+                    return None;
                 }
-                // The realm window waits for its surface (display asleep, a mode change) instead of
-                // closing; the wgpu error is named and the surface configured again with backoff (`surface`).
                 let now = std::time::Instant::now();
                 let loss = g.loss.get_or_insert_with(|| crate::surface::SurfaceLoss::new(now));
                 let named = acquire_error.unwrap_or_else(|| "no error text (not captured by the acquire scope)".into());
@@ -2681,34 +2686,34 @@ impl App {
                     }
                     loss.failed(now);
                 }
-                // Nothing can be shown: pace the retries instead of spinning the event loop.
                 std::thread::sleep(loss.wait(now).clamp(std::time::Duration::from_millis(16), std::time::Duration::from_millis(100)));
                 g.window.request_redraw();
-                return;
+                return None;
             }
         };
         if let Some(loss) = g.loss.take() {
             eprintln!("d2r-client realm pfcrash: the window surface draws again after {} ms ({} reconfigurations)",
                 loss.elapsed(std::time::Instant::now()).as_millis(), loss.tries());
         }
-        // The start-up logo movie is the whole frame until it ends; a key or a left click skips it.
-        if self.intro.active() {
-            let skip = std::mem::take(&mut self.input.pressed) | !std::mem::take(&mut self.keys).is_empty();
-            if crate::ui::intro::realm_frame(&mut self.intro, &g.device, &g.queue, &frame.texture, g.config.format, g.renderer.device_epoch(), skip) {
-                #[cfg(d2r_world_host)]
+        Some(frame)
+    }
+
+    fn present_intro_frame(&mut self, frame: wgpu::SurfaceTexture) {
+        let Some(g) = self.gfx.as_mut() else { return };
+        crate::ui::intro::realm_encode(&mut self.intro, &g.device, &g.queue, &frame.texture, g.config.format, g.renderer.device_epoch());
+        #[cfg(d2r_world_host)]
         if let Some(path) = self.realm_loop.as_mut().and_then(realm_loop::RealmLoop::take_dump) {
             realm_loop::dump_swapchain_png(&g.device, &g.queue, &frame.texture, &path);
         }
-                crate::display::pre_present_notify(&g.window, g.window_state.has_focus());
-                g.queue.present(frame);
-                #[cfg(d2r_world_host)]
-                note_presented();
-                g.window.request_redraw();
-                self.last = Instant::now();
-                return;
-            }
-        }
-        let (w, h) = (frame.texture.width(), frame.texture.height());
+        crate::display::pre_present_notify(&g.window, g.window_state.has_focus());
+        g.queue.present(frame);
+        #[cfg(d2r_world_host)]
+        note_presented();
+        g.window.request_redraw();
+        self.last = Instant::now();
+    }
+
+    fn prepare_ui_frame(&mut self, w: u32, h: u32) -> (PreparedUiFrame, bool) {
         let now = Instant::now();
         let input = Input {
             cursor: self.input.cursor,
@@ -2720,7 +2725,6 @@ impl App {
         };
         self.last = now;
         let keys = std::mem::take(&mut self.keys);
-        // the options window takes the pointer and keys while open; the screen below sees an idle frame
         let options_open = self.overlay.screen != OverlayScreen::Closed;
         let screen_input = if options_open { Input { cursor: [-1., -1.], down: false, pressed: false, released: false, wheel: 0, dt: input.dt } } else { input.clone() };
         let screen_keys = if options_open { Vec::new() } else { keys };
@@ -2750,7 +2754,6 @@ impl App {
             let menu = self.overlay.frame(&input, w, h);
             out.list.quads.extend(menu.list.quads);
             out.sounds.extend(menu.sounds);
-            // closing the options window returns to the pause menu, which the realm window does not have
             if self.overlay.screen == OverlayScreen::Pause {
                 self.overlay.open(OverlayScreen::Closed);
             }
@@ -2760,15 +2763,16 @@ impl App {
         self.ui_tx.frame(&out.sounds);
         self.cinema.finish_frame(fullscreen, cinema_event, &mut self.input, &mut self.front.notice);
         let next_fullscreen = self.cinema.covers_screen();
-        if !next_fullscreen {
+        if !next_fullscreen && let Some(g) = self.gfx.as_mut() {
             g.cinema_pass = None;
         }
-        if (fullscreen && !next_fullscreen) || self.front.needs_roster_redraw(drawn_tab) {
-            // Input was consumed, but the draw list still belongs to the film, credits
-            // or previous tab. Keep the last presentation until UI and stage agree.
-            g.window.request_redraw();
-            return;
-        }
+        let defer = should_defer_realm_present(fullscreen, next_fullscreen, self.front.needs_roster_redraw(drawn_tab));
+        (PreparedUiFrame { w, h, #[cfg(d2r_world_host)] dt: input.dt, fullscreen, list: out.list }, defer)
+    }
+
+    fn present_ui_frame(&mut self, mut prepared: PreparedUiFrame, frame: wgpu::SurfaceTexture) {
+        let Some(g) = self.gfx.as_mut() else { return };
+        let (w, h, fullscreen) = (prepared.w, prepared.h, prepared.fullscreen);
         if let Some(sounds) = self.sounds.as_mut() {
             if self.front.screen != Screen::Select {
                 self.character_scene_audio.retire(sounds);
@@ -2777,11 +2781,8 @@ impl App {
             self.class_select_audio.frame(selected, self.front.create.selected_loop(), self.ui_rx.drain(), sounds);
             sounds.tick();
         }
-        // The 3D stage of the shown screen into the swap image first; the UI loads over it
         #[cfg(d2r_world_host)]
         let (staged, select_act) = {
-            // Sync the displayed roster after input, including the first frame
-            // after adoption and any roster refresh on game return.
             if matches!(self.front.screen, Screen::Select | Screen::Lobby) {
                 self.stage.sync_lobby_roster(self.front.stage_looks());
             }
@@ -2803,9 +2804,10 @@ impl App {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("d2r-client realm") });
         if fullscreen {
+            let (fw, fh) = (frame.texture.width(), frame.texture.height());
             let pass = g.cinema_pass.get_or_insert_with(|| d2r_cinema::gpu::MoviePass::new(&g.device, g.config.format));
-            let movie = self.cinema.screen.as_ref().and_then(|screen| screen.movie(w, h));
-            pass.encode(&g.device, &g.queue, &mut encoder, &view, movie.as_ref(), w, h);
+            let movie = self.cinema.screen.as_ref().and_then(|screen| screen.movie(fw, fh));
+            pass.encode(&g.device, &g.queue, &mut encoder, &view, movie.as_ref(), fw, fh);
         } else {
             drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("d2r-client realm clear"),
@@ -2824,10 +2826,10 @@ impl App {
         #[cfg(d2r_world_host)]
         let lobby = if self.stage.is_open() && !fullscreen {
             lobby_capture::views(&self.front).map(|(split, views)| {
-                (lobby_capture::stage_views(views), lobby_capture::split_list(&mut out.list, split))
+                (lobby_capture::stage_views(views), lobby_capture::split_list(&mut prepared.list, split))
             })
         } else { None };
-        g.renderer.encode(&g.device, &g.queue, &mut encoder, &view, &out.list, self.overlay.glyphs(), w, h);
+        g.renderer.encode(&g.device, &g.queue, &mut encoder, &view, &prepared.list, self.overlay.glyphs(), w, h);
         g.queue.submit([encoder.finish()]);
         #[cfg(d2r_world_host)]
         let mut scene_submitted = staged;
@@ -2856,12 +2858,67 @@ impl App {
         note_presented();
         #[cfg(d2r_world_host)]
         if let Some(sounds) = &mut self.sounds {
-            self.character_scene_audio.update(select_act, f64::from(input.dt), sounds);
+            self.character_scene_audio.update(select_act, f64::from(prepared.dt), sounds);
         }
         #[cfg(d2r_world_host)]
         if scene_submitted && let Some(trace) = self.witness.as_mut() {
             trace.scene(&g.window, self.front.screen);
         }
+    }
+
+    fn draw(&mut self) {
+        if self.error.is_some() {
+            return;
+        }
+        for e in std::mem::take(&mut self.front.host_events) {
+            self.host_event(e);
+        }
+        self.front.sync_tcpip(&self.overlay.options.store);
+        #[cfg(d2r_world_host)]
+        {
+            self.stage_tick();
+            if self.refresh_gateway_stage() { return; }
+            self.front.stage_entry_blocked = self.render_lease.is_some() && self.stage.gpu().is_none();
+        }
+        #[cfg(d2r_world_host)]
+        if let Some(driver) = self.realm_loop.as_mut() {
+            let stage_open = self.stage.is_open();
+            let returning = self.front.return_fence.returning();
+            driver.tick(&mut self.front, stage_open, returning);
+        }
+        if let Some(driver) = self.tcpip_auto.as_mut() {
+            #[cfg(d2r_world_host)]
+            let stage_ready = self.stage.is_open() && !self.front.stage_entry_blocked;
+            #[cfg(not(d2r_world_host))]
+            let stage_ready = !self.front.stage_entry_blocked;
+            driver.tick(&mut self.front, Instant::now(), stage_ready);
+        }
+        let (w, h) = {
+            let Some(g) = self.gfx.as_mut() else { return };
+            if !g.ready() {
+                return;
+            }
+            (g.config.width, g.config.height)
+        };
+        if self.intro.active() {
+            let skip = std::mem::take(&mut self.input.pressed) | !std::mem::take(&mut self.keys).is_empty();
+            if crate::ui::intro::realm_advance(&mut self.intro, skip) {
+                let Some(frame) = self.acquire_frame() else { return };
+                self.present_intro_frame(frame);
+                return;
+            }
+        }
+        run_deferred_acquire_frame(
+            self,
+            |app| app.prepare_ui_frame(w, h),
+            |app| {
+                if let Some(g) = app.gfx.as_ref() {
+                    g.window.request_redraw();
+                }
+            },
+            App::acquire_frame,
+            App::present_ui_frame,
+        );
     }
 
     fn key(&mut self, key: &Key, text: Option<&str>) {
@@ -5373,5 +5430,203 @@ mod tests {
 
         let [vx, vy, vw, vh] = stage::stage_fit::contain_rect([1600, 900], [1920, 1200]);
         assert!(near(vx, 0.0) && near(vy, 60.0) && near(vw, 1920.0) && near(vh, 1080.0));
+    }
+
+    #[test]
+    fn online_offline_tab_switches_never_acquire_or_leak_swapchain_frames() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct SwapCounts {
+            free: Cell<usize>,
+            acquired: Cell<usize>,
+            presented: Cell<usize>,
+            leaked: Cell<usize>,
+        }
+
+        struct MockFrame {
+            counts: Rc<SwapCounts>,
+            presented: bool,
+        }
+
+        impl MockFrame {
+            fn present(mut self) {
+                self.presented = true;
+                self.counts.free.set(self.counts.free.get() + 1);
+                self.counts.presented.set(self.counts.presented.get() + 1);
+            }
+        }
+
+        impl Drop for MockFrame {
+            fn drop(&mut self) {
+                if !self.presented {
+                    self.counts.leaked.set(self.counts.leaked.get() + 1);
+                }
+            }
+        }
+
+        struct Harness {
+            front: Frontend,
+            swap: Rc<SwapCounts>,
+            redraw_requests: usize,
+        }
+
+        impl Harness {
+            fn acquire(&self) -> Option<MockFrame> {
+                let free = self.swap.free.get();
+                if free == 0 {
+                    return None;
+                }
+                self.swap.free.set(free - 1);
+                self.swap.acquired.set(self.swap.acquired.get() + 1);
+                Some(MockFrame { counts: Rc::clone(&self.swap), presented: false })
+            }
+        }
+
+        let mut front = Frontend::default();
+        front.screen = Screen::Select;
+        front.busy = false;
+        front.rows = vec![row("OnlineHero")];
+        front.offline_rows = vec![row("LocalHero").0];
+        front.select.selected = Some(0);
+
+        let swap = Rc::new(SwapCounts { free: Cell::new(3), ..Default::default() });
+        let mut harness = Harness { front, swap: Rc::clone(&swap), redraw_requests: 0 };
+
+        for round in 0..10 {
+            for target in [RosterTab::Offline, RosterTab::Online] {
+                let acquired_before = swap.acquired.get();
+                let redraws_before = harness.redraw_requests;
+                let presented_switch = run_deferred_acquire_frame(
+                    &mut harness,
+                    |h| {
+                        let drawn_tab = h.front.select.roster();
+                        h.front.on_select(SelectEvent::Roster(target));
+                        ((), should_defer_realm_present(false, false, h.front.needs_roster_redraw(drawn_tab)))
+                    },
+                    |h| h.redraw_requests += 1,
+                    |h| h.acquire(),
+                    |_, _, frame| frame.present(),
+                );
+                assert!(!presented_switch, "round {round} switch to {target:?} must defer before acquire");
+                assert_eq!(harness.redraw_requests, redraws_before + 1);
+                assert_eq!(swap.acquired.get(), acquired_before, "switch frame must not acquire a swapchain image");
+                assert_eq!(swap.leaked.get(), 0, "switch frame must not leak a swapchain image");
+                assert_eq!(swap.free.get(), 3, "all 3 swapchain images remain free");
+
+                let presented_followup = run_deferred_acquire_frame(
+                    &mut harness,
+                    |h| {
+                        let drawn_tab = h.front.select.roster();
+                        ((), should_defer_realm_present(false, false, h.front.needs_roster_redraw(drawn_tab)))
+                    },
+                    |h| h.redraw_requests += 1,
+                    |h| h.acquire(),
+                    |_, _, frame| frame.present(),
+                );
+                assert!(presented_followup, "round {round} follow-up frame for {target:?} must present");
+                assert_eq!(swap.acquired.get(), acquired_before + 1);
+                assert_eq!(swap.leaked.get(), 0);
+                assert_eq!(swap.free.get(), 3);
+            }
+        }
+        assert_eq!(swap.acquired.get(), 20);
+        assert_eq!(swap.presented.get(), 20);
+        assert_eq!(swap.leaked.get(), 0);
+        assert_eq!(harness.redraw_requests, 20);
+
+        harness.front.busy = true;
+        let presented_blocked = run_deferred_acquire_frame(
+            &mut harness,
+            |h| {
+                let drawn_tab = h.front.select.roster();
+                h.front.on_select(SelectEvent::Roster(RosterTab::Offline));
+                ((), should_defer_realm_present(false, false, h.front.needs_roster_redraw(drawn_tab)))
+            },
+            |h| h.redraw_requests += 1,
+            |h| h.acquire(),
+            |_, _, frame| frame.present(),
+        );
+        assert!(presented_blocked, "blocked tab switch stays on current tab and presents normally");
+        assert_eq!(swap.leaked.get(), 0);
+        assert_eq!(swap.free.get(), 3);
+    }
+
+    #[test]
+    fn exiting_fullscreen_cinema_never_acquires_or_leaks_swapchain_frame() {
+        struct State {
+            free: usize,
+            acquired: usize,
+            presented: usize,
+            redraws: usize,
+        }
+
+        let mut state = State { free: 3, acquired: 0, presented: 0, redraws: 0 };
+        assert!(!should_defer_realm_present(false, true, false));
+        assert!(should_defer_realm_present(true, false, false));
+
+        for cycle in 0..10 {
+            let drew_cinema = run_deferred_acquire_frame(
+                &mut state,
+                |_| ((), should_defer_realm_present(true, true, false)),
+                |s| s.redraws += 1,
+                |s| {
+                    assert!(s.free > 0);
+                    s.free -= 1;
+                    s.acquired += 1;
+                    Some(())
+                },
+                |s, _, _| {
+                    s.free += 1;
+                    s.presented += 1;
+                },
+            );
+            assert!(drew_cinema, "cycle {cycle} active fullscreen cinema must present");
+
+            let acquired_before_exit = state.acquired;
+            let redraws_before_exit = state.redraws;
+            let drew_exit = run_deferred_acquire_frame(
+                &mut state,
+                |_| ((), should_defer_realm_present(true, false, false)),
+                |s| s.redraws += 1,
+                |s| {
+                    s.free -= 1;
+                    s.acquired += 1;
+                    Some(())
+                },
+                |s, _, _| {
+                    s.free += 1;
+                    s.presented += 1;
+                },
+            );
+            assert!(!drew_exit, "cycle {cycle} fullscreen cinema exit must defer before acquire");
+            assert_eq!(state.acquired, acquired_before_exit, "cinema exit must not acquire a swapchain image");
+            assert_eq!(state.redraws, redraws_before_exit + 1);
+            assert_eq!(state.free, 3);
+
+            let drew_roster = run_deferred_acquire_frame(
+                &mut state,
+                |_| ((), should_defer_realm_present(false, false, false)),
+                |s| s.redraws += 1,
+                |s| {
+                    assert!(s.free > 0);
+                    s.free -= 1;
+                    s.acquired += 1;
+                    Some(())
+                },
+                |s, _, _| {
+                    s.free += 1;
+                    s.presented += 1;
+                },
+            );
+            assert!(drew_roster, "cycle {cycle} post-exit roster frame must present");
+            assert_eq!(state.free, 3);
+        }
+        assert_eq!(state.acquired, 20);
+        assert_eq!(state.presented, 20);
+        assert_eq!(state.redraws, 10);
+        assert!(!crate::ui::intro::realm_advance(&mut crate::ui::intro::Movie::none(), false));
+        assert!(!crate::ui::intro::realm_advance(&mut crate::ui::intro::Movie::none(), true));
     }
 }
