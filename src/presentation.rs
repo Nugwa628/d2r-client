@@ -1221,6 +1221,7 @@ pub enum Action {
     /// Change monster difficulty scaling (`/players <1..8>` or automatic player-count scaling).
     /// Routed through the session's dedicated scaling hook (`0x15` chat on 1.14d, ready for native D2R opcodes).
     SetDifficultyScaling(crate::wire::chat_input::PlayersScaling),
+    SetContinuousMeleeAttack(bool),
     /// Explicit test driver: one frame of a held cast after its press, or release of that cast. The held
     /// command (0x08..=0x11) through `casts::CastGuard::plan_held`, or the end of the held cast.
     CastHeld(crate::casts::HeldStep),

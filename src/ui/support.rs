@@ -57,7 +57,7 @@ pub const OPTION_IDS: &[&str] = &[
     "gameplay.attack_miss_indicator", "gameplay.show_clock", "gameplay.large_font", "gameplay.quick_cast",
     "gameplay.skill_bindings", "gameplay.offline_difficulty_scaling", "gameplay.difficulty_scaling_auto", "gameplay.color_blind_mode",
     "gameplay.color_blind_strength", "gameplay.chat_font_size", "gameplay.item_label_display", "gameplay.show_item_level", "gameplay.unfiltered_item_label_display", "gameplay.auto_gold_pickup",
-    "gameplay.show_life_orb_text", "gameplay.show_mana_orb_text",
+    "gameplay.show_life_orb_text", "gameplay.show_mana_orb_text", "gameplay.continuous_melee_attack",
     // Viewer page
     "viewer.hud", "viewer.audio", "viewer.audio_3d", "viewer.audio_compressor", "viewer.audio_steam",
     "viewer.audio_steam_output", "viewer.music", "viewer.monsters", "viewer.monster_mode", "viewer.monster_density",
@@ -167,6 +167,7 @@ pub fn option(id: &str) -> Support {
         "gameplay.skill_bindings" if !super::switch_on(super::skill_keys::BINDS_ENV) => NotYet("switched off (D2R_CLIENT_SKILL_BINDS=0)"),
         "gameplay.skill_bindings" => Applies,
         "gameplay.offline_difficulty_scaling" | "gameplay.difficulty_scaling_auto" => Applies,
+        "gameplay.continuous_melee_attack" => Applies,
         "viewer.hud" if !super::switch_on(super::HUD_ENV) => NotYet("switched off (D2R_CLIENT_HUD=0)"),
         "viewer.hud" => Applies,
         "viewer.audio_3d" => NotYet("the client places no sound in 3D"),
@@ -258,5 +259,11 @@ mod tests {
             live_row(true)
         };
         assert_eq!(option("display.resolution_scale"), expected);
+    }
+
+    #[test]
+    fn continuous_melee_attack_is_supported() {
+        assert!(OPTION_IDS.contains(&"gameplay.continuous_melee_attack"));
+        assert_eq!(option("gameplay.continuous_melee_attack"), Support::Applies);
     }
 }

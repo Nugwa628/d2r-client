@@ -916,7 +916,7 @@ pub fn cursor_picks(picks: &mut WorldPicks, cursor: [f32; 2], hits: &[ActorKey])
 pub fn cast_target(snapshot: &PointerSnapshot, picks: &WorldPicks, cursor: [f32; 2], corpse: bool) -> Option<ActorKey> {
     let monsters = picks.monsters.iter().copied().filter(|c| {
         (!corpse || snapshot.corpse_revisions.contains_key(&c.key))
-            && snapshot.units.iter().any(|u| u.key == c.key && u.hoverable && !u.interact && !u.allied_pet && u.corpse == corpse)
+            && snapshot.units.iter().any(|u| u.key == c.key && u.hoverable && !u.interact && !u.allied_pet && !u.pet && u.corpse == corpse)
     });
     match pick_world(monsters, picks.objects.iter().copied(), cursor)? {
         WorldPick::Monster(key) => Some(key),
@@ -2391,6 +2391,35 @@ Pet	1		1
             ..Default::default()
         };
         assert_eq!(hovered_unit(Some(&not_selectable), Some(&picks_both), Some(cursor), &[], true), None);
+    }
+
+    #[test]
+    fn cast_target_excludes_party_pets_and_name_only_statues() {
+        let party_pet = key(30, 1);
+        let hostile = key(31, 1);
+        let box_rect = Rect::new(400., 300., 80., 80.);
+        let cursor = [440., 340.];
+        let snap = PointerSnapshot {
+            units: vec![
+                PointerUnit { key: party_pet, depth: 100., hoverable: true, corpse: false, allied_pet: false, pet: true, owned_pet_assignment: None, interact: false, title: None },
+                PointerUnit { key: hostile, depth: 90., hoverable: true, corpse: false, allied_pet: false, pet: false, owned_pet_assignment: None, interact: false, title: None },
+            ],
+            ..Default::default()
+        };
+        let picks_pet_only = WorldPicks {
+            monsters: vec![PickCandidate { key: party_pet, rect: box_rect, depth: 100., selectable: true }],
+            objects: Vec::new(),
+        };
+        assert_eq!(cast_target(&snap, &picks_pet_only, cursor, false), None);
+
+        let picks_both = WorldPicks {
+            monsters: vec![
+                PickCandidate { key: party_pet, rect: box_rect, depth: 100., selectable: true },
+                PickCandidate { key: hostile, rect: box_rect, depth: 90., selectable: true },
+            ],
+            objects: Vec::new(),
+        };
+        assert_eq!(cast_target(&snap, &picks_both, cursor, false), Some(hostile));
     }
 }
 

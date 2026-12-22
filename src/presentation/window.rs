@@ -736,6 +736,29 @@ fn write_store_players_scaling(
     }
 }
 
+fn store_continuous_melee_attack(store: &d2r_ui::options::store::Shared) -> bool {
+    store
+        .read()
+        .map_or(true, |s| s.get_bool(d2r_ui::options::store::gameplay::ids::CONTINUOUS_MELEE_ATTACK))
+}
+
+fn sync_continuous_melee_attack_step(
+    last: &mut Option<bool>,
+    store: &d2r_ui::options::store::Shared,
+    actions: &ActionSender,
+) -> bool {
+    let current = store_continuous_melee_attack(store);
+    if *last == Some(current) {
+        return false;
+    }
+    if actions.send(Action::SetContinuousMeleeAttack(current)).is_ok() {
+        *last = Some(current);
+        true
+    } else {
+        false
+    }
+}
+
 /// Match retail D2/D2R `HUDWarningsPanel` (`duroicon`) layout — hide the top-right
 /// durability silhouette while a right-side panel (Inventory or Skill Tree) covers that corner so its tip never
 /// pokes out behind the Inventory close button; keep it visible on clear HUD and left-panel-only views.
@@ -925,6 +948,82 @@ impl PlayerFrameScope {
     }
 }
 
+fn monster_attackable(
+    pointer: &crate::world_pointer::PointerSnapshot,
+    key: crate::monster_view::ActorKey,
+) -> bool {
+    pointer
+        .units
+        .iter()
+        .any(|u| u.key == key && u.hoverable && !u.interact && !u.allied_pet && !u.pet && !u.corpse)
+}
+
+fn hold_target_live(
+    kind: crate::casts::PointerHoldKind,
+    pointer: Option<&crate::world_pointer::PointerSnapshot>,
+) -> bool {
+    match kind {
+        crate::casts::PointerHoldKind::LeftGeneric { target: Some(key), stand: false, .. } => {
+            pointer.is_none_or(|snapshot| monster_attackable(snapshot, key))
+        }
+        _ => true,
+    }
+}
+
+fn repeat_hold_shift(shift: bool, kind: crate::casts::PointerHoldKind, quick_vk: Option<u16>) -> bool {
+    shift || (quick_vk.is_some() && kind.hand() == d2_gs::skill_casts::CastHand::Left)
+}
+
+fn repeat_hold_target(
+    kind: crate::casts::PointerHoldKind,
+    shift: bool,
+    hovered: Option<crate::monster_view::ActorKey>,
+    pointer: Option<&crate::world_pointer::PointerSnapshot>,
+) -> Option<crate::monster_view::ActorKey> {
+    match kind {
+        crate::casts::PointerHoldKind::RightTeleport => None,
+        crate::casts::PointerHoldKind::LeftGeneric { target: Some(locked), stand: false, .. } if !shift => {
+            pointer.is_none_or(|snapshot| monster_attackable(snapshot, locked)).then_some(locked)
+        }
+        _ => hovered,
+    }
+}
+
+fn build_repeat_cast(
+    kind: crate::casts::PointerHoldKind,
+    repeat: crate::casts::CastPress,
+    hovered: Option<crate::monster_view::ActorKey>,
+    ground: Option<d2_gs::d2gs::Position>,
+    world: Option<crate::world_feed::WorldIdentity>,
+    world_pointer: Option<&crate::world_pointer::PointerSnapshot>,
+    tk_object: Option<crate::stash_pick::ObjectKey>,
+    corpse: bool,
+    run: Option<bool>,
+) -> Option<crate::casts::PointerCast> {
+    let repeat_hovered = repeat_hold_target(kind, repeat.shift, hovered, world_pointer);
+    crate::casts::PointerCast::press(
+        repeat,
+        repeat_hovered,
+        ground,
+        Some(kind.skill()),
+        world,
+        None,
+    )
+    .map(|mut cast| {
+        if cast.hand == d2_gs::skill_casts::CastHand::Right {
+            cast.object_target = tk_object;
+        }
+        if corpse {
+            cast.capture_corpse_revision(world_pointer);
+        }
+        if !repeat.shift && (cast.target.is_some() || cast.hand == d2_gs::skill_casts::CastHand::Right) {
+            cast.run = run;
+        }
+        cast
+    })
+    .and_then(|cast| kind.matches_repeat(&cast).then_some(cast))
+}
+
 /// Track the unit that took the held left press. Release the selection when the unit disappears or loses
 /// targetability, so the next held frame can walk to the cursor. Examples include a picked-up item, a looted
 /// body and an opened gate, door or chest. The pointer snapshot includes only targetable objects.
@@ -933,11 +1032,10 @@ enum PressUnit {
     Item(crate::ground_pick::GroundKey),
     Player(u32, Option<u32>),
     Object(crate::stash_pick::ObjectKey),
+    Monster(crate::monster_view::ActorKey),
 }
 
 impl PressUnit {
-    /// The confirmed state no longer has the unit, or no longer offers the object. Unknown state (no item list, no
-    /// player sample, no pointer snapshot): not gone.
     fn gone(self, snapshot: &Snapshot) -> bool {
         match self {
             Self::Item(key) => snapshot.ground_items.as_deref().is_some_and(|items| !items.iter().any(|item| item.key == key)),
@@ -945,8 +1043,59 @@ impl PressUnit {
                 !others.units.iter().any(|(unit, _)| unit.id == id && generation.is_none_or(|g| unit.generation == g))
             }),
             Self::Object(key) => snapshot.world_pointer.as_deref().is_some_and(|pointer| !pointer.objects.iter().any(|object| object.key == key)),
+            Self::Monster(key) => snapshot.world_pointer.as_deref().is_some_and(|pointer| !monster_attackable(pointer, key)),
         }
     }
+}
+
+fn monster_press_hold_broken(
+    press_unit: Option<PressUnit>,
+    active_hold: Option<crate::casts::PointerHoldKind>,
+    hold_context_kept: bool,
+    monster_gone: bool,
+    modal_blocked: bool,
+) -> bool {
+    let Some(PressUnit::Monster(target)) = press_unit else {
+        return false;
+    };
+    if modal_blocked {
+        return true;
+    }
+    let matching_hold = active_hold.is_some_and(|kind| {
+        kind.hand() == d2_gs::skill_casts::CastHand::Left && kind.unit_bound() == Some(target)
+    });
+    if matching_hold {
+        return false;
+    }
+    !(hold_context_kept && monster_gone)
+}
+
+fn press_unit_gone_for_walk(
+    down: bool,
+    cursor_free_for_walk: bool,
+    shift: bool,
+    continuous_melee_attack: bool,
+    pickup_no_walk: bool,
+    press_unit: Option<PressUnit>,
+    press_unit_since: Option<Instant>,
+    now: Instant,
+    snapshot: &Snapshot,
+) -> bool {
+    if !down || !cursor_free_for_walk {
+        return false;
+    }
+    let Some(unit) = press_unit else {
+        return false;
+    };
+    let allowed = match unit {
+        PressUnit::Item(_) => {
+            !pickup_no_walk
+                || press_unit_since.is_some_and(|since| now.duration_since(since) >= Duration::from_millis(300))
+        }
+        PressUnit::Monster(_) => continuous_melee_attack && !shift,
+        PressUnit::Player(_, _) | PressUnit::Object(_) => true,
+    };
+    allowed && unit.gone(snapshot)
 }
 
 #[derive(Copy, Clone)]
@@ -1247,6 +1396,7 @@ struct UiState {
     last_difficulty_scaling: Option<crate::wire::chat_input::PlayersScaling>,
     /// Last authoritative native S2C `0xE8` difficulty scaling broadcast applied to Options UI.
     last_server_difficulty_scaling: Option<crate::wire::native::DifficultyScalingState>,
+    last_continuous_melee_attack: Option<bool>,
     /// Rate-limited live Auto-Gold Pickup tracker (`gameplay.auto_gold_pickup`).
     auto_gold: crate::ground_pick::AutoGoldPicker,
     auto_gold_epoch: Instant,
@@ -1522,6 +1672,14 @@ impl UiState {
             }
             Some(_) => {}
         }
+    }
+
+    fn sync_continuous_melee_attack(&mut self, actions: &ActionSender) {
+        sync_continuous_melee_attack_step(
+            &mut self.last_continuous_melee_attack,
+            &self.overlay.options.store,
+            actions,
+        );
     }
 
     fn effective_ui_mode(&self, output: [u32; 2]) -> d2r_ui::assets::UiMode {
@@ -1999,7 +2157,8 @@ impl UiState {
     fn left_attack_hold_on_edge(&self, edge: u64) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("D2R_SHIFT_ATTACK_KEEPS_EDGE").map_or(true, |v| v.trim() != "0"))
-            && self.sorc.fire_bolt_hold.is_some_and(|h| h.edge == edge && h.kind.hand() == d2_gs::skill_casts::CastHand::Left)
+            && (self.sorc.fire_bolt_hold.is_some_and(|h| h.edge == edge && h.kind.hand() == d2_gs::skill_casts::CastHand::Left)
+                || matches!(self.press_unit, Some(PressUnit::Monster(_))))
     }
 
     fn invalidate_ground_button(&mut self, source: &'static str) {
@@ -2718,6 +2877,7 @@ impl UiState {
         self.nopickup = false;
         self.last_difficulty_scaling = None;
         self.last_server_difficulty_scaling = None;
+        self.last_continuous_melee_attack = None;
         d2r_ui::options::store::gameplay::set_effective_players(0);
         self.auto_gold.reset();
         self.globe_values_pinned = false;
@@ -2919,6 +3079,7 @@ impl UiState {
                     self.nopickup = false;
                     self.last_difficulty_scaling = None;
                     self.last_server_difficulty_scaling = None;
+                    self.last_continuous_melee_attack = None;
                     d2r_ui::options::store::gameplay::set_effective_players(0);
                     self.auto_gold.reset();
                     self.globe_values_pinned = false;
@@ -4429,6 +4590,7 @@ impl App {
             nopickup: false,
             last_difficulty_scaling: None,
             last_server_difficulty_scaling: None,
+            last_continuous_melee_attack: None,
             auto_gold: Default::default(),
             auto_gold_epoch: Instant::now(),
             globe_values_pinned: false,
@@ -5239,6 +5401,9 @@ impl App {
         ui.sync_large_font(config);
         ui.sync_item_label_mode();
         ui.sync_difficulty_scaling(actions);
+        if input_ready {
+            ui.sync_continuous_melee_attack(actions);
+        }
         let t_ov0 = ui_frame_trace_now();
         let mut picks = if let Some(pointer) = ui.snapshot.world_pointer.as_deref() {
             let (open_left, open_right) = ui_panel_sides(ui);
@@ -9447,6 +9612,7 @@ impl App {
             result.unwrap_or(Some(move_input::GroundEndpoint { end: target, reached: None, detour: false }))
         };
         let mut traced_right_aim = None;
+        let monster_hold_context_kept;
         // Each ordinary hold starts with an accepted physical press.
         {
             use crate::casts::{
@@ -9535,7 +9701,8 @@ impl App {
                 let generic = matches!(kind, PointerHoldKind::RightGeneric { .. } | PointerHoldKind::LeftGeneric { .. });
                 let any_class = teleport || generic;
                 let allow_source = teleport || (generic && crate::casts::charged_cast_on());
-                let ctx_free = if active_hold && kind.hand() == CastHand::Right && held_rmb_panels_on() {
+                let name_locked_left = matches!(kind, PointerHoldKind::LeftGeneric { target: Some(_), stand: false, .. });
+                let ctx_free = if active_hold && (kind.hand() == CastHand::Right || name_locked_left) && held_rmb_panels_on() {
                     hold_free
                 } else {
                     pointer_free
@@ -9559,8 +9726,14 @@ impl App {
                     quick_vk: quick_key,
                 })
             };
-            let mut hold = ui.sorc.fire_bolt_hold
+            let hold_context_valid = ui.sorc.fire_bolt_hold
                 .filter(|gesture| hold_context(gesture.kind, gesture.edge, true, gesture.quick_vk) == Some(*gesture));
+            monster_hold_context_kept = hold_context_valid.is_some_and(|gesture| {
+                gesture.kind.hand() == CastHand::Left
+                    && matches!(ui.press_unit, Some(PressUnit::Monster(target)) if gesture.kind.unit_bound() == Some(target))
+            });
+            let mut hold = hold_context_valid
+                .filter(|gesture| hold_target_live(gesture.kind, world_pointer.as_deref()));
             let left_ground_context = (|| {
                 if crate::casts::all_skills_hold_on() {
                     return None;
@@ -9675,8 +9848,8 @@ impl App {
                     if item_target {
                         cast.ground_item = ground_hit;
                     }
-                    // A press on a unit carries its gait (`play::melee_approach`).
-                    if !press.shift && cast.target.is_some() {
+                    // A press on a unit or right-hand cast carries its gait (`play::melee_approach`).
+                    if !press.shift && (cast.target.is_some() || cast.hand == CastHand::Right) {
                         cast.run = Some(ui.moves.press_runs(&ui.keys, ui.ctrl, press_shift, ui.snapshot.hud.stamina == Some(0)));
                     }
                     if secondary_pressed && !press.shift && cast.target.is_some()
@@ -9718,6 +9891,13 @@ impl App {
                         select_owner(Owner::Cast);
                         traced_cast = Some(sent.len());
                     }
+                    if cast.hand == CastHand::Left && !cast.stand && !corpse
+                        && let Some(target) = cast.target
+                        && pointer.is_some_and(|p| p.button == MouseButton::Left)
+                    {
+                        ui.press_unit = Some(PressUnit::Monster(target));
+                        ui.press_unit_since = Some(now);
+                    }
                     if cast.hand == CastHand::Left { taken_by = "left-cast"; }
                     world_took |= cast.hand == CastHand::Left;
                     press_trace::finish(&mut disposition, format_args!(
@@ -9730,33 +9910,48 @@ impl App {
                 }
                 if let Some(gesture) = hold
                     && ui.sorc.left_ground_hold.is_none() && pointer.is_none() && quick.press.is_none()
-                    && (gesture.kind.unit_bound().is_none() || !moving)
+                    && {
+                        let name_locked_left = matches!(
+                            gesture.kind,
+                            PointerHoldKind::LeftGeneric { target: Some(_), stand: false, .. }
+                        );
+                        gesture.kind.unit_bound().is_none() || name_locked_left || !moving
+                    }
                 {
+                    let name_locked_left = matches!(
+                        gesture.kind,
+                        PointerHoldKind::LeftGeneric { target: Some(_), stand: false, .. }
+                    );
                     let repeat = CastPress {
                         right: gesture.kind.hand() == CastHand::Right,
                         left: gesture.kind.hand() == CastHand::Left,
-                        free: if gesture.kind.hand() == CastHand::Right && held_rmb_panels_on() {
+                        free: if (gesture.kind.hand() == CastHand::Right || name_locked_left) && held_rmb_panels_on() {
                             hold_free && (config.world_units.is_none() || world_bounds.is_some())
                         } else {
                             free
                         },
-                        shift: ui.shift || gesture.quick_vk.is_some(),
+                        shift: repeat_hold_shift(ui.shift, gesture.kind, gesture.quick_vk),
                         left_point: matches!(gesture.kind, PointerHoldKind::LeftCharge)
                             || (gesture.quick_vk.is_some() && gesture.kind.hand() == CastHand::Left),
                         ..CastPress::default()
                     };
-                    let repeat_hovered = if gesture.kind == PointerHoldKind::RightTeleport { None } else { hovered };
-                    held_aim = PointerCast::press(repeat, repeat_hovered, ground, Some(gesture.kind.skill()), ui.snapshot.world_identity, None)
-                        .map(|mut cast| {
-                            if cast.hand == CastHand::Right {
-                                cast.object_target = tk_object;
-                            }
-                            if corpse {
-                                cast.capture_corpse_revision(world_pointer.as_deref());
-                            }
-                            cast
-                        })
-                        .filter(|cast| PointerHoldKind::from_press(cast) == Some(gesture.kind));
+                    let repeat_run = Some(ui.moves.press_runs(
+                        &ui.keys,
+                        ui.ctrl,
+                        repeat.shift,
+                        ui.snapshot.hud.stamina == Some(0),
+                    ));
+                    held_aim = build_repeat_cast(
+                        gesture.kind,
+                        repeat,
+                        hovered,
+                        ground,
+                        ui.snapshot.world_identity,
+                        world_pointer.as_deref(),
+                        tk_object,
+                        corpse,
+                        repeat_run,
+                    );
                 }
                 if ui.sorc.left_ground_hold.is_some() && pointer.is_none() && hovered.is_none() {
                     left_ground = ground;
@@ -9827,15 +10022,37 @@ impl App {
             let focus = route_focus.filter(|_| !stash_blocks_movement && !ui.npc_menu.is_open());
             // The drawn hero stands at its path end while the request waits (`MoveFrame::arrived`)
             let arrived = move_input::arrived_commit() && ui.snapshot.movement.is_some_and(|m| m.arrived(Instant::now()));
-            // The held press's unit is gone ([`PressUnit`]): the hold walks to the cursor.
-            // ZIP 44 pickup-in-range-no-walk: a quick click that picks up an in-range ground item must NOT start a
-            // ground walk while releasing LMB (require >= 300 ms genuine hold for `PressUnit::Item` and empty cursor).
-            let unit_gone = ui.down && cursor_free_for_walk && ui.press_unit.is_some_and(|unit| {
-                let held_long_enough = !pickup_no_walk
-                    || !matches!(unit, PressUnit::Item(_))
-                    || ui.press_unit_since.is_some_and(|since| now.duration_since(since) >= Duration::from_millis(300));
-                held_long_enough && unit.gone(&ui.snapshot)
-            });
+            let modal_blocked = stash_blocks_movement
+                || speech_options_input.is_some()
+                || ui.chat_box.is_open()
+                || ui.picker.open.is_some()
+                || ui.trade.gold_open()
+                || world_modal(gold_was_open, notice_modal, ui.npc_menu.is_open());
+            let mut monster_press_gone = matches!(ui.press_unit, Some(PressUnit::Monster(_)))
+                && ui.press_unit.is_some_and(|unit| unit.gone(&ui.snapshot));
+            if monster_press_hold_broken(
+                ui.press_unit,
+                ui.sorc.fire_bolt_hold.map(|g| g.kind),
+                monster_hold_context_kept,
+                monster_press_gone,
+                modal_blocked,
+            ) {
+                ui.press_unit = None;
+                ui.press_unit_since = None;
+                monster_press_gone = false;
+            }
+            let continuous_melee_attack = store_continuous_melee_attack(&ui.overlay.options.store);
+            let unit_gone = press_unit_gone_for_walk(
+                ui.down,
+                cursor_free_for_walk,
+                shift,
+                continuous_melee_attack,
+                pickup_no_walk,
+                ui.press_unit,
+                ui.press_unit_since,
+                now,
+                &ui.snapshot,
+            );
             let frame = move_input::MoveFrame { free_press, left_down, over_world, cursor_ground, focus, ctrl: ui.ctrl, shift, moving, arrived, no_stamina, over_unit, unit_gone };
             if !stash_blocks_movement {
                 sent.extend(ui.moves.run_key_edge(&ui.keys, &frame));
@@ -9856,6 +10073,10 @@ impl App {
                 }
                 plan
             });
+            if monster_press_gone {
+                ui.press_unit = None;
+                ui.press_unit_since = None;
+            }
             // Always log at most one line per event.
             {
                 let mouse_after = ui.moves.mouse_walk_active();
@@ -21025,5 +21246,249 @@ mod controls_keybinds_tests {
         ui.overlay.options.apply();
         ui.follow_character_keys();
         assert_eq!(ui.keys.inputs(G::Skill(1))[0], Some(KeyInput::Key(0x47)));
+    }
+
+    fn test_pointer_unit(key: crate::monster_view::ActorKey, corpse: bool) -> crate::world_pointer::PointerUnit {
+        crate::world_pointer::PointerUnit {
+            key,
+            depth: 100.0,
+            hoverable: true,
+            corpse,
+            allied_pet: false,
+            owned_pet_assignment: None,
+            pet: false,
+            interact: false,
+            title: None,
+        }
+    }
+
+    #[test]
+    fn continuous_melee_attack_option_syncs_initial_and_live_toggles() {
+        use d2r_ui::options::store::{DOC, MemBackend, Store, gameplay::ids::CONTINUOUS_MELEE_ATTACK};
+
+        let mut backend = MemBackend::default();
+        backend.docs.insert(
+            DOC.into(),
+            r#"{"format":"d2rvs-options","version":2,"options":{"gameplay.continuous_melee_attack":false}}"#.into(),
+        );
+        let saved_false = Arc::new(std::sync::RwLock::new(Store::load(Box::new(backend), |_| None)));
+        let (dead_tx, dead_rx) = std::sync::mpsc::channel();
+        drop(dead_rx);
+        let dead_actions = ActionSender(dead_tx);
+        let mut last = None;
+        assert!(!sync_continuous_melee_attack_step(&mut last, &saved_false, &dead_actions));
+        assert_eq!(last, None);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let actions = ActionSender(tx);
+        let recv_action = || rx.try_recv().ok().and_then(|e| e.for_assignment(None, 0)).map(|(a, _)| a);
+        assert!(sync_continuous_melee_attack_step(&mut last, &saved_false, &actions));
+        assert_eq!(recv_action(), Some(Action::SetContinuousMeleeAttack(false)));
+        assert_eq!(last, Some(false));
+        assert!(!sync_continuous_melee_attack_step(&mut last, &saved_false, &actions));
+        assert_eq!(recv_action(), None);
+
+        let default_store = Arc::new(std::sync::RwLock::new(Store::memory()));
+        let mut last = None;
+        assert!(sync_continuous_melee_attack_step(&mut last, &default_store, &actions));
+        assert_eq!(recv_action(), Some(Action::SetContinuousMeleeAttack(true)));
+        assert!(!sync_continuous_melee_attack_step(&mut last, &default_store, &actions));
+
+        default_store.write().unwrap().set(CONTINUOUS_MELEE_ATTACK, false.into());
+        assert!(sync_continuous_melee_attack_step(&mut last, &default_store, &actions));
+        assert_eq!(recv_action(), Some(Action::SetContinuousMeleeAttack(false)));
+        assert!(!sync_continuous_melee_attack_step(&mut last, &default_store, &actions));
+
+        default_store.write().unwrap().set(CONTINUOUS_MELEE_ATTACK, true.into());
+        assert!(sync_continuous_melee_attack_step(&mut last, &default_store, &actions));
+        assert_eq!(recv_action(), Some(Action::SetContinuousMeleeAttack(true)));
+
+        last = None;
+        assert!(sync_continuous_melee_attack_step(&mut last, &default_store, &actions));
+        assert_eq!(recv_action(), Some(Action::SetContinuousMeleeAttack(true)));
+    }
+
+    #[test]
+    fn left_generic_monster_hold_stays_name_locked_when_cursor_drifts_and_drops_on_death_or_interrupt() {
+        use crate::casts::{CastPress, PointerHoldKind};
+        use crate::monster_view::ActorKey;
+        use crate::world_feed::WorldIdentity;
+        use crate::world_pointer::PointerSnapshot;
+        use d2_gs::d2gs::Position;
+        use d2_gs::monsters::ServerUnitId;
+
+        let target = ActorKey { id: ServerUnitId(101), spawn: 3 };
+        let other = ActorKey { id: ServerUnitId(202), spawn: 1 };
+        let party_pet = ActorKey { id: ServerUnitId(303), spawn: 1 };
+        let kind = PointerHoldKind::LeftGeneric { skill: 0, target: Some(target), stand: false };
+        let world = Some(WorldIdentity { act: 0, area: 2, seed: 7 });
+        let ground = Some(Position { x: 5020, y: 5010 });
+        let mut pet_unit = test_pointer_unit(party_pet, false);
+        pet_unit.pet = true;
+        let alive_pointer = PointerSnapshot {
+            units: vec![test_pointer_unit(target, false), test_pointer_unit(other, false), pet_unit],
+            ..Default::default()
+        };
+        assert!(!monster_attackable(&alive_pointer, party_pet));
+        let repeat = CastPress { left: true, free: true, ..CastPress::default() };
+
+        assert!(hold_target_live(kind, Some(&alive_pointer)));
+        let drifted_ground = build_repeat_cast(kind, repeat, None, ground, world, Some(&alive_pointer), None, false, Some(true))
+            .expect("name-lock holds when cursor drifts onto ground");
+        assert_eq!(drifted_ground.target, Some(target));
+        assert_eq!(drifted_ground.run, Some(true));
+
+        let drifted_other = build_repeat_cast(kind, repeat, Some(other), ground, world, Some(&alive_pointer), None, false, Some(false))
+            .expect("name-lock stays on original monster when cursor crosses another");
+        assert_eq!(drifted_other.target, Some(target));
+        assert_eq!(drifted_other.run, Some(false));
+
+        let modal_blocked = CastPress { free: false, ..repeat };
+        assert_eq!(build_repeat_cast(kind, modal_blocked, None, ground, world, Some(&alive_pointer), None, false, Some(true)), None);
+
+        let shift_held = CastPress { shift: true, ..repeat };
+        let shift_ground = build_repeat_cast(kind, shift_held, None, ground, world, Some(&alive_pointer), None, false, Some(true))
+            .expect("pressing Shift mid-hold switches to stationary repeat at cursor");
+        assert!(shift_ground.stand);
+        assert_eq!(shift_ground.run, None);
+        assert_eq!(shift_ground.target, None);
+        assert_eq!(shift_ground.ground, ground);
+
+        let shift_other = build_repeat_cast(kind, shift_held, Some(other), ground, world, Some(&alive_pointer), None, false, Some(true))
+            .expect("pressing Shift mid-hold over another monster swings in place at hover");
+        assert!(shift_other.stand);
+        assert_eq!(shift_other.run, None);
+        assert_eq!(shift_other.target, Some(other));
+
+        let rmb_kind = PointerHoldKind::RightGeneric { skill: 0 };
+        let rmb_repeat = CastPress { right: true, free: true, ..CastPress::default() };
+        let rmb_run = build_repeat_cast(rmb_kind, rmb_repeat, None, ground, world, Some(&alive_pointer), None, false, Some(true))
+            .expect("RMB ground repeat carries run gait");
+        assert_eq!(rmb_run.run, Some(true));
+        let rmb_walk = build_repeat_cast(rmb_kind, rmb_repeat, None, ground, world, Some(&alive_pointer), None, false, Some(false))
+            .expect("RMB ground repeat carries walk gait");
+        assert_eq!(rmb_walk.run, Some(false));
+        let rmb_shift = build_repeat_cast(rmb_kind, CastPress { shift: true, ..rmb_repeat }, None, ground, world, Some(&alive_pointer), None, false, Some(true))
+            .expect("RMB ground repeat with Shift omits run gait");
+        assert_eq!(rmb_shift.run, None);
+
+        assert!(!repeat_hold_shift(false, rmb_kind, Some(0x51)));
+        assert!(repeat_hold_shift(true, rmb_kind, Some(0x51)));
+        assert!(repeat_hold_shift(false, kind, Some(0x51)));
+
+        let corpse_pointer = PointerSnapshot {
+            units: vec![test_pointer_unit(target, true), test_pointer_unit(other, false)],
+            ..Default::default()
+        };
+        assert!(!hold_target_live(kind, Some(&corpse_pointer)));
+        assert_eq!(build_repeat_cast(kind, repeat, Some(other), ground, world, Some(&corpse_pointer), None, false, Some(true)), None);
+
+        let despawned_pointer = PointerSnapshot {
+            units: vec![test_pointer_unit(other, false)],
+            ..Default::default()
+        };
+        assert!(!hold_target_live(kind, Some(&despawned_pointer)));
+        assert_eq!(build_repeat_cast(kind, repeat, None, ground, world, Some(&despawned_pointer), None, false, Some(true)), None);
+    }
+
+    #[test]
+    fn monster_press_unit_post_kill_walk_respects_option_and_stand_still() {
+        use crate::monster_view::ActorKey;
+        use crate::world_pointer::PointerSnapshot;
+        use d2_gs::d2gs::Position;
+        use d2_gs::monsters::ServerUnitId;
+        use move_input::{MoveFrame, MoveInput};
+
+        let target = ActorKey { id: ServerUnitId(55), spawn: 2 };
+        let press_unit = Some(PressUnit::Monster(target));
+        let now = Instant::now();
+        let keys = GameKeys::defaults();
+        let base_move = |unit_gone, left_down, shift| MoveFrame {
+            free_press: false,
+            left_down,
+            over_world: true,
+            cursor_ground: Some([5015.0, 5000.0]),
+            focus: Some([5000.0, 5000.0]),
+            ctrl: false,
+            shift,
+            moving: false,
+            arrived: false,
+            no_stamina: false,
+            over_unit: false,
+            unit_gone,
+        };
+
+        let unknown_snap = Snapshot::default();
+        assert!(!PressUnit::Monster(target).gone(&unknown_snap));
+        assert!(!press_unit_gone_for_walk(true, true, false, true, true, press_unit, Some(now), now, &unknown_snap));
+
+        let alive_snap = Snapshot {
+            world_pointer: Some(Arc::new(PointerSnapshot {
+                units: vec![test_pointer_unit(target, false)],
+                ..Default::default()
+            })),
+            ..Snapshot::default()
+        };
+        assert!(!PressUnit::Monster(target).gone(&alive_snap));
+        assert!(!press_unit_gone_for_walk(true, true, false, true, true, press_unit, Some(now), now, &alive_snap));
+
+        let dead_snap = Snapshot {
+            world_pointer: Some(Arc::new(PointerSnapshot {
+                units: vec![test_pointer_unit(target, true)],
+                ..Default::default()
+            })),
+            ..Snapshot::default()
+        };
+        assert!(PressUnit::Monster(target).gone(&dead_snap));
+
+        let step = |moves: &mut MoveInput, ms, frame| {
+            moves
+                .frame_with_ground_route(
+                    ms,
+                    frame,
+                    &keys,
+                    None,
+                    move_input::GroundButtonFrame::default(),
+                    |goal| Some(move_input::GroundEndpoint { end: goal, reached: None, detour: false }),
+                )
+                .map(|(action, _)| action)
+        };
+
+        // Option ON + !stand + LMB held: transitions cleanly into walking toward cursor, then stops on release.
+        let unit_gone_on = press_unit_gone_for_walk(true, true, false, true, true, press_unit, Some(now), now, &dead_snap);
+        assert!(unit_gone_on);
+        let mut moves = MoveInput::new(false);
+        assert_eq!(
+            step(&mut moves, 10, base_move(unit_gone_on, true, false)),
+            Some(Action::Move { target: Position { x: 5015, y: 5000 }, run: false }),
+        );
+        assert!(moves.mouse_walk_active());
+        assert_eq!(step(&mut moves, 20, base_move(false, false, false)), None);
+        assert!(!moves.mouse_walk_active());
+
+        // Option OFF: no post-kill walk transition.
+        let unit_gone_off = press_unit_gone_for_walk(true, true, false, false, true, press_unit, Some(now), now, &dead_snap);
+        assert!(!unit_gone_off);
+        let mut moves_off = MoveInput::new(false);
+        assert_eq!(step(&mut moves_off, 10, base_move(unit_gone_off, true, false)), None);
+        assert!(!moves_off.mouse_walk_active());
+
+        // Stand Still (Shift held): no post-kill walk transition.
+        let unit_gone_stand = press_unit_gone_for_walk(true, true, true, true, true, press_unit, Some(now), now, &dead_snap);
+        assert!(!unit_gone_stand);
+        let mut moves_stand = MoveInput::new(false);
+        assert_eq!(step(&mut moves_stand, 10, base_move(unit_gone_stand, true, true)), None);
+        assert!(!moves_stand.mouse_walk_active());
+
+        // Mouse released: never transitions to walking.
+        assert!(!press_unit_gone_for_walk(false, true, false, true, true, press_unit, Some(now), now, &dead_snap));
+
+        // Stale PressUnit::Monster clears if hold drops for a non-death reason (weapon swap, skill change, panels).
+        let active_kind = crate::casts::PointerHoldKind::LeftGeneric { skill: 0, target: Some(target), stand: false };
+        assert!(!monster_press_hold_broken(press_unit, Some(active_kind), true, false, false));
+        assert!(!monster_press_hold_broken(press_unit, None, true, true, false));
+        assert!(monster_press_hold_broken(press_unit, None, false, false, false));
+        assert!(monster_press_hold_broken(press_unit, None, false, true, false));
+        assert!(monster_press_hold_broken(press_unit, Some(active_kind), true, false, true));
     }
 }
