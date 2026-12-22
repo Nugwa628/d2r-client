@@ -38,6 +38,7 @@ pub(crate) mod worker;
 #[cfg(not(test))]
 mod worker;
 mod region_probe;
+mod region_store;
 mod return_fence;
 #[cfg(d2r_world_host)]
 mod embedded;
@@ -173,6 +174,8 @@ pub struct Frontend {
     pub lobby: Lobby,
     pub regions: Vec<RegionOption>,
     pub play_difficulty: PlayDifficultyState,
+    saved_region_id: Option<String>,
+    region_store: Option<region_store::RegionStore>,
     pub games: Vec<GameRow>,
     pub details: Option<GameDetailsRow>,
     /// game list replies so far (an empty list is still a reply)
@@ -249,6 +252,8 @@ impl Default for Frontend {
             lobby: Lobby::default(),
             regions: Vec::new(),
             play_difficulty: PlayDifficultyState::default(),
+            saved_region_id: None,
+            region_store: None,
             games: Vec::new(),
             details: None,
             games_seen: 0,
@@ -529,10 +534,108 @@ impl Frontend {
         self.outbox.push(cmd);
     }
 
+    pub(super) fn bind_region_store(&mut self, dir: PathBuf, server: impl Into<String>) {
+        let store = region_store::RegionStore::new(dir, server);
+        self.saved_region_id = store.load();
+        self.region_store = Some(store);
+        if !self.regions.is_empty() {
+            self.apply_online_regions();
+        }
+    }
+
     pub(super) fn clear_regions(&mut self) {
         self.regions.clear();
         self.lobby.set_regions(Vec::new());
         self.play_difficulty.set_regions(Vec::new());
+    }
+
+    fn persist_saved_region(&self) {
+        if let Some(store) = &self.region_store
+            && let Err(e) = store.save(self.saved_region_id.as_deref())
+        {
+            eprintln!("d2r-client realm: region preference was not saved: {e}");
+        }
+    }
+
+    fn apply_online_regions(&mut self) {
+        if self.select.tcpip.is_some() || self.select.roster() != RosterTab::Online {
+            self.lobby.set_regions(Vec::new());
+            self.play_difficulty.set_regions(Vec::new());
+            return;
+        }
+        self.lobby.set_regions(self.regions.clone());
+        self.play_difficulty.set_regions(self.regions.clone());
+        let idx = region_store::resolve_region_index(&self.regions, self.saved_region_id.as_deref());
+        self.lobby.selected_region = idx;
+        self.play_difficulty.selected_region = idx;
+    }
+
+    fn apply_lobby_regions(&mut self) {
+        if self.select.tcpip.is_some() || self.select.roster() != RosterTab::Online {
+            self.lobby.set_regions(Vec::new());
+            return;
+        }
+        self.lobby.set_regions(self.regions.clone());
+        self.lobby.selected_region = region_store::resolve_region_index(&self.regions, self.saved_region_id.as_deref());
+    }
+
+    fn set_user_region_id(&mut self, region_id: Option<String>) {
+        self.saved_region_id = region_store::sanitize_region_id(region_id.as_deref());
+        if self.select.tcpip.is_none() && self.select.roster() == RosterTab::Online {
+            if !self.lobby.regions.is_empty() {
+                self.lobby.selected_region =
+                    region_store::resolve_region_index(&self.lobby.regions, self.saved_region_id.as_deref());
+            }
+            if !self.play_difficulty.regions.is_empty() {
+                self.play_difficulty.selected_region =
+                    region_store::resolve_region_index(&self.play_difficulty.regions, self.saved_region_id.as_deref());
+            }
+        }
+        self.persist_saved_region();
+    }
+
+    fn sync_region_change_from_dropdown(&mut self, from_lobby: bool, prev_idx: usize) {
+        if self.select.tcpip.is_some() || self.select.roster() != RosterTab::Online {
+            return;
+        }
+        let (regions, selected_idx) = if from_lobby {
+            (&self.lobby.regions, self.lobby.selected_region)
+        } else {
+            (&self.play_difficulty.regions, self.play_difficulty.selected_region)
+        };
+        if regions.is_empty() || selected_idx == prev_idx {
+            return;
+        }
+        let chosen_id = regions.get(selected_idx).and_then(|r| r.id.clone());
+        self.set_user_region_id(chosen_id);
+    }
+
+    fn commit_region_on_create(&mut self, from_lobby: bool) {
+        if self.select.tcpip.is_some() || self.select.roster() != RosterTab::Online {
+            return;
+        }
+        let (regions_empty, selected_idx, expected_idx, chosen_id, in_fallback) = {
+            let (regions, selected_idx) = if from_lobby {
+                (&self.lobby.regions, self.lobby.selected_region)
+            } else {
+                (&self.play_difficulty.regions, self.play_difficulty.selected_region)
+            };
+            let expected_idx = region_store::resolve_region_index(regions, self.saved_region_id.as_deref());
+            let chosen_id = regions.get(selected_idx).and_then(|r| r.id.clone());
+            let in_fallback = self
+                .saved_region_id
+                .as_deref()
+                .is_some_and(|id| !regions.iter().any(|r| r.id.as_deref() == Some(id)));
+            (regions.is_empty(), selected_idx, expected_idx, chosen_id, in_fallback)
+        };
+        if regions_empty {
+            return;
+        }
+        if selected_idx != expected_idx {
+            self.set_user_region_id(chosen_id);
+        } else if !in_fallback {
+            self.persist_saved_region();
+        }
     }
 
     fn show_play_regions(&self) -> bool {
@@ -637,9 +740,7 @@ impl Frontend {
                 self.lobby_ext = Default::default();
                 self.screen = Screen::Lobby;
                 self.lobby = Lobby::open(TAB_JOIN);
-                if self.select.tcpip.is_none() {
-                    self.lobby.set_regions(self.regions.clone());
-                }
+                self.apply_lobby_regions();
                 self.games.clear();
                 self.details = None;
                 self.refreshed = self.now;
@@ -705,6 +806,8 @@ impl Frontend {
                     warlock: self.warlock.disconnected(),
                     status: reason.clone(),
                     account: std::mem::take(&mut self.account),
+                    saved_region_id: self.saved_region_id.take(),
+                    region_store: self.region_store.take(),
                     busy: false,
                     notice: Some(Modal::message(reason)),
                     exit: self.exit,
@@ -739,14 +842,8 @@ impl Frontend {
                 if self.select.tcpip.is_some() {
                     self.clear_regions();
                 } else {
-                    self.regions = regions.clone();
-                    if self.select.roster() == RosterTab::Online {
-                        self.lobby.set_regions(regions.clone());
-                        self.play_difficulty.set_regions(regions);
-                    } else {
-                        self.lobby.set_regions(Vec::new());
-                        self.play_difficulty.set_regions(Vec::new());
-                    }
+                    self.regions = regions;
+                    self.apply_online_regions();
                 }
             }
             Reply::Email(_) => {} // The sign-in screen takes it (login::reply)
@@ -834,9 +931,7 @@ impl Frontend {
             ReturnTo::Lobby => {
                 self.screen = Screen::Lobby;
                 self.lobby = Lobby::open(TAB_JOIN);
-                if self.select.tcpip.is_none() {
-                    self.lobby.set_regions(self.regions.clone());
-                }
+                self.apply_lobby_regions();
                 self.details = None;
                 self.games.clear();
                 self.refreshed = self.now;
@@ -879,6 +974,7 @@ impl Frontend {
             return;
         }
         let (preferred_region, allow_community) = if self.select.roster() == RosterTab::Online {
+            self.commit_region_on_create(false);
             self.play_difficulty.selected_preference()
         } else {
             (None, false)
@@ -941,13 +1037,9 @@ impl Frontend {
                         self.nearby_looks = worker::local_looks(&saves);
                         self.offline_editions = saves.iter().map(|save| save.native_edition).collect();
                         self.offline_rows = saves.into_iter().map(|save| save.row).collect();
-                        self.lobby.set_regions(Vec::new());
-                        self.play_difficulty.set_regions(Vec::new());
-                    } else if self.select.tcpip.is_none() {
-                        self.lobby.set_regions(self.regions.clone());
-                        self.play_difficulty.set_regions(self.regions.clone());
                     }
                     self.select.set_roster(tab);
+                    self.apply_online_regions();
                 }
             }
             SelectEvent::Select(i) => {
@@ -1118,6 +1210,7 @@ impl Frontend {
                 } else {
                     Cmd::CreateGame(g)
                 };
+                self.commit_region_on_create(true);
                 self.send(cmd);
             }
             LobbyEvent::Join { name, password } => {
@@ -1244,7 +1337,11 @@ impl Frontend {
                 let friends = FriendsView { me: &self.account, friends: &self.friends, recent: &[] }; // Recent
                 let ladder = LadderView { ladder: self.ladder_choice, entries: &self.ladder, complete: self.ladder_complete, me: &character.name };
                 let frame = LobbyFrame { character: &character, games: &self.games, details: self.details.as_ref(), max_difficulty, busy: busy || in_game, chat, friends, ladder, members: &self.lobby_ext.members, right_click }; // Members, right_click
+                let prev_lobby_region = self.lobby.selected_region;
                 let e = self.lobby.draw_with_zone_choice(ui, l, &frame, if in_game { &[] } else { screen_keys }, None);
+                if !in_game {
+                    self.sync_region_change_from_dropdown(true, prev_lobby_region);
+                }
                 if let Some(e) = e.filter(|_| !in_game) {
                     self.on_lobby(e);
                 }
@@ -1267,12 +1364,16 @@ impl Frontend {
             match play {
                 Some(max) if !escape || region_dropdown_open => {
                     let dropdown_open_before = show_regions && ui.st.open_dropdown == Some(play_region_id);
+                    let prev_play_region = self.play_difficulty.selected_region;
                     let clicked = if show_regions {
                         play_difficulty::draw_with_regions(ui, &l.play_difficulty, max, &mut self.play_difficulty)
                             .map(|choice| choice.difficulty)
                     } else {
                         play_difficulty::draw(ui, &l.play_difficulty, max)
                     };
+                    if show_regions {
+                        self.sync_region_change_from_dropdown(false, prev_play_region);
+                    }
                     let dropdown_open_after = show_regions && ui.st.open_dropdown == Some(play_region_id);
                     let chosen = clicked.or_else(|| {
                         if region_dropdown_open || dropdown_open_before || dropdown_open_after {
@@ -1588,7 +1689,13 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
         }
         front
     } else {
-        Frontend { login, ..Frontend::default() }
+        let mut front = Frontend { login, ..Frontend::default() };
+        let allow_save = check_dir.is_none()
+            || std::env::var_os(d2r_ui::options::store::file::DIR_ENV).is_some_and(|d| !d.is_empty());
+        if allow_save && let Some(dir) = d2r_ui::options::store::file::settings_dir() {
+            front.bind_region_store(dir, &o.server);
+        }
+        front
     };
     let server = if tcpip_game { "TCP/IP".to_string() } else { o.server };
     if let Some(dir) = check_dir {
@@ -3343,7 +3450,7 @@ impl Check<'_> {
         self.front.game_connected();
         self.log.push("console client: D2GS world loaded".into());
         self.front.lobby = Lobby::open(TAB_JOIN);
-        self.front.lobby.set_regions(self.front.regions.clone());
+        self.front.apply_lobby_regions();
         self.front.screen = Screen::Lobby;
         self.front.outbox.push(Cmd::ListGames);
         self.front.outbox.push(Cmd::GameDetails(game.to_string()));
@@ -3364,7 +3471,7 @@ impl Check<'_> {
     /// The join tab with the server's list and the first listed game's details (MCP_GAMELIST and MCP_GAMEINFO only).
     fn join_tab_read_only(&mut self) -> Result<(), String> {
         self.front.lobby = Lobby::open(TAB_JOIN);
-        self.front.lobby.set_regions(self.front.regions.clone());
+        self.front.apply_lobby_regions();
         self.front.screen = Screen::Lobby;
         let seen = self.front.games_seen;
         self.front.outbox.push(Cmd::ListGames);
@@ -4882,6 +4989,217 @@ mod tests {
         assert!(online.show_play_regions());
         assert_eq!(online.lobby.regions, regions);
         assert_eq!(online.play_difficulty.regions, regions);
+    }
+
+    fn temp_region_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "d2r-client-realm-region-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn persisted_region_survives_game_return_char_switch_reorder_and_restart() {
+        let dir = temp_region_dir("persist-flow");
+        let regions = sample_regions();
+
+        let mut f = Frontend::default();
+        f.bind_region_store(dir.clone(), "realm-persist.test");
+        f.reply(Reply::Characters(vec![(row("HeroA").0, 2), (row("HeroB").0, 2)]));
+        f.reply(Reply::Regions(regions.clone()));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (0, 0));
+
+        // Pick community node on Lobby Create Game; both Lobby and Play Private sync and persist.
+        f.on_select(SelectEvent::Lobby(0));
+        f.reply(Reply::CharacterChosen);
+        f.lobby.selected_region = 2;
+        f.sync_region_change_from_dropdown(true, 0);
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (2, 2));
+        assert_eq!(region_store::load(&dir, "realm-persist.test"), Some("comm-7".into()));
+
+        f.outbox.clear();
+        f.lobby.game_name.set_text("persist-01");
+        let req = f.lobby.create_request_for(2).expect("create request");
+        f.on_lobby(LobbyEvent::Create(req));
+        assert!(matches!(
+            f.outbox.as_slice(),
+            [Cmd::CreateGame(g)] if g.preferred_region.as_deref() == Some("comm-7") && g.allow_community
+        ));
+
+        // Returning from a Lobby game recreates Lobby and restores the saved region.
+        let key = GameKey { generation: GameGeneration::fixture(1), destination: ReturnTo::Lobby };
+        f.screen = Screen::InGame;
+        assert!(f.return_fence.accept(key));
+        f.game_ended(key.generation, true);
+        assert_eq!(f.screen, Screen::Lobby);
+        assert_eq!(f.lobby.selected_region, 2);
+        assert_eq!(f.lobby.selected_region_preference(), (Some("comm-7".into()), true));
+
+        // Switching characters and re-entering Lobby keeps the saved region.
+        f.return_fence = ReturnFence::default();
+        f.busy = false;
+        f.on_lobby(LobbyEvent::Exit);
+        f.reply(Reply::Characters(vec![(row("HeroA").0, 2), (row("HeroB").0, 2)]));
+        f.on_select(SelectEvent::Lobby(1));
+        f.reply(Reply::CharacterChosen);
+        assert_eq!(f.lobby.selected_region, 2);
+
+        // Toggling Offline and back to Online keeps the saved region on both screens.
+        f.on_lobby(LobbyEvent::Exit);
+        f.reply(Reply::Characters(vec![(row("HeroA").0, 2), (row("HeroB").0, 2)]));
+        f.on_select(SelectEvent::Roster(RosterTab::Offline));
+        assert!(f.lobby.regions.is_empty() && f.play_difficulty.regions.is_empty());
+        f.on_select(SelectEvent::Roster(RosterTab::Online));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (2, 2));
+
+        // Reordered catalog tracks by region_id rather than dropdown index.
+        let reordered = vec![regions[0].clone(), regions[2].clone(), regions[1].clone()];
+        f.reply(Reply::Regions(reordered));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (1, 1));
+        assert_eq!(f.lobby.selected_region_preference(), (Some("comm-7".into()), true));
+        assert_eq!(f.play_difficulty.selected_preference(), (Some("comm-7".into()), true));
+
+        // Reconnect after Reply::Closed preserves store and restores saved region on next catalog.
+        f.reply(Reply::Closed("connection lost".into(), Default::default()));
+        f.clear_regions();
+        f.screen = Screen::Connecting;
+        f.reply(Reply::Account("acct".into()));
+        f.reply(Reply::Characters(vec![(row("HeroA").0, 2)]));
+        f.reply(Reply::Regions(regions.clone()));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (2, 2));
+
+        // Full client restart + re-login loads persisted region from disk (case/default-port normalized).
+        let mut restarted = Frontend::default();
+        restarted.bind_region_store(dir.clone(), "REALM-PERSIST.TEST:6112");
+        restarted.reply(Reply::Characters(vec![(row("HeroA").0, 2)]));
+        restarted.reply(Reply::Regions(regions));
+        assert_eq!((restarted.lobby.selected_region, restarted.play_difficulty.selected_region), (2, 2));
+        assert_eq!(restarted.play_difficulty.selected_preference(), (Some("comm-7".into()), true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lobby_and_play_private_sync_and_explicit_auto_overwrites_saved_preference() {
+        let dir = temp_region_dir("sync-auto");
+        let regions = sample_regions();
+
+        let mut f = Frontend::default();
+        f.bind_region_store(dir.clone(), "realm-sync.test");
+        f.reply(Reply::Characters(vec![(row("Hero").0, 2)]));
+        f.reply(Reply::Regions(regions.clone()));
+
+        // Picking official region on Play Private immediately updates Lobby and disk.
+        f.play_difficulty.selected_region = 1;
+        f.sync_region_change_from_dropdown(false, 0);
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (1, 1));
+        assert_eq!(region_store::load(&dir, "realm-sync.test"), Some("us-east".into()));
+        assert_eq!(f.play_difficulty.selected_preference(), (Some("us-east".into()), false));
+
+        // Picking community region on Lobby immediately updates Play Private and disk.
+        f.lobby.selected_region = 2;
+        f.sync_region_change_from_dropdown(true, 1);
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (2, 2));
+        assert_eq!(region_store::load(&dir, "realm-sync.test"), Some("comm-7".into()));
+
+        // Explicit user pick of Auto (0) overwrites saved preference to None on disk.
+        f.play_difficulty.selected_region = 0;
+        f.sync_region_change_from_dropdown(false, 2);
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (0, 0));
+        assert_eq!(region_store::load(&dir, "realm-sync.test"), None);
+
+        // Fresh catalog and fresh Frontend restart both stay on Auto.
+        f.reply(Reply::Regions(regions.clone()));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (0, 0));
+
+        let mut restarted = Frontend::default();
+        restarted.bind_region_store(dir.clone(), "realm-sync.test");
+        restarted.reply(Reply::Characters(vec![(row("Hero").0, 2)]));
+        restarted.reply(Reply::Regions(regions));
+        assert_eq!((restarted.lobby.selected_region, restarted.play_difficulty.selected_region), (0, 0));
+        assert_eq!(restarted.lobby.selected_region_preference(), (None, false));
+        assert_eq!(restarted.play_difficulty.selected_preference(), (None, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_saved_community_node_falls_back_to_auto_without_clobbering_then_reselects() {
+        let dir = temp_region_dir("offline-node");
+        let regions = sample_regions();
+        let without_comm = vec![regions[0].clone(), regions[1].clone()];
+
+        region_store::save(&dir, "realm-node.test", Some("comm-7")).expect("seed saved node");
+
+        let mut f = Frontend::default();
+        f.bind_region_store(dir.clone(), "realm-node.test");
+        f.reply(Reply::Characters(vec![(row("Hero").0, 2)]));
+
+        // Before first catalog arrives, Play Private sends Auto without clobbering disk.
+        f.on_select(SelectEvent::Play(0));
+        f.resolve_play_difficulty(Some(1));
+        assert!(matches!(
+            f.outbox.as_slice(),
+            [Cmd::PlayPrivate { region, .. }]
+                if *region == RegionPreference { preferred_region: None, allow_community: false }
+        ));
+        assert_eq!(region_store::load(&dir, "realm-node.test"), Some("comm-7".into()));
+        f.outbox.clear();
+        f.private_play = None;
+        f.busy = false;
+
+        // Catalog without comm-7 shows Auto (0) cleanly without clobbering saved preference.
+        f.reply(Reply::Regions(without_comm.clone()));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (0, 0));
+        assert_eq!(f.play_difficulty.selected_preference(), (None, false));
+        assert_eq!(f.lobby.selected_region_preference(), (None, false));
+
+        f.on_select(SelectEvent::Play(0));
+        f.resolve_play_difficulty(Some(2));
+        assert!(matches!(
+            f.outbox.as_slice(),
+            [Cmd::PlayPrivate { region, .. }]
+                if *region == RegionPreference { preferred_region: None, allow_community: false }
+        ));
+        assert_eq!(region_store::load(&dir, "realm-node.test"), Some("comm-7".into()));
+        f.outbox.clear();
+        f.private_play = None;
+        f.busy = false;
+
+        f.on_select(SelectEvent::Lobby(0));
+        f.reply(Reply::CharacterChosen);
+        f.outbox.clear();
+        f.lobby.game_name.set_text("fallback-01");
+        let req = f.lobby.create_request_for(2).expect("fallback lobby create");
+        f.on_lobby(LobbyEvent::Create(req));
+        assert!(matches!(
+            f.outbox.as_slice(),
+            [Cmd::CreateGame(g)] if g.preferred_region.is_none() && !g.allow_community
+        ));
+        assert_eq!(region_store::load(&dir, "realm-node.test"), Some("comm-7".into()));
+
+        // When comm-7 comes back in a later catalog refresh, both dropdowns auto-reselect it.
+        f.reply(Reply::Regions(regions.clone()));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (2, 2));
+        assert_eq!(f.lobby.selected_region_preference(), (Some("comm-7".into()), true));
+        assert_eq!(f.play_difficulty.selected_preference(), (Some("comm-7".into()), true));
+
+        // If the user explicitly picks another region while comm-7 is offline, disk updates to the new choice.
+        f.reply(Reply::Regions(without_comm));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (0, 0));
+        f.lobby.selected_region = 1;
+        f.sync_region_change_from_dropdown(true, 0);
+        assert_eq!(region_store::load(&dir, "realm-node.test"), Some("us-east".into()));
+        f.reply(Reply::Regions(regions));
+        assert_eq!((f.lobby.selected_region, f.play_difficulty.selected_region), (1, 1));
+        assert_eq!(f.lobby.selected_region_preference(), (Some("us-east".into()), false));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
