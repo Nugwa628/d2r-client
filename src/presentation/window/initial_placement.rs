@@ -88,7 +88,7 @@ fn native_dump_rect(size: [u32; 2], monitor: RECT) -> Option<OuterRect> {
     })
 }
 
-fn fit_rect(outer: OuterRect, client: PhysicalSize<u32>, work: RECT, world: bool) -> Option<OuterRect> {
+fn fit_rect(outer: OuterRect, client: PhysicalSize<u32>, work: RECT) -> Option<OuterRect> {
     let frame_width = outer.size.width.checked_sub(client.width)?;
     let frame_height = outer.size.height.checked_sub(client.height)?;
     let work_width = u32::try_from(i64::from(work.right) - i64::from(work.left)).ok()?;
@@ -101,12 +101,7 @@ fn fit_rect(outer: OuterRect, client: PhysicalSize<u32>, work: RECT, world: bool
     if width == 0 || height == 0 {
         return None;
     }
-    let size = if world {
-        let [width, height] = super::packet_extent_at_most([
-            client.width.min(max_width), client.height.min(max_height),
-        ])?;
-        PhysicalSize::new(width, height)
-    } else if client.width <= max_width && client.height <= max_height {
+    let size = if client.width <= max_width && client.height <= max_height {
         client
     } else if u64::from(max_width) * height <= u64::from(max_height) * width {
         PhysicalSize::new(max_width, (u64::from(max_width) * height / width) as u32)
@@ -142,7 +137,7 @@ pub(super) fn fit_window(window: &Window) {
             rect
         }
         None => {
-            let Some(fitted) = fit_rect(outer, window.inner_size(), work, cfg!(feature = "world")) else { return };
+            let Some(fitted) = fit_rect(outer, window.inner_size(), work) else { return };
             fitted
         }
     };
@@ -196,33 +191,42 @@ mod tests {
         }
         assert!(!dumping(|n| n == "D2R_WINDOW_SIZE"));
         assert!(!dumping(|_| false));
-        // At 150% scaling, the logical 1600x900 realm window fits at 1680x945.
-        // Dump mode uses the borderless 1920x1080 monitor rectangle.
         let original = rect([228, 228], [2400 + 22, 1350 + 56]);
-        let fitted = fit_rect(original, PhysicalSize::new(2400, 1350), bounds([0, 0, 1920, 1008]), true).unwrap();
-        assert_eq!(fitted.size, PhysicalSize::new(1680 + 22, 945 + 56));
+        let fitted = fit_rect(original, PhysicalSize::new(2400, 1350), bounds([0, 0, 1920, 1008])).unwrap();
+        assert_eq!(fitted.size, PhysicalSize::new(1692 + 22, 952 + 56));
         assert_eq!(native_dump_rect([1920, 1080], bounds([0, 0, 1920, 1080])), Some(rect([0, 0], [1920, 1080])));
     }
 
     #[test]
     fn fits_a_150_percent_work_area_with_decorations() {
         let original = rect([57, 41], [1942, 1136]);
-        let fitted = fit_rect(original, PhysicalSize::new(1920, 1080), bounds([0, 0, 1920, 1008]), false);
+        let fitted = fit_rect(original, PhysicalSize::new(1920, 1080), bounds([0, 0, 1920, 1008]));
         assert_eq!(fitted, Some(rect([57, 0], [1714, 1008])));
     }
 
     #[test]
-    fn fitted_world_extent_uses_integral_packet_aspect() {
+    fn fitted_window_preserves_native_aspect_within_work_area() {
         let original = rect([228, 228], [1942, 1136]);
         let work = bounds([0, 0, 1920, 1008]);
         assert_eq!(
-            fit_rect(original, PhysicalSize::new(1920, 1080), work, true),
-            Some(rect([218, 7], [1702, 1001])),
+            fit_rect(original, PhysicalSize::new(1920, 1080), work),
+            Some(rect([206, 0], [1714, 1008])),
         );
-        assert_eq!(super::super::packet_extent_at_most([1692, 952]), Some([1680, 945]));
-        assert_eq!(super::super::packet_extent_at_most([1920, 975]), Some([1728, 972]));
-        assert_eq!(super::super::packet_extent_at_most([7680, 4320]), Some([4096, 2304]));
-        assert_eq!(super::super::packet_extent_at_most([15, 9]), None);
+        let native_16_10 = rect([40, 40], [1920 + 16, 1200 + 39]);
+        assert_eq!(
+            fit_rect(native_16_10, PhysicalSize::new(1920, 1200), bounds([0, 0, 2560, 1540])),
+            Some(native_16_10),
+        );
+        let scaled_16_10 = rect([40, 40], [2560 + 16, 1600 + 39]);
+        assert_eq!(
+            fit_rect(scaled_16_10, PhysicalSize::new(2560, 1600), bounds([0, 0, 2560, 1540])),
+            Some(rect([40, 0], [2401 + 16, 1501 + 39])),
+        );
+        let native_4_3 = rect([40, 40], [1280 + 16, 960 + 39]);
+        assert_eq!(
+            fit_rect(native_4_3, PhysicalSize::new(1280, 960), bounds([0, 0, 1920, 1040])),
+            Some(native_4_3),
+        );
     }
 
     #[test]
@@ -230,9 +234,9 @@ mod tests {
         let work = bounds([0, 0, 1920, 1008]);
         let client = PhysicalSize::new(1280, 720);
         let original = rect([80, 60], [1296, 759]);
-        assert_eq!(fit_rect(original, client, work, false), Some(original));
+        assert_eq!(fit_rect(original, client, work), Some(original));
         assert_eq!(
-            fit_rect(rect([1500, 900], [1296, 759]), client, work, false),
+            fit_rect(rect([1500, 900], [1296, 759]), client, work),
             Some(rect([624, 249], [1296, 759])),
         );
     }
@@ -242,12 +246,12 @@ mod tests {
         let client = PhysicalSize::new(1280, 720);
         let work = bounds([-1600, -860, 0, 0]);
         assert_eq!(
-            fit_rect(rect([-1650, -950], [1296, 759]), client, work, false),
+            fit_rect(rect([-1650, -950], [1296, 759]), client, work),
             Some(rect([-1600, -860], [1296, 759])),
         );
         let work = bounds([90, 0, 1600, 1500]);
         assert_eq!(
-            fit_rect(rect([55, 900], [1942, 1136]), PhysicalSize::new(1920, 1080), work, false),
+            fit_rect(rect([55, 900], [1942, 1136]), PhysicalSize::new(1920, 1080), work),
             Some(rect([90, 607], [1510, 893])),
         );
     }
@@ -255,8 +259,8 @@ mod tests {
     #[test]
     fn declines_invalid_frame_or_impossibly_small_work_area() {
         let client = PhysicalSize::new(1280, 720);
-        assert_eq!(fit_rect(rect([0, 0], [1296, 759]), client, bounds([0, 0, 14, 38]), false), None);
-        assert_eq!(fit_rect(rect([0, 0], [1279, 759]), client, bounds([0, 0, 1920, 1008]), false), None);
+        assert_eq!(fit_rect(rect([0, 0], [1296, 759]), client, bounds([0, 0, 14, 38])), None);
+        assert_eq!(fit_rect(rect([0, 0], [1279, 759]), client, bounds([0, 0, 1920, 1008])), None);
     }
 
     #[test]
@@ -278,7 +282,7 @@ mod tests {
                 let before = OuterRect::of(&window).unwrap();
                 let client = window.inner_size();
                 let work = work_area(&window).unwrap();
-                let expected = fit_rect(before, client, work, cfg!(feature = "world")).unwrap();
+                let expected = fit_rect(before, client, work).unwrap();
                 fit_window(&window);
                 let after = OuterRect::of(&window).unwrap();
                 assert_eq!(after, expected);

@@ -1130,8 +1130,7 @@ impl AspectBlitPass {
     }
 }
 
-/// Presents a 16:9 3D scene texture into a differently-sized (e.g. 16:10 / 21:9 or mid-resize)
-/// native swapchain texture with exact aspect preservation and crisp linear filtering.
+/// Presents a 3D scene texture into a differently-sized swapchain with aspect preservation and linear filtering.
 #[derive(Default)]
 struct AspectBlitter {
     passes: Vec<AspectBlitPass>,
@@ -1139,6 +1138,13 @@ struct AspectBlitter {
 }
 
 impl AspectBlitter {
+    fn release_cached(&mut self) {
+        self.staging = None;
+        for pass in &mut self.passes {
+            pass.cached = None;
+        }
+    }
+
     fn present(
         &mut self,
         device: &wgpu::Device,
@@ -1222,12 +1228,11 @@ pub(super) struct WorldView {
     host: Box<dyn GroundWorldHost + Send>,
     /// The server object keys this host holds, for the in-order split of the session inbox and the frame's boxes.
     objects: ObjectSupply,
-    /// The open 3D scene output extent (exact 16:9 packet extent).
-    /// A committed live resize moves it (`live_resize`).
+    /// The open 3D scene output extent; a committed live resize moves it (`live_resize`).
     extent: [u32; 2],
-    /// The packet extent a settled window size asks the live resize for.
+    /// The runtime render extent a settled window size asks the live resize for.
     live_want: Option<[u32; 2]>,
-    /// Settled physical window size tracked for native swapchain sizing on non-16:9 displays.
+    /// Settled physical window size tracked for native swapchain sizing when it differs from the scene extent.
     live_window: Option<[u32; 2]>,
     /// The present plan refused this surface (`display_hdr::PresentRefusal`, logged at the rebuild): no world
     /// frame is drawn or copied, the window shows the UI only and nothing in the world is picked.
@@ -1439,8 +1444,8 @@ fn hidden_door_mode(shown: u8, before: Option<(u8, u64)>, current: Option<(u8, u
 /// Ordinary play and unsupported scene sizes retain the window-based selection.
 fn first_open_extent(configured: Option<[u32; 2]>, stage: Option<[u32; 2]>, window: [u32; 2]) -> Option<[u32; 2]> {
     configured
-        .or_else(|| stage.filter(|&size| super::packet_extent_at_most(size) == Some(size)))
-        .or_else(|| super::packet_extent_at_most(window))
+        .or_else(|| stage.filter(|&size| super::runtime_render_extent(size) == Some(size)))
+        .or_else(|| super::runtime_render_extent(window))
 }
 
 /// Resolves the output extent for a world open so the 3D scene tracks the live window size even when
@@ -1480,7 +1485,7 @@ fn adopt_resize_needed(opened_extent: [u32; 2], swap_extent: [u32; 2], live_wind
     if fixed_override || live_window[0] == 0 || live_window[1] == 0 {
         return false;
     }
-    super::packet_extent_at_most(live_window) != Some(opened_extent) || live_window != swap_extent
+    super::runtime_render_extent(live_window) != Some(opened_extent) || live_window != swap_extent
 }
 
 /// Reopening the world shows a loading frame, so it is off by default. Retail resizes live on Alt+Enter.
@@ -1513,7 +1518,7 @@ fn live_want_rule(
         return want;
     }
     *seen = None;
-    super::packet_extent_at_most(size).filter(|extent| *extent != open)
+    super::runtime_render_extent(size).filter(|extent| *extent != open)
 }
 
 /// Drives `WorldFrameHost::resize_output` once per frame (the viewer's WM1
@@ -1560,6 +1565,7 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
             (config.width, config.height) = (configured_swap[0], configured_swap[1]);
             v.extent = extent;
             v.open.extent = extent;
+            v.aspect_blitter.release_cached();
             v.live_want = None;
             v.live_window = None;
             surface_reconfigured
@@ -1574,7 +1580,7 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
             false
         }
         Out::Unsupported | Out::Idle => {
-            // Reconcile native swapchain size if the window aspect changed without changing the 16:9 packet extent.
+            // Reconcile native swapchain size when the window changed without changing the render extent.
             if let Some(win) = v.live_window.take() {
                 let desired_swap = swapchain_extent_for(win, v.extent, max_dim, fixed);
                 if desired_swap != [config.width, config.height] && crate::surface::extent_valid(desired_swap[0], desired_swap[1]) {
@@ -1611,7 +1617,7 @@ fn extent_reopen_rule(seen: &mut Option<(std::time::Instant, [u32; 2])>, open: [
     if !on {
         return None;
     }
-    super::packet_extent_at_most(size).filter(|extent| *extent != open)
+    super::runtime_render_extent(size).filter(|extent| *extent != open)
 }
 
 impl App {
@@ -3016,6 +3022,7 @@ impl Gfx {
             if let Some(swap) = acquire.acquire(surface, device) {
                 swap_size = swap.size();
                 let route = if texture.size() == swap_size {
+                    aspect_blitter.release_cached();
                     frame_presentation.present(device, queue, encoder, texture, swap)
                 } else {
                     aspect_blitter.present(device, queue, encoder, texture, swap)
@@ -3179,6 +3186,10 @@ impl Gfx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::window::{
+        RUNTIME_MAX_ASPECT_DEN, RUNTIME_MAX_ASPECT_NUM, RUNTIME_MAX_DIM, RUNTIME_MAX_PIXELS,
+        RUNTIME_MIN_DIM, runtime_render_extent,
+    };
     use crate::monster_view::ActorKey;
     use crate::npc_pick::TownNpcList;
     use crate::presentation::Snapshot;
@@ -3252,7 +3263,8 @@ mod tests {
         assert_eq!(first_open_extent(None, None, fitted), Some(fitted));
         assert_eq!(first_open_extent(Some([1920, 1080]), scene, fitted), Some([1920, 1080]));
         assert_eq!(first_open_extent(None, Some([7680, 4320]), fitted), Some(fitted));
-        assert_eq!(first_open_extent(None, Some([1920, 1200]), fitted), Some(fitted));
+        assert_eq!(first_open_extent(None, Some([3440, 1440]), fitted), Some(fitted));
+        assert_eq!(first_open_extent(None, Some([1920, 1200]), fitted), Some([1920, 1200]));
     }
 
     #[test]
@@ -3275,8 +3287,6 @@ mod tests {
         assert!(!hidden_door_mode(2, opened, Some((2, 3))));
     }
 
-    /// Alt+Enter from a 1680x945 window to a 3840x2160 fullscreen reopens at 3840x2160 once
-    /// the size held 500 ms; a drag's passing size, the same packet extent, or a size too small waits or stays.
     #[test]
     fn a_lasting_resize_to_4k_reopens_the_world_at_the_native_extent() {
         let t0 = std::time::Instant::now();
@@ -3287,12 +3297,14 @@ mod tests {
         assert_eq!(extent_reopen_rule(&mut seen, [1680, 945], ms(500), true), Some([3840, 2160]));
         assert!(seen.is_none(), "consumed");
         assert_eq!(extent_reopen_rule(&mut seen, [1680, 945], ms(900), true), None, "nothing new");
-        let mut same = Some((t0, [1692, 952]));
-        assert_eq!(extent_reopen_rule(&mut same, [1680, 945], ms(600), true), None, "same packet extent");
+        let mut same = Some((t0, [1680, 945]));
+        assert_eq!(extent_reopen_rule(&mut same, [1680, 945], ms(600), true), None, "same runtime extent");
+        let mut same_capped = Some((t0, [5120, 1440]));
+        assert_eq!(extent_reopen_rule(&mut same_capped, [3040, 1440], ms(600), true), None, "same 19:9 capped extent");
         let mut back = Some((t0, [1920, 1017]));
-        assert_eq!(extent_reopen_rule(&mut back, [3840, 2160], ms(600), true), Some([1808, 1017]), "back to the window");
+        assert_eq!(extent_reopen_rule(&mut back, [3840, 2160], ms(600), true), Some([1920, 1017]), "back to the window");
         let mut tiny = Some((t0, [10, 10]));
-        assert_eq!(extent_reopen_rule(&mut tiny, [1680, 945], ms(600), true), None, "no packet extent");
+        assert_eq!(extent_reopen_rule(&mut tiny, [1680, 945], ms(600), true), None, "below min runtime extent");
         let mut gated = Some((t0, [3840, 2160]));
         assert_eq!(extent_reopen_rule(&mut gated, [1680, 945], ms(600), false), None, "off by default (D2R_WORLD_EXTENT_REOPEN)");
     }
@@ -3313,12 +3325,81 @@ mod tests {
         assert_eq!(live_want_rule(&mut drag, Some([3840, 2160]), [1680, 945], ms(1100)), Some([3840, 2160]), "a new size settles first");
         assert_eq!(live_want_rule(&mut drag, Some([3840, 2160]), [1680, 945], ms(1500)), Some([2560, 1440]), "the latest size wins");
         let mut tiny = Some((t0, [10, 10]));
-        assert_eq!(live_want_rule(&mut tiny, Some([3840, 2160]), [1680, 945], ms(600)), None, "no packet extent");
+        assert_eq!(live_want_rule(&mut tiny, Some([3840, 2160]), [1680, 945], ms(600)), None, "below min runtime extent");
+        let mut to_16_10 = Some((t0, [2560, 1600]));
+        assert_eq!(live_want_rule(&mut to_16_10, None, [2560, 1440], ms(600)), Some([2560, 1600]), "16:9 to 16:10");
+        let mut to_max1440 = Some((t0, [2560, 1369]));
+        assert_eq!(live_want_rule(&mut to_max1440, None, [1600, 900], ms(600)), Some([2560, 1369]), "maximized 1440p");
+        let mut to_21_9 = Some((t0, [3440, 1440]));
+        assert_eq!(live_want_rule(&mut to_21_9, None, [1920, 1080], ms(600)), Some([3040, 1440]), "16:9 to 21:9 caps at 19:9");
+        let mut to_32_9 = Some((t0, [5120, 1440]));
+        assert_eq!(live_want_rule(&mut to_32_9, None, [3040, 1440], ms(600)), None, "21:9 to 32:9 keeps 19:9 scene extent");
+        let mut to_5k = Some((t0, [5120, 2880]));
+        assert_eq!(live_want_rule(&mut to_5k, None, [1920, 1080], ms(600)), Some([3861, 2172]), "5K clamps to pixel budget");
+    }
+
+    #[test]
+    fn runtime_render_extent_covers_native_aspects_and_caps() {
+        let direct_cases = [
+            [2560, 1600],
+            [1920, 1200],
+            [2560, 1369],
+            [1366, 768],
+            [1280, 960],
+            [1920, 1080],
+            [3840, 2160],
+            [64, 64],
+        ];
+        for ext in direct_cases {
+            let rendered = runtime_render_extent(ext).expect("direct extent");
+            assert_eq!(rendered, ext, "direct zero-blit match for {ext:?}");
+            let swap = swapchain_extent_for(ext, rendered, 8192, false);
+            assert_eq!(rendered, swap, "direct zero-blit swap match for {ext:?}");
+        }
+
+        let capped_cases = [
+            ([3440, 1440], [3040, 1440]),
+            ([5120, 1440], [3040, 1440]),
+            ([5120, 2160], [4095, 1940]),
+            ([7680, 2160], [4095, 1940]),
+            ([5120, 2880], [3861, 2172]),
+            ([3840, 2400], [3663, 2289]),
+        ];
+        for (window, expected) in capped_cases {
+            let rendered = runtime_render_extent(window).expect("capped extent");
+            assert_eq!(rendered, expected, "capped render extent for {window:?}");
+            assert_eq!(runtime_render_extent(rendered), Some(rendered), "idempotent for {window:?}");
+            assert!(rendered[0] >= RUNTIME_MIN_DIM && rendered[1] >= RUNTIME_MIN_DIM);
+            assert!(rendered[0] <= RUNTIME_MAX_DIM && rendered[1] <= RUNTIME_MAX_DIM);
+            assert!(u64::from(rendered[0]) * u64::from(rendered[1]) <= RUNTIME_MAX_PIXELS);
+            assert!(
+                u64::from(rendered[0]) * RUNTIME_MAX_ASPECT_DEN
+                    <= u64::from(rendered[1]) * RUNTIME_MAX_ASPECT_NUM
+            );
+            let swap = swapchain_extent_for(window, rendered, 8192, false);
+            assert_eq!(swap, window);
+            assert_ne!(rendered, swap, "AspectBlitter path for {window:?}");
+        }
+
+        for extreme in [[u32::MAX, 2_500_000_000], [u32::MAX, u32::MAX]] {
+            let rendered = runtime_render_extent(extreme).expect("extreme extent clamps cleanly");
+            assert_eq!(runtime_render_extent(rendered), Some(rendered), "idempotent for {extreme:?}");
+            assert!(rendered[0] >= RUNTIME_MIN_DIM && rendered[1] >= RUNTIME_MIN_DIM);
+            assert!(rendered[0] <= RUNTIME_MAX_DIM && rendered[1] <= RUNTIME_MAX_DIM);
+            assert!(u64::from(rendered[0]) * u64::from(rendered[1]) <= RUNTIME_MAX_PIXELS);
+            assert!(
+                u64::from(rendered[0]) * RUNTIME_MAX_ASPECT_DEN
+                    <= u64::from(rendered[1]) * RUNTIME_MAX_ASPECT_NUM
+            );
+        }
+
+        for invalid in [[0, 0], [0, 1080], [1920, 0], [63, 64], [64, 63], [15, 9]] {
+            assert_eq!(runtime_render_extent(invalid), None, "invalid extent {invalid:?}");
+        }
     }
 
     #[test]
     fn open_extent_tracks_live_window_and_rebases_startup_size() {
-        // Lobby/realm stage claimed 1680x945, user maximized to 2560x1440 before entering game -> rebases to 2560x1440.
         let mut rebased_to = None;
         let resolved = resolve_open_extent(None, None, [2560, 1440], Some([1680, 945]), |w| {
             rebased_to = Some(w);
@@ -3327,56 +3408,75 @@ mod tests {
         assert_eq!(resolved, Some([2560, 1440]));
         assert_eq!(rebased_to, Some([2560, 1440]));
 
-        // Non-16:9 monitor (2560x1600) selects exact 16:9 packet extent 2560x1440 while keeping native swapchain 2560x1600.
-        let non16x9 = resolve_open_extent(None, None, [2560, 1600], Some([1600, 900]), |_| true);
-        assert_eq!(non16x9, Some([2560, 1440]));
-        assert_eq!(swapchain_extent_for([2560, 1600], [2560, 1440], 8192, false), [2560, 1600]);
-        assert_eq!(swapchain_extent_for([2560, 1600], [2560, 1440], 8192, true), [2560, 1440]);
+        let native_16_10 = resolve_open_extent(None, None, [2560, 1600], Some([1600, 900]), |_| true);
+        assert_eq!(native_16_10, Some([2560, 1600]));
+        assert_eq!(swapchain_extent_for([2560, 1600], [2560, 1600], 8192, false), [2560, 1600]);
 
-        // Explicit D2R_CLIENT_WORLD_EXTENT wins over live window.
+        let maximized_1440p = resolve_open_extent(None, None, [2560, 1369], Some([1600, 900]), |_| true);
+        assert_eq!(maximized_1440p, Some([2560, 1369]));
+        assert_eq!(swapchain_extent_for([2560, 1369], [2560, 1369], 8192, false), [2560, 1369]);
+
+        let ultrawide = resolve_open_extent(None, None, [3440, 1440], Some([1600, 900]), |_| true);
+        assert_eq!(ultrawide, Some([3040, 1440]));
+        assert_eq!(swapchain_extent_for([3440, 1440], [3040, 1440], 8192, false), [3440, 1440]);
+        assert_eq!(swapchain_extent_for([3440, 1440], [3040, 1440], 8192, true), [3040, 1440]);
+
+        let five_k = resolve_open_extent(None, None, [5120, 2880], Some([1600, 900]), |_| true);
+        assert_eq!(five_k, Some([3861, 2172]));
+        assert_eq!(swapchain_extent_for([5120, 2880], [3861, 2172], 8192, false), [5120, 2880]);
+
         let explicit = resolve_open_extent(Some([3840, 2160]), None, [1600, 900], Some([1600, 900]), |_| true);
         assert_eq!(explicit, Some([3840, 2160]));
 
-        // When rebasing is disabled (D2R_EXTENT_REBASE=0), established process extent is preserved.
         let locked = resolve_open_extent(None, None, [2560, 1440], Some([1680, 945]), |_| false);
         assert_eq!(locked, Some([1680, 945]));
     }
 
     #[test]
     fn adopt_host_detects_resizes_queued_during_opening_and_aspect_mismatches() {
-        // Matching 16:9 open & swapchain needs no reconciliation.
         assert!(!adopt_resize_needed([1920, 1080], [1920, 1080], [1920, 1080], false));
-        // Window resized to 4K while WorldSlot::Opening was running -> immediate reconciliation.
+        assert!(!adopt_resize_needed([2560, 1600], [2560, 1600], [2560, 1600], false));
+        assert!(!adopt_resize_needed([2560, 1369], [2560, 1369], [2560, 1369], false));
+        assert!(!adopt_resize_needed([3040, 1440], [3440, 1440], [3440, 1440], false));
+        assert!(!adopt_resize_needed([3861, 2172], [5120, 2880], [5120, 2880], false));
         assert!(adopt_resize_needed([1600, 900], [1600, 900], [3840, 2160], false));
-        // Non-16:9 window resized to 2560x1600 while opened at 2560x1440 swap -> reconcile native swapchain.
         assert!(adopt_resize_needed([2560, 1440], [2560, 1440], [2560, 1600], false));
-        // Already adopted at 2560x1440 scene + 2560x1600 native swap -> no mismatch.
-        assert!(!adopt_resize_needed([2560, 1440], [2560, 1600], [2560, 1600], false));
-        // Minimized 0x0 or fixed override suppresses resize.
+        assert!(adopt_resize_needed([1600, 900], [1600, 900], [2560, 1369], false));
+        assert!(adopt_resize_needed([1920, 1080], [1920, 1080], [3440, 1440], false));
+        assert!(adopt_resize_needed([3040, 1440], [3440, 1440], [5120, 1440], false));
+        assert!(adopt_resize_needed([1920, 1080], [1920, 1080], [5120, 2880], false));
         assert!(!adopt_resize_needed([1600, 900], [1600, 900], [0, 0], false));
         assert!(!adopt_resize_needed([1600, 900], [1600, 900], [3840, 2160], true));
     }
 
     #[test]
     fn aspect_fit_mapping_preserves_aspect_and_pixel_aligned_picking() {
-        // 16:9 native -> exact identity.
-        assert_eq!(aspect_fit_rect([1920, 1080], [1920, 1080]), [0.0, 0.0, 1920.0, 1080.0]);
-        assert_eq!(map_scene_point_to_swap([500.0, 300.0], [1920, 1080], [1920, 1080]), [500.0, 300.0]);
-        assert_eq!(map_swap_point_to_scene([500.0, 300.0], [1920, 1080], [1920, 1080]), Some([500.0, 300.0]));
+        for native in [[1920, 1080], [2560, 1600], [2560, 1369], [1366, 768], [1280, 960]] {
+            assert_eq!(aspect_fit_rect(native, native), [0.0, 0.0, native[0] as f32, native[1] as f32]);
+            assert_eq!(map_scene_point_to_swap([500.0, 300.0], native, native), [500.0, 300.0]);
+            assert_eq!(map_scene_rect_to_swap([100.0, 200.0, 50.0, 80.0], native, native), [100.0, 200.0, 50.0, 80.0]);
+            assert_eq!(map_swap_point_to_scene([500.0, 300.0], native, native), Some([500.0, 300.0]));
+        }
 
-        // 16:10 (2560x1600) letterboxes 2560x1440 cleanly with 80px bars top/bottom.
-        assert_eq!(aspect_fit_rect([2560, 1440], [2560, 1600]), [0.0, 80.0, 2560.0, 1440.0]);
-        let pt = map_scene_point_to_swap([1280.0, 720.0], [2560, 1440], [2560, 1600]);
-        assert_eq!(pt, [1280.0, 800.0]);
-        assert_eq!(map_swap_point_to_scene(pt, [2560, 1440], [2560, 1600]), Some([1280.0, 720.0]));
-        assert_eq!(map_swap_point_to_scene([1280.0, 10.0], [2560, 1440], [2560, 1600]), None);
+        assert_eq!(aspect_fit_rect([3040, 1440], [3440, 1440]), [200.0, 0.0, 3040.0, 1440.0]);
+        assert_eq!(map_scene_rect_to_swap([100.0, 200.0, 50.0, 80.0], [3040, 1440], [3440, 1440]), [300.0, 200.0, 50.0, 80.0]);
+        assert_eq!(map_swap_point_to_scene([0.0, 720.0], [3040, 1440], [3440, 1440]), None);
+        assert_eq!(map_swap_point_to_scene([199.5, 720.0], [3040, 1440], [3440, 1440]), None);
+        assert_eq!(map_swap_point_to_scene([3240.5, 720.0], [3040, 1440], [3440, 1440]), None);
+        assert_eq!(map_swap_point_to_scene([200.0, 0.0], [3040, 1440], [3440, 1440]), Some([0.0, 0.0]));
+        assert_eq!(map_swap_point_to_scene([1720.0, 720.0], [3040, 1440], [3440, 1440]), Some([1520.0, 720.0]));
+        assert_eq!(map_swap_point_to_scene([3240.0, 1440.0], [3040, 1440], [3440, 1440]), Some([3040.0, 1440.0]));
 
-        // 21:9 (3440x1440) pillarboxes 2560x1440 cleanly with 440px bars left/right.
-        assert_eq!(aspect_fit_rect([2560, 1440], [3440, 1440]), [440.0, 0.0, 2560.0, 1440.0]);
-        let rect = map_scene_rect_to_swap([100.0, 200.0, 50.0, 80.0], [2560, 1440], [3440, 1440]);
-        assert_eq!(rect, [540.0, 200.0, 50.0, 80.0]);
-        assert_eq!(map_swap_point_to_scene([100.0, 720.0], [2560, 1440], [3440, 1440]), None);
-        assert_eq!(map_swap_point_to_scene([540.0, 200.0], [2560, 1440], [3440, 1440]), Some([100.0, 200.0]));
+        assert_eq!(aspect_fit_rect([3040, 1440], [5120, 1440]), [1040.0, 0.0, 3040.0, 1440.0]);
+        assert_eq!(map_swap_point_to_scene([1039.0, 720.0], [3040, 1440], [5120, 1440]), None);
+        assert_eq!(map_swap_point_to_scene([4081.0, 720.0], [3040, 1440], [5120, 1440]), None);
+        assert_eq!(map_swap_point_to_scene([2560.0, 720.0], [3040, 1440], [5120, 1440]), Some([1520.0, 720.0]));
+
+        assert_eq!(aspect_fit_rect([3861, 2172], [5120, 2880]), [0.0, 0.0, 5120.0, 2880.0]);
+        let center_scene = map_swap_point_to_scene([2560.0, 1440.0], [3861, 2172], [5120, 2880]).expect("5K center");
+        assert_eq!(center_scene, [1930.5, 1086.0]);
+        assert_eq!(map_scene_point_to_swap(center_scene, [3861, 2172], [5120, 2880]), [2560.0, 1440.0]);
+        assert_eq!(map_scene_rect_to_swap([0.0, 0.0, 3861.0, 2172.0], [3861, 2172], [5120, 2880]), [0.0, 0.0, 5120.0, 2880.0]);
     }
 
     /// bug 2: a closed world's failure (live: `monster kind tyrael2` withheld on demand in Act IV)

@@ -1,19 +1,19 @@
 //! Present the 3D front-end stage into the acquired swap image.
 //!
-//! The scene renders at the extent it opened with (the world host has no resize; the game window keeps its extent
-//! too). When the swap image has another size, the display route presents the frame into an intermediate image of the
-//! frame's size and swap's format (the same route as before), and one full-screen pass samples it so that it covers
-//! the swap image: the frame keeps its aspect, is scaled by max(sw / fw, sh / fh) and centred; the overflow is
-//! cropped. HOST POLICY (labelled): the retail window renders its stage at the new aspect (more scene, not a crop);
-//! this keeps the stage visible until the world host can resize its targets.
+//! The scene opens at the window's native render extent (within the engine dimension, pixel-budget, and 19:9
+//! aspect limits) and live-resizes after a window resize settles. When the frame and swap image sizes match,
+//! [`FramePresenter::present`] copies directly without an extra pass or intermediate texture. When they differ
+//! (capped >19:9 ultrawide, >8.39M-pixel displays, or a transient resize before settle), the display route
+//! presents into an intermediate texture of the frame's size and swap's format, clears the swap image to black,
+//! and samples the full frame into the centred aspect-contain viewport ([`contain_rect`]). Keeping the full
+//! displayed height matches Hor+ 3D projection (`fov_y`) to the `H / 2160` centred 2D UI hit-boxes with zero
+//! crop and zero zoom distortion.
 
 use d2r_render::display_capture::FramePresenter;
 
 const SHADER: &str = r#"
-struct P { off: vec2<f32>, scale: vec2<f32> };
 @group(0) @binding(0) var t: texture_2d<f32>;
 @group(0) @binding(1) var s: sampler;
-@group(0) @binding(2) var<uniform> p: P;
 struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let xy = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -23,24 +23,25 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     return o;
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> {
-    return textureSample(t, s, p.off + v.uv * p.scale);
+    return textureSample(t, s, v.uv);
 }
 "#;
 
-/// The source rect (uv offset, uv scale) of a `frame`-sized image that covers `swap` (aspect kept, centred).
-pub fn cover(frame: [u32; 2], swap: [u32; 2]) -> ([f32; 2], [f32; 2]) {
+/// Centred aspect-contain viewport `[vx, vy, vw, vh]` for a `frame`-sized image inside `swap`.
+pub fn contain_rect(frame: [u32; 2], swap: [u32; 2]) -> [f32; 4] {
     let (fw, fh, sw, sh) = (frame[0].max(1) as f32, frame[1].max(1) as f32, swap[0].max(1) as f32, swap[1].max(1) as f32);
-    let k = (sw / fw).max(sh / fh);
-    let scale = [(sw / k / fw).min(1.), (sh / k / fh).min(1.)];
-    ([(1. - scale[0]) / 2., (1. - scale[1]) / 2.], scale)
+    let scale = (sw / fw).min(sh / fh);
+    let vw = (fw * scale).min(sw);
+    let vh = (fh * scale).min(sh);
+    let vx = (sw - vw) * 0.5;
+    let vy = (sh - vh) * 0.5;
+    [vx, vy, vw, vh]
 }
 
 struct Pass {
     image: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
-    params: wgpu::Buffer,
     group: wgpu::BindGroup,
-    swap_extent: Option<[u32; 2]>,
 }
 
 #[derive(Default)]
@@ -50,10 +51,11 @@ pub struct Fit {
 }
 
 impl Fit {
-    /// Presents `frame` into `swap`: directly when the sizes match, else through the cover pass. True when the swap
+    /// Presents `frame` into `swap`: directly when the sizes match, else centred aspect-contain. True when the swap
     /// image holds the stage.
     pub fn present(&mut self, op: &mut FramePresenter, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture, swap: &wgpu::Texture) -> bool {
         if frame.size() == swap.size() {
+            self.pass = None;
             return op.present(device, queue, encoder, frame, swap).is_some();
         }
         let format = swap.format();
@@ -64,16 +66,7 @@ impl Fit {
         if op.present(device, queue, encoder, frame, &p.image).is_none() {
             return false;
         }
-        let extent = [swap.width(), swap.height()];
-        if p.swap_extent != Some(extent) {
-            let (off, scale) = cover([frame.width(), frame.height()], extent);
-            let mut bytes = [0; 16];
-            for (dst, value) in bytes.chunks_exact_mut(4).zip([off[0], off[1], scale[0], scale[1]]) {
-                dst.copy_from_slice(&value.to_le_bytes());
-            }
-            queue.write_buffer(&p.params, 0, &bytes);
-            p.swap_extent = Some(extent);
-        }
+        let [vx, vy, vw, vh] = contain_rect([frame.width(), frame.height()], [swap.width(), swap.height()]);
         let target = swap.create_view(&Default::default());
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("d2r-client realm stage fit"),
@@ -88,12 +81,13 @@ impl Fit {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        rp.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
         rp.set_pipeline(&p.pipeline);
         rp.set_bind_group(0, &p.group, &[]);
         rp.draw(0..3, 0..1);
         drop(rp);
         if !self.logged {
-            eprintln!("d2r-client realm: the stage frame {:?} covers the resized window {:?} (scaled, centre crop)", [frame.width(), frame.height()], [swap.width(), swap.height()]);
+            eprintln!("d2r-client realm: the stage frame {:?} fits the window {:?} (aspect contain, centred)", [frame.width(), frame.height()], [swap.width(), swap.height()]);
             self.logged = true;
         }
         true
@@ -134,12 +128,6 @@ fn pass(device: &wgpu::Device, format: wgpu::TextureFormat, size: wgpu::Extent3d
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
-    let params = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("d2r-client realm stage fit"),
-        size: 16,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
     let source = image.create_view(&Default::default());
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("d2r-client realm stage fit"),
@@ -147,10 +135,9 @@ fn pass(device: &wgpu::Device, format: wgpu::TextureFormat, size: wgpu::Extent3d
         entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&source) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-            wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
         ],
     });
-    Pass { image, pipeline, params, group, swap_extent: None }
+    Pass { image, pipeline, group }
 }
 
 #[cfg(test)]
@@ -158,27 +145,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_frame_covers_the_window_with_its_aspect() {
-        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
-        // same aspect: the whole frame
-        let (off, scale) = cover([1600, 900], [1920, 1080]);
-        assert!(near(off[0], 0.) && near(off[1], 0.) && near(scale[0], 1.) && near(scale[1], 1.), "{off:?} {scale:?}");
-        let (off, scale) = cover([1600, 900], [2400, 1350]);
-        assert_eq!((off, scale), ([0., 0.], [1., 1.]), "150% physical extent");
-        // a wider window: full width, the middle rows
-        let (off, scale) = cover([1600, 900], [1920, 900]);
-        assert!(near(scale[0], 1.));
-        assert!((scale[1] - 1600. / 1920.).abs() < 1e-6 && (off[1] - (1. - scale[1]) / 2.).abs() < 1e-6);
-        // a taller window: full height, the middle columns
-        let (off, scale) = cover([1600, 900], [1000, 900]);
-        assert!(near(scale[1], 1.));
-        assert!((scale[0] - 1000. / 1600.).abs() < 1e-6 && off[0] > 0.);
+    fn contain_rect_preserves_aspect_and_centres() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+        for native in [[2560, 1600], [2560, 1369], [1366, 768], [1280, 960], [1920, 1080]] {
+            assert_eq!(contain_rect(native, native), [0.0, 0.0, native[0] as f32, native[1] as f32], "{native:?}");
+        }
+
+        assert_eq!(contain_rect([3040, 1440], [3440, 1440]), [200.0, 0.0, 3040.0, 1440.0]);
+        assert_eq!(contain_rect([3040, 1440], [5120, 1440]), [1040.0, 0.0, 3040.0, 1440.0]);
+
+        let [vx, vy, vw, vh] = contain_rect([3861, 2172], [5120, 2880]);
+        let expected_w = 3861.0 * (2880.0 / 2172.0);
+        assert!(near(vy, 0.0) && near(vh, 2880.0) && near(vw, expected_w) && near(vx, (5120.0 - expected_w) * 0.5));
+        assert!(vx >= 0.0 && vx + vw <= 5120.0);
+
+        let [vx, vy, vw, vh] = contain_rect([1600, 900], [1920, 1200]);
+        assert!(near(vx, 0.0) && near(vy, 60.0) && near(vw, 1920.0) && near(vh, 1080.0));
+    }
+
+    #[test]
+    fn select_hero_class_hor_plus_aligns_3d_and_2d_across_aspects() {
+        let fov_y = 47.0_f32.to_radians();
+        let f = 1.0 / (0.5 * fov_y).tan();
+        let project = |cam: [f32; 3], frame: [u32; 2], swap: [u32; 2]| -> [f32; 2] {
+            let aspect = frame[0] as f32 / frame[1] as f32;
+            let depth = -cam[2];
+            let x_ndc = (f / aspect) * (cam[0] / depth);
+            let y_ndc = f * (cam[1] / depth);
+            let [vx, vy, vw, vh] = contain_rect(frame, swap);
+            [vx + (x_ndc * 0.5 + 0.5) * vw, vy + (0.5 - y_ndc * 0.5) * vh]
+        };
+
+        let heroes = [
+            [-4.2, 0.90, -11.5],
+            [-2.8, 0.85, -10.8],
+            [-1.4, 0.90, -10.2],
+            [0.0, 0.95, -10.0],
+            [1.4, 0.90, -10.2],
+            [2.8, 0.85, -10.8],
+            [4.2, 0.90, -11.5],
+        ];
+        let cases = [
+            ([2560, 1600], [2560, 1600]),
+            ([1920, 1200], [1920, 1200]),
+            ([1920, 1080], [1920, 1080]),
+            ([2560, 1369], [2560, 1369]),
+            ([1280, 960], [1280, 960]),
+            ([3040, 1440], [3440, 1440]),
+            ([3040, 1440], [5120, 1440]),
+            ([3861, 2172], [5120, 2880]),
+            ([3663, 2289], [3840, 2400]),
+        ];
+
+        for hero in heroes {
+            let ref_px = project(hero, [3840, 2160], [3840, 2160]);
+            let dx_layout = ref_px[0] - 1920.0;
+            let y_layout = ref_px[1];
+            for (frame, swap) in cases {
+                let got = project(hero, frame, swap);
+                let ui_scale = swap[1] as f32 / 2160.0;
+                let ui_x = swap[0] as f32 * 0.5 + dx_layout * ui_scale;
+                let ui_y = y_layout * ui_scale;
+                assert!(
+                    (got[0] - ui_x).abs() < 0.5 && (got[1] - ui_y).abs() < 0.5,
+                    "hero {hero:?} frame {frame:?} swap {swap:?}: 3d={got:?} ui=[{ui_x}, {ui_y}]"
+                );
+            }
+        }
     }
 
     /// DX12 check using one image with marker rows, changing the destination extent on the same presenter.
     #[test]
     #[ignore = "needs a Dx12 adapter (GPU run)"]
-    fn the_cover_pass_on_the_gpu() {
+    fn the_contain_pass_on_the_gpu() {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::DX12;
         let instance = wgpu::Instance::new(desc);
@@ -208,13 +248,7 @@ mod tests {
         queue.write_texture(frame.as_image_copy(), &pixels, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(160 * 4), rows_per_image: None }, frame.size());
         let mut fit = Fit::default();
         let mut op = FramePresenter::default();
-        for (w, h, top) in [
-            (160, 90, [0, 255, 0, 255]),
-            (192, 90, [255, 0, 0, 255]),
-            (100, 90, [0, 255, 0, 255]),
-            (240, 135, [0, 255, 0, 255]),
-            (160, 90, [0, 255, 0, 255]),
-        ] {
+        for (w, h) in [(160, 90), (192, 90), (160, 120), (240, 135), (160, 90)] {
             let swap = texture(w, h, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST);
             let mut encoder = device.create_command_encoder(&Default::default());
             assert!(fit.present(&mut op, &device, &queue, &mut encoder, &frame, &swap), "presented {w}x{h}");
@@ -227,10 +261,20 @@ mod tests {
             device.poll(wgpu::PollType::wait_indefinitely()).expect("readback poll");
             rx.recv().expect("map callback").expect("map success");
             let data = read.slice(..).get_mapped_range().expect("mapped");
-            let at = |x, y| <[u8; 4]>::try_from(&data[(y * pitch + x * 4) as usize..][..4]).unwrap();
-            assert_eq!(at(w / 16, 0), top, "top marker at {w}x{h}");
-            assert_eq!(at(w * 15 / 16, h / 2), [0, 0, 255, 255]);
-            assert_eq!(at(w / 16, h - 1), [255, 0, 0, 255]);
+            let at = |x: u32, y: u32| <[u8; 4]>::try_from(&data[(y * pitch + x * 4) as usize..][..4]).unwrap();
+            let [vx, vy, vw, vh] = contain_rect([160, 90], [w, h]);
+            let (ix, iy, iw, ih) = (vx.round() as u32, vy.round() as u32, vw.round() as u32, vh.round() as u32);
+            if ix > 1 {
+                assert_eq!(at(0, h / 2), [0, 0, 0, 255], "left pillarbox at {w}x{h}");
+                assert_eq!(at(w - 1, h / 2), [0, 0, 0, 255], "right pillarbox at {w}x{h}");
+            }
+            if iy > 1 {
+                assert_eq!(at(w / 2, 0), [0, 0, 0, 255], "top letterbox at {w}x{h}");
+                assert_eq!(at(w / 2, h - 1), [0, 0, 0, 255], "bottom letterbox at {w}x{h}");
+            }
+            assert_eq!(at(ix + iw / 16, iy + 1), [0, 255, 0, 255], "top marker at {w}x{h}");
+            assert_eq!(at(ix + iw * 15 / 16, iy + ih / 2), [0, 0, 255, 255], "right half at {w}x{h}");
+            assert_eq!(at(ix + iw / 16, iy + ih - 2), [255, 0, 0, 255], "bottom-left at {w}x{h}");
         }
         let errors: Vec<String> = pollster::block_on(scope.pop()).into_iter().map(|e| e.to_string()).collect();
         assert!(errors.is_empty(), "{errors:?}");
