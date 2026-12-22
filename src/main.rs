@@ -40,8 +40,8 @@ mod star_prompt;
 mod open_game; // tcpip-ui: an open (TCP/IP) game's save upload, 0xB3 returns and their write-back
 #[cfg(all(windows, feature = "world"))]
 mod joinbench; // Headless join timing (`d2r-client join-bench`)
-#[cfg(all(windows, feature = "world"))]
-mod hang_report; // the opt-in thread stacks of a hung process (`D2R_HANG_STACKS`)
+#[cfg(feature = "world")]
+mod hang_report;
 #[cfg(all(windows, feature = "world"))]
 mod frame_bench; // headless world frame timing (`d2r-client frame-bench`, a test driver)
 #[cfg(all(windows, feature = "world"))]
@@ -62,8 +62,10 @@ mod move_script; // Unattended run-key run for the C2S capture (D2R_CLIENT_MOVE_
 mod travel; // travel: the connected travel run's case checks (`scripts/travel_run.py`)
 
 use std::env;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use d2_gs::d2gs::{Command, GameLogon, Position, SkillHand, WorldEvent};
@@ -312,9 +314,248 @@ fn plan_online_quic_target<'a>(args: &[String], realm_options: Option<&'a realm_
     None
 }
 
+fn compiled_features() -> String {
+    let mut list = Vec::new();
+    if cfg!(feature = "world") {
+        list.push("world");
+    }
+    if cfg!(feature = "quic") {
+        list.push("quic");
+    }
+    if cfg!(feature = "vulkan") {
+        list.push("vulkan");
+    }
+    if cfg!(feature = "map-record") {
+        list.push("map-record");
+    }
+    if cfg!(feature = "wire-raw-send") {
+        list.push("wire-raw-send");
+    }
+    if list.is_empty() {
+        "none".to_owned()
+    } else {
+        list.join(",")
+    }
+}
+
+fn format_active_mods(cfg: &mods::ModsStartupConfig) -> String {
+    if cfg.disabled {
+        return "disabled".to_owned();
+    }
+    let mut entries = mods::installed_mod_entries();
+    if entries.is_empty() {
+        return "none".to_owned();
+    }
+    entries.sort_by(|a, b| a.mod_id.cmp(&b.mod_id).then_with(|| a.version.cmp(&b.version)));
+    entries
+        .into_iter()
+        .map(|e| format!("{}@{}", e.mod_id, e.version))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_startup_banner(
+    version: &str,
+    os_arch: &str,
+    features: &str,
+    settings_dir: &Path,
+    mods_summary: &str,
+    transport: &str,
+) -> String {
+    format!(
+        "startup version={version} os={os_arch} features={features} settings={} mods={mods_summary} transport={transport}",
+        diag::redact_path(settings_dir)
+    )
+}
+
+fn format_net_log_header(
+    version: &str,
+    os_arch: &str,
+    features: &str,
+    transport: &str,
+    settings_dir: &Path,
+) -> String {
+    format!(
+        "# SESSION version={version} os={os_arch} features={features} transport={transport} settings={}",
+        diag::redact_path(settings_dir)
+    )
+}
+
+fn panic_payload_text(info: &std::panic::PanicHookInfo<'_>) -> String {
+    if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_owned()
+    }
+}
+
+fn install_panic_hook() {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info.location().map_or_else(
+            || "unknown".to_owned(),
+            |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+        );
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let payload = panic_payload_text(info);
+        let headline = format!("thread '{thread_name}' panicked at {location}: {payload}");
+        let written = diag::write_crash_report(None, &headline, None, true);
+        prev(info);
+        if let Some(path) = written {
+            let _ = writeln!(
+                io::stderr(),
+                "d2r-client: crash report written to {}",
+                diag::redact_path(&path)
+            );
+        }
+    }));
+}
+
+#[cfg(test)]
+mod panic_hook_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn startup_banner_formats_fields_and_redacts_home_dir() {
+        let dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| PathBuf::from(h).join(".d2r-client"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/.d2r-client"));
+        let banner = format_startup_banner(
+            "0.1.0",
+            "linux/x86_64",
+            "world,quic",
+            &dir,
+            "none",
+            "tcp",
+        );
+        assert!(banner.contains("version=0.1.0"), "{banner}");
+        assert!(banner.contains("os=linux/x86_64"), "{banner}");
+        assert!(banner.contains("features=world,quic"), "{banner}");
+        assert!(banner.contains("mods=none"), "{banner}");
+        assert!(banner.contains("transport=tcp"), "{banner}");
+        if std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some() {
+            assert!(banner.contains("settings=~/.d2r-client") || banner.contains("settings=~\\.d2r-client"), "{banner}");
+        }
+    }
+
+    #[test]
+    fn net_log_header_formats_session_fields_and_redacts_home_dir() {
+        let dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| PathBuf::from(h).join(".d2r-client"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/.d2r-client"));
+        let header = format_net_log_header("0.1.0", "linux/x86_64", "world,quic", "quic-only", &dir);
+        assert!(header.starts_with("# SESSION "), "{header}");
+        assert!(header.contains("version=0.1.0"), "{header}");
+        assert!(header.contains("os=linux/x86_64"), "{header}");
+        assert!(header.contains("features=world,quic"), "{header}");
+        assert!(header.contains("transport=quic-only"), "{header}");
+        if std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some() {
+            assert!(header.contains("settings=~/.d2r-client") || header.contains("settings=~\\.d2r-client"), "{header}");
+        }
+    }
+
+    #[test]
+    fn panic_hook_writes_redacted_crash_report_and_prunes_to_ten_in_subprocess() {
+        const CHILD_ENV: &str = "D2R_TEST_PANIC_SUBPROCESS";
+        const DIR_ENV: &str = "D2R_TEST_PANIC_DIR";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let dir = PathBuf::from(std::env::var_os(DIR_ENV).expect("panic test dir"));
+            diag::set_settings_dir(dir);
+            install_panic_hook();
+            diag::update_context(|ctx| {
+                ctx.version = "0.1.0-test".to_owned();
+                ctx.transport = "tcp".to_owned();
+            });
+            diag::record(
+                diag::Category::Lifecycle,
+                diag::Level::Info,
+                "pre-panic token=secret_breadcrumb",
+            );
+            panic!(
+                "boom password=super_secret_pw email=alice@example.com peer=203.0.113.9:6112 cookie=RAWSECRET"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("d2r-panic-hook-test-{}", std::process::id()));
+        let logs = dir.join("logs");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&logs).unwrap();
+
+        for i in 1..=11u32 {
+            let old = logs.join(format!("crash-20260101-0000{i:02}.log"));
+            std::fs::write(&old, format!("older crash {i}\n")).unwrap();
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "panic_hook_tests::panic_hook_writes_redacted_crash_report_and_prunes_to_ten_in_subprocess",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(DIR_ENV, &dir)
+            .output()
+            .expect("spawn panic child");
+
+        assert!(!output.status.success(), "child should exit non-zero on panic");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("panicked at"), "previous panic hook missing: {stderr}");
+        assert!(
+            stderr.contains("d2r-client: crash report written to "),
+            "missing crash report stderr notice: {stderr}"
+        );
+
+        let mut crash_files: Vec<PathBuf> = std::fs::read_dir(&logs)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("crash-") && n.ends_with(".log"))
+            })
+            .collect();
+        crash_files.sort();
+        assert_eq!(crash_files.len(), 10, "expected pruning to 10 files: {crash_files:?}");
+
+        let newest = crash_files
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with("crash-20260101-"))
+            })
+            .expect("new panic crash report present");
+        let body = std::fs::read_to_string(newest).unwrap();
+        assert!(body.contains("=== d2r-client crash report ==="), "{body}");
+        assert!(body.contains("kind: panic"), "{body}");
+        assert!(body.contains("boom"), "{body}");
+        assert!(body.contains("--- context ---"), "{body}");
+        assert!(body.contains("--- breadcrumbs ---"), "{body}");
+        assert!(body.contains("--- backtrace ---"), "{body}");
+        assert!(!body.contains("super_secret_pw"), "{body}");
+        assert!(!body.contains("alice@example.com"), "{body}");
+        assert!(!body.contains("203.0.113.9"), "{body}");
+        assert!(!body.contains("RAWSECRET"), "{body}");
+        assert!(!body.contains("secret_breadcrumb"), "{body}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 fn run() -> Result<bool, Box<dyn std::error::Error>> {
-    #[cfg(all(windows, feature = "world"))]
-    hang_report::install_from_env();
     let mut args: Vec<_> = env::args().skip(1).collect();
     let StartupFlags { realm_preset, mods: mods_config, ownership: ownership_config, realm_proof: realm_proof_cli } =
         parse_startup_flags(&mut args)?;
@@ -351,6 +592,26 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     #[cfg(windows)]
     stablepath::enter();
     ui::boot::settings_folder(); // ~/.d2r-client, older folders copied once
+    let settings_dir = d2r_ui::options::store::file::settings_dir()
+        .unwrap_or_else(|| d2r_ui::options::store::file::settings_place().fallback());
+    diag::set_settings_dir(settings_dir.clone());
+    install_panic_hook();
+    diag::os_crash::install();
+    #[cfg(feature = "world")]
+    hang_report::install();
+    let os_arch = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
+    let features = compiled_features();
+    let initial_mods = if mods_config.disabled { "disabled" } else { "pending" };
+    let initial_transport = realm_proof::transport_policy().as_str().to_owned();
+    let redacted_settings_dir = diag::redact_path(&settings_dir);
+    diag::update_context(|ctx| {
+        ctx.version = env!("CARGO_PKG_VERSION").to_owned();
+        ctx.os_arch = os_arch.clone();
+        ctx.features = features.clone();
+        ctx.settings_dir = redacted_settings_dir;
+        ctx.mods = initial_mods.to_owned();
+        ctx.transport = initial_transport;
+    });
     // The DXIL and particle pair caches, set before any thread exists.
     #[cfg(d2r_world_host)]
     // SAFETY: no other thread exists yet.
@@ -436,6 +697,33 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         let preset_defaults = realm_ui::preset_quic_defaults(gateway_server)?;
         realm_proof::activate_online_quic_with_preset(gateway_server, preset_defaults.as_ref())?;
     }
+    let active_mods = format_active_mods(&mods_config);
+    let transport = realm_proof::transport_policy().as_str().to_owned();
+    diag::update_context(|ctx| {
+        ctx.mods = active_mods.clone();
+        ctx.transport = transport.clone();
+    });
+    let banner = format_startup_banner(
+        env!("CARGO_PKG_VERSION"),
+        &os_arch,
+        &features,
+        &settings_dir,
+        &active_mods,
+        &transport,
+    );
+    diag::emit_stderr(diag::Category::Lifecycle, diag::Level::Info, &banner);
+    diag::net_log::set_header(format_net_log_header(
+        env!("CARGO_PKG_VERSION"),
+        &os_arch,
+        &features,
+        &transport,
+        &settings_dir,
+    ));
+    let startup_store = d2r_ui::options::store::Store::load(
+        Box::new(d2r_ui::options::store::file::FileBackend::user()),
+        |k| std::env::var(k).ok(),
+    );
+    ui::live::sync_diag_options_store(&startup_store);
     #[cfg(feature = "world")]
     if args.first().map(String::as_str) == Some("bestiary3d") {
         return bestiary_check::run(&args[1..]).map(|()| false); // cinema: headless check of the Bestiary render view

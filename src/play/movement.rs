@@ -147,6 +147,13 @@ use d2_gs::d2gs::{Position, WorldEvent};
 use d2_gs::movement::{self, Heartbeat, MoveCommand, PlayerMessage, ServerMotion};
 use d2_gs::skill_casts::CastPacket;
 
+use crate::diag::{self, Category, Level};
+
+const HIGH_RTT_DIAG_MS: u64 = 500;
+const SILENCE_DIAG_MS: u64 = 10_000;
+const PORTAL_RELOCATE_SUBTILES: f32 = 20.0;
+const DESYNC_REBASE_SUBTILES: f32 = 10.0;
+
 /// A server message that moves the drawn hero farther than this (subtiles) is logged as a correction (module note).
 pub const CORRECTION_LOG_SUBTILES: f32 = 1.0;
 /// The rate line's window (module note).
@@ -2511,9 +2518,44 @@ impl MovementLane {
         self.objects.observe(event, now);
         // 0x05 retires the local placement. A direct 0x03 can replace it as well.
         // 0x07/0x08 only update the streamed room set.
-        if matches!(event, WorldEvent::UnloadComplete | WorldEvent::ActLoaded { .. }) {
-            self.retire_placement();
-            self.seen_alive_life = false;
+        match event {
+            WorldEvent::ActLoaded { act, area, seed } => {
+                self.retire_placement();
+                self.seen_alive_life = false;
+                let act_num = u32::from(*act) + 1;
+                let area_id = u32::from(*area);
+                let area_name = crate::ui::automap_wasm_bridge::level_name_by_id(area_id);
+                diag::set_area(act_num, area_id, area_name);
+                diag::emit_stderr(
+                    Category::Area,
+                    Level::Info,
+                    &format!("act_load act={act_num} area={area_id} ({area_name}) placement={}", self.placement_epoch),
+                );
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} AREA act_load act={act_num} area={area_id} name={area_name} seed={seed:#x} placement={} session_ms={now}",
+                        diag::utc_iso_now(),
+                        self.placement_epoch
+                    ));
+                }
+            }
+            WorldEvent::UnloadComplete => {
+                self.retire_placement();
+                self.seen_alive_life = false;
+                diag::record(
+                    Category::Area,
+                    Level::Info,
+                    &format!("area_unload placement={}", self.placement_epoch),
+                );
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} AREA unload_complete placement={} session_ms={now}",
+                        diag::utc_iso_now(),
+                        self.placement_epoch
+                    ));
+                }
+            }
+            _ => {}
         }
         // A local 0x16 / 0x0D the classic rule answers keeps or ends the route itself
         let classic_local = self.classic_local(event, player);
@@ -2599,10 +2641,48 @@ impl MovementLane {
             eprintln!("move: trace {now} {kind}: server {} drawn {} -> {}, active target {target}", at_text(server), xy(before), xy(after));
         }
         if self.syncs_sent > reports {
-            self.correction(format!("0x5F report on {kind}: server {} drawn {} kept, d {}, tolerance {tolerance}", at_text(server), xy(before), dist(before, Some(point(server)))), now);
+            let d = dist(before, Some(point(server)));
+            diag::record(
+                Category::Net,
+                Level::Warn,
+                &format!("desync 0x5F kind={kind} server=({},{}) d={d} tol={tolerance}", server.x, server.y),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET move_sync_5f kind={kind} server=({},{}) drawn={} d={d} tol={tolerance} session_ms={now}",
+                    diag::utc_iso_now(),
+                    server.x,
+                    server.y,
+                    xy(before)
+                ));
+            }
+            self.correction(format!("0x5F report on {kind}: server {} drawn {} kept, d {d}, tolerance {tolerance}", at_text(server), xy(before)), now);
         } else if let (Some(b), Some(a)) = (before, after) {
             let jump = (b[0] - a[0]).hypot(b[1] - a[1]);
             if jump > CORRECTION_LOG_SUBTILES {
+                if kind == "0x15" && (self.last_request_ms.is_none() || jump >= PORTAL_RELOCATE_SUBTILES) {
+                    diag::record(
+                        Category::Portal,
+                        Level::Info,
+                        &format!("relocate 0x15 to=({},{}) jump={jump:.1}", server.x, server.y),
+                    );
+                } else if jump >= DESYNC_REBASE_SUBTILES {
+                    diag::record(
+                        Category::Net,
+                        Level::Warn,
+                        &format!("desync rebase kind={kind} to=({},{}) jump={jump:.1} tol={tolerance}", server.x, server.y),
+                    );
+                }
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} NET move_rebase kind={kind} server=({},{}) before={} after={} jump={jump:.2} tol={tolerance} session_ms={now}",
+                        diag::utc_iso_now(),
+                        server.x,
+                        server.y,
+                        xy(before),
+                        xy(after)
+                    ));
+                }
                 // After a waypoint or portal travel the server places the hero twice within one batch
                 let arrival = if kind == "0x15" && self.last_request_ms.is_none() { " (arrival: the server's second placement, no request since the first)" } else { "" };
                 self.correction(format!("{kind} rebase: server {} drawn {} -> {}, jump {jump:.2}, tolerance {tolerance}{arrival}", at_text(server), xy(before), xy(after)), now);
@@ -3178,15 +3258,40 @@ impl MovementLane {
                 // interval a round trip can be longer than the interval, so the lane's value is the exact one then.
                 if let Some(sent) = self.ping_sent.pop_front() {
                     let round_trip = now.saturating_sub(sent);
+                    let unanswered = self.ping_sent.len();
                     if self.heartbeat.test_interval_ms.is_some() {
                         self.heartbeat.last_round_trip_ms = Some(round_trip);
                     }
+                    if round_trip >= HIGH_RTT_DIAG_MS || unanswered >= 2 {
+                        diag::emit_stderr(
+                            Category::Net,
+                            Level::Warn,
+                            &format!("keepalive anomaly rtt_ms={round_trip} unanswered={unanswered}"),
+                        );
+                    }
+                    if diag::net_log::is_enabled() {
+                        diag::net_log::write_line(format!(
+                            "{} NET keepalive pong rtt_ms={round_trip} unanswered={unanswered} module={module} session_ms={now}",
+                            diag::utc_iso_now()
+                        ));
+                    }
                     if move_trace_on() {
-                        eprintln!("move: ping {now} round trip {round_trip} ms ({} unanswered)", self.ping_sent.len());
+                        eprintln!("move: ping {now} round trip {round_trip} ms ({unanswered} unanswered)");
                     }
                 }
             }
-            WorldEvent::Motion(ServerMotion::Terminated) => self.ended = true,
+            WorldEvent::Motion(ServerMotion::Terminated) => {
+                if !self.ended {
+                    diag::emit_stderr(Category::Net, Level::Warn, "D2GS server terminated session (0xB0)");
+                    if diag::net_log::is_enabled() {
+                        diag::net_log::write_line(format!(
+                            "{} NET session_terminated opcode=0xB0 session_ms={now}",
+                            diag::utc_iso_now()
+                        ));
+                    }
+                }
+                self.ended = true;
+            }
             _ if dynamic_life.is_some_and(|life| life > 0) => {
                 self.seen_alive_life = true;
                 self.revived();
@@ -3210,6 +3315,16 @@ impl MovementLane {
     }
 
     fn die(&mut self, to: LifeState) {
+        if self.life != to {
+            diag::record(Category::Area, Level::Info, &format!("player life {:?}->{to:?}", self.life));
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} AREA player_life from={:?} to={to:?}",
+                    diag::utc_iso_now(),
+                    self.life
+                ));
+            }
+        }
         self.ground.retire_assignment();
         self.life = to;
         self.request = None;
@@ -3219,6 +3334,14 @@ impl MovementLane {
 
     fn revived(&mut self) {
         if matches!(self.life, LifeState::Dead | LifeState::Resurrecting) {
+            diag::record(Category::Area, Level::Info, &format!("player revived from={:?}", self.life));
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} AREA player_revived from={:?}",
+                    diag::utc_iso_now(),
+                    self.life
+                ));
+            }
             self.life = LifeState::Alive;
         }
     }
@@ -3763,18 +3886,74 @@ impl MovementLane {
             let server = self.confirmed.map(|(p, _)| p);
             let mode = if self.stale_fallback { "rebased on the last server point (D2R_MOVE_SYNC_FALLBACK=stale)" } else { "drawn point kept" };
             let text = format!("0x5F unanswered after {RESYNC_GRACE_MS} ms: last server {} drawn {} -> {}, {mode}", server.map_or("none".into(), at_text), xy(before), xy(self.predicted(now)));
+            diag::emit_stderr(
+                Category::Net,
+                Level::Warn,
+                &format!("desync 0x5F unanswered after {RESYNC_GRACE_MS}ms fallbacks={}", self.sync_fallbacks),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET move_sync_5f_unanswered grace_ms={RESYNC_GRACE_MS} fallbacks={} stale_fallback={} session_ms={now}",
+                    diag::utc_iso_now(),
+                    self.sync_fallbacks,
+                    self.stale_fallback
+                ));
+            }
             self.correction(text, now);
         }
         if self.resyncs > resyncs {
             let server = self.confirmed.map(|(p, _)| p);
+            diag::emit_stderr(
+                Category::Net,
+                Level::Warn,
+                &format!("desync 0x4B resync sent total={}", self.resyncs),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET move_resync_4b total={} session_ms={now}",
+                    diag::utc_iso_now(),
+                    self.resyncs
+                ));
+            }
             self.correction(format!("0x4B resync: no confirmation for the request; last server {} drawn {}", server.map_or("none".into(), at_text), xy(self.predicted(now))), now);
         }
         if self.rate.since_ms == 0 {
             self.rate.since_ms = now;
         } else if now.saturating_sub(self.rate.since_ms) >= RATE_LOG_MS {
             let r = self.rate;
-            let quiet = r.last_s2c_ms.map_or("never".to_owned(), |t| format!("{} ms", now.saturating_sub(t)));
+            let quiet_ms = r.last_s2c_ms.map(|t| now.saturating_sub(t));
+            let quiet = quiet_ms.map_or("never".to_owned(), |ms| format!("{ms} ms"));
             let ping = self.heartbeat.last_round_trip_ms.map_or("none".to_owned(), |p| format!("{p} ms"));
+            if let Some(ms) = quiet_ms && ms >= SILENCE_DIAG_MS && self.ping_sent.len() >= 2 {
+                diag::emit_stderr(
+                    Category::Net,
+                    Level::Warn,
+                    &format!("keepalive silence quiet_ms={ms} unanswered_pings={}", self.ping_sent.len()),
+                );
+            }
+            if r.corrections >= 5 {
+                diag::record(
+                    Category::Net,
+                    Level::Warn,
+                    &format!("move_rate high_corrections={} verifies={} ping={ping}", r.corrections, r.verifies),
+                );
+            }
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET move_rate window_ms={} requests={} c2s={} s2c={} verifies={} corrections={} ping_ms={:?} last_s2c_ms={:?} unanswered_pings={} moving={} session_ms={now}",
+                    diag::utc_iso_now(),
+                    now - r.since_ms,
+                    r.requests,
+                    r.c2s,
+                    r.s2c,
+                    r.verifies,
+                    r.corrections,
+                    self.heartbeat.last_round_trip_ms,
+                    quiet_ms,
+                    self.ping_sent.len(),
+                    self.request.is_some()
+                ));
+            }
             self.write_log(format!(
                 "move: rate {now} over {} ms: requests {}, C2S {}, S2C {}, verifies {}, corrections {}, ping {ping}, last S2C {quiet} ago, moving {}",
                 now - r.since_ms, r.requests, r.c2s, r.s2c, r.verifies, r.corrections, self.request.is_some()
@@ -3794,6 +3973,13 @@ impl MovementLane {
             let traced = self.ping_sent.len() < 64;
             if traced {
                 self.ping_sent.push_back(now);
+            }
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET keepalive ping_due unanswered={} session_ms={now}",
+                    diag::utc_iso_now(),
+                    self.ping_sent.len()
+                ));
             }
             self.ping_planned = Some((before, traced));
             out.push(ping);

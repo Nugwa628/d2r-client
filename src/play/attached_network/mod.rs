@@ -20,6 +20,7 @@ use d2_gs::d2r::Profile;
 use d2_transport::TransportPolicy;
 use winit::event_loop::EventLoopProxy;
 
+use crate::diag::{self, Category, Level};
 use crate::open_game::{NativeAdmission, OpenGame};
 use crate::presentation::{Config, Presenter, Wake};
 use crate::realm_proof::QuicTarget;
@@ -148,7 +149,13 @@ impl<G: Copy + Ord> AttachedNetwork<G> {
                 let (id, result) = joined.into_result();
                 let (outcome, d2gs_logon_attempts) = match result {
                     Ok((outcome, report)) => (outcome, Some(report.attempts)),
-                    Err(_) => (AttachedNetworkOutcome::Panicked, None),
+                    Err(_) => {
+                        diag::emit_stderr(Category::Net, Level::Error, "D2GS attached network worker panicked");
+                        if diag::net_log::is_enabled() {
+                            diag::net_log::write_line(format!("{} NET attached_worker panicked", diag::utc_iso_now()));
+                        }
+                        (AttachedNetworkOutcome::Panicked, None)
+                    }
                 };
                 AttachedNetworkEvent::Finished { id, outcome, d2gs_logon_attempts }
             }
@@ -205,9 +212,29 @@ impl<G: Copy + Ord, K: Copy + Eq> AttachedNetwork<G, K> {
                         };
                         (outcome, Some(report.attempts), close)
                     }
-                    Err(_) => (AttachedNetworkOutcome::Panicked, None, Err(NetworkUnverified::Panicked)),
+                    Err(_) => {
+                        diag::emit_stderr(Category::Net, Level::Error, "D2GS attached network worker panicked");
+                        if diag::net_log::is_enabled() {
+                            diag::net_log::write_line(format!("{} NET attached_worker panicked", diag::utc_iso_now()));
+                        }
+                        (AttachedNetworkOutcome::Panicked, None, Err(NetworkUnverified::Panicked))
+                    }
                 };
                 self.poisoned = close.is_err();
+                if self.poisoned {
+                    diag::emit_stderr(
+                        Category::Net,
+                        Level::Warn,
+                        "D2GS attached network slot poisoned (cleanup unverified)",
+                    );
+                    if diag::net_log::is_enabled() {
+                        diag::net_log::write_line(format!(
+                            "{} NET attached_slot poisoned cleanup_err={:?}",
+                            diag::utc_iso_now(),
+                            close.as_ref().err()
+                        ));
+                    }
+                }
                 CheckedNetworkEvent::Finished { id, owner, outcome, d2gs_logon_attempts, close }
             }
         })
@@ -260,6 +287,17 @@ impl<G: Copy + Ord, K> AttachedNetwork<G, K> {
 
     fn spawn(&mut self, id: G, ticket: GameTicket, quic: Option<QuicTarget>, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> Result<(), StartError<G>> {
         if self.poisoned {
+            diag::emit_stderr(
+                Category::Net,
+                Level::Warn,
+                "D2GS join rejected: attached network slot poisoned",
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET join_rejected reason=slot_poisoned",
+                    diag::utc_iso_now()
+                ));
+            }
             return Err(StartError::Rejected(io::Error::other("attached network cleanup was not verified")));
         }
         self.slot.start(id, (ticket, quic), move || { let _ = proxy.send_event(Wake); }, move |(ticket, quic), control| {
@@ -276,7 +314,21 @@ fn before_play_outcome(prepare: Option<io::Error>, leave: io::Result<()>, cleanu
     if let Some(error) = prepare {
         *cleanup = match leave {
             Ok(()) => Cleanup::Complete,
-            Err(leave) => Cleanup::Unverified(NetworkUnverified::PrepareLeave(leave)),
+            Err(leave) => {
+                diag::emit_stderr(
+                    Category::Net,
+                    Level::Warn,
+                    &format!("D2GS early leave write failed after prepare error: kind={:?} err={leave}", leave.kind()),
+                );
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} NET early_leave_failed phase=prepare kind={:?} err={leave}",
+                        diag::utc_iso_now(),
+                        leave.kind()
+                    ));
+                }
+                Cleanup::Unverified(NetworkUnverified::PrepareLeave(leave))
+            }
         };
         return AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Prepare, error };
     }
@@ -286,9 +338,55 @@ fn before_play_outcome(prepare: Option<io::Error>, leave: io::Result<()>, cleanu
             AttachedNetworkOutcome::CancelledAfterLogon
         }
         Err(error) => {
+            diag::emit_stderr(
+                Category::Net,
+                Level::Warn,
+                &format!("D2GS cancel leave write failed: kind={:?} err={error}", error.kind()),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET early_leave_failed phase=cancel kind={:?} err={error}",
+                    diag::utc_iso_now(),
+                    error.kind()
+                ));
+            }
             *cleanup = Cleanup::Unverified(NetworkUnverified::Leave);
             AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::CancelLeave, error }
         }
+    }
+}
+
+fn route_label(route: &LogonRoute<'_>) -> &'static str {
+    match route {
+        LogonRoute::Realm => "realm",
+        LogonRoute::NativeRealm => "native_realm",
+        LogonRoute::ClassicOpen(_) => "classic_open",
+        LogonRoute::NativeOpen(_) => "native_open",
+    }
+}
+
+fn classify_logon_error(error: &io::Error) -> &'static str {
+    if crate::wire::mod_protocol::is_mod_reject_error(error) {
+        return "mod_refused";
+    }
+    match error.kind() {
+        io::ErrorKind::TimedOut => "timeout",
+        io::ErrorKind::ConnectionRefused => "refused",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::UnexpectedEof => "unexpected_eof",
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe => "reset",
+        io::ErrorKind::NotConnected => "no_transport",
+        _ if error.to_string().contains("D2GS refused") => "refused",
+        _ => "error",
+    }
+}
+
+fn classify_session_error(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof => "unexpected_eof",
+        io::ErrorKind::TimedOut => "timeout",
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe => "connection_reset",
+        _ => "io_error",
     }
 }
 
@@ -602,13 +700,19 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Cont
     let caps = SessionCaps::new(crate::ruleset::set_negotiated_caps);
     let policy = crate::realm_proof::transport_policy();
     if control.stopped() {
+        diag::record(Category::Net, Level::Info, "D2GS logon cancelled before connect");
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!("{} NET logon cancelled_before_connect", diag::utc_iso_now()));
+        }
         return CancelledBeforeLogon;
     }
     if witness_fault {
+        diag::record(Category::Net, Level::Warn, "D2GS logon aborted (witness fault)");
         return AttachedNetworkOutcome::FaultBeforeD2gs;
     }
     let GameTicket { address, port, game_hash, game_token, character, game_name, .. } = ticket;
     let Some((character, character_class)) = character else {
+        diag::emit_stderr(Category::Net, Level::Error, "D2GS logon failed: no character in game ticket");
         return Failed { phase: Logon, error: io::Error::new(io::ErrorKind::InvalidInput, "no character in game ticket") };
     };
     let logon = GameLogon { game_hash, game_token, character_class, locale: 0, character_name: &character };
@@ -617,24 +721,96 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Cont
     let shared = crate::ruleset::shared_stash().then(crate::ruleset::game_profile);
     let (route, admission, upload) = match prepare_logon(mode, character_class, open.as_ref(), report, shared) {
         Ok(ready) => ready,
-        Err(error) => return Failed { phase: Logon, error },
+        Err(error) => {
+            diag::emit_stderr(
+                Category::Net,
+                Level::Warn,
+                &format!("D2GS logon refused locally: kind={:?} err={error}", error.kind()),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET logon local_refusal kind={:?} err={error}",
+                    diag::utc_iso_now(),
+                    error.kind()
+                ));
+            }
+            return Failed { phase: Logon, error };
+        }
     };
     let address = SocketAddr::from((address, port));
+    let peer = diag::redact_socket_addr(address);
+    let route_name = route_label(&route);
+    let dial_transport = if quic.is_some() { "quic" } else { "tcp" };
+    diag::emit_stderr(
+        Category::Net,
+        Level::Info,
+        &format!(
+            "D2GS logon start route={route_name} transport={dial_transport} peer={peer} attempt={}",
+            report.attempts
+        ),
+    );
+    if diag::net_log::is_enabled() {
+        diag::net_log::write_line(format!(
+            "{} NET D2GS logon_start route={route_name} policy={policy} transport={dial_transport} peer={peer} shared_stash={} attempt={}",
+            diag::utc_iso_now(),
+            shared.is_some(),
+            report.attempts
+        ));
+    }
+    let logon_start = std::time::Instant::now();
     let connected = if let Some(profile) = shared {
         let stash = upload.as_deref().map_or(StashRoute::Realm, StashRoute::Upload);
         connect_with_target(policy, &route, address, &logon, || profile, &caps, stash, quic.as_ref())
     } else {
         connect_with_target(policy, &route, address, &logon, crate::ruleset::game_profile, &caps, StashRoute::Disabled, quic.as_ref())
     };
+    let logon_ms = logon_start.elapsed().as_millis();
     drop(upload);
     let _save_directories = admission.map(NativeAdmission::into_writeback);
     if let Err(error) = &connected {
         report.cleanup = logon_failed(&route, open.as_ref(), error);
+        let cause = classify_logon_error(error);
+        diag::emit_stderr(
+            Category::Net,
+            Level::Error,
+            &format!(
+                "D2GS logon failed cause={cause} route={route_name} transport={dial_transport} peer={peer} elapsed_ms={logon_ms} kind={:?} err={error}",
+                error.kind()
+            ),
+        );
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} NET D2GS logon_failed cause={cause} route={route_name} transport={dial_transport} peer={peer} elapsed_ms={logon_ms} kind={:?} cleanup_verified={} err={error}",
+                diag::utc_iso_now(),
+                error.kind(),
+                matches!(report.cleanup, Cleanup::Complete)
+            ));
+        }
     }
     let session = match connected {
         Ok(session) => session,
         Err(error) => return Failed { phase: Logon, error },
     };
+    let actual_transport = if session.is_quic() { "quic" } else { "tcp" };
+    diag::emit_stderr(
+        Category::Net,
+        Level::Info,
+        &format!(
+            "D2GS LoadSuccess route={route_name} transport={actual_transport} peer={peer} rtt_ms={logon_ms} difficulty={}",
+            session.flags.difficulty
+        ),
+    );
+    if diag::net_log::is_enabled() {
+        let caps_hex = session.d2r_profile().map_or(0, |p| p.capabilities);
+        diag::net_log::write_line(format!(
+            "{} NET D2GS LoadSuccess route={route_name} transport={actual_transport} peer={peer} rtt_ms={logon_ms} difficulty={} expansion={} ladder={} caps={caps_hex:#x} mod_manifest={}",
+            diag::utc_iso_now(),
+            session.flags.difficulty,
+            session.flags.expansion,
+            session.flags.ladder,
+            session.mod_manifest().is_some()
+        ));
+    }
     report.cleanup = Cleanup::Unverified(NetworkUnverified::Leave);
     // Scope the mod-channel, packet-injection, and world-bridge bindings to this live session so
     // disconnect clears stale channel IDs, queued injections, and airborne corpse state.
@@ -663,6 +839,10 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Cont
         before_play_outcome(prepare, leave, cleanup)
     };
     if control.stopped() {
+        diag::record(Category::Net, Level::Info, &format!("D2GS session cancelled after logon peer={peer}"));
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!("{} NET D2GS cancelled_after_logon peer={peer}", diag::utc_iso_now()));
+        }
         return stop(session, None, &mut report.cleanup);
     }
     let mut world = ClientWorld::new(&character);
@@ -670,7 +850,21 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Cont
     world.set_session_mode(SessionMode::RealmGame);
     let (mut network, presenter, mut config) = match PlayNetwork::prepare(&session) {
         Ok(prepared) => prepared,
-        Err(error) => return stop(session, Some(error), &mut report.cleanup),
+        Err(error) => {
+            diag::emit_stderr(
+                Category::Net,
+                Level::Error,
+                &format!("D2GS session prepare failed peer={peer} kind={:?} err={error}", error.kind()),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET D2GS prepare_failed peer={peer} kind={:?} err={error}",
+                    diag::utc_iso_now(),
+                    error.kind()
+                ));
+            }
+            return stop(session, Some(error), &mut report.cleanup);
+        }
     };
     // The realm route has no save sink to present a 0xB4 end; the window shows it.
     network.server_end_notice = open.is_none();
@@ -678,21 +872,68 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Cont
         config.game_name = Some(game_name);
     }
     if !control.send_start((presenter, config)) {
+        diag::record(Category::Net, Level::Info, &format!("D2GS session cancelled before window attach peer={peer}"));
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!("{} NET D2GS cancelled_before_attach peer={peer}", diag::utc_iso_now()));
+        }
         return stop(session, None, &mut report.cleanup);
     }
     report.startup_sent = true;
     if control.stopped() {
+        diag::record(Category::Net, Level::Info, &format!("D2GS session cancelled after startup peer={peer}"));
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!("{} NET D2GS cancelled_after_startup peer={peer}", diag::utc_iso_now()));
+        }
         return stop(session, None, &mut report.cleanup);
     }
     report.cleanup = Cleanup::Unverified(NetworkUnverified::Session);
     // tcpip-mp 1212: a `realm --test-drivers` launch arms the test drivers of the embedded world too.
     let test_drivers = crate::play::REALM_TEST_DRIVERS.load(std::sync::atomic::Ordering::Relaxed);
+    let session_start = std::time::Instant::now();
     match network.task_with_leave(session, world, test_drivers, control.stop_flag())() {
         Ok(sent_leave) => {
             report.cleanup = Cleanup::Complete;
+            let duration_ms = session_start.elapsed().as_millis();
+            let (level, reason) = if sent_leave {
+                (Level::Info, "local_leave")
+            } else {
+                (Level::Warn, "remote_close_or_eof")
+            };
+            diag::emit_stderr(
+                Category::Net,
+                level,
+                &format!(
+                    "D2GS session ended cause={reason} transport={actual_transport} peer={peer} duration_ms={duration_ms}"
+                ),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET D2GS session_ended cause={reason} transport={actual_transport} peer={peer} duration_ms={duration_ms}",
+                    diag::utc_iso_now()
+                ));
+            }
             Ended { sent_leave }
         }
-        Err(error) => Failed { phase: Playing, error },
+        Err(error) => {
+            let duration_ms = session_start.elapsed().as_millis();
+            let cause = classify_session_error(&error);
+            diag::emit_stderr(
+                Category::Net,
+                Level::Error,
+                &format!(
+                    "D2GS unexpected disconnect cause={cause} transport={actual_transport} peer={peer} duration_ms={duration_ms} kind={:?} err={error}",
+                    error.kind()
+                ),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} NET D2GS unexpected_disconnect cause={cause} transport={actual_transport} peer={peer} duration_ms={duration_ms} kind={:?} err={error}",
+                    diag::utc_iso_now(),
+                    error.kind()
+                ));
+            }
+            Failed { phase: Playing, error }
+        }
     }
 }
 

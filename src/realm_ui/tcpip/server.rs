@@ -25,12 +25,13 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead as _, Write as _};
 use std::net::SocketAddrV4;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command as OsCommand, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
+use d2r_client_core::diag;
 use super::control::{self, Command, Event, GameSpec, ParseError};
 
 /// Ephemeral TLS 1.3 realm-proof credentials passed to `d2-server serve-control`.
@@ -451,6 +452,7 @@ pub(in crate::realm_ui) struct Warm<L: Launch> {
     errors: VecDeque<String>,
     respawns: VecDeque<Instant>,
     retry_at: Option<Instant>,
+    respawn_budget_logged: bool,
     shutting_down: bool,
     /// the last process end: its exit code and whether `bye` came first
     last_exit: Option<(Option<i32>, bool)>,
@@ -473,6 +475,7 @@ impl<L: Launch> Warm<L> {
             errors: VecDeque::new(),
             respawns: VecDeque::new(),
             retry_at: None,
+            respawn_budget_logged: false,
             shutting_down: false,
             last_exit: None,
             ready_timeout,
@@ -503,6 +506,7 @@ impl<L: Launch> Warm<L> {
             return;
         }
         self.shutting_down = false;
+        self.respawn_budget_logged = false;
         self.game = None;
         self.commands.clear();
         self.replies.clear();
@@ -512,9 +516,15 @@ impl<L: Launch> Warm<L> {
             Ok((process, output)) => {
                 self.run = Some(Run { process, output, started: Instant::now(), bye: false });
                 self.phase = Phase::Loading;
+                diag::emit_stderr(diag::Category::Server, diag::Level::Info, "warm d2-server spawned");
             }
             Err(e) => {
                 eprintln!("tcpip-ui: the game server did not start: {e}");
+                diag::emit_stderr(
+                    diag::Category::Server,
+                    diag::Level::Error,
+                    &format!("warm d2-server spawn failed: {}", diag::redact_path(Path::new(&e))),
+                );
                 self.phase = Phase::Down(Down::Spawn(e));
             }
         }
@@ -588,6 +598,14 @@ impl<L: Launch> Warm<L> {
                 let after = self.run.as_ref().map_or(Duration::ZERO, |r| r.started.elapsed());
                 if *protocol != control::PROTOCOL {
                     eprintln!("tcpip-ui: d2-server {server} speaks control protocol {protocol}, not {}: shut down", control::PROTOCOL);
+                    diag::emit_stderr(
+                        diag::Category::Server,
+                        diag::Level::Error,
+                        &format!(
+                            "warm d2-server protocol mismatch: got={protocol} expected={}",
+                            control::PROTOCOL
+                        ),
+                    );
                     self.phase = Phase::Down(Down::Protocol(*protocol));
                     if let Some(run) = self.run.as_mut() {
                         let _ = run.process.send(&Command::Shutdown.line());
@@ -596,6 +614,15 @@ impl<L: Launch> Warm<L> {
                     self.shutting_down = true;
                 } else {
                     eprintln!("tcpip-ui: game server {server} ready after {} ms (its load {load_ms} ms, data {data} build {data_build:?})", after.as_millis());
+                    diag::emit_stderr(
+                        diag::Category::Server,
+                        diag::Level::Info,
+                        &format!(
+                            "warm d2-server ready: server={server} data={} build={data_build:?} load_ms={load_ms} after_ms={}",
+                            diag::redact_path(Path::new(data)),
+                            after.as_millis()
+                        ),
+                    );
                     self.ready = Some(ReadyInfo { server: server.clone(), data: data.clone(), data_build: *data_build, load_ms: *load_ms, after });
                     if self.phase == Phase::Loading {
                         self.phase = Phase::Idle;
@@ -637,6 +664,11 @@ impl<L: Launch> Warm<L> {
                 }
             }
             Event::Error { code, message, .. } if code == "data" => {
+                diag::emit_stderr(
+                    diag::Category::Server,
+                    diag::Level::Error,
+                    &format!("warm d2-server data error: {message}"),
+                );
                 self.phase = Phase::Down(Down::Data(message.clone()));
             }
             Event::Bye => {
@@ -674,6 +706,25 @@ impl<L: Launch> Warm<L> {
         }
         if let Phase::Down(d) = &self.phase {
             eprintln!("tcpip-ui: game server exited with {code:?} ({d:?}){}", if bye { " after bye" } else { "" });
+            if self.shutting_down {
+                diag::emit_stderr(
+                    diag::Category::Server,
+                    diag::Level::Info,
+                    &format!("warm d2-server exited during shutdown: code={code:?} bye={bye}"),
+                );
+            } else {
+                let tail = self
+                    .errors
+                    .iter()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map_or(String::new(), |l| format!(" detail={}", l.trim()));
+                diag::emit_stderr(
+                    diag::Category::Server,
+                    diag::Level::Error,
+                    &format!("warm d2-server unexpected exit: code={code:?} bye={bye} state={d:?}{tail}"),
+                );
+            }
         }
         Some((code, bye))
     }
@@ -734,9 +785,30 @@ impl<L: Launch> Warm<L> {
             self.respawns.pop_front();
         }
         if self.respawns.len() >= self.timing.respawn_budget {
+            if !self.respawn_budget_logged {
+                self.respawn_budget_logged = true;
+                diag::emit_stderr(
+                    diag::Category::Server,
+                    diag::Level::Warn,
+                    &format!(
+                        "warm d2-server respawn budget exhausted ({}/{})",
+                        self.respawns.len(),
+                        self.timing.respawn_budget
+                    ),
+                );
+            }
             return; // a Play or Host click still starts it
         }
         eprintln!("tcpip-ui: the game server ended ({down:?}): started again");
+        diag::emit_stderr(
+            diag::Category::Server,
+            diag::Level::Warn,
+            &format!(
+                "warm d2-server respawning ({}/{}) after {down:?}",
+                self.respawns.len() + 1,
+                self.timing.respawn_budget
+            ),
+        );
         self.respawns.push_back(now);
         self.retry_at = None;
         self.start();
@@ -750,7 +822,14 @@ impl<L: Launch> Warm<L> {
             eprintln!("tcpip-ui: the game {id} still runs: stopped before the next");
             self.stop_host(&id, StopPlan::PUBLIC);
         }
-        if let Phase::Down(_) = self.phase {
+        if let Phase::Down(down) = &self.phase {
+            if !matches!(down, Down::NotStarted) {
+                diag::emit_stderr(
+                    diag::Category::Server,
+                    diag::Level::Info,
+                    &format!("warm d2-server restarting on demand after {down:?}"),
+                );
+            }
             // a click always starts the server again
             self.start();
         }
@@ -783,8 +862,22 @@ impl<L: Launch> Warm<L> {
                 }
             }
             match self.pump(self.timing.poll) {
-                Some(Event::Listening { id: Some(i), addr }) if i == id => return Ok(Hosted { id, addr }),
-                Some(Event::Error { id: Some(i), code, message }) if i == id => return Err(HostFailure::Refused { code, message }),
+                Some(Event::Listening { id: Some(i), addr }) if i == id => {
+                    diag::record(
+                        diag::Category::Server,
+                        diag::Level::Info,
+                        &format!("warm d2-server listening id={id} addr={}", diag::redact_text(&addr)),
+                    );
+                    return Ok(Hosted { id, addr });
+                }
+                Some(Event::Error { id: Some(i), code, message }) if i == id => {
+                    diag::emit_stderr(
+                        diag::Category::Server,
+                        diag::Level::Warn,
+                        &format!("warm d2-server host refused id={id} code={code}: {message}"),
+                    );
+                    return Err(HostFailure::Refused { code, message });
+                }
                 _ => {}
             }
             if let Phase::Down(down) = &self.phase {
@@ -792,6 +885,14 @@ impl<L: Launch> Warm<L> {
             }
             if Instant::now() >= deadline {
                 // Commands run in order, even during preload. Cancel once before any retry.
+                diag::emit_stderr(
+                    diag::Category::Server,
+                    diag::Level::Warn,
+                    &format!(
+                        "warm d2-server host timeout id={id} loading={loading} after_ms={}",
+                        started.elapsed().as_millis()
+                    ),
+                );
                 self.game = None;
                 let _ = self.send(&Command::StopHost { id });
                 return Err(HostFailure::Timeout { loading, after: started.elapsed() });
@@ -911,6 +1012,11 @@ impl<L: Launch> Warm<L> {
             return StopOutcome::Gone;
         }
         eprintln!("tcpip-ui: game {id} did not end within {:?} after stop-host: the server is killed (started again later)", plan.after_stop);
+        diag::emit_stderr(
+            diag::Category::Server,
+            diag::Level::Warn,
+            &format!("warm d2-server killed: game {id} stop-host timed out after {:?}", plan.after_stop),
+        );
         if let Some(mut run) = self.run.take() {
             let _ = run.process.kill();
         }
@@ -935,6 +1041,11 @@ impl<L: Launch> Warm<L> {
         let outcome = match (self.run.take(), self.last_exit) {
             (Some(mut run), _) => {
                 eprintln!("tcpip-ui: the game server did not exit within {wait:?} after shutdown: killed");
+                diag::emit_stderr(
+                    diag::Category::Server,
+                    diag::Level::Warn,
+                    &format!("warm d2-server killed: shutdown timed out after {wait:?}"),
+                );
                 let _ = run.process.kill();
                 ShutdownOutcome::Killed
             }
@@ -1009,7 +1120,17 @@ impl Launch for Spawner {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn().map_err(|e| format!("{}: {e}", config.exe.display()))?;
+        let mut child = command.spawn().map_err(|e| format!("{}: {e}", diag::redact_path(&config.exe)))?;
+        diag::record(
+            diag::Category::Server,
+            diag::Level::Info,
+            &format!(
+                "warm d2-server process pid={} data={} d2r={}",
+                child.id(),
+                diag::redact_path(Path::new(&config.data)),
+                crate::ruleset::d2r()
+            ),
+        );
         let (tx, rx) = mpsc::channel();
         if let Some(out) = child.stdout.take() {
             let tx = tx.clone();
@@ -1044,3 +1165,34 @@ mod tests;
 #[cfg(test)]
 #[path = "occupancy_tests.rs"]
 mod occupancy_tests;
+
+#[cfg(test)]
+mod diag_path_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn spawner_launch_error_redacts_home_dir_in_exe_path() {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+            return;
+        };
+        let home_str = PathBuf::from(&home).to_string_lossy().into_owned();
+        if home_str.trim_end_matches(['/', '\\']).len() <= 2 {
+            return;
+        }
+        let missing = PathBuf::from(&home).join("definitely-missing-d2-server-diag-test");
+        let cfg = ServerConfig {
+            exe: missing,
+            data: "legacy".into(),
+            data_dir: PathBuf::from("/tmp"),
+            ready_timeout: Duration::from_secs(1),
+            realm_proof_tls: HostProofTls::Disabled,
+        };
+        let mut spawner = Spawner(cfg);
+        let err = match spawner.launch() {
+            Ok(_) => panic!("missing server binary should fail to spawn"),
+            Err(err) => err,
+        };
+        assert!(!err.contains(&home_str), "spawn error leaked home dir: {err}");
+        assert!(err.starts_with('~'), "expected redacted ~ prefix: {err}");
+    }
+}

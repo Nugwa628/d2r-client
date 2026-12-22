@@ -16,6 +16,8 @@ use d2_gs::d2r::{ClientModEntry, ModNegotiationError, Profile, ProofChallenge, P
 use d2_transport::udp::parse_host_port;
 use d2_transport::{ServerTrust, TransportPolicy, parse_fingerprint_hex};
 
+use crate::diag::{self, Category, Level};
+
 /// Environment variable of the realm transport policy (`tcp`, `dual` or `quic-only`), the config twin of `--quic-only`.
 pub const ENV_TRANSPORT: &str = "D2R_REALM_TRANSPORT";
 /// Environment variable of the realm CA root PEM path, the twin of `--realm-ca-cert`.
@@ -697,18 +699,55 @@ pub fn gateway_endpoint_lost(_: &Config) -> bool {
 }
 
 #[cfg(feature = "quic")]
+fn candidate_family_counts(addrs: &[SocketAddr]) -> (usize, usize) {
+    let (mut v4, mut v6) = (0usize, 0usize);
+    for &addr in addrs {
+        if d2_transport::udp::canonical_addr(addr).is_ipv6() {
+            v6 += 1;
+        } else {
+            v4 += 1;
+        }
+    }
+    (v4, v6)
+}
+
+#[cfg(feature = "quic")]
+fn redact_addr_list(addrs: &[SocketAddr]) -> String {
+    addrs
+        .iter()
+        .map(|&addr| diag::redact_socket_addr(d2_transport::udp::canonical_addr(addr)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(feature = "quic")]
+fn compatible_alt_family_peers(
+    local_addr: SocketAddr,
+    connected_peer: SocketAddr,
+    gateway_addrs: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let current_is_ipv6 = d2_transport::udp::canonical_addr(connected_peer).is_ipv6();
+    let mut peers = Vec::new();
+    for &addr in gateway_addrs {
+        let canonical = d2_transport::udp::canonical_addr(addr);
+        if canonical.port() != 0
+            && canonical.is_ipv6() != current_is_ipv6
+            && !(local_addr.is_ipv4() && canonical.is_ipv6())
+            && !peers.contains(&canonical)
+        {
+            peers.push(canonical);
+        }
+    }
+    peers
+}
+
+#[cfg(all(feature = "quic", test))]
 fn has_compatible_alt_family_peer(
     local_addr: SocketAddr,
     connected_peer: SocketAddr,
     gateway_addrs: &[SocketAddr],
 ) -> bool {
-    let current_is_ipv6 = d2_transport::udp::canonical_addr(connected_peer).is_ipv6();
-    gateway_addrs.iter().any(|&addr| {
-        let canonical = d2_transport::udp::canonical_addr(addr);
-        canonical.port() != 0
-            && canonical.is_ipv6() != current_is_ipv6
-            && !(local_addr.is_ipv4() && canonical.is_ipv6())
-    })
+    !compatible_alt_family_peers(local_addr, connected_peer, gateway_addrs).is_empty()
 }
 
 /// Probes an alternate-family gateway address via `D2RC` and registers `0xE5 AltReachAddr` when supported.
@@ -730,13 +769,79 @@ pub fn probe_and_register_alt_reach_addr(
     let Ok(local_addr) = endpoint.local_addr() else {
         return false;
     };
-    if !has_compatible_alt_family_peer(local_addr, connected_peer, gateway_addrs) {
+    let alt_peers = compatible_alt_family_peers(local_addr, connected_peer, gateway_addrs);
+    if alt_peers.is_empty() {
         return false;
     }
     let current_is_ipv6 = d2_transport::udp::canonical_addr(connected_peer).is_ipv6();
+    let alt_family = if current_is_ipv6 { "v4" } else { "v6" };
+    diag::emit_stderr(
+        Category::Quic,
+        Level::Info,
+        &format!(
+            "D2RC probe start family={alt_family} candidates={} timeout_ms={}",
+            alt_peers.len(),
+            timeout.as_millis()
+        ),
+    );
+    if diag::net_log::is_enabled() {
+        diag::net_log::write_line(format!(
+            "{} QUIC D2RC probe start family={alt_family} local={} connected_peer={} targets=[{}] timeout_ms={}",
+            diag::utc_iso_now(),
+            diag::redact_socket_addr(local_addr),
+            diag::redact_socket_addr(connected_peer),
+            redact_addr_list(&alt_peers),
+            timeout.as_millis()
+        ));
+    }
+    let started = std::time::Instant::now();
     if let Some(att) = endpoint.probe_alt_family_echo(gateway_addrs, current_is_ipv6, timeout) {
+        let rtt_ms = started.elapsed().as_millis();
+        let reflexive = diag::redact_socket_addr(att.observed_addr);
+        diag::emit_stderr(
+            Category::Quic,
+            Level::Info,
+            &format!("D2RC probe ok family={alt_family} reflexive={reflexive} rtt_ms={rtt_ms}"),
+        );
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} QUIC D2RC probe ok family={alt_family} reflexive={reflexive} rtt_ms={rtt_ms} issued_unix={}",
+                diag::utc_iso_now(),
+                att.issued_unix_secs
+            ));
+        }
         if let Err(err) = mcp.register_alt_reach_addr(att.observed_addr, att.issued_unix_secs, att.hmac) {
             eprintln!("realm: alt reach address registration (MCP 0xE5) failed: {err}");
+            diag::emit_stderr(
+                Category::Quic,
+                Level::Warn,
+                &format!("D2RC alt_reach register (MCP 0xE5) failed: {err}"),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} QUIC D2RC alt_reach_register err reflexive={reflexive} err={err}",
+                    diag::utc_iso_now()
+                ));
+            }
+        } else if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} QUIC D2RC alt_reach_register ok reflexive={reflexive}",
+                diag::utc_iso_now()
+            ));
+        }
+    } else {
+        let rtt_ms = started.elapsed().as_millis();
+        diag::emit_stderr(
+            Category::Quic,
+            Level::Warn,
+            &format!("D2RC probe timeout family={alt_family} rtt_ms={rtt_ms} timeout_ms={}", timeout.as_millis()),
+        );
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} QUIC D2RC probe timeout family={alt_family} rtt_ms={rtt_ms} timeout_ms={}",
+                diag::utc_iso_now(),
+                timeout.as_millis()
+            ));
         }
     }
     true
@@ -755,7 +860,30 @@ pub fn probe_and_register_alt_reach_addr(
 #[cfg(feature = "quic")]
 pub fn recover_gateway_endpoint(config: &mut Config) -> io::Result<()> {
     if let Some(lost) = config.quic_endpoint.as_ref().filter(|endpoint| !endpoint.is_healthy()) {
-        config.quic_endpoint = Some(hub::GATEWAY.replace(lost)?);
+        match hub::GATEWAY.replace(lost) {
+            Ok(recreated) => {
+                config.quic_endpoint = Some(recreated);
+                diag::emit_stderr(Category::Quic, Level::Warn, "QUIC gateway endpoint driver lost; recreated");
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!("{} QUIC gateway_endpoint recreated", diag::utc_iso_now()));
+                }
+            }
+            Err(err) => {
+                diag::emit_stderr(
+                    Category::Quic,
+                    Level::Error,
+                    &format!("QUIC gateway endpoint recreate failed: kind={:?} err={err}", err.kind()),
+                );
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} QUIC gateway_endpoint recreate_failed kind={:?} err={err}",
+                        diag::utc_iso_now(),
+                        err.kind()
+                    ));
+                }
+                return Err(err);
+            }
+        }
     }
     Ok(())
 }
@@ -914,6 +1042,7 @@ pub(super) fn join_over_stream(
 ) -> Result<Session, ModNegotiationError> {
     validate_join_ticket(ticket)?;
     let ticketed = ticket.is_some();
+    let peer_label = stream.peer_addr().ok().map(diag::redact_socket_addr);
     let mut preface_written = false;
     let mut proof_began = false;
     let negotiated = d2_gs::d2gs::write_gs_preface(&mut stream, ticket).map_err(ModNegotiationError::Io).and_then(|()| {
@@ -931,14 +1060,55 @@ pub(super) fn join_over_stream(
         Ok(outcome) => outcome,
         Err(error) => {
             let _ = stream.finish_and_drain(FAILED_JOIN_DRAIN);
-            return Err(if ticketed && preface_written && !proof_began { stage_a_ticket_refusal(error) } else { error });
+            let final_err = if ticketed && preface_written && !proof_began { stage_a_ticket_refusal(error) } else { error };
+            let stage = if !preface_written { "preface" } else if !proof_began { "challenge" } else { "proof_or_mods" };
+            let peer = peer_label.as_deref().unwrap_or("unknown");
+            diag::emit_stderr(
+                Category::Quic,
+                Level::Error,
+                &format!("QUIC stream closed/error stage={stage} peer={peer} ticketed={ticketed} err={final_err}"),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} QUIC join_over_stream failed stage={stage} peer={peer} ticketed={ticketed} preface_written={preface_written} proof_began={proof_began} err={final_err}",
+                    diag::utc_iso_now()
+                ));
+            }
+            return Err(final_err);
         }
     };
     if expected_base.is_some_and(|expected| outcome.base_profile != expected) {
         let _ = stream.finish_and_drain(FAILED_JOIN_DRAIN);
+        let peer = peer_label.as_deref().unwrap_or("unknown");
+        diag::emit_stderr(
+            Category::Quic,
+            Level::Error,
+            &format!("QUIC stream closed stage=profile_mismatch peer={peer}"),
+        );
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} QUIC join_over_stream profile_mismatch peer={peer}",
+                diag::utc_iso_now()
+            ));
+        }
         return Err(io::Error::new(ErrorKind::InvalidData, "the realm negotiated a different base profile").into());
     }
-    Session::resume_after_proof(stream, logon, outcome).map_err(ModNegotiationError::Io)
+    Session::resume_after_proof(stream, logon, outcome).map_err(|err| {
+        let peer = peer_label.as_deref().unwrap_or("unknown");
+        diag::emit_stderr(
+            Category::Quic,
+            Level::Error,
+            &format!("QUIC stream closed/error stage=resume peer={peer} kind={:?} err={err}", err.kind()),
+        );
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} QUIC join_over_stream resume_failed peer={peer} kind={:?} err={err}",
+                diag::utc_iso_now(),
+                err.kind()
+            ));
+        }
+        ModNegotiationError::Io(err)
+    })
 }
 
 #[cfg(any(feature = "quic", test))]
@@ -1001,24 +1171,95 @@ fn compatible_punch_candidates(local: SocketAddr, candidates: &[SocketAddr]) -> 
 }
 
 #[cfg(feature = "quic")]
+fn record_punch_outcome(outcome: d2_transport::quic::PunchOutcome) -> Option<SocketAddr> {
+    use d2_transport::quic::PunchOutcome;
+    match outcome {
+        PunchOutcome::PeerVerified { from, packets_sent, elapsed } => {
+            let peer = diag::redact_socket_addr(from);
+            diag::emit_stderr(
+                Category::Quic,
+                Level::Info,
+                &format!("D2PN punch verified peer={peer} rtt_ms={} packets={packets_sent}", elapsed.as_millis()),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} QUIC D2PN punch verified peer={peer} rtt_ms={} packets={packets_sent}",
+                    diag::utc_iso_now(),
+                    elapsed.as_millis()
+                ));
+            }
+            Some(from)
+        }
+        PunchOutcome::BurstCompleted { packets_sent, elapsed } => {
+            diag::emit_stderr(
+                Category::Quic,
+                Level::Warn,
+                &format!(
+                    "D2PN punch fallback=direct reason=no_reply elapsed_ms={} packets={packets_sent}",
+                    elapsed.as_millis()
+                ),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} QUIC D2PN punch burst_completed fallback=direct elapsed_ms={} packets={packets_sent}",
+                    diag::utc_iso_now(),
+                    elapsed.as_millis()
+                ));
+            }
+            None
+        }
+    }
+}
+
+#[cfg(feature = "quic")]
 fn punch_candidates(
     endpoint: &d2_transport::quic::QuicEndpoint,
     candidates: &[SocketAddr],
     nonce_hash: &[u8; 32],
     config: d2_transport::quic::PunchConfig,
 ) -> io::Result<Option<SocketAddr>> {
-    use d2_transport::quic::{PunchDirection, PunchOutcome, encode_punch_packet};
+    use d2_transport::quic::{PunchDirection, encode_punch_packet};
     use std::sync::{Condvar, Mutex};
 
-    let unique = compatible_punch_candidates(endpoint.local_addr()?, candidates);
+    let local_addr = endpoint.local_addr()?;
+    let unique = compatible_punch_candidates(local_addr, candidates);
     let Some((&primary, rest)) = unique.split_first() else {
+        let (raw_v4, raw_v6) = candidate_family_counts(candidates);
+        diag::emit_stderr(
+            Category::Quic,
+            Level::Warn,
+            &format!("D2PN punch skipped fallback=direct compatible=0 raw={} v4={raw_v4} v6={raw_v6}", candidates.len()),
+        );
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} QUIC D2PN punch skipped local={} raw=[{}] v4={raw_v4} v6={raw_v6}",
+                diag::utc_iso_now(),
+                diag::redact_socket_addr(local_addr),
+                redact_addr_list(candidates)
+            ));
+        }
         return Ok(None);
     };
+    let (v4, v6) = candidate_family_counts(&unique);
+    diag::emit_stderr(
+        Category::Quic,
+        Level::Info,
+        &format!("D2PN punch start candidates={} v4={v4} v6={v6}", unique.len()),
+    );
+    if diag::net_log::is_enabled() {
+        diag::net_log::write_line(format!(
+            "{} QUIC D2PN punch start local={} candidates={} v4={v4} v6={v6} burst={} interval_ms={} peers=[{}]",
+            diag::utc_iso_now(),
+            diag::redact_socket_addr(local_addr),
+            unique.len(),
+            config.burst_count,
+            config.interval.as_millis(),
+            redact_addr_list(&unique)
+        ));
+    }
     if rest.is_empty() {
-        return match endpoint.punch_and_wait(primary, nonce_hash, PunchDirection::ClientToNode, config)? {
-            PunchOutcome::PeerVerified { from, .. } => Ok(Some(from)),
-            PunchOutcome::BurstCompleted { .. } => Ok(None),
-        };
+        let outcome = endpoint.punch_and_wait(primary, nonce_hash, PunchDirection::ClientToNode, config)?;
+        return Ok(record_punch_outcome(outcome));
     }
 
     // One punch_and_wait waiter matches any candidate's reply while a cancellable helper bursts the rest.
@@ -1069,9 +1310,22 @@ fn punch_candidates(
         }
         let sender_res = sender.join().unwrap_or_else(|_| Err(io::Error::other("punch sender panicked")));
         match (outcome, sender_res) {
-            (Ok(PunchOutcome::PeerVerified { from, .. }), _) => Ok(Some(from)),
-            (Ok(PunchOutcome::BurstCompleted { .. }), _) => Ok(None),
-            (Err(_), Ok(true)) => Ok(None),
+            (Ok(outcome), _) => Ok(record_punch_outcome(outcome)),
+            (Err(error), Ok(true)) => {
+                diag::emit_stderr(
+                    Category::Quic,
+                    Level::Warn,
+                    &format!("D2PN punch primary error fallback=direct kind={:?} err={error}", error.kind()),
+                );
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} QUIC D2PN punch primary_err_fallback kind={:?} err={error}",
+                        diag::utc_iso_now(),
+                        error.kind()
+                    ));
+                }
+                Ok(None)
+            }
             (Err(error), _) => Err(error),
         }
     })
@@ -1084,8 +1338,44 @@ fn open_game_stream(target: &QuicTarget, timeout: Duration) -> io::Result<(d2_tr
     use d2_transport::quic::{ALPN_GS, PunchConfig};
 
     let trust = ServerTrust::Pinned { fingerprint: target.node_fp };
+    let dial_start = std::time::Instant::now();
     let conn = match target.reach {
-        JoinReach::Direct => target.endpoint.connect_candidates(&target.candidates, ALPN_GS, &trust)?,
+        JoinReach::Direct => {
+            let (v4, v6) = candidate_family_counts(&target.candidates);
+            diag::emit_stderr(
+                Category::Quic,
+                Level::Info,
+                &format!("QUIC dial start reach=direct candidates={} v4={v4} v6={v6}", target.candidates.len()),
+            );
+            if diag::net_log::is_enabled() {
+                diag::net_log::write_line(format!(
+                    "{} QUIC dial start reach=direct candidates={} v4={v4} v6={v6} peers=[{}]",
+                    diag::utc_iso_now(),
+                    target.candidates.len(),
+                    redact_addr_list(&target.candidates)
+                ));
+            }
+            target.endpoint.connect_candidates(&target.candidates, ALPN_GS, &trust).map_err(|err| {
+                diag::emit_stderr(
+                    Category::Quic,
+                    Level::Error,
+                    &format!(
+                        "QUIC dial failed reach=direct elapsed_ms={} kind={:?} err={err}",
+                        dial_start.elapsed().as_millis(),
+                        err.kind()
+                    ),
+                );
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} QUIC dial failed reach=direct elapsed_ms={} kind={:?} err={err}",
+                        diag::utc_iso_now(),
+                        dial_start.elapsed().as_millis(),
+                        err.kind()
+                    ));
+                }
+                err
+            })?
+        }
         JoinReach::Punch => {
             let ticket = target.ticket.as_deref().ok_or_else(|| {
                 io::Error::new(ErrorKind::InvalidInput, "hole punching requires a v1 join ticket")
@@ -1095,6 +1385,18 @@ fn open_game_stream(target: &QuicTarget, timeout: Duration) -> io::Result<(d2_tr
                 Ok(peer) => peer,
                 Err(err) => {
                     eprintln!("warning: UDP hole punch failed ({err}); falling back to direct QUIC candidates");
+                    diag::emit_stderr(
+                        Category::Quic,
+                        Level::Warn,
+                        &format!("D2PN punch failed fallback=direct kind={:?} err={err}", err.kind()),
+                    );
+                    if diag::net_log::is_enabled() {
+                        diag::net_log::write_line(format!(
+                            "{} QUIC D2PN punch failed fallback=direct kind={:?} err={err}",
+                            diag::utc_iso_now(),
+                            err.kind()
+                        ));
+                    }
                     None
                 }
             };
@@ -1103,16 +1405,141 @@ fn open_game_stream(target: &QuicTarget, timeout: Duration) -> io::Result<(d2_tr
                     let ordered = prioritize_candidates(&target.candidates, peer);
                     match target.endpoint.connect(ordered[0], ALPN_GS, &trust, None) {
                         Ok(conn) => conn,
-                        Err(err) if ordered.len() == 1 => return Err(err),
-                        Err(_) => target.endpoint.connect_candidates(&ordered[1..], ALPN_GS, &trust)?,
+                        Err(err) if ordered.len() == 1 => {
+                            let peer_redacted = diag::redact_socket_addr(ordered[0]);
+                            diag::emit_stderr(
+                                Category::Quic,
+                                Level::Error,
+                                &format!(
+                                    "QUIC dial failed reach=punch peer={peer_redacted} elapsed_ms={} kind={:?} err={err}",
+                                    dial_start.elapsed().as_millis(),
+                                    err.kind()
+                                ),
+                            );
+                            if diag::net_log::is_enabled() {
+                                diag::net_log::write_line(format!(
+                                    "{} QUIC dial failed reach=punch peer={peer_redacted} elapsed_ms={} kind={:?} err={err}",
+                                    diag::utc_iso_now(),
+                                    dial_start.elapsed().as_millis(),
+                                    err.kind()
+                                ));
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            let peer_redacted = diag::redact_socket_addr(ordered[0]);
+                            diag::emit_stderr(
+                                Category::Quic,
+                                Level::Warn,
+                                &format!(
+                                    "D2PN verified peer={peer_redacted} QUIC dial failed ({err}); fallback=direct remaining={}",
+                                    ordered.len() - 1
+                                ),
+                            );
+                            if diag::net_log::is_enabled() {
+                                diag::net_log::write_line(format!(
+                                    "{} QUIC D2PN verified_dial_failed peer={peer_redacted} kind={:?} fallback_peers=[{}] err={err}",
+                                    diag::utc_iso_now(),
+                                    err.kind(),
+                                    redact_addr_list(&ordered[1..])
+                                ));
+                            }
+                            target.endpoint.connect_candidates(&ordered[1..], ALPN_GS, &trust).map_err(|err| {
+                                diag::emit_stderr(
+                                    Category::Quic,
+                                    Level::Error,
+                                    &format!(
+                                        "QUIC dial failed reach=punch_fallback elapsed_ms={} kind={:?} err={err}",
+                                        dial_start.elapsed().as_millis(),
+                                        err.kind()
+                                    ),
+                                );
+                                if diag::net_log::is_enabled() {
+                                    diag::net_log::write_line(format!(
+                                        "{} QUIC dial failed reach=punch_fallback elapsed_ms={} kind={:?} err={err}",
+                                        diag::utc_iso_now(),
+                                        dial_start.elapsed().as_millis(),
+                                        err.kind()
+                                    ));
+                                }
+                                err
+                            })?
+                        }
                     }
                 }
-                None => target.endpoint.connect_candidates(&target.candidates, ALPN_GS, &trust)?,
+                None => target.endpoint.connect_candidates(&target.candidates, ALPN_GS, &trust).map_err(|err| {
+                    diag::emit_stderr(
+                        Category::Quic,
+                        Level::Error,
+                        &format!(
+                            "QUIC dial failed reach=punch_direct_fallback elapsed_ms={} kind={:?} err={err}",
+                            dial_start.elapsed().as_millis(),
+                            err.kind()
+                        ),
+                    );
+                    if diag::net_log::is_enabled() {
+                        diag::net_log::write_line(format!(
+                            "{} QUIC dial failed reach=punch_direct_fallback elapsed_ms={} kind={:?} err={err}",
+                            diag::utc_iso_now(),
+                            dial_start.elapsed().as_millis(),
+                            err.kind()
+                        ));
+                    }
+                    err
+                })?,
             }
         }
     };
-    let binding = conn.channel_binding()?;
-    let stream = d2_transport::PeerStream::from(conn.open_bi_timeout(timeout)?);
+    let peer_redacted = diag::redact_socket_addr(conn.remote_address());
+    let rtt_ms = conn.rtt().as_millis();
+    let dial_ms = dial_start.elapsed().as_millis();
+    diag::emit_stderr(
+        Category::Quic,
+        Level::Info,
+        &format!("QUIC connected peer={peer_redacted} rtt_ms={rtt_ms} dial_ms={dial_ms} reach={:?}", target.reach),
+    );
+    if diag::net_log::is_enabled() {
+        diag::net_log::write_line(format!(
+            "{} QUIC connected conn={} peer={peer_redacted} rtt_ms={rtt_ms} dial_ms={dial_ms} reach={:?} player_hosted={} region={:?}",
+            diag::utc_iso_now(),
+            conn.conn_id(),
+            target.reach,
+            target.player_hosted,
+            target.region_id
+        ));
+    }
+    let binding = conn.channel_binding().map_err(|err| {
+        diag::emit_stderr(
+            Category::Quic,
+            Level::Error,
+            &format!("QUIC transport error stage=channel_binding peer={peer_redacted} close_code={:?} kind={:?} err={err}", conn.close_code(), err.kind()),
+        );
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} QUIC transport_error stage=channel_binding peer={peer_redacted} close_code={:?} kind={:?} err={err}",
+                diag::utc_iso_now(),
+                conn.close_code(),
+                err.kind()
+            ));
+        }
+        err
+    })?;
+    let stream = d2_transport::PeerStream::from(conn.open_bi_timeout(timeout).map_err(|err| {
+        diag::emit_stderr(
+            Category::Quic,
+            Level::Error,
+            &format!("QUIC transport error stage=open_bi peer={peer_redacted} close_code={:?} kind={:?} err={err}", conn.close_code(), err.kind()),
+        );
+        if diag::net_log::is_enabled() {
+            diag::net_log::write_line(format!(
+                "{} QUIC transport_error stage=open_bi peer={peer_redacted} close_code={:?} kind={:?} err={err}",
+                diag::utc_iso_now(),
+                conn.close_code(),
+                err.kind()
+            ));
+        }
+        err
+    })?);
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     stream.set_nodelay(true)?;
@@ -1187,14 +1614,56 @@ fn connect_without_proof(
 /// peer reads the `0x69` before the stream closes. Other transports, and a peer that never answers, change nothing.
 pub fn finish_quic_leave(session: &mut Session) {
     if session.is_quic() {
-        let _ = session.finish_and_drain(EXIT_DRAIN);
+        match session.finish_and_drain(EXIT_DRAIN) {
+            Ok(()) => {
+                diag::record(Category::Quic, Level::Info, "QUIC game stream close drain ok");
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!("{} QUIC leave_drain ok", diag::utc_iso_now()));
+                }
+            }
+            Err(err) => {
+                diag::emit_stderr(
+                    Category::Quic,
+                    Level::Warn,
+                    &format!("QUIC game stream close drain failed: kind={:?} err={err}", err.kind()),
+                );
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} QUIC leave_drain err kind={:?} err={err}",
+                        diag::utc_iso_now(),
+                        err.kind()
+                    ));
+                }
+            }
+        }
     }
 }
 
 /// The same for a short gateway session whose last command (`SID_SETEMAIL`, `SID_RESETPASSWORD`, ...) must arrive.
 pub fn finish_quic_bncs(bncs: &mut BncsSession) {
     if bncs.is_quic() {
-        let _ = bncs.finish_and_drain(EXIT_DRAIN);
+        match bncs.finish_and_drain(EXIT_DRAIN) {
+            Ok(()) => {
+                diag::record(Category::Quic, Level::Info, "QUIC gateway stream close drain ok");
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!("{} QUIC bncs_drain ok", diag::utc_iso_now()));
+                }
+            }
+            Err(err) => {
+                diag::emit_stderr(
+                    Category::Quic,
+                    Level::Warn,
+                    &format!("QUIC gateway stream close drain failed: kind={:?} err={err}", err.kind()),
+                );
+                if diag::net_log::is_enabled() {
+                    diag::net_log::write_line(format!(
+                        "{} QUIC bncs_drain err kind={:?} err={err}",
+                        diag::utc_iso_now(),
+                        err.kind()
+                    ));
+                }
+            }
+        }
     }
 }
 

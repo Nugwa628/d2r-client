@@ -80,6 +80,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use d2r_client_core::diag;
 use d2r_ui::assets::GameReader;
 use d2r_ui::frontend::character_create::{CharacterCreate, CreateEvent, NewCharacter};
 use d2r_ui::frontend::chat::{ChatLine, ChatView, HISTORY};
@@ -147,6 +148,57 @@ pub enum Screen {
     Lobby,
     InGame,
     Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagScreen {
+    Login,
+    Connecting,
+    Select,
+    Create,
+    Lobby,
+    InGame,
+    Closed,
+}
+
+impl DiagScreen {
+    fn of(screen: Screen, login_active: bool) -> Self {
+        if login_active {
+            return Self::Login;
+        }
+        match screen {
+            Screen::Connecting => Self::Connecting,
+            Screen::Select => Self::Select,
+            Screen::Create => Self::Create,
+            Screen::Lobby => Self::Lobby,
+            Screen::InGame => Self::InGame,
+            Screen::Closed => Self::Closed,
+        }
+    }
+
+    const fn id(self) -> u32 {
+        match self {
+            Self::Login => 10,
+            Self::Connecting => 11,
+            Self::Select => 12,
+            Self::Create => 13,
+            Self::Lobby => 14,
+            Self::InGame => 15,
+            Self::Closed => 16,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Login => "realm:login",
+            Self::Connecting => "realm:connecting",
+            Self::Select => "realm:select",
+            Self::Create => "realm:create",
+            Self::Lobby => "realm:lobby",
+            Self::InGame => "realm:in_game",
+            Self::Closed => "realm:closed",
+        }
+    }
 }
 
 enum PrivatePlay {
@@ -233,6 +285,8 @@ pub struct Frontend {
     /// The last joined address and the public host's port (the settings store's, synced by the window)
     tcpip_address: String,
     pub tcpip_port: u16,
+    diag_screen: Option<DiagScreen>,
+    diag_region_summary: Option<(usize, Option<String>, Option<u16>)>,
 }
 
 impl Default for Frontend {
@@ -293,8 +347,45 @@ impl Default for Frontend {
             tcpip_join: None,
             tcpip_address: String::new(),
             tcpip_port: tcpip::DEFAULT_PORT,
+            diag_screen: None,
+            diag_region_summary: None,
         }
     }
+}
+
+fn format_realm_net_header(ctx: &diag::Context, transport: &str) -> String {
+    let version = if ctx.version.is_empty() { env!("CARGO_PKG_VERSION") } else { ctx.version.as_str() };
+    let os_arch = if ctx.os_arch.is_empty() {
+        format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH)
+    } else {
+        ctx.os_arch.clone()
+    };
+    let features = if ctx.features.is_empty() { "-" } else { ctx.features.as_str() };
+    let transport = if !transport.is_empty() {
+        transport
+    } else if !ctx.transport.is_empty() {
+        ctx.transport.as_str()
+    } else {
+        "-"
+    };
+    let gateway = if ctx.gateway.is_empty() { "-" } else { ctx.gateway.as_str() };
+    let region = if ctx.region.is_empty() { "-" } else { ctx.region.as_str() };
+    let settings = if ctx.settings_dir.is_empty() { "-" } else { ctx.settings_dir.as_str() };
+    format!(
+        "# SESSION version={version} os={os_arch} features={features} transport={transport} gateway={gateway} region={region} settings={settings}"
+    )
+}
+
+fn update_realm_net_header() {
+    let transport = crate::realm_proof::transport_policy().as_str();
+    let mut snapshot = diag::Context::default();
+    diag::update_context(|ctx| {
+        if ctx.transport.is_empty() {
+            ctx.transport = transport.to_owned();
+        }
+        snapshot = ctx.clone();
+    });
+    diag::net_log::set_header(format_realm_net_header(&snapshot, transport));
 }
 
 impl Frontend {
@@ -545,6 +636,9 @@ impl Frontend {
 
     pub(super) fn clear_regions(&mut self) {
         self.regions.clear();
+        self.diag_region_summary = None;
+        diag::update_context(|ctx| ctx.region.clear());
+        update_realm_net_header();
         self.lobby.set_regions(Vec::new());
         self.play_difficulty.set_regions(Vec::new());
     }
@@ -638,6 +732,74 @@ impl Frontend {
         }
     }
 
+    fn sync_diag_screen(&mut self) {
+        let next = DiagScreen::of(self.screen, self.login.is_some());
+        if self.diag_screen == Some(next) {
+            return;
+        }
+        let prev = self.diag_screen.replace(next);
+        diag::set_screen(next.id(), next.name());
+        if let Some(prev) = prev {
+            diag::emit_stderr(
+                diag::Category::Screen,
+                diag::Level::Info,
+                &format!("realm screen {} -> {}", prev.name(), next.name()),
+            );
+        } else {
+            diag::emit_stderr(
+                diag::Category::Screen,
+                diag::Level::Info,
+                &format!("realm screen {}", next.name()),
+            );
+        }
+    }
+
+    fn record_diag_regions(&mut self, regions: &[RegionOption]) {
+        let buckets = regions.iter().filter(|r| r.id.is_some()).count();
+        let best = regions
+            .iter()
+            .filter(|r| r.id.is_some() && !r.player_hosted && r.rtt_ms.is_some())
+            .min_by_key(|r| r.rtt_ms.unwrap_or(u16::MAX))
+            .or_else(|| {
+                regions
+                    .iter()
+                    .filter(|r| r.id.is_some() && r.rtt_ms.is_some())
+                    .min_by_key(|r| r.rtt_ms.unwrap_or(u16::MAX))
+            })
+            .or_else(|| regions.iter().find(|r| r.id.is_some()));
+        let best_id = best.and_then(|r| r.id.clone());
+        let best_rtt = best.and_then(|r| r.rtt_ms);
+        let summary = (buckets, best_id.clone(), best_rtt);
+        if self.diag_region_summary.as_ref() == Some(&summary) {
+            return;
+        }
+        self.diag_region_summary = Some(summary);
+        let ctx_region = match (&best_id, best_rtt) {
+            (Some(id), Some(ms)) => format!("{id} ({ms}ms)"),
+            (Some(id), None) => id.clone(),
+            (None, _) => String::new(),
+        };
+        diag::update_context(|ctx| {
+            ctx.region = ctx_region;
+        });
+        update_realm_net_header();
+        if buckets == 0 {
+            diag::emit_stderr(diag::Category::Net, diag::Level::Info, "realm regions cleared");
+        } else if let (Some(id), Some(ms)) = (&best_id, best_rtt) {
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Info,
+                &format!("realm regions loaded: count={buckets} best={id} rtt_ms={ms}"),
+            );
+        } else {
+            diag::emit_stderr(
+                diag::Category::Net,
+                diag::Level::Info,
+                &format!("realm regions loaded: count={buckets} best=pending"),
+            );
+        }
+    }
+
     fn show_play_regions(&self) -> bool {
         self.select.tcpip.is_none()
             && self.select.roster() == RosterTab::Online
@@ -672,11 +834,16 @@ impl Frontend {
     }
 
     pub fn reply(&mut self, r: Reply) {
-        let Some(r) = login::reply(self, r) else { return }; // A sign-in under way
+        let Some(r) = login::reply(self, r) else {
+            self.sync_diag_screen();
+            return;
+        }; // A sign-in under way
         if self.screen == Screen::Closed {
+            self.sync_diag_screen();
             return;
         }
         self.apply_reply(r);
+        self.sync_diag_screen();
     }
 
     fn apply_reply(&mut self, r: Reply) {
@@ -801,6 +968,7 @@ impl Frontend {
             }
             Reply::Closed(reason, cause) => {
                 eprintln!("d2r-client realm: the session closed on the {:?} screen ({cause:?}): {reason:?}", self.screen);
+                let prev_diag_screen = self.diag_screen;
                 *self = Self {
                     screen: Screen::Closed,
                     warlock: self.warlock.disconnected(),
@@ -811,8 +979,10 @@ impl Frontend {
                     busy: false,
                     notice: Some(Modal::message(reason)),
                     exit: self.exit,
+                    diag_screen: prev_diag_screen,
                     ..Self::default()
                 };
+                self.sync_diag_screen();
             }
             Reply::Chat(lines) => {
                 self.chat.extend(lines);
@@ -842,6 +1012,7 @@ impl Frontend {
                 if self.select.tcpip.is_some() {
                     self.clear_regions();
                 } else {
+                    self.record_diag_regions(&regions);
                     self.regions = regions;
                     self.apply_online_regions();
                 }
@@ -937,6 +1108,7 @@ impl Frontend {
                 self.refreshed = self.now;
             }
         }
+        self.sync_diag_screen();
     }
 
     fn play_character(&self, name: &str) -> Option<(usize, u8)> {
@@ -1153,6 +1325,7 @@ impl Frontend {
             ..CharacterCreate::default()
         };
         self.screen = Screen::Create;
+        self.sync_diag_screen();
     }
 
     fn sync_create_rotw(&mut self, native_realm: bool, rotw: bool) {
@@ -1166,7 +1339,10 @@ impl Frontend {
     pub fn on_create(&mut self, e: CreateEvent) {
         if self.warlock.open() || (self.select.tcpip.is_some() && crate::ruleset::d2r()) { return; }
         match e {
-            CreateEvent::Back => self.screen = Screen::Select,
+            CreateEvent::Back => {
+                self.screen = Screen::Select;
+                self.sync_diag_screen();
+            }
             CreateEvent::Create(mut c) => {
                 if !crate::ruleset::rotw_available() && (c.rotw || c.class == 7) {
                     if c.class == 7 {
@@ -1239,6 +1415,7 @@ impl Frontend {
     pub fn draw(&mut self, ui: &mut Ui<'_>, l: &Layouts, keys: &[TextKey]) {
         self.now += f64::from(ui.input.dt);
         if login::draw(self, ui, keys) {
+            self.sync_diag_screen();
             return; // The sign-in screen
         }
         let notice = self.notice.is_some() || self.queue.is_some() || self.join_wait.is_some() || matches!(self.screen, Screen::Connecting | Screen::Closed);
@@ -1427,6 +1604,7 @@ impl Frontend {
                 self.exit = true;
             }
         }
+        self.sync_diag_screen();
     }
 }
 
@@ -1669,6 +1847,19 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     let friend_auth = (o.server.clone(), classic.clone());
     // Without --server the TCP/IP game: its own worker, character select at once, no sign-in
     let tcpip_game = o.tcpip_game();
+    let server = if tcpip_game { "TCP/IP".to_string() } else { o.server };
+    let gateway_ctx = if tcpip_game { "tcpip".to_owned() } else { diag::redact_text(&server) };
+    diag::update_context(|ctx| {
+        ctx.gateway = gateway_ctx;
+        if tcpip_game {
+            ctx.region.clear();
+        }
+    });
+    update_realm_net_header();
+    let mut diag_logs = crate::ui::live::DiagLogSync::default();
+    if check_dir.is_none() {
+        diag_logs.sync_shared(&overlay.options.store);
+    }
     let login_policy = login::LoginPolicy {
         require_email: o.require_email,
         registration_url: o.registration_url,
@@ -1676,9 +1867,9 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     let (worker, login) = if tcpip_game {
         (Worker::tcpip(o.tcpip.config(), worker::TcpipSaves::Nearby), None)
     } else {
-        login::start_with_policy(&overlay.assets, &o.server, creds, o.create_account, classic, o.login_screen, login_policy.clone())?
+        login::start_with_policy(&overlay.assets, &server, creds, o.create_account, classic, o.login_screen, login_policy.clone())?
     };
-    let front = if tcpip_game {
+    let mut front = if tcpip_game {
         let mut front = Frontend::tcpip_from_settings(&overlay.options.store);
         if crate::ruleset::d2r() {
             front.warlock = warlock_dialog::State::bound(crate::ruleset::d2r_profile());
@@ -1693,11 +1884,11 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
         let allow_save = check_dir.is_none()
             || std::env::var_os(d2r_ui::options::store::file::DIR_ENV).is_some_and(|d| !d.is_empty());
         if allow_save && let Some(dir) = d2r_ui::options::store::file::settings_dir() {
-            front.bind_region_store(dir, &o.server);
+            front.bind_region_store(dir, &server);
         }
         front
     };
-    let server = if tcpip_game { "TCP/IP".to_string() } else { o.server };
+    front.sync_diag_screen();
     if let Some(dir) = check_dir {
         return check(&dir, overlay, &layouts, worker, friend_auth, front.login, o.refusals).map(|()| false);
     }
@@ -1705,7 +1896,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     let sounds = Some(crate::item_sounds::ItemSounds::open());
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, login_policy, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), next_frame: None, error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
+    let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, login_policy, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), next_frame: None, error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(), diag_logs,
         #[cfg(d2r_world_host)]
         stage: stage::StageState::new(),
         #[cfg(d2r_world_host)]
@@ -2149,6 +2340,7 @@ struct App {
     cinema: cinema::Host,
     /// The start-up logo movie (`viewer.intro_video`, `ui::intro`)
     intro: crate::ui::intro::Movie,
+    diag_logs: crate::ui::live::DiagLogSync,
     /// the 3D stage under character select and create (world builds)
     #[cfg(d2r_world_host)]
     stage: stage::StageState,
@@ -2523,6 +2715,7 @@ impl App {
                     self.front.login = Some(login);
                     self.front.screen = Screen::Connecting;
                     self.front.notice = None;
+                    self.front.sync_diag_screen();
                 }
                 Err(e) => self.error = Some(e),
             }
@@ -2760,6 +2953,7 @@ impl App {
         }
         let (sound, music, _) = self.overlay.audio_state();
         crate::ui::audio::apply(sound, music, &self.overlay.options.store);
+        self.diag_logs.sync_shared(&self.overlay.options.store);
         self.ui_tx.frame(&out.sounds);
         self.cinema.finish_frame(fullscreen, cinema_event, &mut self.input, &mut self.front.notice);
         let next_fullscreen = self.cinema.covers_screen();
@@ -5628,5 +5822,110 @@ mod tests {
         assert_eq!(state.redraws, 10);
         assert!(!crate::ui::intro::realm_advance(&mut crate::ui::intro::Movie::none(), false));
         assert!(!crate::ui::intro::realm_advance(&mut crate::ui::intro::Movie::none(), true));
+    }
+
+    #[test]
+    fn diag_screen_and_regions_debounce_repeated_state() {
+        let mut f = Frontend::default();
+        assert_eq!(f.diag_screen, None);
+        f.sync_diag_screen();
+        assert_eq!(f.diag_screen, Some(DiagScreen::Connecting));
+        f.sync_diag_screen();
+        assert_eq!(f.diag_screen, Some(DiagScreen::Connecting));
+
+        f.screen = Screen::Select;
+        f.sync_diag_screen();
+        assert_eq!(f.diag_screen, Some(DiagScreen::Select));
+
+        let regions = vec![
+            RegionOption::auto(),
+            RegionOption {
+                id: Some("eu-west".into()),
+                label: "EU West".into(),
+                rtt_ms: Some(42),
+                player_hosted: false,
+                host_name: String::new(),
+                free_seats: 16,
+            },
+            RegionOption {
+                id: Some("us-east".into()),
+                label: "US East".into(),
+                rtt_ms: Some(19),
+                player_hosted: false,
+                host_name: String::new(),
+                free_seats: 32,
+            },
+        ];
+        f.reply(Reply::Regions(regions.clone()));
+        assert_eq!(f.diag_region_summary, Some((2, Some("us-east".into()), Some(19))));
+        f.reply(Reply::Regions(regions));
+        assert_eq!(f.diag_region_summary, Some((2, Some("us-east".into()), Some(19))));
+
+        f.reply(Reply::Closed("connection lost".into(), worker::CloseCause::Connection));
+        assert_eq!(f.diag_screen, Some(DiagScreen::Closed));
+        assert_eq!(f.diag_region_summary, None);
+    }
+
+    #[test]
+    fn realm_diag_sync_enables_net_log_before_game_window_and_closes_on_disable() {
+        use std::sync::{Arc, Mutex, OnceLock, RwLock};
+        use d2r_ui::options::store;
+
+        static REALM_DIAG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _serial = REALM_DIAG_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!("d2r-realm-diag-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                diag::net_log::set_enabled(false);
+                diag::perf_log::set_enabled(false);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        diag::net_log::set_enabled(false);
+        diag::perf_log::set_enabled(false);
+
+        let before_settings_dir = diag::settings_dir();
+        let mut ctx = diag::Context::default();
+        ctx.version = "0.1.0".to_owned();
+        ctx.os_arch = "linux/x86_64".to_owned();
+        ctx.features = "world,quic".to_owned();
+        ctx.gateway = "realm.example".to_owned();
+        ctx.region = "us-east (19ms)".to_owned();
+        ctx.settings_dir = "~/.d2r-client".to_owned();
+        diag::net_log::set_header(format_realm_net_header(&ctx, "quic-only"));
+
+        let mut startup_store = store::Store::memory();
+        startup_store.set(store::gameplay::ids::NETWORK_LOG, true.into());
+        crate::ui::live::sync_diag_options_store_in(&startup_store, &dir);
+        assert!(diag::net_log::is_enabled(), "startup sync must enable net_log before any game window opens");
+        diag::net_log::write_line("realm dial started".to_owned());
+        diag::net_log::flush();
+
+        let shared: store::Shared = Arc::new(RwLock::new(startup_store));
+        let mut realm_sync = crate::ui::live::DiagLogSync::default();
+        realm_sync.sync_shared_in(&shared, &dir);
+        assert!(diag::net_log::is_enabled());
+
+        shared.write().unwrap().set(store::gameplay::ids::NETWORK_LOG, false.into());
+        realm_sync.sync_shared_in(&shared, &dir);
+        assert!(!diag::net_log::is_enabled(), "toggling OFF in realm options must disable net_log");
+
+        let net_log_path = dir.join("net-log.txt");
+        let body = std::fs::read_to_string(&net_log_path).unwrap();
+        assert!(
+            body.starts_with("# SESSION version=0.1.0 os=linux/x86_64 features=world,quic transport=quic-only gateway=realm.example region=us-east (19ms) settings=~/.d2r-client\n"),
+            "{body}"
+        );
+        assert!(body.contains("realm dial started"), "{body}");
+
+        let moved = dir.join("net-log-closed.txt");
+        std::fs::rename(&net_log_path, &moved).expect("disabling net_log must close file handle immediately");
+        assert_eq!(diag::settings_dir(), before_settings_dir);
     }
 }
