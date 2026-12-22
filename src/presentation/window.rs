@@ -3450,8 +3450,8 @@ pub(crate) fn fit_initial_window(window: &Window) {
 }
 
 /// The world packet projection has an exact 16:9 aspect and a 4096-pixel extent limit.
-#[cfg(any(target_os = "windows", feature = "world"))]
-fn packet_extent_at_most([width, height]: [u32; 2]) -> Option<[u32; 2]> {
+#[cfg(any(target_os = "windows", feature = "world", test))]
+pub(crate) fn packet_extent_at_most([width, height]: [u32; 2]) -> Option<[u32; 2]> {
     let units = (width / 16).min(height / 9).min(4096 / 16);
     (units != 0).then_some([16 * units, 9 * units])
 }

@@ -31,7 +31,7 @@ use std::thread::JoinHandle;
 mod gateway_stage_tests;
 
 #[path = "stage_fit.rs"]
-mod stage_fit;
+pub(super) mod stage_fit;
 
 use d2r_render::display_capture::FramePresenter;
 use d2r_render::world_host::frontend::{Camera, FrontendScene, LobbyCapture, LobbyFrame, StageSpec};
@@ -449,6 +449,14 @@ impl StageState {
 
     fn start_open(&mut self, looks: &[Look], extent: [u32; 2],
         ticket: Option<(leased_open::StageOpen, Reservation)>) -> Result<(), String> {
+        let established = d2r_render::world_host::extent::OUTPUT_EXTENT
+            .get()
+            .map(|_| d2r_render::world_host::extent::ext());
+        let extent = super::resolve_stage_open_extent(
+            extent,
+            established,
+            d2r_render::world_host::extent::rebase_extent,
+        );
         let refused = ticket.as_ref().map(|(open, _)| open.cancellation());
         let (live, worn) = live_roster(looks);
         let roster = roster(looks);
@@ -942,6 +950,7 @@ impl BenchStage {
         let acts = specs.iter().map(|spec| spec.act).collect();
         let ticket = gpu.reserve(retained, Host::Stage)?;
         let serial = ticket.cancellation().scene_serial();
+        let extent = super::stage_packet_extent(extent);
         let scene = FrontendScene::open_leased(root, crate::presentation::WORLD_BACKEND, extent, &specs, ticket)?;
         Ok(Self { scene, serial, shots, acts, present: FramePresenter::default(), class: looks.first().map(|l| l.class), preloaded: false })
     }

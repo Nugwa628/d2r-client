@@ -1861,6 +1861,35 @@ fn configure_new_surface(surface: &wgpu::Surface<'_>, device: &wgpu::Device, con
     ok
 }
 
+#[cfg(any(d2r_world_host, test))]
+const MIN_STAGE_PACKET_EXTENT: [u32; 2] = [16, 9];
+
+#[cfg(any(d2r_world_host, test))]
+fn stage_packet_extent(window: [u32; 2]) -> [u32; 2] {
+    crate::presentation::window::packet_extent_at_most(window).unwrap_or(MIN_STAGE_PACKET_EXTENT)
+}
+
+#[cfg(any(d2r_world_host, test))]
+fn resolve_stage_open_extent(
+    window: [u32; 2],
+    established: Option<[u32; 2]>,
+    rebase: impl FnOnce([u32; 2]) -> bool,
+) -> [u32; 2] {
+    let wanted = stage_packet_extent(window);
+    match established {
+        Some(prev) if prev != wanted => {
+            if rebase(wanted) { wanted } else { prev }
+        }
+        _ => wanted,
+    }
+}
+
+#[cfg(any(d2r_world_host, test))]
+fn stage_swapchain_extent(window: [u32; 2], max_dim: u32) -> [u32; 2] {
+    let (w, h) = (window[0].max(1), window[1].max(1));
+    if max_dim == 0 { [w, h] } else { [w.min(max_dim), h.min(max_dim)] }
+}
+
 impl Gfx {
     /// True when the swap chain may be asked for a texture. A surface whose first configuration lost
     /// the submit race is configured again here; until that holds the frame is skipped and another one requested.
@@ -1913,9 +1942,7 @@ impl Gfx {
         Ok(Self { window, window_state, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
     }
 
-    /// The window on the 3D stage's device (`stage`; the game window's `Gfx::with_world` rule): the
-    /// surface adapter must be the stage device's, the swap chain takes the display route's format at the stage's
-    /// extent, with COPY_DST for the copy route.
+    /// The window on the 3D stage's device (`stage`; native swapchain extent with `stage_fit` cover pass when needed).
     #[cfg(d2r_world_host)]
     fn with_stage(window: Arc<Window>, stage: &stage::StageState, extent: [u32; 2],
         lease: Option<&leased_open::Borrow>,
@@ -1948,7 +1975,8 @@ impl Gfx {
         if let Some(refusal) = plan.refusal {
             return Err(format!("the stage frame cannot be shown on this surface: {refusal:?}"));
         }
-        let mut config = surface.get_default_config(&adapter, plan.extent[0], plan.extent[1]).ok_or("the window surface does not support the stage adapter")?;
+        let swap_ext = stage_swapchain_extent(plan.extent, device.limits().max_texture_dimension_2d);
+        let mut config = surface.get_default_config(&adapter, swap_ext[0], swap_ext[1]).ok_or("the window surface does not support the stage adapter")?;
         config.format = plan.choice.format;
         config.color_space = plan.choice.color_space;
         if plan.route == Some(display_hdr::PresentRoute::Copy) {
@@ -2178,7 +2206,7 @@ impl App {
             Err(error) => { self.error = Some(error.into()); return; }
         };
         if matches!(self.front.screen, Screen::Select | Screen::Lobby) {
-            let extent = [g.config.width, g.config.height];
+            let extent = stage_packet_extent([g.config.width, g.config.height]);
             // Character select shows the selected character's act first (an idle stage only reads it).
             if self.front.screen == Screen::Select {
                 self.stage.first_shown(self.front.select_stage_input().and_then(|(_, act)| act));
@@ -4846,5 +4874,113 @@ mod tests {
         assert!(online.show_play_regions());
         assert_eq!(online.lobby.regions, regions);
         assert_eq!(online.play_difficulty.regions, regions);
+    }
+
+    #[test]
+    fn stage_packet_extent_snaps_non_16_9_and_oversized_extents() {
+        let assert_valid_16_9 = |e: [u32; 2]| {
+            assert!(e[0] >= 1 && e[0] <= 4096 && e[1] >= 1 && e[1] <= 4096, "bounds {e:?}");
+            assert_eq!(u64::from(e[0]) * 1080, 1920 * u64::from(e[1]), "exact 16:9 {e:?}");
+        };
+
+        for exact in [[1600, 900], [1920, 1080], [2560, 1440], [3840, 2160]] {
+            let got = stage_packet_extent(exact);
+            assert_eq!(got, exact);
+            assert_valid_16_9(got);
+        }
+
+        for (raw, expected) in [
+            ([2560, 1369], [2432, 1368]),
+            ([2560, 1352], [2400, 1350]),
+            ([1920, 1200], [1920, 1080]),
+            ([2560, 1600], [2560, 1440]),
+            ([1280, 800], [1280, 720]),
+            ([3440, 1440], [2560, 1440]),
+            ([1366, 768], [1360, 765]),
+            ([5120, 2880], [4096, 2304]),
+            ([5120, 2160], [3840, 2160]),
+        ] {
+            let got = stage_packet_extent(raw);
+            assert_eq!(got, expected, "raw {raw:?}");
+            assert!(got[0] <= raw[0] && got[1] <= raw[1], "fit within {raw:?}: {got:?}");
+            assert_valid_16_9(got);
+        }
+
+        for tiny in [[0, 0], [1, 1], [10, 10], [15, 9], [16, 8]] {
+            let got = stage_packet_extent(tiny);
+            assert_eq!(got, [16, 9], "tiny {tiny:?}");
+            assert_valid_16_9(got);
+        }
+    }
+
+    #[test]
+    fn resolve_stage_open_extent_rebases_or_keeps_established() {
+        let mut rebased = Vec::new();
+        assert_eq!(
+            resolve_stage_open_extent([2560, 1369], None, |e| { rebased.push(e); true }),
+            [2432, 1368]
+        );
+        assert!(rebased.is_empty());
+
+        assert_eq!(
+            resolve_stage_open_extent([2560, 1369], Some([2432, 1368]), |e| { rebased.push(e); true }),
+            [2432, 1368]
+        );
+        assert!(rebased.is_empty());
+
+        assert_eq!(
+            resolve_stage_open_extent([3440, 1440], Some([1600, 900]), |e| { rebased.push(e); true }),
+            [2560, 1440]
+        );
+        assert_eq!(rebased, [[2560, 1440]]);
+
+        assert_eq!(
+            resolve_stage_open_extent([3440, 1440], Some([1600, 900]), |_| false),
+            [1600, 900]
+        );
+    }
+
+    #[test]
+    fn stage_swapchain_extent_preserves_native_window_and_clamps_limits() {
+        for native in [[2560, 1369], [1920, 1200], [3440, 1440], [1366, 768], [5120, 2880], [5120, 2160]] {
+            assert_eq!(stage_swapchain_extent(native, 16384), native);
+        }
+        assert_eq!(stage_swapchain_extent([0, 0], 16384), [1, 1]);
+        assert_eq!(stage_swapchain_extent([5120, 2880], 4096), [4096, 2880]);
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn stage_fit_cover_handles_snapped_stage_against_native_swapchains() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+
+        for swap in [[1920, 1200], [2560, 1600], [1280, 800]] {
+            let stage = stage_packet_extent(swap);
+            let (off, scale) = stage::stage_fit::cover(stage, swap);
+            assert!(near(scale[1], 1.0) && near(off[1], 0.0), "16:10 {swap:?}: {off:?} {scale:?}");
+            assert!(near(scale[0], 0.9) && near(off[0], 0.05), "16:10 {swap:?}: {off:?} {scale:?}");
+        }
+
+        let (off, scale) = stage::stage_fit::cover(stage_packet_extent([3440, 1440]), [3440, 1440]);
+        let expected_y = 2560.0 / 3440.0;
+        assert!(near(scale[0], 1.0) && near(off[0], 0.0), "21:9 {off:?} {scale:?}");
+        assert!(near(scale[1], expected_y) && near(off[1], (1.0 - expected_y) / 2.0), "21:9 {off:?} {scale:?}");
+
+        let (off, scale) = stage::stage_fit::cover(stage_packet_extent([2560, 1369]), [2560, 1369]);
+        let expected_y = (1369.0 / 2560.0) / (1368.0 / 2432.0);
+        assert!(near(scale[0], 1.0) && near(off[0], 0.0), "max2560 {off:?} {scale:?}");
+        assert!(near(scale[1], expected_y) && near(off[1], (1.0 - expected_y) / 2.0), "max2560 {off:?} {scale:?}");
+
+        let (off, scale) = stage::stage_fit::cover(stage_packet_extent([5120, 2880]), [5120, 2880]);
+        assert!(near(off[0], 0.0) && near(off[1], 0.0) && near(scale[0], 1.0) && near(scale[1], 1.0));
+
+        let (off, scale) = stage::stage_fit::cover(stage_packet_extent([5120, 2160]), [5120, 2160]);
+        assert!(near(scale[0], 1.0) && near(off[0], 0.0) && near(scale[1], 0.75) && near(off[1], 0.125));
+
+        for swap in [[1366, 768], [0, 0], [1, 1], [10, 10]] {
+            let (off, scale) = stage::stage_fit::cover(stage_packet_extent(swap), swap);
+            assert!(off.iter().chain(&scale).all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0), "{swap:?}: {off:?} {scale:?}");
+            assert!(near(off[0] * 2.0 + scale[0], 1.0) && near(off[1] * 2.0 + scale[1], 1.0), "{swap:?}: {off:?} {scale:?}");
+        }
     }
 }
