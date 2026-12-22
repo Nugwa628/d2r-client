@@ -10,7 +10,7 @@ use super::{Cmd, Frontend, Reply};
 
 #[derive(Default)]
 pub struct LobbyExt {
-    /// the channel's other members, in the server's order
+    /// the channel's members, in the server's order
     pub members: Vec<LobbyMember>,
     /// the right click since the last frame, in pixels
     pub right_click: Option<[f32; 2]>,

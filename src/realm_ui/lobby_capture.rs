@@ -54,7 +54,7 @@ pub fn views(front: &Frontend) -> Option<(usize, Vec<View<'_>>)> {
                 (None, Some(name)) => Who::Own(name),
                 (None, None) => return None,
                 (Some(user), _) => {
-                    let member = front.lobby_ext.members.iter().find(|x| &x.user == user)?;
+                    let member = front.lobby_ext.members.iter().find(|x| x.user.eq_ignore_ascii_case(user))?;
                     Who::Member { user: member.user.as_str(), statstring: &member.statstring }
                 }
             };
@@ -162,6 +162,124 @@ mod tests {
         f.lobby_ext.members.retain(|m| m.user != "Member3");
         let (_, requests) = views(&f).unwrap();
         assert_eq!(requests.iter().map(|r| r.view).collect::<Vec<_>>(), [0, 1, 2, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn solo_local_player_renders_both_main_and_strip_member_views() {
+        use crate::realm_ui::worker::LobbyWorker;
+        use d2_bnet::bncs_server::{ChatEvent, chat_event as ev};
+        use d2_bnet::statstring::{CharacterSummary, FLAG_EXPANSION, encode_character, parse_chat};
+        use d2_bnet::wire::CBytes;
+        use d2r_ui::frontend::stage3d::CLASSES;
+
+        let summary = CharacterSummary {
+            class: 1,
+            level: 25,
+            flags: FLAG_EXPANSION,
+            appearance: [2; 11],
+            colors: [4; 11],
+            ..Default::default()
+        };
+        let raw = [b"PX2DLocal D2,Liz,".as_slice(), &encode_character(&summary, 1).unwrap().0].concat();
+
+        let mut worker = LobbyWorker::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.event(&ChatEvent { event_id: ev::CHANNEL, flags: 0, ping: 0, ip_address: 0, account_number: 0, registration_authority: 0, username: String::new(), text: CBytes(b"Diablo II".to_vec()) });
+        worker.event(&ChatEvent { event_id: ev::SHOW_USER, flags: 0, ping: 0, ip_address: 0, account_number: 0, registration_authority: 0, username: "Liz*acct".into(), text: CBytes(raw.clone()) });
+        worker.flush(&tx);
+
+        let mut f = Frontend::default();
+        f.screen = Screen::Lobby;
+        f.rows = vec![(CharacterRow { name: "Liz".into(), class: 1, level: 25, expansion: true, ..CharacterRow::default() }, 2)];
+        f.chosen = Some(0);
+        f.reply(rx.try_recv().expect("members reply"));
+        assert_eq!(f.lobby_ext.members.len(), 1);
+
+        let r = |x: f32| Rect { x, y: 10., w: 20., h: 30. };
+        f.lobby.members.capture_split = Some(4);
+        f.lobby.members.figures = vec![
+            Figure { view: 0, rect: r(0.), user: None },
+            Figure { view: 1, rect: r(100.), user: Some("Liz*acct".into()) },
+        ];
+
+        let (split, v) = views(&f).expect("both main and strip views");
+        assert_eq!((split, v.len()), (4, 2));
+        assert_eq!(v[0], View { view: 0, rect: [0., 10., 20., 30.], who: Who::Own("Liz") });
+        assert_eq!(v[1], View { view: 1, rect: [100., 10., 20., 30.], who: Who::Member { user: "Liz*acct", statstring: raw.as_slice() } });
+        let Who::Member { statstring, .. } = v[1].who else { panic!("expected member view") };
+        let parsed = parse_chat(statstring).and_then(|c| c.summary).expect("valid own chat statstring");
+        assert_eq!(CLASSES.get(usize::from(parsed.class)).copied(), Some("Sorceress"));
+        assert_eq!((parsed.level, parsed.appearance, parsed.colors), (25, summary.appearance, summary.colors));
+    }
+
+    #[test]
+    fn multi_player_channel_views_map_own_classic_expansion_and_warlock() {
+        use crate::realm_ui::worker::LobbyWorker;
+        use d2_bnet::bncs_server::{ChatEvent, chat_event as ev};
+        use d2_bnet::statstring::{CharacterSummary, FLAG_EXPANSION, FLAG_HARDCORE, encode_character, encode_character_d2r, parse_chat};
+        use d2_bnet::wire::CBytes;
+        use d2r_ui::frontend::stage3d::CLASSES;
+
+        let make_event = |id: u32, user: &str, raw: Vec<u8>| ChatEvent {
+            event_id: id,
+            flags: 0,
+            ping: 0,
+            ip_address: 0,
+            account_number: 0,
+            registration_authority: 0,
+            username: user.into(),
+            text: CBytes(raw),
+        };
+        let encode = |tag: &str, name: &str, class: u8, level: u8, flags: u16, d2r: bool| {
+            let summary = CharacterSummary { class, level, flags, appearance: [class + 1; 11], colors: [class + 2; 11], ..Default::default() };
+            let blob = if d2r { encode_character_d2r(&summary, 1).unwrap() } else { encode_character(&summary, 1).unwrap() };
+            [format!("{tag}Local D2,{name},").as_bytes(), &blob.0].concat()
+        };
+
+        let specs = [
+            ("OwnHero*me", "OwnHero", 3u8, "Paladin", 45u8, FLAG_EXPANSION, encode("PX2D", "OwnHero", 3, 45, FLAG_EXPANSION, false)),
+            ("ClassicZon*cls", "ClassicZon", 0u8, "Amazon", 60u8, FLAG_HARDCORE, encode("VD2D", "ClassicZon", 0, 60, FLAG_HARDCORE, false)),
+            ("ExpDruid*exp", "ExpDruid", 5u8, "Druid", 85u8, FLAG_EXPANSION, encode("PX2D", "ExpDruid", 5, 85, FLAG_EXPANSION, false)),
+            ("RotwLock*rotw", "RotwLock", 7u8, "Warlock", 90u8, FLAG_EXPANSION | 0x2000, encode("PX2D", "RotwLock", 7, 90, FLAG_EXPANSION | 0x2000, true)),
+        ];
+
+        let mut worker = LobbyWorker::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        worker.event(&make_event(ev::CHANNEL, "", b"Diablo II".to_vec()));
+        for (user, _, _, _, _, _, raw) in &specs {
+            worker.event(&make_event(ev::SHOW_USER, user, raw.clone()));
+        }
+        worker.flush(&tx);
+
+        let mut f = Frontend::default();
+        f.screen = Screen::Lobby;
+        f.rows = vec![(CharacterRow { name: "OwnHero".into(), class: 3, level: 45, expansion: true, ..CharacterRow::default() }, 2)];
+        f.chosen = Some(0);
+        f.reply(rx.try_recv().expect("members reply"));
+
+        f.lobby.members.capture_split = Some(9);
+        f.lobby.members.figures.push(Figure { view: 0, rect: Rect { x: 0., y: 0., w: 50., h: 80. }, user: None });
+        for (idx, (user, _, _, _, _, _, _)) in specs.iter().enumerate() {
+            let view = idx + 1;
+            f.lobby.members.figures.push(Figure {
+                view,
+                rect: Rect { x: view as f32 * 60., y: 100., w: 40., h: 60. },
+                user: Some((*user).into()),
+            });
+        }
+
+        let (split, got) = views(&f).expect("lobby capture views");
+        assert_eq!((split, got.len()), (9, 5));
+        assert_eq!(got[0], View { view: 0, rect: [0., 0., 50., 80.], who: Who::Own("OwnHero") });
+        for (idx, (user, _, class, class_name, level, flags, raw)) in specs.iter().enumerate() {
+            let view = &got[idx + 1];
+            assert_eq!(view.view, idx + 1);
+            assert_eq!(view.who, Who::Member { user, statstring: raw.as_slice() });
+            let Who::Member { statstring, .. } = view.who else { panic!("expected member view") };
+            let parsed = parse_chat(statstring).and_then(|c| c.summary).expect("parsed statstring");
+            assert_eq!((parsed.class, parsed.level, parsed.flags), (*class, *level, *flags));
+            assert_eq!(CLASSES.get(usize::from(parsed.class)).copied(), Some(*class_name));
+        }
     }
 
     #[test]

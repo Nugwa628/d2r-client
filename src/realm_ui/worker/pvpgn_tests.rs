@@ -291,13 +291,15 @@ fn a_pvpgn_realm_that_closes_mcp_during_the_game_returns_to_the_lobby() {
     let mut later = Vec::new();
     assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose and enter chat").is_none());
 
-    // The channel list (EID_SHOWUSER): the own character is in the chat users; the lobby's member strip lists the
-    // other users (the own character is the main figurine, view 0).
+    // EID_SHOWUSER lists all channel members (including the local player) in server order.
     let got: Vec<Reply> = replies.try_iter().collect();
     let users = got.iter().rev().find_map(|r| match r { Reply::Users(u) => Some(u.clone()), _ => None }).expect("a user list");
     assert_eq!(users, [OWN, OTHER], "the channel lists the own character and the other user");
     let members = got.iter().rev().find_map(|r| match r { Reply::Lobby(LobbyReply::Members(m)) => Some(m.clone()), _ => None }).expect("members");
-    assert_eq!(members.iter().map(|m| (m.character.as_str(), m.class, m.level)).collect::<Vec<_>>(), [("Pala", Some(3), 40)]);
+    assert_eq!(
+        members.iter().map(|m| (m.character.as_str(), m.class, m.level)).collect::<Vec<_>>(),
+        [("PleaseWork", Some(1), 1), ("Pala", Some(3), 40)]
+    );
     let looks = got.iter().rev().find_map(|r| match r { Reply::Looks(l) => Some(l.clone()), _ => None }).expect("looks");
     assert!(looks.iter().any(|l| l.name == "PleaseWork" && l.class == 1 && l.appearance == [0xFF; 11]), "{looks:?}");
 

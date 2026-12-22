@@ -49,6 +49,8 @@ pub(super) use tcpip::Saves as TcpipSaves;
 #[path = "lobby_worker.rs"]
 mod lobby_worker; // Lobby members, Join filter, ranks
 pub use lobby_worker::{LobbyCmd, LobbyReply};
+#[cfg(test)]
+pub(super) use lobby_worker::LobbyWorker;
 
 /// The roster size the realm list asks for (the d2r-realm launcher's `LIST_CAPACITY`).
 pub const LIST_CAPACITY: u32 = 16;
@@ -1486,7 +1488,7 @@ impl Realm {
         let mut lines = Vec::new();
         let users_before = self.users.clone();
         for e in events {
-            self.lobby.event(&e, self.bncs.unique_name());
+            self.lobby.event(&e);
             let (who, text) = (e.username.clone(), e.text());
             match e.event_id {
                 ev::TALK => lines.push(ChatLine::Talk { who, text }),
