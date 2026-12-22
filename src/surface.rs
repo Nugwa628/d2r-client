@@ -152,10 +152,27 @@ pub(crate) fn acquire_scope_for(recover: bool, healthy: bool, recovering: bool, 
     }
 }
 
-/// Optional swapchain frame latency override (`D2R_FRAME_LATENCY=1..=3`), falling back to `default`.
-pub fn frame_latency(default: u32) -> u32 {
+fn frame_latency_env() -> Option<&'static str> {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    frame_latency_for(ENV.get_or_init(|| std::env::var("D2R_FRAME_LATENCY").ok()).as_deref(), default)
+    ENV.get_or_init(|| std::env::var("D2R_FRAME_LATENCY").ok()).as_deref()
+}
+
+/// Requests at least `3` (`min_image_count = 4`, driver-clamped by `wgpu-core`) on Wayland because fullscreen direct scanout holds both the scanned-out and queued atomic-flip buffers (2 buffers), avoiding swapchain starvation and enabling CPU/GPU pipelining.
+pub(crate) fn default_frame_latency(is_wayland: bool, default: u32) -> u32 {
+    if is_wayland { default.max(3) } else { default }
+}
+
+pub(crate) fn frame_latency_for_platform(env: Option<&str>, is_wayland: bool, default: u32) -> u32 {
+    frame_latency_for(env, default_frame_latency(is_wayland, default))
+}
+
+/// Resolves `D2R_FRAME_LATENCY` (1..=3) for `window`, using the Wayland-aware default latency when unset.
+pub fn frame_latency_for_window(window: &winit::window::Window, default: u32) -> u32 {
+    frame_latency_for_platform(
+        frame_latency_env(),
+        crate::display::is_wayland_window(window),
+        default,
+    )
 }
 
 pub(crate) fn frame_latency_for(env: Option<&str>, default: u32) -> u32 {
@@ -263,6 +280,27 @@ mod loss_tests {
         assert_eq!(super::frame_latency_for(Some("0"), 2), 1);
         assert_eq!(super::frame_latency_for(Some("8"), 2), 3);
         assert_eq!(super::frame_latency_for(Some("bad"), 2), 2);
+    }
+
+    #[test]
+    fn wayland_frame_latency_defaults_to_three_and_honors_override() {
+        assert_eq!(super::default_frame_latency(false, 2), 2);
+        assert_eq!(super::default_frame_latency(true, 2), 3);
+        assert_eq!(super::default_frame_latency(true, 1), 3);
+        assert_eq!(super::frame_latency_for_platform(None, false, 2), 2);
+        assert_eq!(super::frame_latency_for_platform(None, false, 0), 1);
+        assert_eq!(super::frame_latency_for_platform(None, true, 2), 3);
+        assert_eq!(super::frame_latency_for_platform(None, true, 1), 3);
+        assert_eq!(super::frame_latency_for_platform(Some(""), true, 2), 3);
+        assert_eq!(super::frame_latency_for_platform(Some(""), false, 2), 2);
+        assert_eq!(super::frame_latency_for_platform(Some("1"), true, 2), 1);
+        assert_eq!(super::frame_latency_for_platform(Some("2"), true, 2), 2);
+        assert_eq!(super::frame_latency_for_platform(Some(" 2 "), true, 2), 2);
+        assert_eq!(super::frame_latency_for_platform(Some("3"), true, 2), 3);
+        assert_eq!(super::frame_latency_for_platform(Some("9"), true, 2), 3);
+        assert_eq!(super::frame_latency_for_platform(Some("0"), true, 2), 1);
+        assert_eq!(super::frame_latency_for_platform(Some("invalid"), true, 2), 3);
+        assert_eq!(super::frame_latency_for_platform(Some("invalid"), false, 2), 2);
     }
 
     #[test]

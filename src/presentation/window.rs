@@ -3999,6 +3999,10 @@ fn handle_acquire_failure(
             }
             trace::skipped("acquire timeout");
             if ui.trace_presses { ui.trace_skipped_hold(press_trace::HeldResult::AcquireTimeout, input_ready, focus::window_focused(&g.window)); }
+            *surface_occluded = true;
+            *next_frame = Some(Instant::now() + OCCLUDED_RETRY);
+            #[cfg(feature = "world")]
+            d2r_render::world_limits::heartbeat_waiting();
             Ok(())
         }
         wgpu::CurrentSurfaceTexture::Occluded => {
@@ -5015,7 +5019,7 @@ impl App {
         trace::mark(trace::Mark::Submitted);
         let t_ui_gpu = ui_frame_trace_now();
         let peer_extent_matches = [frame.texture.width(), frame.texture.height()] == [w, h];
-        g.window.pre_present_notify();
+        crate::display::pre_present_notify(&g.window, focus::window_focused(&g.window));
         g.queue.present(frame);
         let t_present = ui_frame_trace_now();
         #[cfg(d2r_world_host)]
@@ -10580,12 +10584,12 @@ impl Gfx {
             }))?;
         // The ui pass writes the sheets' stored RGBA as it is (straight alpha, no sRGB encode), as in
         // the viewer, which presents Rgba8Unorm. Prefer a UNORM format; else the first the surface offers.
-        let formats = surface.get_capabilities(adapter).formats;
-        if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| formats.contains(f)) {
+        let caps = surface.get_capabilities(adapter);
+        if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| caps.formats.contains(f)) {
             config.format = f;
         }
-        config.present_mode = wgpu::PresentMode::Fifo;
-        config.desired_maximum_frame_latency = crate::surface::frame_latency(config.desired_maximum_frame_latency);
+        config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
+        config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
         config.usage |= crate::ui::recorder::SURFACE_USAGE; // The recorder copies the swap image
         surface.configure(&device, &config);
         trace::step("Gfx::new surface configured", t0);
@@ -10679,7 +10683,9 @@ impl App {
         if period.is_zero() {
             self.next_frame = None;
             g.window.request_redraw();
-            return clamp(Some(now));
+            let focused = focus::window_focused(&g.window);
+            let wayland_throttled = crate::display::is_wayland_frame_throttled(&g.window, focused);
+            return clamp(crate::display::zero_period_deadline(now, wayland_throttled));
         }
         let next = advance_frame_deadline(deadline, now, period);
         self.next_frame = Some(next);

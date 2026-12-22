@@ -1063,7 +1063,7 @@ fn draw_loading(app: &mut App, game: WitnessGame) {
     }));
     gfx.renderer.encode(&gfx.device, &gfx.queue, &mut encoder, &view, &list, app.overlay.glyphs(), w, h);
     gfx.queue.submit([encoder.finish()]);
-    gfx.window.pre_present_notify();
+    crate::display::pre_present_notify(&gfx.window, gfx.window_state.has_focus());
     gfx.queue.present(frame);
     if let Some(trace) = app.witness.as_mut() {
         trace.mark(&gfx.window, Some(game), "loading_presented", json!({"present_returned": true}));

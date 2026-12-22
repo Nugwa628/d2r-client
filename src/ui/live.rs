@@ -370,13 +370,21 @@ pub fn uncapped_redraw_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_UNCAPPED_REDRAW").map_or(true, |v| v.trim() != "0"))
 }
 
-fn present_mode_env() -> Option<&'static str> {
-    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    MODE.get_or_init(|| std::env::var("D2R_CLIENT_PRESENT_MODE").ok()).as_deref()
+fn present_mode_overridden() -> bool {
+    crate::display::present_mode_override().is_some()
 }
 
-fn present_mode_overridden() -> bool {
-    present_mode_env().is_some()
+fn pacing_for_override(
+    refresh: Duration,
+    uncapped_redraw: bool,
+    ov: Option<crate::display::PresentModeOverride>,
+) -> Option<Duration> {
+    let ov = ov?;
+    if uncapped_redraw && (ov.is_uncapped() || ov.is_fifo()) {
+        Some(Duration::ZERO)
+    } else {
+        Some(refresh)
+    }
 }
 
 /// The window's redraw period (module note): `Duration::ZERO` when focused and uncovered (hardware FIFO VSync
@@ -393,36 +401,24 @@ pub fn pacing(refresh: Duration, s: &store::Shared) -> Duration {
 /// When focused and uncovered, returns `Duration::ZERO` even with VSync active (`Fifo`) so DXGI
 /// FIFO VSync paces frames natively without fighting a drifting software timer.
 pub fn pacing_for_focus(refresh: Duration, s: &store::Shared, focused: bool) -> Duration {
-    if !focused && enabled() {
+    let live_on = enabled();
+    if !focused && live_on {
         let (vsync, fg_cap, bg_cap) = crate::display::pacing_settings(s);
         return crate::display::redraw_period(refresh, vsync, fg_cap, bg_cap, false, false);
     }
-    if uncapped_redraw_on()
-        && matches!(
-            present_mode_env().map(str::trim),
-            Some(m) if m.eq_ignore_ascii_case("immediate")
-                || m.eq_ignore_ascii_case("mailbox")
-                || m.eq_ignore_ascii_case("novsync")
-        )
-    {
+    let uncapped = uncapped_redraw_on();
+    let ov = crate::display::present_mode_override();
+    if uncapped && ov.is_some_and(crate::display::PresentModeOverride::is_uncapped) {
         return Duration::ZERO;
     }
-    if !enabled() {
+    if !live_on {
         return refresh;
     }
-    if present_mode_overridden() {
-        return match present_mode_env().map(str::trim) {
-            Some(m)
-                if uncapped_redraw_on()
-                    && (m.eq_ignore_ascii_case("fifo") || m.eq_ignore_ascii_case("vsync")) =>
-            {
-                Duration::ZERO
-            }
-            _ => refresh,
-        };
+    if let Some(paced) = pacing_for_override(refresh, uncapped, ov) {
+        return paced;
     }
     let (vsync, fg_cap, bg_cap) = crate::display::pacing_settings(s);
-    if !uncapped_redraw_on() && vsync {
+    if !uncapped && vsync {
         return refresh;
     }
     if !cfg!(feature = "world") && !vsync {
@@ -649,6 +645,27 @@ mod tests {
         // Unfocused with VSync on and background cap 0 lets hardware VSync pace natively (Duration::ZERO).
         shared.write().unwrap().set(store::display::ids::BACKGROUND_FRAMERATE_CAP, 0.into());
         assert_eq!(super::pacing_for_focus(refresh, &shared, false), Duration::ZERO);
+    }
+
+    #[test]
+    fn present_mode_override_pacing_ignores_empty_and_unknown_values() {
+        use crate::display::PresentModeOverride;
+        use std::time::Duration;
+
+        let refresh = Duration::from_micros(6_944);
+        for raw in [None, Some(""), Some("   "), Some("unknown")] {
+            let parsed = PresentModeOverride::parse(raw);
+            assert_eq!(parsed, None);
+            assert_eq!(super::pacing_for_override(refresh, true, parsed), None);
+            assert_eq!(super::pacing_for_override(refresh, false, parsed), None);
+        }
+
+        for raw in ["immediate", "mailbox", "novsync", "fifo", "vsync"] {
+            let parsed = PresentModeOverride::parse(Some(raw));
+            assert!(parsed.is_some());
+            assert_eq!(super::pacing_for_override(refresh, true, parsed), Some(Duration::ZERO));
+            assert_eq!(super::pacing_for_override(refresh, false, parsed), Some(refresh));
+        }
     }
 
     #[test]

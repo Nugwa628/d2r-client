@@ -61,7 +61,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let screen = if credits { d2r_cinema::open_credits(&overlay.assets)? } else { d2r_cinema::open_cinematics(&overlay.assets)? };
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App { overlay, screen, gfx: None, input: Input::default(), keys: Keys::default(), last: Instant::now(), done: false, error: None };
+    let mut app = App { overlay, screen, gfx: None, input: Input::default(), keys: Keys::default(), last: Instant::now(), next_frame: None, done: false, error: None };
     event_loop.run_app(&mut app)?;
     match app.error {
         Some(e) => Err(e.into()),
@@ -95,11 +95,12 @@ impl Gfx {
             .map_err(|e| format!("graphics device: {e}"))?;
         let size = window.inner_size();
         let mut config = surface.get_default_config(&adapter, size.width.max(1), size.height.max(1)).ok_or("the window surface does not support this adapter")?;
-        let formats = surface.get_capabilities(&adapter).formats;
-        if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| formats.contains(f)) {
+        let caps = surface.get_capabilities(&adapter);
+        if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| caps.formats.contains(f)) {
             config.format = f;
         }
-        config.present_mode = wgpu::PresentMode::Fifo;
+        config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
+        config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
         surface.configure(&device, &config);
         let renderer = d2r_ui::gpu::Renderer::new(&device, &queue, config.format);
         let movie = MoviePass::new(&device, config.format);
@@ -114,6 +115,7 @@ struct App {
     input: Input,
     keys: Keys,
     last: Instant,
+    next_frame: Option<Instant>,
     done: bool,
     error: Option<String>,
 }
@@ -123,7 +125,10 @@ impl App {
         let Some(g) = self.gfx.as_mut() else { return };
         let frame = match g.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                self.next_frame = Some(Instant::now() + crate::display::OCCLUDED_RETRY);
+                return;
+            }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 g.surface.configure(&g.device, &g.config);
                 return;
@@ -156,7 +161,7 @@ impl App {
         g.movie.encode(&g.device, &g.queue, &mut encoder, &view, movie.as_ref(), w, h);
         g.renderer.encode(&g.device, &g.queue, &mut encoder, &view, &out.list, self.overlay.glyphs(), w, h);
         g.queue.submit([encoder.finish()]);
-        g.window.pre_present_notify();
+        crate::display::pre_present_notify(&g.window, g.window.has_focus());
         g.queue.present(frame);
     }
 }
@@ -181,16 +186,24 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
-        }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME));
+        let now = Instant::now();
+        let wait = if let Some(g) = &self.gfx {
+            let (due, next) = crate::display::poll_paced_redraw(&mut self.next_frame, now, FRAME);
+            if due {
+                g.window.request_redraw();
+            }
+            next
+        } else {
+            now + FRAME
+        };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wait));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(s) => {
+                self.next_frame = None;
                 if let Some(g) = self.gfx.as_mut()
                     && s.width > 0
                     && s.height > 0
@@ -202,7 +215,9 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(focused) => {
                 d2r_audio::music::set_window_focused(focused);
-                if !focused {
+                if focused {
+                    self.next_frame = None;
+                } else {
                     self.keys = Keys::default();
                     self.input.down = false;
                 }

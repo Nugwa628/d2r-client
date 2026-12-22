@@ -1,10 +1,12 @@
 //! Display mode transitions, DPI sizing, VSync present-mode selection,
 //! foreground/background framerate cap pacing, and Legacy Video toggle guards.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use d2r_ui::options::store::{self, display as disp_opts, video};
 use winit::dpi::{PhysicalSize, Size};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 /// Default background framerate cap when the window is unfocused but still visible.
@@ -104,46 +106,133 @@ pub fn apply_alt_enter_toggle(
     next
 }
 
-/// Chooses the `wgpu::PresentMode` for a VSync toggle and optional `D2R_CLIENT_PRESENT_MODE`
-/// override, checking `supported` for explicit hardware modes (`Immediate` / `Mailbox`) and
-/// falling back cleanly to `AutoNoVsync` / `Fifo` when unsupported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentModeOverride {
+    Immediate,
+    Mailbox,
+    NoVsync,
+    Fifo,
+}
+
+impl PresentModeOverride {
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).as_deref() {
+            Some("immediate") => Some(Self::Immediate),
+            Some("mailbox") => Some(Self::Mailbox),
+            Some("novsync") => Some(Self::NoVsync),
+            Some("fifo" | "vsync") => Some(Self::Fifo),
+            _ => None,
+        }
+    }
+
+    pub fn is_uncapped(self) -> bool {
+        matches!(self, Self::Immediate | Self::Mailbox | Self::NoVsync)
+    }
+
+    pub fn is_fifo(self) -> bool {
+        matches!(self, Self::Fifo)
+    }
+
+    /// Resolves this override against `supported`, returning `Err(wanted)` if an explicit hardware mode is unavailable.
+    pub fn resolve(self, supported: &[wgpu::PresentMode]) -> Result<wgpu::PresentMode, wgpu::PresentMode> {
+        let wanted = match self {
+            Self::Immediate => wgpu::PresentMode::Immediate,
+            Self::Mailbox => wgpu::PresentMode::Mailbox,
+            Self::NoVsync => wgpu::PresentMode::AutoNoVsync,
+            Self::Fifo => wgpu::PresentMode::Fifo,
+        };
+        if matches!(wanted, wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Fifo) || supported.contains(&wanted) {
+            Ok(wanted)
+        } else {
+            Err(wanted)
+        }
+    }
+}
+
+pub fn present_mode_override() -> Option<PresentModeOverride> {
+    static MODE: OnceLock<Option<PresentModeOverride>> = OnceLock::new();
+    *MODE.get_or_init(|| PresentModeOverride::parse(std::env::var("D2R_CLIENT_PRESENT_MODE").ok().as_deref()))
+}
+
+/// Chooses the `wgpu::PresentMode` for a VSync toggle and optional `D2R_CLIENT_PRESENT_MODE` override, falling back to `Fifo` when an explicit hardware mode is unsupported.
 pub fn select_present_mode(
     vsync: bool,
     env_override: Option<&str>,
     supported: &[wgpu::PresentMode],
 ) -> wgpu::PresentMode {
-    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return match raw.to_ascii_lowercase().as_str() {
-            "immediate" => {
-                if supported.contains(&wgpu::PresentMode::Immediate) {
-                    wgpu::PresentMode::Immediate
-                } else {
-                    wgpu::PresentMode::AutoNoVsync
-                }
+    match PresentModeOverride::parse(env_override) {
+        Some(ov) => ov.resolve(supported).unwrap_or(wgpu::PresentMode::Fifo),
+        None => {
+            if vsync {
+                wgpu::PresentMode::Fifo
+            } else {
+                wgpu::PresentMode::AutoNoVsync
             }
-            "mailbox" => {
-                if supported.contains(&wgpu::PresentMode::Mailbox) {
-                    wgpu::PresentMode::Mailbox
-                } else {
-                    wgpu::PresentMode::AutoNoVsync
-                }
-            }
-            "novsync" => wgpu::PresentMode::AutoNoVsync,
-            "fifo" | "vsync" => wgpu::PresentMode::Fifo,
-            _ => {
-                if vsync {
-                    wgpu::PresentMode::Fifo
-                } else {
-                    wgpu::PresentMode::AutoNoVsync
-                }
-            }
-        };
+        }
     }
-    if vsync {
-        wgpu::PresentMode::Fifo
-    } else {
-        wgpu::PresentMode::AutoNoVsync
+}
+
+/// Chooses the initial `wgpu::PresentMode`, caching `D2R_CLIENT_PRESENT_MODE` once while keeping `vsync = true` tear-free (`Fifo`).
+pub fn initial_present_mode(vsync: bool, supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    match present_mode_override() {
+        Some(ov) => ov.resolve(supported).unwrap_or(wgpu::PresentMode::Fifo),
+        None => {
+            if vsync {
+                wgpu::PresentMode::Fifo
+            } else {
+                wgpu::PresentMode::AutoNoVsync
+            }
+        }
     }
+}
+
+/// Returns `true` when `window` is backed by a native Wayland surface.
+pub fn is_wayland_window(window: &Window) -> bool {
+    window
+        .window_handle()
+        .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)))
+}
+
+fn pre_present_notify_env() -> Option<&'static str> {
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    ENV.get_or_init(|| std::env::var("D2R_PRE_PRESENT_NOTIFY").ok()).as_deref()
+}
+
+/// Enables `Window::pre_present_notify()` via `D2R_PRE_PRESENT_NOTIFY`; on Wayland, skipping it while focused prevents `wl_surface::frame` serialization/30 FPS fullscreen locks and VSync-off throttling, while keeping it when unfocused lets Mutter suspend `wl_callback::done` on minimized/hidden/other-workspace windows where `winit` provides no occlusion signal.
+pub fn should_pre_present_notify(is_wayland: bool, focused: bool, env_override: Option<&str>) -> bool {
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "always") => true,
+        Some("0" | "false" | "off" | "never") => false,
+        _ => !is_wayland || !focused,
+    }
+}
+
+/// Returns whether Wayland `wl_surface::frame` throttling is active for `window` at the current focus state.
+pub fn is_wayland_frame_throttled(window: &Window, focused: bool) -> bool {
+    is_wayland_window(window) && should_pre_present_notify(true, focused, pre_present_notify_env())
+}
+
+/// Invokes `window.pre_present_notify()` when enabled for `window`'s backend, focus state, and environment.
+pub fn pre_present_notify(window: &Window, focused: bool) {
+    if should_pre_present_notify(is_wayland_window(window), focused, pre_present_notify_env()) {
+        window.pre_present_notify();
+    }
+}
+
+/// Maps a zero redraw period to `None` (`ControlFlow::Wait`) when Wayland `wl_surface::frame` gating is active so `winit` sleeps until `wl_callback::done` instead of busy-spinning on `ControlFlow::WaitUntil(now)` with a 0 ms timeout.
+pub fn zero_period_deadline(now: Instant, wayland_frame_throttled: bool) -> Option<Instant> {
+    if wayland_frame_throttled { None } else { Some(now) }
+}
+
+/// Schedules the next paced redraw for `FRAME`-driven loops so `about_to_wait` only calls `request_redraw()` when `now >= next_frame` (avoiding cancelling `WaitUntil` with a ping).
+pub fn poll_paced_redraw(next_frame: &mut Option<Instant>, now: Instant, period: Duration) -> (bool, Instant) {
+    let due = next_frame.unwrap_or(now);
+    if now < due {
+        return (false, due);
+    }
+    let next = now + period;
+    *next_frame = Some(next);
+    (true, next)
 }
 
 /// Effective FPS cap for the current focus state.
@@ -549,7 +638,7 @@ impl CachedWindowState {
 mod tests {
     use super::*;
     use d2r_ui::options::store::{MemBackend, Store, DOC};
-    use wgpu::PresentMode::{AutoNoVsync, Fifo, Immediate, Mailbox};
+    use wgpu::PresentMode::{AutoNoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
 
     #[test]
     fn dpi_physical_size_guards_zero_and_non_finite_inputs() {
@@ -564,20 +653,175 @@ mod tests {
     }
 
     #[test]
+    fn present_mode_override_parse_treats_empty_and_unknown_as_none() {
+        for raw in [None, Some(""), Some("   "), Some("\t\n"), Some("unknown"), Some("auto")] {
+            assert_eq!(PresentModeOverride::parse(raw), None, "expected None for {raw:?}");
+        }
+
+        let imm = PresentModeOverride::parse(Some(" IMMEDIATE ")).unwrap();
+        assert_eq!(imm, PresentModeOverride::Immediate);
+        assert!(imm.is_uncapped());
+        assert!(!imm.is_fifo());
+        assert_eq!(imm.resolve(&[Fifo, Immediate]), Ok(Immediate));
+        assert_eq!(imm.resolve(&[Fifo, Mailbox]), Err(Immediate));
+
+        let mbox = PresentModeOverride::parse(Some(" Mailbox ")).unwrap();
+        assert_eq!(mbox, PresentModeOverride::Mailbox);
+        assert!(mbox.is_uncapped());
+        assert!(!mbox.is_fifo());
+        assert_eq!(mbox.resolve(&[Fifo, Mailbox]), Ok(Mailbox));
+        assert_eq!(mbox.resolve(&[Fifo, Immediate]), Err(Mailbox));
+
+        let novsync = PresentModeOverride::parse(Some(" NoVsync ")).unwrap();
+        assert_eq!(novsync, PresentModeOverride::NoVsync);
+        assert!(novsync.is_uncapped());
+        assert!(!novsync.is_fifo());
+        assert_eq!(novsync.resolve(&[Fifo]), Ok(AutoNoVsync));
+
+        for raw in ["fifo", "vsync", " FIFO ", " VSync "] {
+            let fifo = PresentModeOverride::parse(Some(raw)).unwrap();
+            assert_eq!(fifo, PresentModeOverride::Fifo);
+            assert!(!fifo.is_uncapped());
+            assert!(fifo.is_fifo());
+            assert_eq!(fifo.resolve(&[]), Ok(Fifo));
+        }
+    }
+
+    #[test]
     fn present_mode_selection_handles_vsync_and_supported_overrides() {
         let all = [Fifo, Immediate, Mailbox];
         let fifo_only = [Fifo];
         assert_eq!(select_present_mode(true, None, &all), Fifo);
         assert_eq!(select_present_mode(false, None, &all), AutoNoVsync);
         assert_eq!(select_present_mode(true, Some("mailbox"), &all), Mailbox);
-        assert_eq!(select_present_mode(true, Some("mailbox"), &fifo_only), AutoNoVsync);
+        assert_eq!(select_present_mode(true, Some("mailbox"), &fifo_only), Fifo);
+        assert_eq!(select_present_mode(false, Some("mailbox"), &fifo_only), Fifo);
         assert_eq!(select_present_mode(true, Some("immediate"), &all), Immediate);
-        assert_eq!(select_present_mode(true, Some("immediate"), &fifo_only), AutoNoVsync);
+        assert_eq!(select_present_mode(true, Some("immediate"), &fifo_only), Fifo);
+        assert_eq!(select_present_mode(false, Some("immediate"), &fifo_only), Fifo);
         assert_eq!(select_present_mode(false, Some("fifo"), &all), Fifo);
         assert_eq!(select_present_mode(false, Some("vsync"), &all), Fifo);
         assert_eq!(select_present_mode(true, Some("novsync"), &all), AutoNoVsync);
-        assert_eq!(select_present_mode(true, Some("unknown"), &all), Fifo);
-        assert_eq!(select_present_mode(false, Some("unknown"), &all), AutoNoVsync);
+        for unset in ["", "   ", "unknown"] {
+            assert_eq!(select_present_mode(true, Some(unset), &all), Fifo);
+            assert_eq!(select_present_mode(false, Some(unset), &all), AutoNoVsync);
+        }
+    }
+
+    #[test]
+    fn pre_present_notify_skips_wayland_by_default_and_honors_env_override() {
+        assert!(!should_pre_present_notify(true, true, None));
+        assert!(should_pre_present_notify(true, false, None));
+        assert!(should_pre_present_notify(false, true, None));
+        assert!(should_pre_present_notify(false, false, None));
+
+        for truthy in ["1", "true", "on", "always", "  TRUE ", " Always\t", "On"] {
+            for (wayland, focused) in [(true, true), (true, false), (false, true), (false, false)] {
+                assert!(
+                    should_pre_present_notify(wayland, focused, Some(truthy)),
+                    "expected true for wayland={wayland} focused={focused} env={truthy:?}"
+                );
+            }
+        }
+
+        for falsy in ["0", "false", "off", "never", " 0 ", " False\n", "OFF", " Never "] {
+            for (wayland, focused) in [(true, true), (true, false), (false, true), (false, false)] {
+                assert!(
+                    !should_pre_present_notify(wayland, focused, Some(falsy)),
+                    "expected false for wayland={wayland} focused={focused} env={falsy:?}"
+                );
+            }
+        }
+
+        for unknown in ["", "   ", "auto", "unknown"] {
+            assert!(!should_pre_present_notify(true, true, Some(unknown)));
+            assert!(should_pre_present_notify(true, false, Some(unknown)));
+            assert!(should_pre_present_notify(false, true, Some(unknown)));
+            assert!(should_pre_present_notify(false, false, Some(unknown)));
+        }
+    }
+
+    #[test]
+    fn zero_period_deadline_waits_when_wayland_frame_throttled() {
+        let now = Instant::now();
+        assert_eq!(zero_period_deadline(now, true), None);
+        assert_eq!(zero_period_deadline(now, false), Some(now));
+    }
+
+    #[test]
+    fn poll_paced_redraw_suppresses_early_wakeup_and_respects_backoff() {
+        let t0 = Instant::now();
+        let period = Duration::from_millis(16);
+        let mut next_frame = None;
+
+        assert_eq!(poll_paced_redraw(&mut next_frame, t0, period), (true, t0 + period));
+        assert_eq!(next_frame, Some(t0 + period));
+
+        assert_eq!(
+            poll_paced_redraw(&mut next_frame, t0 + Duration::from_millis(5), period),
+            (false, t0 + period)
+        );
+        assert_eq!(next_frame, Some(t0 + period));
+
+        assert_eq!(
+            poll_paced_redraw(&mut next_frame, t0 + period, period),
+            (true, t0 + period * 2)
+        );
+        assert_eq!(next_frame, Some(t0 + period * 2));
+
+        let retry_at = t0 + OCCLUDED_RETRY;
+        next_frame = Some(retry_at);
+        assert_eq!(
+            poll_paced_redraw(&mut next_frame, t0 + Duration::from_millis(100), period),
+            (false, retry_at)
+        );
+        assert_eq!(next_frame, Some(retry_at));
+        assert_eq!(
+            poll_paced_redraw(&mut next_frame, retry_at, period),
+            (true, retry_at + period)
+        );
+        assert_eq!(next_frame, Some(retry_at + period));
+    }
+
+    #[test]
+    fn select_present_mode_preserves_tear_free_vsync_across_platform_capabilities() {
+        let wayland_basic = [Fifo, Mailbox];
+        let wayland_relaxed = [Fifo, FifoRelaxed, Mailbox];
+        let x11 = [Fifo, FifoRelaxed, Mailbox, Immediate];
+        let windows_dx12 = [Fifo, Immediate];
+        let fifo_only = [Fifo];
+
+        for caps in [
+            wayland_basic.as_slice(),
+            wayland_relaxed.as_slice(),
+            x11.as_slice(),
+            windows_dx12.as_slice(),
+            fifo_only.as_slice(),
+        ] {
+            let mode = select_present_mode(true, None, caps);
+            assert_eq!(mode, Fifo);
+            assert_ne!(mode, FifoRelaxed);
+            assert_ne!(mode, Immediate);
+            for unset in ["", "   ", "unknown"] {
+                assert_eq!(select_present_mode(true, Some(unset), caps), Fifo);
+                assert_eq!(select_present_mode(false, Some(unset), caps), AutoNoVsync);
+            }
+            assert_eq!(select_present_mode(false, None, caps), AutoNoVsync);
+            assert_eq!(select_present_mode(false, Some("fifo"), caps), Fifo);
+            assert_eq!(select_present_mode(false, Some("vsync"), caps), Fifo);
+            assert_eq!(select_present_mode(true, Some("novsync"), caps), AutoNoVsync);
+        }
+
+        assert_eq!(select_present_mode(true, Some("mailbox"), &wayland_basic), Mailbox);
+        assert_eq!(select_present_mode(true, Some("immediate"), &wayland_basic), Fifo);
+        assert_eq!(select_present_mode(true, Some(" Mailbox "), &wayland_relaxed), Mailbox);
+        assert_eq!(select_present_mode(true, Some("immediate"), &wayland_relaxed), Fifo);
+        assert_eq!(select_present_mode(true, Some("mailbox"), &x11), Mailbox);
+        assert_eq!(select_present_mode(true, Some(" IMMEDIATE "), &x11), Immediate);
+        assert_eq!(select_present_mode(true, Some("mailbox"), &windows_dx12), Fifo);
+        assert_eq!(select_present_mode(true, Some("immediate"), &windows_dx12), Immediate);
+        assert_eq!(select_present_mode(true, Some("mailbox"), &fifo_only), Fifo);
+        assert_eq!(select_present_mode(true, Some("immediate"), &fifo_only), Fifo);
     }
 
     #[test]

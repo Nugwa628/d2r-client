@@ -1598,7 +1598,7 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
     let sounds = Some(crate::item_sounds::ItemSounds::open());
     let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, login_policy, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
+    let mut app = App { intro: crate::ui::intro::start_intro(&overlay.options.store), server, login_policy, worker, overlay, layouts, front, gfx: None, input: Pointer::default(), keys: Vec::new(), shift: false, last: Instant::now(), next_frame: None, error: None, ui_tx, ui_rx, sounds, character_scene_audio: Default::default(), class_select_audio: Default::default(), cinema: Default::default(),
         #[cfg(d2r_world_host)]
         stage: stage::StageState::new(),
         #[cfg(d2r_world_host)]
@@ -1921,15 +1921,16 @@ impl Gfx {
         let window_state = crate::display::CachedWindowState::from_window(&window);
         let size = window_state.inner_size();
         let mut config = surface.get_default_config(adapter, size.width.max(1), size.height.max(1)).ok_or("the window surface does not support this adapter")?;
-        let formats = surface.get_capabilities(adapter).formats;
-        if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| formats.contains(f)) {
+        let caps = surface.get_capabilities(adapter);
+        if let Some(f) = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().find(|f| caps.formats.contains(f)) {
             config.format = f;
         }
         #[cfg(d2r_world_host)]
-        if realm_loop::enabled() && surface.get_capabilities(adapter).usages.contains(wgpu::TextureUsages::COPY_SRC) {
+        if realm_loop::enabled() && caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
-        config.present_mode = wgpu::PresentMode::Fifo;
+        config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
+        config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
         let configured = configure_new_surface(&surface, &device, &config, false);
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
         Ok(Self { window, window_state, surface, device, queue, config, renderer, cinema_pass: None, configured, loss: None })
@@ -1978,7 +1979,8 @@ impl Gfx {
         if realm_loop::enabled() && caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
-        config.present_mode = wgpu::PresentMode::Fifo;
+        config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
+        config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
         let configured = configure_new_surface(&surface, &device, &config, true);
         let window_state = crate::display::CachedWindowState::from_window(&window);
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, crate::ui::hud::next_device_epoch()); // The window device epoch keys the UI texture cache
@@ -1998,6 +2000,7 @@ struct App {
     keys: Vec<TextKey>,
     shift: bool,
     last: Instant,
+    next_frame: Option<Instant>,
     #[cfg(not(d2r_world_host))]
     child: Option<GameProcess>,
     #[cfg(d2r_world_host)]
@@ -2506,7 +2509,10 @@ impl App {
         let (acquired, acquire_error) = crate::surface::acquire_named(&g.surface, &g.device);
         let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                self.next_frame = Some(Instant::now() + crate::display::OCCLUDED_RETRY);
+                return;
+            }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 g.configured |= crate::surface::configure(&g.surface, &g.device, &g.config);
                 return;
@@ -2550,7 +2556,7 @@ impl App {
         if let Some(path) = self.realm_loop.as_mut().and_then(realm_loop::RealmLoop::take_dump) {
             realm_loop::dump_swapchain_png(&g.device, &g.queue, &frame.texture, &path);
         }
-        g.window.pre_present_notify();
+                crate::display::pre_present_notify(&g.window, g.window_state.has_focus());
                 g.queue.present(frame);
                 #[cfg(d2r_world_host)]
                 note_presented();
@@ -2701,7 +2707,7 @@ impl App {
         if let Some(path) = self.realm_loop.as_mut().and_then(realm_loop::RealmLoop::take_dump) {
             realm_loop::dump_swapchain_png(&g.device, &g.queue, &frame.texture, &path);
         }
-        g.window.pre_present_notify();
+        crate::display::pre_present_notify(&g.window, g.window_state.has_focus());
         g.queue.present(frame);
         #[cfg(d2r_world_host)]
         note_presented();
@@ -2838,13 +2844,18 @@ impl ApplicationHandler<Wake> for App {
         if minimized || self.front.screen == Screen::InGame {
             d2r_render::world_limits::heartbeat_waiting();
         }
-        if let Some(g) = &self.gfx
+        let wait = if let Some(g) = &self.gfx
             && !minimized
         {
-            g.window.request_redraw();
-        }
-        // the worker and the game process are polled: wake at the frame rate, slower while minimized
-        let wait = Instant::now() + if minimized { Duration::from_millis(250) } else { FRAME };
+            let (due, next) = crate::display::poll_paced_redraw(&mut self.next_frame, now, FRAME);
+            if due {
+                g.window.request_redraw();
+            }
+            next
+        } else {
+            self.next_frame = None;
+            now + Duration::from_millis(250)
+        };
         let wait = recheck_deadline.map_or(wait, |d| wait.min(d));
         event_loop.set_control_flow(ControlFlow::WaitUntil(wait));
     }
@@ -2887,6 +2898,7 @@ impl ApplicationHandler<Wake> for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(s) => {
+                self.next_frame = None;
                 if let Some(g) = self.gfx.as_mut() {
                     g.window_state.on_resized_event(&g.window, s, Instant::now());
                     if s.width > 0 && s.height > 0 {
@@ -2925,6 +2937,7 @@ impl ApplicationHandler<Wake> for App {
                 self.cinema.focus_lost();
             }
             WindowEvent::Focused(true) => {
+                self.next_frame = None;
                 if let Some(g) = self.gfx.as_mut() {
                     g.window_state.on_focused_event(&g.window, true, Instant::now());
                 }

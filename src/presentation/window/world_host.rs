@@ -2183,26 +2183,27 @@ impl WorldPresentChoice {
     }
 }
 
-fn select_world_present_mode(env_override: Option<&str>, supported: &[wgpu::PresentMode]) -> WorldPresentChoice {
-    let normalized = env_override.map(|v| v.trim().to_ascii_lowercase());
-    let wanted = match normalized.as_deref() {
-        Some("immediate") => wgpu::PresentMode::Immediate,
-        Some("mailbox") => wgpu::PresentMode::Mailbox,
-        Some("novsync") => wgpu::PresentMode::AutoNoVsync,
-        Some("fifo" | "vsync") => wgpu::PresentMode::Fifo,
-        _ => return WorldPresentChoice::Default,
+fn resolve_world_present_mode(
+    ov: Option<crate::display::PresentModeOverride>,
+    supported: &[wgpu::PresentMode],
+) -> WorldPresentChoice {
+    let Some(ov) = ov else {
+        return WorldPresentChoice::Default;
     };
-    if matches!(wanted, wgpu::PresentMode::AutoNoVsync | wgpu::PresentMode::Fifo) || supported.contains(&wanted) {
-        WorldPresentChoice::Override(wanted)
-    } else {
-        WorldPresentChoice::Unsupported(wanted)
+    match ov.resolve(supported) {
+        Ok(mode) => WorldPresentChoice::Override(mode),
+        Err(wanted) => WorldPresentChoice::Unsupported(wanted),
     }
+}
+
+#[cfg(test)]
+fn select_world_present_mode(env_override: Option<&str>, supported: &[wgpu::PresentMode]) -> WorldPresentChoice {
+    resolve_world_present_mode(crate::display::PresentModeOverride::parse(env_override), supported)
 }
 
 /// `D2R_CLIENT_PRESENT_MODE=immediate|mailbox|novsync|fifo|vsync` overrides the world window present mode when offered; unset: `Fifo`.
 fn present_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::PresentMode {
-    let env_override = std::env::var("D2R_CLIENT_PRESENT_MODE").ok();
-    let choice = select_world_present_mode(env_override.as_deref(), &caps.present_modes);
+    let choice = resolve_world_present_mode(crate::display::present_mode_override(), &caps.present_modes);
     match choice {
         WorldPresentChoice::Default => {}
         WorldPresentChoice::Override(wanted) => {
@@ -2465,7 +2466,7 @@ impl Gfx {
                 .ok_or_else(|| PresentationError("the window surface does not support the world adapter".into()))?;
             config.format = plan.choice.format;
             config.color_space = plan.choice.color_space;
-            config.desired_maximum_frame_latency = crate::surface::frame_latency(config.desired_maximum_frame_latency);
+            config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
             if drawn.backend != wgpu::Backend::Dx12 {
                 window.set_resizable(false); // a Vulkan swap chain must match the window (viewer fixed_frame)
             }
