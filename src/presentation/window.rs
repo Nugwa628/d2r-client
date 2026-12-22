@@ -3449,11 +3449,64 @@ pub(crate) fn fit_initial_window(window: &Window) {
     initial_placement::fit_window(window);
 }
 
-/// The world packet projection has an exact 16:9 aspect and a 4096-pixel extent limit.
 #[cfg(any(target_os = "windows", feature = "world", test))]
-pub(crate) fn packet_extent_at_most([width, height]: [u32; 2]) -> Option<[u32; 2]> {
-    let units = (width / 16).min(height / 9).min(4096 / 16);
-    (units != 0).then_some([16 * units, 9 * units])
+#[cfg_attr(all(target_os = "windows", not(feature = "world"), not(test)), allow(dead_code))]
+pub(crate) const RUNTIME_MIN_DIM: u32 = 64;
+#[cfg(any(target_os = "windows", feature = "world", test))]
+#[cfg_attr(all(target_os = "windows", not(feature = "world"), not(test)), allow(dead_code))]
+pub(crate) const RUNTIME_MAX_DIM: u32 = 4096;
+#[cfg(any(target_os = "windows", feature = "world", test))]
+#[cfg_attr(all(target_os = "windows", not(feature = "world"), not(test)), allow(dead_code))]
+pub(crate) const RUNTIME_MAX_PIXELS: u64 = 65535 * 128; // 8_388_480: PPR 1D compute dispatch budget
+#[cfg(any(target_os = "windows", feature = "world", test))]
+#[cfg_attr(all(target_os = "windows", not(feature = "world"), not(test)), allow(dead_code))]
+pub(crate) const RUNTIME_MAX_ASPECT_NUM: u64 = 19;
+#[cfg(any(target_os = "windows", feature = "world", test))]
+#[cfg_attr(all(target_os = "windows", not(feature = "world"), not(test)), allow(dead_code))]
+pub(crate) const RUNTIME_MAX_ASPECT_DEN: u64 = 9; // retail D2R VIGNETTE_CB_Z = 19/9
+
+#[cfg(any(target_os = "windows", feature = "world", test))]
+#[cfg_attr(all(target_os = "windows", not(feature = "world"), not(test)), allow(dead_code))]
+pub(crate) fn runtime_render_extent([width, height]: [u32; 2]) -> Option<[u32; 2]> {
+    if width < RUNTIME_MIN_DIM || height < RUNTIME_MIN_DIM {
+        return None;
+    }
+    let max_dim = u64::from(RUNTIME_MAX_DIM);
+    let (mut w, mut h) = (u64::from(width), u64::from(height));
+    if w * RUNTIME_MAX_ASPECT_DEN > h * RUNTIME_MAX_ASPECT_NUM {
+        w = ((h * RUNTIME_MAX_ASPECT_NUM) / RUNTIME_MAX_ASPECT_DEN).max(1);
+    }
+    if w > max_dim || h > max_dim {
+        if w >= h {
+            h = (((u128::from(h) * u128::from(max_dim) + u128::from(w) / 2) / u128::from(w)) as u64).max(1);
+            w = max_dim;
+        } else {
+            w = (((u128::from(w) * u128::from(max_dim) + u128::from(h) / 2) / u128::from(h)) as u64).max(1);
+            h = max_dim;
+        }
+    }
+    if w * h > RUNTIME_MAX_PIXELS {
+        let scale = (RUNTIME_MAX_PIXELS as f64 / (w as f64 * h as f64)).sqrt();
+        w = ((w as f64 * scale).floor() as u64).clamp(1, max_dim);
+        h = ((h as f64 * scale).floor() as u64).clamp(1, max_dim);
+        while w * h > RUNTIME_MAX_PIXELS {
+            if w >= h && w > 1 {
+                w -= 1;
+            } else if h > 1 {
+                h -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    // Re-enforce the 19:9 cap after rounding/clamping so output is strictly <= 19:9 and idempotent.
+    if w * RUNTIME_MAX_ASPECT_DEN > h * RUNTIME_MAX_ASPECT_NUM {
+        w = (h * RUNTIME_MAX_ASPECT_NUM) / RUNTIME_MAX_ASPECT_DEN;
+    }
+    if w < u64::from(RUNTIME_MIN_DIM) || h < u64::from(RUNTIME_MIN_DIM) {
+        return None;
+    }
+    Some([w as u32, h as u32])
 }
 
 /// The immutable player sample and lane clock used by this synchronous world draw and its picks.

@@ -19,8 +19,8 @@
 //!   (class and appearance components) and loads after the open. A replaced look stays empty until its first
 //!   capture is available. Off: `D2R_CLIENT_LOBBY=0`.
 //! - The other screens keep the cleared frame.
-//! - The scene keeps the extent it opened with (the world host has no resize); after a window resize its frame
-//!   covers the window (aspect kept, centre crop; HOST POLICY, `stage_fit`).
+//! - The scene opens at the window's native render extent (within runtime limits) and live-resizes after a
+//!   window resize settles; when frame and swapchain sizes differ, `stage_fit` presents with centred aspect-contain.
 //! - Off: `D2R_CLIENT_STAGE=0` (the window stays on its own device, UI over the cleared frame, as before).
 //!   Data root: `D2R_CLIENT_WORLD_ROOT` (default `.`), the world window's.
 use std::path::PathBuf;
@@ -154,6 +154,9 @@ struct Opened {
     opened_roster: Vec<RosterEntry>,
     /// The frame after a window resize.
     fit: stage_fit::Fit,
+    extent: [u32; 2],
+    resize_pending: bool,
+    resize_rejected: Option<[u32; 2]>,
     /// loadperf build 8: the roster's (name, MCP class), and the selection the join preload was last started
     /// for (`Some(None)`: character select without a selected character).
     classes: Vec<(String, u8)>,
@@ -488,7 +491,7 @@ impl StageState {
                 }
                 None => (FrontendScene::open(root, crate::presentation::WORLD_BACKEND, extent, &specs).map_err(OpenFailure::Unverified)?, None),
             };
-            Ok(Opened { scene, shots, acts, presented_roster_act: None, create, reserved, fault: None, content_fault: None, select_hero: None, opened_roster: roster.clone(), roster, fit: Default::default(), classes, preloaded: None })
+            Ok(Opened { scene, shots, acts, presented_roster_act: None, create, reserved, fault: None, content_fault: None, select_hero: None, opened_roster: roster.clone(), roster, fit: Default::default(), extent, resize_pending: false, resize_rejected: None, classes, preloaded: None })
         });
         match job {
             Ok(job) => {
@@ -555,6 +558,57 @@ impl StageState {
 
     pub fn is_open(&self) -> bool {
         matches!(self.slot, Slot::Open { .. })
+    }
+
+    pub(super) fn extent(&self) -> Option<[u32; 2]> {
+        let Slot::Open { opened, .. } = &self.slot else { return None };
+        Some(opened.extent)
+    }
+
+    pub(super) fn resize_pending(&self) -> bool {
+        let Slot::Open { opened, .. } = &self.slot else { return false };
+        opened.resize_pending
+    }
+
+    pub(super) fn resize_output(&mut self, want: [u32; 2]) -> d2r_render::world_frame::ResizeOutput {
+        use d2r_render::world_frame::ResizeOutput;
+        let Slot::Open { opened, .. } = &mut self.slot else { return ResizeOutput::Idle };
+        if opened.extent == want {
+            opened.resize_rejected = None;
+            if opened.resize_pending {
+                opened.resize_pending = false;
+                let _ = opened.scene.resize_output(None, &mut |_, _| Ok(()));
+            }
+            return ResizeOutput::Idle;
+        }
+        if opened.resize_rejected == Some(want) {
+            return ResizeOutput::Idle;
+        }
+        let out = opened.scene.resize_output(Some(want), &mut |_, _| Ok(()));
+        match &out {
+            ResizeOutput::Committed(ext) => {
+                eprintln!("d2r-client realm: live stage resize {:?} -> {ext:?}", opened.extent);
+                opened.extent = *ext;
+                opened.resize_pending = false;
+                opened.resize_rejected = None;
+            }
+            ResizeOutput::Pending => {
+                opened.resize_pending = true;
+            }
+            ResizeOutput::Rejected(reason) => {
+                eprintln!("d2r-client realm: live stage resize {:?} -> {want:?} rejected (keeping {:?}): {reason}", opened.extent, opened.extent);
+                opened.resize_pending = false;
+                opened.resize_rejected = Some(want);
+            }
+            ResizeOutput::Unsupported => {
+                opened.resize_pending = false;
+                opened.resize_rejected = Some(want);
+            }
+            ResizeOutput::Idle => {
+                opened.resize_pending = false;
+            }
+        }
+        out
     }
 
     /// The create menu can leave between paints. Its screen owner may report that edge here.
@@ -950,7 +1004,7 @@ impl BenchStage {
         let acts = specs.iter().map(|spec| spec.act).collect();
         let ticket = gpu.reserve(retained, Host::Stage)?;
         let serial = ticket.cancellation().scene_serial();
-        let extent = super::stage_packet_extent(extent);
+        let extent = super::stage_render_extent(extent);
         let scene = FrontendScene::open_leased(root, crate::presentation::WORLD_BACKEND, extent, &specs, ticket)?;
         Ok(Self { scene, serial, shots, acts, present: FramePresenter::default(), class: looks.first().map(|l| l.class), preloaded: false })
     }
