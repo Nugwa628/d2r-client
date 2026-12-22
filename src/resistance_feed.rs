@@ -20,7 +20,7 @@
 //! ([`ResistanceFeed::attack_ratings`], `character_attack`) and their damage ranges ([`ResistanceFeed::attack_damages`],
 //! `character_damage`), computed together under one memo.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use d2r_ui::character_panel::resistance::{Element, ResistanceTotal};
@@ -223,6 +223,11 @@ pub struct ResistanceFeed {
     /// The last local passive rows ([`Self::advanced_totals`]) and their inputs: the stat inputs and the server's
     /// view of each local passive skill.
     passive_memo: Mutex<Option<((StatInputs, Vec<(u16, Instance)>), Vec<(u16, i32)>)>>,
+    skill_desc_memo: Mutex<Option<(SkillDescKey, crate::presentation::skill_desc::SkillDescStats)>>,
+    #[cfg(test)]
+    derived_computes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    skill_desc_builds: std::sync::atomic::AtomicUsize,
     /// The states (with their stat lists) of the other player units, by unit id
     /// ([`Self::unit_state_totals`]).
     others_states: BTreeMap<u32, UnitStates>,
@@ -234,6 +239,7 @@ pub struct ResistanceFeed {
 type Sides = [Option<(u16, SkillLevel)>; 2];
 
 type StatInputs = (u64, u64, BTreeMap<u16, u32>, Option<u8>);
+type SkillDescKey = (StatInputs, Vec<(u16, Instance)>, [Option<u32>; 3]);
 
 /// Both mouse skills' sheet values from one set of inputs: attack ratings and damage ranges (left, right).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -246,11 +252,19 @@ pub struct Hands {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Derived {
     elemental_skill_damage_percent: [Option<i32>; HoverElement::ALL.len()],
+    poison_skill_damage_percent: Option<i32>,
     stat_totals: Vec<(u16, i32)>,
     vendor_discount: Option<i32>,
     defense: Option<i32>,
     vital_maxima: [Option<u32>; 3],
     vital_max_stamina_q8: Option<u32>,
+    skill_desc_joined: bool,
+    skill_desc_accr: BTreeMap<u16, i32>,
+    skill_desc_hidden: BTreeSet<u16>,
+}
+
+fn whole_to_q8(whole: u32) -> i32 {
+    i32::try_from(whole).unwrap_or(i32::MAX).saturating_mul(256)
 }
 
 /// Own items equipped or in the inventory grid, and the socket fillers of those (`Held` for `item_layer`).
@@ -833,9 +847,14 @@ impl ResistanceFeed {
         rows
     }
 
+    fn passive_instances(&self, skills: &LocalSkills) -> Vec<(u16, Instance)> {
+        let Some(hidden) = self.hidden.as_ref() else { return Vec::new() };
+        hidden.local_skills().into_iter().map(|id| (id, instance(skills, id))).collect()
+    }
+
     fn passive_rows(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, skills: &LocalSkills) -> Vec<(u16, i32)> {
         let Some(hidden) = self.hidden.as_ref() else { return Vec::new() };
-        let instances: Vec<(u16, Instance)> = hidden.local_skills().into_iter().map(|id| (id, instance(skills, id))).collect();
+        let instances = self.passive_instances(skills);
         if instances.is_empty() {
             return Vec::new();
         }
@@ -904,6 +923,96 @@ impl ResistanceFeed {
         &self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>,
     ) -> [Option<i32>; HoverElement::ALL.len()] {
         self.derived(attributes, items, class).elemental_skill_damage_percent
+    }
+
+    pub fn poison_skill_damage_percent(
+        &self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>,
+    ) -> Option<i32> {
+        self.derived(attributes, items, class).poison_skill_damage_percent
+    }
+
+    pub fn skill_desc_stats(
+        &self,
+        attributes: &BTreeMap<u16, u32>,
+        items: &LiveItems,
+        class: Option<u8>,
+        skills: &LocalSkills,
+        live_vitals: [Option<u32>; 3],
+    ) -> crate::presentation::skill_desc::SkillDescStats {
+        let instances = self.passive_instances(skills);
+        let items_rev = items.revision();
+        {
+            let memo = self.skill_desc_memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((k, cached)) = memo.as_ref()
+                && k.0.0 == self.revision
+                && k.0.1 == items_rev
+                && k.0.3 == class
+                && k.2 == live_vitals
+                && k.1 == instances
+                && k.0.2 == *attributes
+            {
+                return cached.clone();
+            }
+        }
+        #[cfg(test)]
+        self.skill_desc_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stat_ids = self.items.stat_ids_lower();
+        let base: BTreeMap<u16, i32> = attributes.iter().map(|(&id, &raw)| (id, raw as i32)).collect();
+        let derived = self.derived(attributes, items, class);
+        let stats = if !derived.skill_desc_joined {
+            crate::presentation::skill_desc::SkillDescStats {
+                joined: false,
+                stat_ids,
+                base,
+                accr: BTreeMap::new(),
+                hidden: BTreeSet::new(),
+            }
+        } else {
+            let mut accr = derived.skill_desc_accr;
+            let mut hidden = derived.skill_desc_hidden;
+            for (id, value) in self.passive_rows(attributes, items, class, skills) {
+                if !matches!(id, 7 | 9 | 11) {
+                    accr.insert(id, value);
+                    hidden.remove(&id);
+                }
+            }
+            if !hidden.is_empty()
+                && let Some(ops) = self.all_ops.as_ref()
+            {
+                loop {
+                    let mut added = Vec::new();
+                    for (&src, op) in &ops.stats {
+                        if hidden.contains(&src) {
+                            for &target in &op.targets {
+                                if !hidden.contains(&target) {
+                                    added.push(target);
+                                }
+                            }
+                        }
+                    }
+                    if added.is_empty() {
+                        break;
+                    }
+                    for target in added {
+                        accr.remove(&target);
+                        hidden.insert(target);
+                    }
+                }
+            }
+            for (id, live) in [6u16, 8, 10].into_iter().zip(live_vitals) {
+                if let Some(v) = live {
+                    accr.insert(id, whole_to_q8(v));
+                    hidden.remove(&id);
+                } else if !accr.contains_key(&id) {
+                    hidden.insert(id);
+                }
+            }
+            crate::presentation::skill_desc::SkillDescStats { joined: true, stat_ids, base, accr, hidden }
+        };
+        let key = ((self.revision, items_rev, attributes.clone(), class), instances, live_vitals);
+        let mut memo = self.skill_desc_memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *memo = Some((key, stats.clone()));
+        stats
     }
 
     /// FCR for the local hero's cast presentation, including a known zero.
@@ -1087,7 +1196,125 @@ impl ResistanceFeed {
         Some(Joined { base, states, held, level, hidden, ops, unstamped_worn })
     }
 
+    fn compute_skill_desc_base(
+        &self,
+        attributes: &BTreeMap<u16, u32>,
+        j: &Joined<'_, '_>,
+        stat_totals: &[(u16, i32)],
+        vital_maxima: [Option<u32>; 3],
+        vital_max_stamina_q8: Option<u32>,
+    ) -> (BTreeMap<u16, i32>, BTreeSet<u16>) {
+        let mut accr: BTreeMap<u16, i32> = stat_totals.iter().copied().collect();
+        let mut hidden: BTreeSet<u16> = j.hidden.clone();
+        match item_layer(&j.held, &self.items, j.level, &|_| true) {
+            Layer::Known(all_items) => {
+                let mut candidates: BTreeSet<u16> = attributes.keys().copied().collect();
+                candidates.extend(j.states.iter().map(|s| s.stat));
+                candidates.extend(all_items.iter().map(|s| s.stat));
+                let carried: Vec<u16> = candidates.iter().copied().collect();
+                for s in carried {
+                    if let Some(op) = j.ops.stats.get(&s) {
+                        candidates.extend(op.targets.iter().copied());
+                    }
+                }
+                let to_check: Vec<u16> = candidates
+                    .into_iter()
+                    .filter(|id| !matches!(id, 7 | 9 | 11) && !accr.contains_key(id) && !hidden.contains(id))
+                    .collect();
+                if !to_check.is_empty() {
+                    let sources = Sources {
+                        base: Layer::Known(j.base.clone()),
+                        items: Layer::Known(all_items),
+                        states: Layer::Known(j.states.clone()),
+                        level: j.level,
+                    };
+                    for (id, total) in sources.reduce_stats(Some(j.ops), &to_check) {
+                        match total {
+                            Some(v) => {
+                                accr.insert(id, v);
+                            }
+                            None => {
+                                hidden.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            Layer::Unknown(_) => {
+                if matches!(item_layer(&j.held, &self.items, j.level, &|_| false), Layer::Unknown(_)) {
+                    accr.clear();
+                    hidden.extend(self.items.stat_ids_lower().values().copied());
+                    hidden.extend(attributes.keys().copied());
+                    hidden.extend([6u16, 7, 8, 9, 10, 11]);
+                } else {
+                    let mut candidates: BTreeSet<u16> = attributes.keys().copied().collect();
+                    candidates.extend(j.states.iter().map(|s| s.stat));
+                    candidates.extend(crate::resistance_items::listed_stats(&j.held));
+                    candidates.extend(self.items.base_stat_ids(&j.held));
+                    candidates.extend(self.items.gem_stat_ids().iter().copied());
+                    let equipped_sets = j.held.iter().filter(|h| {
+                        matches!(h.place, Place::Equipped(1..=12))
+                            && h.quality == Some(d2_items::items::ItemQuality::Set)
+                    }).count();
+                    if equipped_sets >= 2 {
+                        for &id in self.items.stat_ids_lower().values() {
+                            if !matches!(id, 6 | 7 | 8 | 9 | 10 | 11) {
+                                candidates.insert(id);
+                            }
+                        }
+                    }
+                    let carried: Vec<u16> = candidates.iter().copied().collect();
+                    for s in carried {
+                        if let Some(op) = j.ops.stats.get(&s) {
+                            candidates.extend(op.targets.iter().copied());
+                        }
+                    }
+                    for id in candidates {
+                        if matches!(id, 7 | 9 | 11) || accr.contains_key(&id) || hidden.contains(&id) {
+                            continue;
+                        }
+                        match character_attack::total(&j.base, &j.states, &j.held, &self.items, j.ops, j.level, id) {
+                            Ok(total) => {
+                                if total != 0 || attributes.contains_key(&id) {
+                                    accr.insert(id, total);
+                                }
+                            }
+                            Err(_) => {
+                                hidden.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let max_vitals = [
+            (7u16, vital_maxima[0].map(whole_to_q8)),
+            (9u16, vital_maxima[1].map(whole_to_q8)),
+            (
+                11u16,
+                vital_max_stamina_q8
+                    .map(|q8| i32::try_from(q8).unwrap_or(i32::MAX))
+                    .or_else(|| vital_maxima[2].map(whole_to_q8)),
+            ),
+        ];
+        for (id, value) in max_vitals {
+            match value {
+                Some(v) => {
+                    accr.insert(id, v);
+                    hidden.remove(&id);
+                }
+                None => {
+                    accr.remove(&id);
+                    hidden.insert(id);
+                }
+            }
+        }
+        (accr, hidden)
+    }
+
     fn compute(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Derived {
+        #[cfg(test)]
+        self.derived_computes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(j) = self.joined_sources(attributes, items, class) else { return Derived::default() };
         const ITEM_REDUCED_PRICES: u16 = 87;
         let requested = self.widths.contains_key(&ITEM_REDUCED_PRICES).then_some(ITEM_REDUCED_PRICES);
@@ -1101,10 +1328,26 @@ impl ResistanceFeed {
                 .filter(|stat| !j.hidden.contains(stat))
                 .and_then(|stat| character_attack::total(&j.base, &j.states, &j.held, &self.items, j.ops, j.level, stat).ok())
         });
+        let poison_skill_damage_percent = self.items.stat_id("passive_pois_mastery")
+            .filter(|stat| !j.hidden.contains(stat))
+            .and_then(|stat| character_attack::total(&j.base, &j.states, &j.held, &self.items, j.ops, j.level, stat).ok());
         let (vital_maxima, vital_max_stamina_q8) = self.vitals_rules.as_ref().map_or(([None; 3], None), |vr| {
             character_stats::vital_maxima(vr, class, &j.base, &j.states, &j.held, &self.items, j.ops, j.level, &j.hidden)
         });
-        Derived { stat_totals, vendor_discount, defense: defense.ok(), elemental_skill_damage_percent, vital_maxima, vital_max_stamina_q8 }
+        let (skill_desc_accr, skill_desc_hidden) =
+            self.compute_skill_desc_base(attributes, &j, &stat_totals, vital_maxima, vital_max_stamina_q8);
+        Derived {
+            stat_totals,
+            vendor_discount,
+            defense: defense.ok(),
+            elemental_skill_damage_percent,
+            poison_skill_damage_percent,
+            vital_maxima,
+            vital_max_stamina_q8,
+            skill_desc_joined: true,
+            skill_desc_accr,
+            skill_desc_hidden,
+        }
     }
 
     fn compute_attack(
@@ -2161,5 +2404,553 @@ MaxLvl	99	99
             equipped.unwrap()[1] > on_cursor.unwrap()[1] * 5,
             "lifting Phase Blade to cursor must drop Attack Damage from weapon ({equipped:?}) to unarmed ({on_cursor:?})"
         );
+    }
+
+    #[test]
+    fn poison_skill_damage_percent_follows_join_sources_and_hidden_guard() {
+        use crate::live_items::{InstanceTail, LiveItem};
+        use d2_items::item_stats::{ItemStat, ItemStats, StatList, StatListKind};
+        use d2_items::items::{ItemAction, ItemFlags, ItemQuality, ItemTail, StatLists};
+
+        const POIS_ISC: &str = "Stat\t*ID\tSigned\tSend Bits\tSend Param Bits\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
+                                level\t12\t0\t7\t\t0\t\t\t\t\t\t\n\
+                                passive_fire_mastery\t329\t1\t9\t\t0\t\t\t\t\t\t\n\
+                                passive_ltng_mastery\t330\t1\t9\t\t0\t\t\t\t\t\t\n\
+                                passive_cold_mastery\t331\t1\t9\t\t0\t\t\t\t\t\t\n\
+                                passive_pois_mastery\t332\t1\t9\t\t0\t\t\t\t\t\t\n";
+        let mut feed = ResistanceFeed::parse(POIS_ISC).unwrap();
+        feed.items = ItemRules::parse(POIS_ISC, |_| None);
+        feed.hidden = Some(HiddenPassives::default());
+        let mut items = LiveItems::new(None);
+        let attributes = BTreeMap::from([(12, 40)]);
+
+        feed.player_assigned(5);
+        assert_eq!(feed.poison_skill_damage_percent(&attributes, &items, Some(2)), None);
+
+        feed.act_loaded();
+        feed.on_state_message(&all_states(5, &[]));
+        assert_eq!(feed.poison_skill_damage_percent(&attributes, &items, Some(2)), Some(0));
+        assert_eq!(feed.elemental_skill_damage_percent(&attributes, &items, Some(2)), [Some(0); 3]);
+
+        feed.on_state_message(&all_states(5, &[(332, 25)]));
+        assert_eq!(feed.poison_skill_damage_percent(&attributes, &items, Some(2)), Some(25));
+
+        let item = LiveItem {
+            id: 1,
+            spawn: 1,
+            code: d2r_assets::item_catalog::ItemCode::from_wire(b"cap "),
+            ear_name: None,
+            ear_owner: None,
+            flags: Some(ItemFlags(ItemFlags::IDENTIFIED)),
+            quality: Some(ItemQuality::Unique),
+            inv_gfx: None,
+            quality_row: d2r_assets::item_catalog::WireRow::NotDecoded,
+            names: d2r_assets::item_catalog::WireNames::Normal,
+            runeword: None,
+            personal_name: None,
+            tail: InstanceTail::Decoded {
+                item_level: 40,
+                sockets_filled: 0,
+                tail: ItemTail { stat_lists: StatLists::Present, ..ItemTail::default() },
+                stats: ItemStats {
+                    lists: vec![StatList {
+                        kind: StatListKind::Base,
+                        stats: vec![ItemStat { id: 332, param: 0, value: 15, val_shift: 0 }],
+                        complete: true,
+                    }],
+                    stop: None,
+                    end_bit: Some(32),
+                    trailing_bits: Some(0),
+                },
+            },
+            compact_gold: d2_items::items::TailField::Absent,
+            compact_quest_difficulty: d2_items::items::TailField::Absent,
+            holder: Holder::Unit { unit_type: PLAYER, unit_id: 5 },
+            place: Place::Equipped(1),
+            last_action: ItemAction::Equip,
+            last_mode: None,
+        };
+        items.insert_for_test(item);
+        assert_eq!(feed.poison_skill_damage_percent(&attributes, &items, Some(2)), Some(40));
+
+        let states = "state\t*ID\tnosend\npois_hidden\t75\t1\n";
+        let skills_txt = "skill\t*Id\tcharclass\tpassivestate\tpassivestat1\taurastate\taurastat1\n\
+                          PoisonPassive\t90\tnec\tpois_hidden\tpassive_pois_mastery\t\t\n";
+        let classes = "Player Class\tCode\nAmazon\tama\nSorceress\tsor\nNecromancer\tnec\n";
+        feed.hidden = Some(HiddenPassives::parse(states, skills_txt, classes, |n| feed.items.stat_id(n)).unwrap());
+        feed.memo = Mutex::default();
+        assert_eq!(feed.poison_skill_damage_percent(&attributes, &items, Some(2)), None);
+        assert_eq!(feed.poison_skill_damage_percent(&attributes, &items, Some(1)), Some(40));
+    }
+
+    #[test]
+    fn skill_desc_stats_exposes_base_accr_mod_vitals_and_hidden_guard() {
+        use crate::live_items::{InstanceTail, LiveItem};
+        use crate::presentation::skill_desc::{SkillDescInputs, SkillDescTable, Unresolved};
+        use d2r_game::skills::Tsv;
+        use d2_items::item_stats::{ItemStat, ItemStats, StatList, StatListKind};
+        use d2_items::items::{ItemAction, ItemFlags, ItemQuality, ItemTail, StatLists};
+
+        const STATS_ISC: &str = "Stat\t*ID\tSigned\tSend Bits\tSend Param Bits\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
+                                 strength\t0\t0\t9\t\t0\t\t\t\t\t\t\n\
+                                 energy\t1\t0\t9\t\t0\t8\t\t\tmaxmana\t\t\n\
+                                 dexterity\t2\t0\t9\t\t0\t\t\t\t\t\t\n\
+                                 vitality\t3\t0\t9\t\t0\t9\t\t\tmaxhp\tmaxstamina\t\n\
+                                 hitpoints\t6\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                 maxhp\t7\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                 mana\t8\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                 maxmana\t9\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                 stamina\t10\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                 maxstamina\t11\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                 level\t12\t0\t7\t\t0\t\t\t\t\t\t\n\
+                                 manarecoverybonus\t27\t1\t9\t\t0\t\t\t\t\t\t\n\
+                                 fireresist\t39\t1\t9\t\t0\t\t\t\t\t\t\n\
+                                 item_maxhp_percent\t76\t0\t9\t\t0\t11\t\t\tmaxhp\t\t\n\
+                                 passive_critical_strike\t336\t0\t9\t\t0\t\t\t\t\t\t\n";
+        const CHARSTATS: &str = "class\tLifePerVitality\tStaminaPerVitality\tManaPerMagic\n\
+                                 Amazon\t12\t4\t6\n\
+                                 Sorceress\t8\t4\t8\n\
+                                 Necromancer\t8\t4\t8\n\
+                                 Paladin\t12\t4\t6\n";
+        let states_txt = "state\t*ID\tnosend\nwarmth\t70\t1\ncriticalstrike\t71\t1\nshrine_skill\t134\t\n";
+        let skills_txt = "skill\t*Id\tcharclass\tskilldesc\tpassivestate\tpassivestat1\tpassivecalc1\tpassiveitype\taurastate\taurastat1\tEType\tParam1\tParam2\n\
+                          Warmth\t37\tsor\twarmth\twarmth\tmanarecoverybonus\tln12\t\t\t\tfire\t30\t12\n\
+                          CritPassive\t9\tsor\tcrit\tcriticalstrike\tpassive_critical_strike\tln12\t\t\t\t\t10\t5\n";
+        let classes_txt = "Player Class\tCode\nAmazon\tama\nSorceress\tsor\nNecromancer\tnec\nPaladin\tpal\n";
+        let skilldesc_txt = "skilldesc\tSkillPage\nwarmth\t1\ncrit\t1\n";
+        let elemtypes_txt = "Elemental Type\tCode\nNone\t\nFire\tfire\n";
+        let experience_txt = "Level\tAmazon\tSorceress\tNecromancer\tPaladin\nMaxLvl\t99\t99\t99\t99\n";
+
+        let mut feed = ResistanceFeed::parse(STATS_ISC).unwrap();
+        feed.items = ItemRules::parse(STATS_ISC, |_| None);
+        feed.vitals_rules = Some(VitalsRules::parse(CHARSTATS).unwrap());
+        let mut hidden = HiddenPassives::parse(states_txt, skills_txt, classes_txt, |n| feed.items.stat_id(n)).unwrap();
+        hidden.add_local(states_txt, skills_txt, skilldesc_txt, elemtypes_txt, experience_txt, classes_txt, |n| feed.items.stat_id(n)).unwrap();
+        feed.hidden = Some(hidden);
+
+        let mut items = LiveItems::new(None);
+        items.insert_for_test(LiveItem {
+            id: 1,
+            spawn: 1,
+            code: d2r_assets::item_catalog::ItemCode::from_wire(b"cap "),
+            ear_name: None,
+            ear_owner: None,
+            flags: Some(ItemFlags(ItemFlags::IDENTIFIED)),
+            quality: Some(ItemQuality::Unique),
+            inv_gfx: None,
+            quality_row: d2r_assets::item_catalog::WireRow::NotDecoded,
+            names: d2r_assets::item_catalog::WireNames::Normal,
+            runeword: None,
+            personal_name: None,
+            tail: InstanceTail::Decoded {
+                item_level: 50,
+                sockets_filled: 0,
+                tail: ItemTail { stat_lists: StatLists::Present, ..ItemTail::default() },
+                stats: ItemStats {
+                    lists: vec![StatList {
+                        kind: StatListKind::Base,
+                        stats: vec![
+                            ItemStat { id: 0, param: 0, value: 25, val_shift: 0 },
+                            ItemStat { id: 3, param: 0, value: 10, val_shift: 0 },
+                            ItemStat { id: 7, param: 0, value: 50, val_shift: 8 },
+                        ],
+                        complete: true,
+                    }],
+                    stop: None,
+                    end_bit: Some(64),
+                    trailing_bits: Some(0),
+                },
+            },
+            compact_gold: d2_items::items::TailField::Absent,
+            compact_quest_difficulty: d2_items::items::TailField::Absent,
+            holder: Holder::Unit { unit_type: PLAYER, unit_id: 5 },
+            place: Place::Equipped(1),
+            last_action: ItemAction::Equip,
+            last_mode: None,
+        });
+
+        let attributes = BTreeMap::from([
+            (0, 100),
+            (1, 20),
+            (3, 100),
+            (6, 300 << 8),
+            (7, 400 << 8),
+            (8, 80 << 8),
+            (9, 120 << 8),
+            (10, 200 << 8),
+            (11, 200 << 8),
+            (12, 50),
+            (39, 20),
+        ]);
+        let table = SkillDescTable::parse(
+            &Tsv::parse(b"skill\t*Id\tskilldesc\nWarmth\t37\twarmth\n"),
+            &Tsv::parse(b"skilldesc\tstr name\nwarmth\twarmth\n"),
+            &Tsv::parse(b"Missile\n"),
+            std::collections::HashMap::new(),
+        );
+        let mut skills = LocalSkills::new();
+        skills.set_player(5, 1);
+        skills.on_packet(&SkillPacket::List { unit_id: 5, entries: vec![SkillEntry { skill: 37, hard: 3 }] });
+
+        feed.player_assigned(5);
+        let pre = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(512), Some(95), Some(180)]);
+        assert!(!pre.joined);
+        assert!(pre.accr.is_empty());
+        assert!(pre.hidden.is_empty());
+        let pre_inputs = SkillDescInputs::confirmed(&skills, [None; 4], Some(50)).unwrap().with_stats(pre);
+        assert_eq!(table.eval_text(&pre_inputs, 37, 3, "stat('dexterity'.accr)"), Err(Unresolved::Stat("dexterity".into())));
+
+        feed.act_loaded();
+        feed.on_state_message(&all_states(5, &[(76, 50), (39, -20)]));
+
+        // Class 3 (Paladin): maxhp = (400 + 50) * 1.5 + 10 * 3 = 705; maxstamina = 200 + 10 * 1 = 210.
+        let pal_stats = feed.skill_desc_stats(&attributes, &items, Some(3), &skills, [Some(512), Some(95), Some(180)]);
+        assert!(pal_stats.joined);
+        assert_eq!(pal_stats.accr.get(&7), Some(&(705 << 8)));
+        assert_eq!(pal_stats.accr.get(&9), Some(&(120 << 8)));
+        assert_eq!(pal_stats.accr.get(&11), Some(&(210 << 8)));
+        assert_eq!(pal_stats.accr.get(&6), Some(&(512 << 8)));
+        assert_eq!(pal_stats.accr.get(&8), Some(&(95 << 8)));
+        assert_eq!(pal_stats.accr.get(&10), Some(&(180 << 8)));
+        let pal_inputs = SkillDescInputs::confirmed(&skills, [None; 4], Some(50)).unwrap().with_stats(pal_stats);
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('strength'.base)"), Ok(100));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('strength'.accr)"), Ok(125));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('strength'.mod)"), Ok(25));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('fireresist'.base)"), Ok(20));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('fireresist'.accr)"), Ok(0));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('fireresist'.mod)"), Ok(-20));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('maxhp'.accr)/256"), Ok(705));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('maxhp'.base)/256"), Ok(400));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('maxhp'.mod)/256"), Ok(305));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('hitpoints'.accr)/256"), Ok(512));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('mana'.accr)/256"), Ok(95));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('stamina'.accr)/256"), Ok(180));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('dexterity'.accr)"), Ok(0));
+        assert_eq!(table.eval_text(&pal_inputs, 37, 3, "stat('dexterity'.mod)"), Ok(0));
+
+        // Class 1 (Sorceress): local passive Warmth (27) resolves to 54 and leaves hidden; unresolved 336 stays hidden.
+        let sor_stats = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(u32::MAX), None, None]);
+        assert_eq!(sor_stats.accr.get(&6), Some(&i32::MAX));
+        assert_eq!(sor_stats.accr.get(&27), Some(&54));
+        assert!(!sor_stats.hidden.contains(&27));
+        assert!(sor_stats.hidden.contains(&336));
+        let sor_inputs = SkillDescInputs::confirmed(&skills, [None; 4], Some(50)).unwrap().with_stats(sor_stats);
+        assert_eq!(table.eval_text(&sor_inputs, 37, 3, "stat('manarecoverybonus'.accr)"), Ok(54));
+        assert_eq!(
+            table.eval_text(&sor_inputs, 37, 3, "stat('passive_critical_strike'.accr)"),
+            Err(Unresolved::Stat("passive_critical_strike".into()))
+        );
+    }
+
+    #[test]
+    fn item_rules_stat_ids_lower_supports_case_insensitive_lookup_and_id_fallback() {
+        let classic_isc = "Stat\tID\tValShift\nStrength\t0\t0\nFireResist\t39\t0\nFallbackRow\t\t0\n";
+        let rules = ItemRules::parse(classic_isc, |_| None);
+        let lower = rules.stat_ids_lower();
+        assert_eq!(lower.get("strength"), Some(&0));
+        assert_eq!(lower.get("fireresist"), Some(&39));
+        assert_eq!(lower.get("fallbackrow"), Some(&2));
+        assert_eq!(rules.stat_id("FireResist"), Some(39));
+
+        let no_id_col = "Stat\tValShift\nAlphaStat\t0\nBetaStat\t8\n";
+        let rules_no_id = ItemRules::parse(no_id_col, |_| None);
+        let lower_no_id = rules_no_id.stat_ids_lower();
+        assert_eq!(lower_no_id.get("alphastat"), Some(&0));
+        assert_eq!(lower_no_id.get("betastat"), Some(&1));
+    }
+
+    #[test]
+    fn skill_desc_stats_marks_unproven_vitals_ops_and_unknown_items_hidden() {
+        use crate::live_items::{InstanceTail, LiveItem};
+        use crate::presentation::skill_desc::{SkillDescInputs, SkillDescTable, Unresolved};
+        use d2r_game::skills::Tsv;
+        use d2_items::item_stats::{ItemStat, ItemStats, StatList, StatListKind};
+        use d2_items::items::{ItemAction, ItemFlags, ItemQuality, ItemTail, StatLists};
+
+        const UNPROVEN_ISC: &str = "Stat\t*ID\tSigned\tSend Bits\tSend Param Bits\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
+                                    strength\t0\t0\t9\t\t0\t\t\t\t\t\t\n\
+                                    energy\t1\t0\t9\t\t0\t8\t\t\tmaxmana\t\t\n\
+                                    dexterity\t2\t0\t9\t\t0\t\t\t\t\t\t\n\
+                                    vitality\t3\t0\t9\t\t0\t9\t\t\tmaxhp\tmaxstamina\t\n\
+                                    hitpoints\t6\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                    maxhp\t7\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                    mana\t8\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                    maxmana\t9\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                    stamina\t10\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                    maxstamina\t11\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                    level\t12\t0\t7\t\t0\t\t\t\t\t\t\n\
+                                    armorclass\t31\t0\t9\t\t0\t\t\t\t\t\t\n\
+                                    fireresist\t39\t1\t9\t\t0\t\t\t\t\t\t\n\
+                                    coldresist\t43\t1\t9\t\t0\t\t\t\t\t\t\n\
+                                    item_armor_perlevel\t214\t0\t9\t\t0\t4\t3\tlevel\tarmorclass\t\t\n\
+                                    item_resist_cold_bytime\t284\t0\t9\t\t0\t6\t\t\tcoldresist\t\t\n";
+        let mut feed = ResistanceFeed::parse(UNPROVEN_ISC).unwrap();
+        feed.items = ItemRules::parse(UNPROVEN_ISC, |_| None);
+        feed.hidden = Some(HiddenPassives::default());
+        feed.player_assigned(5);
+        feed.act_loaded();
+        feed.on_state_message(&all_states(5, &[(214, 8), (284, 5)]));
+
+        let table = SkillDescTable::parse(
+            &Tsv::parse(b"skill\t*Id\tskilldesc\nWarmth\t37\twarmth\n"),
+            &Tsv::parse(b"skilldesc\tstr name\nwarmth\twarmth\n"),
+            &Tsv::parse(b"Missile\n"),
+            std::collections::HashMap::new(),
+        );
+        let mut skills = LocalSkills::new();
+        skills.set_player(5, 3);
+        skills.on_packet(&SkillPacket::List { unit_id: 5, entries: vec![SkillEntry { skill: 37, hard: 1 }] });
+
+        let mut items = LiveItems::new(None);
+        let attributes = BTreeMap::from([
+            (0, 50),
+            (6, 100 << 8),
+            (7, 400 << 8),
+            (9, 120 << 8),
+            (11, 200 << 8),
+            (12, 30),
+            (39, 10),
+            (43, 15),
+        ]);
+
+        // Without vitals_rules, vital maxima are None and must be hidden instead of unboosted base or 0.
+        let stats = feed.skill_desc_stats(&attributes, &items, Some(3), &skills, [Some(250), None, None]);
+        assert!(stats.joined);
+        for id in [7u16, 9, 11] {
+            assert!(!stats.accr.contains_key(&id), "unproven vital max {id} must not be in accr");
+            assert!(stats.hidden.contains(&id), "unproven vital max {id} must be hidden");
+        }
+        assert_eq!(stats.accr.get(&6), Some(&(250 << 8)));
+        assert!(!stats.hidden.contains(&6));
+        assert!(!stats.accr.contains_key(&8) && stats.hidden.contains(&8));
+        assert!(!stats.accr.contains_key(&10) && stats.hidden.contains(&10));
+        assert!(!stats.accr.contains_key(&31) && stats.hidden.contains(&31));
+        assert!(!stats.accr.contains_key(&43) && stats.hidden.contains(&43));
+        assert_eq!(stats.accr.get(&0), Some(&50));
+        assert_eq!(stats.accr.get(&39), Some(&10));
+
+        let inputs = SkillDescInputs::confirmed(&skills, [None; 4], Some(30)).unwrap().with_stats(stats);
+        assert_eq!(table.eval_text(&inputs, 37, 1, "stat('maxhp'.accr)"), Err(Unresolved::Stat("maxhp".into())));
+        assert_eq!(table.eval_text(&inputs, 37, 1, "stat('mana'.accr)"), Err(Unresolved::Stat("mana".into())));
+        assert_eq!(table.eval_text(&inputs, 37, 1, "stat('armorclass'.accr)"), Err(Unresolved::Stat("armorclass".into())));
+        assert_eq!(table.eval_text(&inputs, 37, 1, "stat('coldresist'.accr)"), Err(Unresolved::Stat("coldresist".into())));
+        assert_eq!(table.eval_text(&inputs, 37, 1, "stat('hitpoints'.accr)/256"), Ok(250));
+        assert_eq!(table.eval_text(&inputs, 37, 1, "stat('fireresist'.accr)"), Ok(10));
+        assert_eq!(table.eval_text(&inputs, 37, 1, "stat('dexterity'.accr)"), Ok(0));
+
+        // Providing live_vitals for mana and stamina proves them in ValShift=8 units and clears hidden.
+        let live = feed.skill_desc_stats(&attributes, &items, Some(3), &skills, [Some(250), Some(90), Some(150)]);
+        assert_eq!(live.accr.get(&8), Some(&(90 << 8)));
+        assert_eq!(live.accr.get(&10), Some(&(150 << 8)));
+        assert!(!live.hidden.contains(&8) && !live.hidden.contains(&10));
+
+        // A charm with unreadable activation tables hides only the stat it carries, not unrelated stats.
+        items.insert_for_test(LiveItem {
+            id: 2,
+            spawn: 1,
+            code: d2r_assets::item_catalog::ItemCode::from_wire(b"cm1 "),
+            ear_name: None,
+            ear_owner: None,
+            flags: Some(ItemFlags(ItemFlags::IDENTIFIED)),
+            quality: Some(ItemQuality::Magic),
+            inv_gfx: None,
+            quality_row: d2r_assets::item_catalog::WireRow::NotDecoded,
+            names: d2r_assets::item_catalog::WireNames::Normal,
+            runeword: None,
+            personal_name: None,
+            tail: InstanceTail::Decoded {
+                item_level: 30,
+                sockets_filled: 0,
+                tail: ItemTail { stat_lists: StatLists::Present, ..ItemTail::default() },
+                stats: ItemStats {
+                    lists: vec![StatList {
+                        kind: StatListKind::Base,
+                        stats: vec![ItemStat { id: 39, param: 0, value: 11, val_shift: 0 }],
+                        complete: true,
+                    }],
+                    stop: None,
+                    end_bit: Some(32),
+                    trailing_bits: Some(0),
+                },
+            },
+            compact_gold: d2_items::items::TailField::Absent,
+            compact_quest_difficulty: d2_items::items::TailField::Absent,
+            holder: Holder::Unit { unit_type: PLAYER, unit_id: 5 },
+            place: Place::Bag { x: 0, y: 0 },
+            last_action: ItemAction::PutInContainer,
+            last_mode: None,
+        });
+        let partial = feed.skill_desc_stats(&attributes, &items, Some(3), &skills, [Some(250), None, None]);
+        assert!(!partial.accr.contains_key(&39) && partial.hidden.contains(&39));
+        assert_eq!(partial.accr.get(&0), Some(&50));
+        assert!(!partial.hidden.contains(&0));
+
+        // An equipped item with undecoded stat lists makes every item-dependent stat hidden while live_vitals survive.
+        items.insert_for_test(LiveItem {
+            id: 3,
+            spawn: 1,
+            code: d2r_assets::item_catalog::ItemCode::from_wire(b"cap "),
+            ear_name: None,
+            ear_owner: None,
+            flags: Some(ItemFlags(ItemFlags::IDENTIFIED)),
+            quality: Some(ItemQuality::Unique),
+            inv_gfx: None,
+            quality_row: d2r_assets::item_catalog::WireRow::NotDecoded,
+            names: d2r_assets::item_catalog::WireNames::Normal,
+            runeword: None,
+            personal_name: None,
+            tail: InstanceTail::NotDecoded,
+            compact_gold: d2_items::items::TailField::Absent,
+            compact_quest_difficulty: d2_items::items::TailField::Absent,
+            holder: Holder::Unit { unit_type: PLAYER, unit_id: 5 },
+            place: Place::Equipped(1),
+            last_action: ItemAction::Equip,
+            last_mode: None,
+        });
+        let unknown_items = feed.skill_desc_stats(&attributes, &items, Some(3), &skills, [Some(123), None, None]);
+        for id in [0u16, 2, 7, 8, 9, 10, 11, 31, 39, 43] {
+            assert!(!unknown_items.accr.contains_key(&id), "stat {id} must not be proven with unknown item layer");
+            assert!(unknown_items.hidden.contains(&id), "stat {id} must be hidden with unknown item layer");
+        }
+        assert_eq!(unknown_items.accr.get(&6), Some(&(123 << 8)));
+        assert!(!unknown_items.hidden.contains(&6));
+    }
+
+    #[test]
+    fn skill_desc_stats_memo_hits_and_invalidates_across_inputs() {
+        use crate::live_items::{InstanceTail, LiveItem};
+        use d2_items::item_stats::{ItemStat, ItemStats, StatList, StatListKind};
+        use d2_items::items::{ItemAction, ItemFlags, ItemQuality, ItemTail, StatLists};
+        use std::sync::atomic::Ordering;
+
+        const MEMO_ISC: &str = "Stat\t*ID\tSigned\tSend Bits\tSend Param Bits\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
+                                strength\t0\t0\t9\t\t0\t\t\t\t\t\t\n\
+                                energy\t1\t0\t9\t\t0\t8\t\t\tmaxmana\t\t\n\
+                                vitality\t3\t0\t9\t\t0\t9\t\t\tmaxhp\tmaxstamina\t\n\
+                                hitpoints\t6\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                maxhp\t7\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                mana\t8\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                maxmana\t9\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                stamina\t10\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                maxstamina\t11\t0\t21\t\t8\t\t\t\t\t\t\n\
+                                level\t12\t0\t7\t\t0\t\t\t\t\t\t\n\
+                                manarecoverybonus\t27\t1\t9\t\t0\t\t\t\t\t\t\n\
+                                fireresist\t39\t1\t9\t\t0\t\t\t\t\t\t\n";
+        const CHARSTATS: &str = "class\tLifePerVitality\tStaminaPerVitality\tManaPerMagic\n\
+                                 Amazon\t12\t4\t6\n\
+                                 Sorceress\t8\t4\t8\n";
+        let states_txt = "state\t*ID\tnosend\nwarmth\t70\t1\nshrine_skill\t134\t\n";
+        let skills_txt = "skill\t*Id\tcharclass\tskilldesc\tpassivestate\tpassivestat1\tpassivecalc1\tpassiveitype\taurastate\taurastat1\tEType\tParam1\tParam2\n\
+                          Warmth\t37\tsor\twarmth\twarmth\tmanarecoverybonus\tln12\t\t\t\tfire\t30\t12\n";
+        let classes_txt = "Player Class\tCode\nAmazon\tama\nSorceress\tsor\n";
+        let skilldesc_txt = "skilldesc\tSkillPage\nwarmth\t1\n";
+        let elemtypes_txt = "Elemental Type\tCode\nNone\t\nFire\tfire\n";
+        let experience_txt = "Level\tAmazon\tSorceress\nMaxLvl\t99\t99\n";
+
+        let mut feed = ResistanceFeed::parse(MEMO_ISC).unwrap();
+        feed.items = ItemRules::parse(MEMO_ISC, |_| None);
+        feed.vitals_rules = Some(VitalsRules::parse(CHARSTATS).unwrap());
+        let mut hidden = HiddenPassives::parse(states_txt, skills_txt, classes_txt, |n| feed.items.stat_id(n)).unwrap();
+        hidden.add_local(states_txt, skills_txt, skilldesc_txt, elemtypes_txt, experience_txt, classes_txt, |n| feed.items.stat_id(n)).unwrap();
+        feed.hidden = Some(hidden);
+        feed.player_assigned(5);
+        feed.act_loaded();
+        feed.on_state_message(&all_states(5, &[(39, 10)]));
+
+        let mut items = LiveItems::new(None);
+        let mut attributes = BTreeMap::from([
+            (0, 100),
+            (1, 20),
+            (3, 50),
+            (7, 200 << 8),
+            (9, 100 << 8),
+            (11, 150 << 8),
+            (12, 30),
+        ]);
+        let mut skills = LocalSkills::new();
+        skills.set_player(5, 1);
+        skills.on_packet(&SkillPacket::List { unit_id: 5, entries: vec![SkillEntry { skill: 37, hard: 3 }] });
+
+        let first = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(180), Some(80), Some(140)]);
+        assert_eq!(feed.derived_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 1);
+        assert_eq!(first.accr.get(&0), Some(&100));
+        assert_eq!(first.accr.get(&27), Some(&54));
+        assert_eq!(first.accr.get(&39), Some(&10));
+        assert_eq!(first.accr.get(&6), Some(&(180 << 8)));
+
+        let second = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(180), Some(80), Some(140)]);
+        assert_eq!(second, first);
+        assert_eq!(feed.derived_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 1);
+
+        // Changing only live_vitals reuses Derived without re-running joined_sources or item scans.
+        let vitals_changed = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(150), Some(80), Some(140)]);
+        assert_eq!(vitals_changed.accr.get(&6), Some(&(150 << 8)));
+        assert_eq!(feed.derived_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 2);
+        let vitals_hit = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(150), Some(80), Some(140)]);
+        assert_eq!(vitals_hit, vitals_changed);
+        assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 2);
+
+        // Changing a local passive rank invalidates skill_desc_memo while reusing Derived.
+        skills.on_packet(&SkillPacket::List { unit_id: 5, entries: vec![SkillEntry { skill: 37, hard: 5 }] });
+        let skills_changed = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(150), Some(80), Some(140)]);
+        assert_eq!(skills_changed.accr.get(&27), Some(&78));
+        assert_eq!(feed.derived_computes.load(Ordering::Relaxed), 1);
+        assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 3);
+
+        // Changing attributes, items, or states invalidates both memos.
+        attributes.insert(0, 110);
+        let attrs_changed = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(150), Some(80), Some(140)]);
+        assert_eq!(attrs_changed.accr.get(&0), Some(&110));
+        assert_eq!(feed.derived_computes.load(Ordering::Relaxed), 2);
+        assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 4);
+
+        items.insert_for_test(LiveItem {
+            id: 1,
+            spawn: 1,
+            code: d2r_assets::item_catalog::ItemCode::from_wire(b"cap "),
+            ear_name: None,
+            ear_owner: None,
+            flags: Some(ItemFlags(ItemFlags::IDENTIFIED)),
+            quality: Some(ItemQuality::Unique),
+            inv_gfx: None,
+            quality_row: d2r_assets::item_catalog::WireRow::NotDecoded,
+            names: d2r_assets::item_catalog::WireNames::Normal,
+            runeword: None,
+            personal_name: None,
+            tail: InstanceTail::Decoded {
+                item_level: 30,
+                sockets_filled: 0,
+                tail: ItemTail { stat_lists: StatLists::Present, ..ItemTail::default() },
+                stats: ItemStats {
+                    lists: vec![StatList {
+                        kind: StatListKind::Base,
+                        stats: vec![ItemStat { id: 0, param: 0, value: 25, val_shift: 0 }],
+                        complete: true,
+                    }],
+                    stop: None,
+                    end_bit: Some(32),
+                    trailing_bits: Some(0),
+                },
+            },
+            compact_gold: d2_items::items::TailField::Absent,
+            compact_quest_difficulty: d2_items::items::TailField::Absent,
+            holder: Holder::Unit { unit_type: PLAYER, unit_id: 5 },
+            place: Place::Equipped(1),
+            last_action: ItemAction::Equip,
+            last_mode: None,
+        });
+        let items_changed = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(150), Some(80), Some(140)]);
+        assert_eq!(items_changed.accr.get(&0), Some(&135));
+        assert_eq!(feed.derived_computes.load(Ordering::Relaxed), 3);
+        assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 5);
+
+        feed.on_state_message(&all_states(5, &[(39, 25)]));
+        let states_changed = feed.skill_desc_stats(&attributes, &items, Some(1), &skills, [Some(150), Some(80), Some(140)]);
+        assert_eq!(states_changed.accr.get(&39), Some(&25));
+        assert_eq!(feed.derived_computes.load(Ordering::Relaxed), 4);
+        assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 6);
     }
 }

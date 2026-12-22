@@ -35,6 +35,7 @@
 //! stats targeting it (`character_stats`), so an unknown that touches only other stats does not blank it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use d2r_assets::item_catalog::{WireNames, WireRow};
 use d2r_ui::character_panel::resistance_sources::{Layer, StatValue};
@@ -134,6 +135,7 @@ pub struct ItemRules {
     set_bonus_stats: HashMap<String, BTreeSet<u16>>,
     /// itemstatcost.txt `Stat` name to `*ID` and `ValShift`.
     stats: HashMap<String, (u16, u8)>,
+    stat_ids_lower: Arc<HashMap<String, u16>>,
     /// Every stat a gems.txt mod can write (explicit and implicit targets), for the Advanced Stats candidates.
     gem_stats: BTreeSet<u16>,
 }
@@ -153,6 +155,7 @@ impl Default for ItemRules {
             properties: none(),
             set_bonus_stats: HashMap::new(),
             stats: HashMap::new(),
+            stat_ids_lower: Arc::new(HashMap::new()),
             gem_stats: BTreeSet::new(),
         }
     }
@@ -195,7 +198,9 @@ fn num(row: &[&str], col: usize) -> Result<i32, String> {
 impl ItemRules {
     /// From the installed tables; `read(path)` gives a table's text. `itemstatcost` is the text the feed read.
     pub fn parse(itemstatcost: &str, read: impl Fn(&str) -> Option<String>) -> Self {
-        let mut rules = ItemRules { stats: stat_names(itemstatcost), ..Self::default() };
+        let stats = stat_names(itemstatcost);
+        let stat_ids_lower = Arc::new(stats.iter().map(|(name, &(id, _))| (name.to_ascii_lowercase(), id)).collect());
+        let mut rules = ItemRules { stats, stat_ids_lower, ..Self::default() };
         let texts: Vec<Option<String>> = TABLES.iter().map(|p| read(p)).collect();
         let table = |i: usize| texts[i].as_deref().map(Tsv::parse).ok_or_else(|| format!("{} not read", TABLES[i]));
         rules.bases = (|| -> Result<HashMap<String, BaseRow>, String> {
@@ -304,6 +309,10 @@ impl ItemRules {
     /// itemstatcost.txt `*ID` of stat `name`.
     pub fn stat_id(&self, name: &str) -> Option<u16> {
         self.stats.get(name).map(|t| t.0)
+    }
+
+    pub fn stat_ids_lower(&self) -> Arc<HashMap<String, u16>> {
+        Arc::clone(&self.stat_ids_lower)
     }
 
     /// The item's own stat 67 `velocitypercent` from its armor.txt `speed`
@@ -501,14 +510,22 @@ pub fn listed_stats(held: &[Held]) -> BTreeSet<u16> {
 
 fn stat_names(itemstatcost: &str) -> HashMap<String, (u16, u8)> {
     let t = Tsv::parse(itemstatcost);
-    let (Ok(name), Ok(id)) = (t.col("Stat"), t.col("*ID")) else { return HashMap::new() };
+    let Ok(name) = t.col("Stat") else { return HashMap::new() };
+    let id_col = t.col("*ID").or_else(|_| t.col("ID")).ok();
     let shift = t.col("ValShift").ok();
-    t.rows
-        .iter()
-        .filter_map(|r| {
-            let id = cell(r, id).parse().ok()?;
+    t.records()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            let stat = cell(r, name);
+            if stat.is_empty() {
+                return None;
+            }
+            let id = match id_col.map(|c| cell(r, c)) {
+                Some(v) if !v.is_empty() => v.parse().ok()?,
+                _ => u16::try_from(idx).ok()?,
+            };
             let s = shift.map_or(Some(0), |c| num(r, c).ok().and_then(|v| u8::try_from(v).ok()))?;
-            Some((cell(r, name).to_owned(), (id, s)))
+            Some((stat.to_owned(), (id, s)))
         })
         .collect()
 }

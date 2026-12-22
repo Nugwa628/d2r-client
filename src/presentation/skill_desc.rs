@@ -14,9 +14,7 @@
 //!   calc5..calc10, `pst6`..`ps14` = passivecalc6..14, `m1nm`..`m3xm` = elemental damage min/max for
 //!   `descmissile1..3` with elemental mastery, `miss.rad` = missile `Radius` formula, `pnma`/`pxma`
 //!   "Physical Damage Min/Max (Skill Only)", `pnms`/`pxms` in 256ths.
-//! - Line functions: public documentation, D2R Data Guide `#SkillDesc`: 18 (texta alone), 36 (calca / calcb:
-//!   texta when the result is 1, else textb), 40 (colour code calca, textb into texta), 56 (item quantity into
-//!   texta), 74 (calca), 75 (calca, calcb), 76 (textb, calca), 77 (textb, calca, calcb), 79 (textb, calca / calcb).
+//! - Line functions: classic 1..=73 (except monster-table codes 13, 34, 39, 45) plus D2R 74..=79.
 //! - The tree and bar show desc and dsc2 lines in reverse file order and dsc3 lines in file order. For example,
 //!   Blizzard shows Casting Delay before Duration and Cold Damage before Mana Cost. Fractions display one decimal.
 //!
@@ -27,20 +25,25 @@
 //!   (skilldesc3) at base rank zero. Use red at maximum rank or below `reqlevel`, white otherwise.
 //! - Charged skills show StrSkill117 "(item)" with their charge rank. Truncate fractions to one decimal.
 //!
-//! UNRESOLVED (the line is left out, never guessed): line functions 12, 13, 31, 34, 41, 78 and others not
-//! listed; a formula that reads a character stat (`stat()`), `rand`, a kick skill's physical damage, `sctk`,
-//! an unbalanced formula in the installed data (Inferno Sentry, Summon Defiler), or an unknown rank or mastery input.
+//! UNRESOLVED (the line is left out, never guessed): monster-table line functions (13, 34, 39, 45), unknown
+//! line functions, `rand`, a kick skill's physical damage, `sctk`, an unbalanced formula in the installed data
+//! (Inferno Sentry, Summon Defiler), or an unknown rank, stat, or mastery input.
 
 pub(crate) mod calc;
+mod classic;
+mod damage;
 
-use std::collections::{BTreeMap, HashMap};
+pub use damage::DescDamageSpec;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use calc::Expr;
 use super::skill_hover_damage::{FIRE_WALL, FIRE_WALL_DPS, HardSynergy, fire_wall_synergy};
 use d2r_game::skills::Tsv;
 use d2r_ui::advanced_stats_panel::strings_en;
 use d2r_ui::assets::Files;
-use d2r_ui::item_tooltip::{code_tint, Tint};
+pub(super) use d2r_ui::item_tooltip::{code_tint, Tint};
 use d2_gs::skill_packets::{Effective, HardRank, LocalSkills};
 
 pub const SKILLS: &str = "data/global/excel/skills.txt";
@@ -58,6 +61,31 @@ pub struct DescRank {
     pub effective: Option<u16>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SkillDescStats {
+    pub joined: bool,
+    pub stat_ids: Arc<HashMap<String, u16>>,
+    pub base: BTreeMap<u16, i32>,
+    pub accr: BTreeMap<u16, i32>,
+    pub hidden: BTreeSet<u16>,
+}
+
+impl SkillDescStats {
+    pub fn from_pairs(joined: bool, pairs: &[(&str, i32, i32)]) -> Self {
+        let mut stat_ids = HashMap::with_capacity(pairs.len());
+        let mut base = BTreeMap::new();
+        let mut accr = BTreeMap::new();
+        for &(name, b, a) in pairs {
+            let key = name.to_ascii_lowercase();
+            let next_id = stat_ids.len() as u16;
+            let id = *stat_ids.entry(key).or_insert(next_id);
+            base.insert(id, b);
+            accr.insert(id, a);
+        }
+        Self { joined, stat_ids: Arc::new(stat_ids), base, accr, hidden: BTreeSet::new() }
+    }
+}
+
 /// The confirmed character inputs of the tooltip formulas (a complete skill list: an absent skill is rank 0).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SkillDescInputs {
@@ -66,6 +94,7 @@ pub struct SkillDescInputs {
     pub mastery: [Option<i32>; 4],
     /// The character level (stat 12); None = unknown.
     pub level: Option<u32>,
+    pub stats: SkillDescStats,
 }
 
 impl SkillDescInputs {
@@ -86,19 +115,65 @@ impl SkillDescInputs {
             };
             (id, DescRank { hard, effective })
         }).collect();
-        Some(Self { ranks, mastery, level })
+        Some(Self { ranks, mastery, level, stats: SkillDescStats::default() })
     }
 
-    fn hard_rank(&self, id: u16) -> Option<u8> {
+    pub fn with_stats(mut self, stats: SkillDescStats) -> Self {
+        self.stats = stats;
+        self
+    }
+
+    pub(super) fn hard_rank(&self, id: u16) -> Option<u8> {
         self.ranks.get(&id).map_or(Some(0), |r| r.hard)
     }
 
-    fn hard(&self, id: u16) -> Result<i64, Unresolved> {
+    pub(super) fn hard(&self, id: u16) -> Result<i64, Unresolved> {
         self.hard_rank(id).map(i64::from).ok_or(Unresolved::Rank(id))
     }
 
-    fn effective(&self, id: u16) -> Result<i64, Unresolved> {
+    pub(super) fn effective(&self, id: u16) -> Result<i64, Unresolved> {
         self.ranks.get(&id).map_or(Ok(0), |r| r.effective.map(i64::from).ok_or(Unresolved::Rank(id)))
+    }
+
+    pub(super) fn stat(&self, name: &str, part: &str) -> Result<i64, Unresolved> {
+        let key = name.to_ascii_lowercase();
+        let Some(&id) = self.stats.stat_ids.get(&key) else {
+            return if !self.stats.joined && self.stats.stat_ids.is_empty() {
+                Err(Unresolved::Stat(name.to_owned()))
+            } else {
+                Err(Unresolved::Missing(format!("stat {name}")))
+            };
+        };
+        let base = || -> Result<i64, Unresolved> {
+            if let Some(v) = self.stats.base.get(&id).copied() {
+                Ok(i64::from(v))
+            } else if self.stats.joined && !self.stats.hidden.contains(&id) {
+                Ok(0)
+            } else {
+                Err(Unresolved::Stat(name.to_owned()))
+            }
+        };
+        let accr = || -> Result<i64, Unresolved> {
+            if !self.stats.joined {
+                return Err(Unresolved::Stat(name.to_owned()));
+            }
+            if let Some(v) = self.stats.accr.get(&id).copied() {
+                Ok(i64::from(v))
+            } else if self.stats.hidden.contains(&id) {
+                Err(Unresolved::Stat(name.to_owned()))
+            } else {
+                Ok(0)
+            }
+        };
+        if part.eq_ignore_ascii_case("base") {
+            base()
+        } else if part.eq_ignore_ascii_case("accr") {
+            accr()
+        } else if part.eq_ignore_ascii_case("mod") {
+            Ok(accr()? - base()?)
+        } else {
+            Err(Unresolved::Code(format!("stat('{name}'.{part})")))
+        }
     }
 }
 
@@ -107,83 +182,103 @@ pub(crate) enum Unresolved {
     Rank(u16),
     Mastery(usize),
     Level,
+    Stat(String),
     Code(String),
     Missing(String),
     Depth,
 }
 
 #[derive(Debug, Default)]
-struct Elemental {
-    etype: String,
-    min: i64,
-    min_lev: [i64; 5],
-    max: i64,
-    max_lev: [i64; 5],
-    sym: Option<Expr>,
-    len: i64,
-    lev_len: [i64; 3],
-    len_sym: Option<Expr>,
-    hit_shift: i64,
+pub(super) struct Elemental {
+    pub(super) etype: String,
+    pub(super) min: i64,
+    pub(super) min_lev: [i64; 5],
+    pub(super) max: i64,
+    pub(super) max_lev: [i64; 5],
+    pub(super) sym: Option<Expr>,
+    pub(super) len: i64,
+    pub(super) lev_len: [i64; 3],
+    pub(super) len_sym: Option<Expr>,
+    pub(super) hit_shift: i64,
 }
 
 #[derive(Debug, Default)]
-struct SkillRow {
-    id: u16,
-    reqlevel: i64,
-    maxlvl: i64,
-    desc: Option<usize>,
-    params: [i64; 20],
-    mana: i64,
-    lvlmana: i64,
-    manashift: i64,
-    tohit: i64,
-    levtohit: i64,
-    tohit_calc: Option<Expr>,
-    elem: Elemental,
-    kick: bool,
-    phys_min: i64,
-    phys_min_lev: [i64; 5],
-    phys_max: i64,
-    phys_max_lev: [i64; 5],
-    phys_sym: Option<Expr>,
+pub(super) struct PetDamageDesc {
+    pub(super) elem: String,
+    pub(super) min: Option<Expr>,
+    pub(super) max: Option<Expr>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SkillRow {
+    pub(super) id: u16,
+    pub(super) reqlevel: i64,
+    pub(super) maxlvl: i64,
+    pub(super) desc: Option<usize>,
+    pub(super) params: [i64; 20],
+    pub(super) mana: i64,
+    pub(super) lvlmana: i64,
+    pub(super) manashift: i64,
+    pub(super) minmana: i64,
+    pub(super) srcdam: i64,
+    pub(super) tohit: i64,
+    pub(super) levtohit: i64,
+    pub(super) tohit_calc: Option<Expr>,
+    pub(super) elem: Elemental,
+    pub(super) kick: bool,
+    pub(super) phys_min: i64,
+    pub(super) phys_min_lev: [i64; 5],
+    pub(super) phys_max: i64,
+    pub(super) phys_max_lev: [i64; 5],
+    pub(super) phys_sym: Option<Expr>,
     /// calc1..calc10
-    calcs: [Option<Expr>; 10],
-    aura_len: Option<Expr>,
-    aura_range: Option<Expr>,
-    aura_stats: [Option<Expr>; 6],
+    pub(super) calcs: [Option<Expr>; 10],
+    pub(super) aura_len: Option<Expr>,
+    pub(super) aura_range: Option<Expr>,
+    pub(super) aura_stats: [Option<Expr>; 6],
     /// passivestat1..14 name and passivecalc1..14
-    passives: Vec<(String, Option<Expr>)>,
-    petmax: Option<Expr>,
-    skpoints: Option<Expr>,
+    pub(super) passives: Vec<(String, Option<Expr>)>,
+    pub(super) petmax: Option<Expr>,
+    pub(super) skpoints: Option<Expr>,
 }
 
 #[derive(Debug, Default)]
-struct MissileRow {
-    params: [i64; 5],
-    range: i64,
-    radius: Option<Expr>,
-    elem: Elemental,
+pub(super) struct MissileRow {
+    pub(super) params: [i64; 5],
+    pub(super) range: Option<Expr>,
+    pub(super) lev_range: i64,
+    pub(super) radius: Option<Expr>,
+    pub(super) sub_missile1: Option<usize>,
+    pub(super) elem: Elemental,
+    pub(super) phys_min: i64,
+    pub(super) phys_min_lev: [i64; 5],
+    pub(super) phys_max: i64,
+    pub(super) phys_max_lev: [i64; 5],
 }
 
 #[derive(Debug, Default)]
-struct DescLine {
-    func: u8,
+pub(super) struct DescLine {
+    pub(super) func: u8,
     /// Function 76 may display a decimal literal at its authored precision.
-    decimal_a: Option<Box<str>>,
-    texta: String,
-    textb: String,
-    calca: Option<Expr>,
-    calcb: Option<Expr>,
+    pub(super) decimal_a: Option<Box<str>>,
+    pub(super) texta: String,
+    pub(super) textb: String,
+    pub(super) calca: Option<Expr>,
+    pub(super) calcb: Option<Expr>,
 }
 
 #[derive(Debug, Default)]
-struct DescRow {
-    title: String,
-    long: String,
-    missiles: [Option<usize>; 3],
-    desc: Vec<DescLine>,
-    dsc2: Vec<DescLine>,
-    dsc3: Vec<DescLine>,
+pub(super) struct DescRow {
+    pub(super) title: String,
+    pub(super) long: String,
+    pub(super) str_mana: String,
+    pub(super) descdam: u8,
+    pub(super) ddam_calc: [Option<Expr>; 2],
+    pub(super) p_dm: [PetDamageDesc; 3],
+    pub(super) missiles: [Option<usize>; 3],
+    pub(super) desc: Vec<DescLine>,
+    pub(super) dsc2: Vec<DescLine>,
+    pub(super) dsc3: Vec<DescLine>,
 }
 
 /// The installed skill description tables and strings.
@@ -238,11 +333,13 @@ fn expr(t: &Tsv, row: &[String], col: &str) -> Option<Expr> {
 
 impl Elemental {
     fn parse(t: &Tsv, row: &[String], min_lev: [&str; 5], max_lev: [&str; 5]) -> Self {
+        let emax = t.get(row, "EMax");
+        let emax = if emax.is_empty() { t.get(row, "Emax") } else { emax };
         Self {
             etype: t.get(row, "EType").to_ascii_lowercase(),
             min: num(t.get(row, "EMin")),
             min_lev: nums(t, row, min_lev),
-            max: num(t.get(row, "EMax")),
+            max: num(emax),
             max_lev: nums(t, row, max_lev),
             sym: expr(t, row, "EDmgSymPerCalc"),
             len: num(t.get(row, "ELen")),
@@ -273,22 +370,35 @@ impl SkillDescTable {
 
     pub(crate) fn parse(skills: &Tsv, desc: &Tsv, missiles: &Tsv, strings: HashMap<String, String>) -> Self {
         let mut t = Self { strings, ..Self::default() };
+        let mut sub_missile1_names = Vec::with_capacity(missiles.rows.len());
         for row in &missiles.rows {
             let name = missiles.get(row, "Missile");
             if name.is_empty() {
                 continue;
             }
             t.missile_by_name.insert(name.to_ascii_lowercase(), t.missiles.len());
+            sub_missile1_names.push(missiles.get(row, "SubMissile1").trim().to_ascii_lowercase());
             t.missiles.push(MissileRow {
                 params: nums(missiles, row, ["Param1", "Param2", "Param3", "Param4", "Param5"]),
-                range: num(missiles.get(row, "Range")),
+                range: expr(missiles, row, "Range"),
+                lev_range: num(missiles.get(row, "LevRange")),
                 radius: expr(missiles, row, "Radius"),
+                sub_missile1: None,
                 elem: Elemental::parse(
                     missiles, row,
                     ["MinELev1", "MinELev2", "MinELev3", "MinELev4", "MinELev5"],
                     ["MaxELev1", "MaxELev2", "MaxELev3", "MaxELev4", "MaxELev5"],
                 ),
+                phys_min: num(missiles.get(row, "MinDamage")),
+                phys_min_lev: nums(missiles, row, ["MinLevDam1", "MinLevDam2", "MinLevDam3", "MinLevDam4", "MinLevDam5"]),
+                phys_max: num(missiles.get(row, "MaxDamage")),
+                phys_max_lev: nums(missiles, row, ["MaxLevDam1", "MaxLevDam2", "MaxLevDam3", "MaxLevDam4", "MaxLevDam5"]),
             });
+        }
+        for (row, sub_name) in t.missiles.iter_mut().zip(sub_missile1_names) {
+            if !sub_name.is_empty() {
+                row.sub_missile1 = t.missile_by_name.get(&sub_name).copied();
+            }
         }
         let mut desc_by_name = HashMap::new();
         for row in &desc.rows {
@@ -314,10 +424,22 @@ impl SkillDescTable {
                 let name = desc.get(row, &format!("descmissile{k}")).to_ascii_lowercase();
                 t.missile_by_name.get(&name).copied()
             };
+            let p_dm = std::array::from_fn(|i| {
+                let k = i + 1;
+                PetDamageDesc {
+                    elem: desc.get(row, &format!("p{k}dmelem")).to_ascii_lowercase(),
+                    min: expr(desc, row, &format!("p{k}dmmin")),
+                    max: expr(desc, row, &format!("p{k}dmmax")),
+                }
+            });
             desc_by_name.insert(key.to_owned(), t.descs.len());
             t.descs.push(DescRow {
                 title: desc.get(row, "str name").to_owned(),
                 long: desc.get(row, "str long").to_owned(),
+                str_mana: desc.get(row, "str mana").to_owned(),
+                descdam: desc.get(row, "descdam").trim().parse::<u8>().unwrap_or(0),
+                ddam_calc: [expr(desc, row, "ddam calc1"), expr(desc, row, "ddam calc2")],
+                p_dm,
                 missiles: [missile(1), missile(2), missile(3)],
                 desc: lines("desc", "descline", 6),
                 dsc2: lines("dsc2", "dsc2line", 5),
@@ -325,7 +447,9 @@ impl SkillDescTable {
             });
         }
         for row in &skills.rows {
-            let Ok(id) = skills.get(row, "*Id").parse::<u16>() else { continue };
+            let id_cell = skills.get(row, "*Id");
+            let id_cell = if id_cell.is_empty() { skills.get(row, "Id") } else { id_cell };
+            let Ok(id) = id_cell.parse::<u16>() else { continue };
             let name = skills.get(row, "skill");
             if id == FIRE_WALL {
                 t.fire_wall_synergy = fire_wall_synergy(skills, row);
@@ -345,6 +469,8 @@ impl SkillDescTable {
                 mana: num(skills.get(row, "mana")),
                 lvlmana: num(skills.get(row, "lvlmana")),
                 manashift: num(skills.get(row, "manashift")),
+                minmana: num(skills.get(row, "minmana")),
+                srcdam: num(skills.get(row, "SrcDam")),
                 tohit: num(skills.get(row, "ToHit")),
                 levtohit: num(skills.get(row, "LevToHit")),
                 tohit_calc: expr(skills, row, "ToHitCalc"),
@@ -380,8 +506,36 @@ impl SkillDescTable {
         self.skills.is_empty()
     }
 
-    fn text(&self, key: &str) -> Option<&str> {
+    pub(super) fn text(&self, key: &str) -> Option<&str> {
         self.strings.get(key.trim_start_matches('@')).map(String::as_str)
+    }
+
+    pub(super) fn skill_row(&self, skill: usize) -> &SkillRow {
+        &self.skills[skill]
+    }
+
+    pub(super) fn desc_row(&self, skill: usize) -> Option<&DescRow> {
+        self.skills[skill].desc.map(|d| &self.descs[d])
+    }
+
+    pub(super) fn missile_row(&self, missile: usize) -> &MissileRow {
+        &self.missiles[missile]
+    }
+
+    #[cfg(test)]
+    pub(super) fn skill_index_by_id(&self, id: u16) -> Option<usize> {
+        self.by_id.get(&id).copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn missile_index_by_name(&self, name: &str) -> Option<usize> {
+        self.missile_by_name.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    pub fn desc_damage(&self, inputs: &SkillDescInputs, id: u16, level: i64) -> Option<DescDamageSpec> {
+        let skill = *self.by_id.get(&id)?;
+        let eval = Eval { t: self, inputs, depth: 0 };
+        damage::desc_damage_eval(&eval, skill, level).ok().flatten()
     }
 
     /// The installed maximum base rank (`maxlvl`) of a skill.
@@ -440,7 +594,7 @@ impl SkillDescTable {
                     push(&mut out, fill(s, &[Arg::Num(row.reqlevel as f64)]), body);
                 }
                 let level = effective.unwrap_or(0);
-                let dsc2 = self.block(&eval, skill, level, &desc.dsc2, true, body);
+                let dsc2 = self.block(&eval, skill, level, &desc.dsc2, true, kind, body);
                 if !dsc2.is_empty() {
                     blank(&mut out);
                     out.extend(dsc2);
@@ -460,10 +614,10 @@ impl SkillDescTable {
                         }
                         _ => {}
                     }
-                    out.extend(self.block(&eval, skill, level, &desc.desc, true, body));
+                    out.extend(self.block(&eval, skill, level, &desc.desc, true, kind, body));
                 }
                 if !maxed && let Some(e) = effective {
-                    let next = self.block(&eval, skill, e + 1, &desc.desc, true, body);
+                    let next = self.block(&eval, skill, e + 1, &desc.desc, true, kind, body);
                     if !next.is_empty() {
                         blank(&mut out);
                         if let Some(s) = self.text("StrSkill1") {
@@ -472,7 +626,7 @@ impl SkillDescTable {
                         out.extend(next);
                     }
                 }
-                let dsc3 = self.block(&eval, skill, level.max(1), &desc.dsc3, false, body);
+                let dsc3 = self.block(&eval, skill, level.max(1), &desc.dsc3, false, kind, body);
                 if !dsc3.is_empty() {
                     blank(&mut out);
                     out.extend(dsc3);
@@ -484,7 +638,7 @@ impl SkillDescTable {
                     blank(&mut out);
                     push(&mut out, long.to_owned(), Tint::Default);
                 }
-                let quantity_skill = desc.desc.iter().any(|l| l.func == 56);
+                let quantity_skill = desc.desc.iter().any(|l| matches!(l.func, 53..=56));
                 let (level, level_line) = match kind {
                     TipKind::Item { rank: Some(rank), .. } if !quantity_skill => (
                         i64::from(rank),
@@ -499,32 +653,25 @@ impl SkillDescTable {
                         (level, line)
                     }
                 };
-                let quantity = match kind {
-                    TipKind::Item { quantity, .. } => quantity,
-                    _ => None,
-                };
                 let mut body = Vec::new();
                 if let Some(line) = level_line {
                     push(&mut body, line, Tint::Default);
                 }
-                body.extend(self.block(&eval, skill, level, &desc.dsc2, true, Tint::Default));
+                body.extend(self.block(&eval, skill, level, &desc.dsc2, true, kind, Tint::Default));
                 for line in desc.desc.iter().rev() {
                     if id == FIRE_WALL && matches!(kind, TipKind::Item { rank: None, .. })
                         && line.texta == FIRE_WALL_DPS
                     {
                         continue;
                     }
-                    if line.func == 56 {
-                        if let (Some(q), Some(s)) = (quantity, self.text(&line.texta)) {
-                            push(&mut body, fill(s, &[Arg::Num(f64::from(q))]), Tint::Default);
-                        }
-                    } else if id == 59 && kind == TipKind::Bar && line.func == 75
+                    if id == 59 && kind == TipKind::Bar && line.func == 75
                         && line.texta == "StrSkill6" && inputs.effective(id).is_err()
                     {
                         // Blizzard's owned damage range needs a confirmed effective rank.
                         continue;
-                    } else if let Some(l) = self.line(&eval, skill, level, line, Tint::Default) {
-                        body.push(l);
+                    }
+                    if let Some(l) = self.line(&eval, skill, level, line, kind, Tint::Default) {
+                        push_line(&mut body, l, line.func == 18);
                     }
                 }
                 if !body.is_empty() {
@@ -536,46 +683,55 @@ impl SkillDescTable {
         Some(out)
     }
 
-    fn block(&self, eval: &Eval<'_>, skill: usize, level: i64, lines: &[DescLine], reverse: bool, tint: Tint) -> Vec<TipLine> {
-        let mut out: Vec<TipLine> = lines.iter().filter_map(|l| self.line(eval, skill, level, l, tint)).collect();
+    fn block(&self, eval: &Eval<'_>, skill: usize, level: i64, lines: &[DescLine], reverse: bool, kind: TipKind, tint: Tint) -> Vec<TipLine> {
+        let mut out = Vec::new();
+        let mut emit = |l: &DescLine| {
+            if let Some(tip) = self.line(eval, skill, level, l, kind, tint) {
+                push_line(&mut out, tip, l.func == 18);
+            }
+        };
         if reverse {
-            out.reverse();
+            for l in lines.iter().rev() {
+                emit(l);
+            }
+        } else {
+            for l in lines {
+                emit(l);
+            }
         }
         out
     }
 
     /// One skilldesc line, or None when suppressed by a zero threshold or UNRESOLVED.
-    fn line(&self, eval: &Eval<'_>, skill: usize, level: i64, line: &DescLine, tint: Tint) -> Option<TipLine> {
-        match self.line_outcome(eval, skill, level, line, tint) {
+    fn line(&self, eval: &Eval<'_>, skill: usize, level: i64, line: &DescLine, kind: TipKind, tint: Tint) -> Option<TipLine> {
+        match self.line_outcome_for(eval, skill, level, line, kind, tint) {
             LineOutcome::Shown(tip) => Some(tip),
             LineOutcome::Hidden | LineOutcome::Unresolved => None,
         }
     }
 
+    #[cfg(test)]
     fn line_outcome(&self, eval: &Eval<'_>, skill: usize, level: i64, line: &DescLine, tint: Tint) -> LineOutcome {
+        self.line_outcome_for(eval, skill, level, line, TipKind::Tree, tint)
+    }
+
+    fn line_outcome_for(&self, eval: &Eval<'_>, skill: usize, level: i64, line: &DescLine, kind: TipKind, tint: Tint) -> LineOutcome {
         // An empty cell is 0; a formula that does not evaluate is None.
         let value = |e: &Option<Expr>| -> Option<i64> { e.as_ref().map_or(Some(0), |e| eval.expr(e, skill, level).ok()) };
         let required = |e: &Option<Expr>| -> Option<i64> { eval.expr(e.as_ref()?, skill, level).ok() };
         let text = |key: &str| self.text(key).filter(|s| !s.is_empty());
         let resolved = (|| -> Option<LineOutcome> {
             let (text, tint) = match line.func {
-                18 => (text(&line.texta)?.to_owned(), tint),
-                36 => {
-                    let a = required(&line.calca)?;
-                    let b = if line.calcb.is_some() { required(&line.calcb)? } else { 1 };
-                    let v = ratio(a, b);
-                    let key = if v == 1.0 || line.textb.is_empty() { &line.texta } else { &line.textb };
-                    (fill(text(key)?, &[Arg::Num(v)]), tint)
-                }
+                18 => match self.text(&line.texta) {
+                    Some("") => return Some(LineOutcome::Hidden),
+                    Some(s) => (s.to_owned(), tint),
+                    None => return if line.texta.is_empty() { Some(LineOutcome::Hidden) } else { None },
+                },
                 40 => {
                     let colour = value(&line.calca).unwrap_or(0);
                     let tint = u32::try_from(colour).ok().and_then(|c| char::from_digit(c, 10)).and_then(code_tint).unwrap_or(Tint::Default);
                     (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb).unwrap_or(""))]), tint)
                 }
-                41 => (
-                    fill(text(&line.texta)?, &[Arg::Num(required(&line.calca)? as f64), Arg::Num(value(&line.calcb)? as f64)]),
-                    tint,
-                ),
                 74 => {
                     let tmpl = text(&line.texta)?;
                     let a = required(&line.calca)?;
@@ -610,22 +766,102 @@ impl SkillDescTable {
                     let b = if line.calcb.is_some() { required(&line.calcb)? } else { 1 };
                     (fill(text(&line.texta)?, &[Arg::Text(text(&line.textb)?), Arg::Num(ratio(a, b))]), tint)
                 }
+                1..=73 => return Some(classic::line_outcome(eval, skill, level, line, kind, tint)),
                 _ => return None,
             };
             Some(LineOutcome::Shown(TipLine { text, tint }))
         })();
         resolved.unwrap_or(LineOutcome::Unresolved)
     }
+
+    #[cfg(test)]
+    pub(super) fn diagnose_line(&self, eval: &Eval<'_>, skill: usize, level: i64, line: &DescLine, kind: TipKind, tint: Tint) -> Option<String> {
+        let outcome = self.line_outcome_for(eval, skill, level, line, kind, tint);
+        if outcome != LineOutcome::Unresolved {
+            return None;
+        }
+        if matches!(line.func, 1..=73) && !matches!(line.func, 18 | 40) {
+            return classic::diagnose_line(eval, skill, level, line, kind, tint);
+        }
+        let check_expr = |label: &str, expr: &Option<Expr>| -> Option<String> {
+            let Some(e) = expr else { return Some(format!("missing {label}")) };
+            eval.expr(e, skill, level).err().map(|err| format!("{label}: {err:?}"))
+        };
+        let check_text = |label: &str, key: &str| -> Option<String> {
+            match self.text(key) {
+                None => Some(format!("missing {label} string {key:?}")),
+                Some("") => Some(format!("empty {label} string {key:?}")),
+                Some(_) => None,
+            }
+        };
+        match line.func {
+            18 => check_text("texta", &line.texta),
+            40 => check_text("texta", &line.texta),
+            74 => check_text("texta", &line.texta).or_else(|| check_expr("calca", &line.calca)),
+            75 => check_text("texta", &line.texta)
+                .or_else(|| check_expr("calca", &line.calca))
+                .or_else(|| line.calcb.as_ref().and_then(|e| eval.expr(e, skill, level).err().map(|err| format!("calcb: {err:?}")))),
+            76 => check_text("texta", &line.texta)
+                .or_else(|| check_text("textb", &line.textb))
+                .or_else(|| if line.decimal_a.is_some() { None } else { check_expr("calca", &line.calca) }),
+            77 => check_text("texta", &line.texta)
+                .or_else(|| check_text("textb", &line.textb))
+                .or_else(|| check_expr("calca", &line.calca))
+                .or_else(|| check_expr("calcb", &line.calcb)),
+            78 => check_text("textb", &line.textb),
+            79 => check_text("texta", &line.texta)
+                .or_else(|| check_text("textb", &line.textb))
+                .or_else(|| check_expr("calca", &line.calca))
+                .or_else(|| line.calcb.as_ref().and_then(|e| eval.expr(e, skill, level).err().map(|err| format!("calcb: {err:?}")))),
+            other => Some(format!("unsupported func {other}")),
+        }
+        .or_else(|| Some(format!("unresolved func {}", line.func)))
+    }
+}
+
+fn advance_tint(line: &str, mut active: Tint) -> Tint {
+    let mut rest = line;
+    while let Some(idx) = rest.find("ÿc") {
+        let after = &rest[idx + "ÿc".len()..];
+        let mut chars = after.chars();
+        if let Some(code) = chars.next() {
+            if let Some(t) = code_tint(code) {
+                active = t;
+            }
+            rest = chars.as_str();
+        } else {
+            break;
+        }
+    }
+    active
+}
+
+fn push_line(out: &mut Vec<TipLine>, tip: TipLine, reverse_multiline: bool) {
+    if !tip.text.contains('\n') {
+        out.push(tip);
+        return;
+    }
+    let mut active = tip.tint;
+    let mut lines = Vec::new();
+    for part in tip.text.split('\n') {
+        let cleaned = part.trim_end_matches('\r');
+        lines.push(TipLine { text: cleaned.to_owned(), tint: active });
+        active = advance_tint(cleaned, active);
+    }
+    if reverse_multiline {
+        lines.reverse();
+    }
+    out.extend(lines);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum LineOutcome {
+pub(super) enum LineOutcome {
     Shown(TipLine),
     Hidden,
     Unresolved,
 }
 
-fn ratio(a: i64, b: i64) -> f64 {
+pub(super) fn ratio(a: i64, b: i64) -> f64 {
     if b == 0 { 0.0 } else { a as f64 / b as f64 }
 }
 
@@ -636,7 +872,7 @@ pub(crate) enum Arg<'a> {
 }
 
 /// Number text: an integral value as an integer, else one decimal (truncated, HYPOTHESIS).
-fn number(v: f64, plus: bool) -> String {
+pub(super) fn number(v: f64, plus: bool) -> String {
     let tenths = (v * 10.0).trunc() as i64;
     let mut s = if tenths % 10 == 0 { format!("{}", tenths / 10) } else { format!("{:.1}", tenths as f64 / 10.0) };
     if plus && v >= 0.0 {
@@ -645,53 +881,153 @@ fn number(v: f64, plus: bool) -> String {
     s
 }
 
-/// Fills a classic string template: `%d` / `%i` / `%u` / `%+d` take the next value (any type), `%s` the next
-/// text, `%%` is `%`.
+pub(super) struct Conversion {
+    pub(super) len: usize,
+    pub(super) position: Option<usize>,
+    pub(super) plus: bool,
+    pub(super) space: bool,
+    pub(super) precision: Option<usize>,
+    pub(super) spec: u8,
+}
+
+pub(super) fn parse_conversion(bytes: &[u8]) -> Option<Conversion> {
+    if bytes.len() < 2 || bytes[0] != b'%' || bytes[1] == b'%' {
+        return None;
+    }
+    let mut i = 1;
+    let mut position = None;
+    let mut j = i;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j > i && bytes.get(j) == Some(&b'$') {
+        let pos = std::str::from_utf8(&bytes[i..j]).ok()?.parse::<usize>().ok()?;
+        if pos == 0 {
+            return None;
+        }
+        position = Some(pos);
+        i = j + 1;
+    }
+    let mut plus = false;
+    let mut space = false;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'+' => plus = true,
+            b' ' => space = true,
+            b'-' | b'#' | b'0' => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let mut precision = None;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let p_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        let prec = if i > p_start {
+            std::str::from_utf8(&bytes[p_start..i]).ok()?.parse::<usize>().ok()?
+        } else {
+            0
+        };
+        precision = Some(prec);
+    }
+    let &spec = bytes.get(i)?;
+    if !b"diusf".contains(&spec) {
+        return None;
+    }
+    let len = i + 1;
+    // Reject plain percent prose like "50% damage" or "+50% for 10 seconds" from matching a space flag.
+    if space && bytes.get(len).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    Some(Conversion { len, position, plus, space, precision, spec })
+}
+
 pub(crate) fn fill(template: &str, args: &[Arg<'_>]) -> String {
-    let mut out = String::new();
-    let mut args = args.iter();
-    let mut it = template.chars().peekable();
-    while let Some(c) = it.next() {
-        if c != '%' {
-            out.push(c);
+    let mut out = String::with_capacity(template.len());
+    let mut next_arg = 0usize;
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            let next = bytes[i..].iter().position(|&b| b == b'%').map_or(bytes.len(), |off| i + off);
+            out.push_str(&template[i..next]);
+            i = next;
             continue;
         }
-        let plus = it.peek() == Some(&'+');
-        if plus {
-            it.next();
+        if bytes.get(i + 1) == Some(&b'%') {
+            out.push('%');
+            i += 2;
+            continue;
         }
-        match it.next() {
-            Some('%') => out.push('%'),
-            Some('d' | 'i' | 'u' | 's') => match args.next() {
-                Some(Arg::Num(v)) => out.push_str(&number(*v, plus)),
-                Some(Arg::Decimal(s)) => {
-                    if plus && !s.starts_with('-') {
+        let Some(conv) = parse_conversion(&bytes[i..]) else {
+            out.push('%');
+            i += 1;
+            continue;
+        };
+        let arg = match conv.position {
+            Some(pos) => args.get(pos - 1),
+            None => {
+                let a = args.get(next_arg);
+                next_arg += 1;
+                a
+            }
+        };
+        if let Some(arg) = arg {
+            match arg {
+                Arg::Num(v) => {
+                    if conv.spec == b'f'
+                        && let Some(prec) = conv.precision
+                    {
+                        let mut s = format!("{v:.prec$}");
+                        if conv.plus && *v >= 0.0 {
+                            s.insert(0, '+');
+                        } else if conv.space && *v >= 0.0 {
+                            s.insert(0, ' ');
+                        }
+                        out.push_str(&s);
+                    } else {
+                        let mut s = number(*v, conv.plus);
+                        if !conv.plus && conv.space && *v >= 0.0 {
+                            s.insert(0, ' ');
+                        }
+                        out.push_str(&s);
+                    }
+                }
+                Arg::Decimal(s) => {
+                    if conv.plus && !s.starts_with('-') {
                         out.push('+');
+                    } else if conv.space && !s.starts_with('-') {
+                        out.push(' ');
                     }
                     out.push_str(s);
                 }
-                Some(Arg::Text(t)) => out.push_str(t),
-                None => {}
-            },
-            Some(other) => {
-                out.push('%');
-                if plus {
-                    out.push('+');
-                }
-                out.push(other);
+                Arg::Text(t) => out.push_str(t),
             }
-            None => out.push('%'),
         }
+        i += conv.len;
     }
     out
 }
 
-fn apply_ratio(v: i64, m: i64, d: i64) -> i64 {
+pub(super) fn shl_clamped(v: i64, shift: i64) -> i64 {
+    if shift <= 0 {
+        return v;
+    }
+    v.saturating_mul(1_i64 << shift.min(62) as u32)
+}
+
+pub(super) fn apply_ratio(v: i64, m: i64, d: i64) -> i64 {
     if d == 0 { 0 } else { v * m / d }
 }
 
 /// Accumulate per-level damage increments across five bands, starting at level 2.
-fn bonus_by_level(level: i64, lev: &[i64; 5]) -> i64 {
+pub(super) fn bonus_by_level(level: i64, lev: &[i64; 5]) -> i64 {
     if level <= 1 {
         return 0;
     }
@@ -704,7 +1040,7 @@ fn bonus_by_level(level: i64, lev: &[i64; 5]) -> i64 {
     }
 }
 
-fn length_by_level(level: i64, base: i64, lev: &[i64; 3]) -> i64 {
+pub(super) fn length_by_level(level: i64, base: i64, lev: &[i64; 3]) -> i64 {
     base + match level {
         ..=8 => lev[0] * (level - 1),
         ..=16 => 7 * lev[0] + lev[1] * (level - 8),
@@ -712,13 +1048,16 @@ fn length_by_level(level: i64, base: i64, lev: &[i64; 3]) -> i64 {
     }
 }
 
-/// Diminishing returns use integer percentages and cap the result at the upper bound.
-fn diminishing(level: i64, low: i64, high: i64) -> i64 {
+/// Diminishing returns use integer percentages and clamp between `low` and `high`.
+pub(super) fn diminishing(level: i64, low: i64, high: i64) -> i64 {
+    if level <= 0 {
+        return low;
+    }
     let v = low + (high - low) * (110 * level / (level + 6)) / 100;
-    v.min(high)
+    v.clamp(low.min(high), low.max(high))
 }
 
-fn mastery_index(etype: &str) -> Option<usize> {
+pub(super) fn mastery_index(etype: &str) -> Option<usize> {
     match etype {
         "fire" => Some(0),
         "ltng" => Some(1),
@@ -728,32 +1067,39 @@ fn mastery_index(etype: &str) -> Option<usize> {
     }
 }
 
-struct Eval<'a> {
-    t: &'a SkillDescTable,
-    inputs: &'a SkillDescInputs,
-    depth: u8,
+pub(super) struct Eval<'a> {
+    pub(super) t: &'a SkillDescTable,
+    pub(super) inputs: &'a SkillDescInputs,
+    pub(super) depth: u8,
 }
 
 #[derive(Clone, Copy)]
-enum Target {
+pub(super) enum Target {
     Skill(usize),
     Missile(usize),
 }
 
 impl Eval<'_> {
-    fn deeper(&self) -> Result<Eval<'_>, Unresolved> {
+    pub(super) fn deeper(&self) -> Result<Eval<'_>, Unresolved> {
         if self.depth > 12 {
             return Err(Unresolved::Depth);
         }
         Ok(Eval { t: self.t, inputs: self.inputs, depth: self.depth + 1 })
     }
 
-    fn expr(&self, e: &Expr, skill: usize, level: i64) -> Result<i64, Unresolved> {
+    pub(super) fn expr(&self, e: &Expr, skill: usize, level: i64) -> Result<i64, Unresolved> {
         self.eval(e, Target::Skill(skill), skill, level)
     }
 
+    pub(super) fn eval_opt(&self, e: &Option<Expr>, skill: usize, level: i64) -> Result<Option<i64>, Unresolved> {
+        match e {
+            Some(e) => self.expr(e, skill, level).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// `owner`: the skill whose unit the references read (the missile formulas' owner skill).
-    fn eval(&self, e: &Expr, target: Target, owner: usize, level: i64) -> Result<i64, Unresolved> {
+    pub(super) fn eval(&self, e: &Expr, target: Target, owner: usize, level: i64) -> Result<i64, Unresolved> {
         let again = |e: &Expr| self.eval(e, target, owner, level);
         Ok(match e {
             Expr::Num(n) => *n,
@@ -788,34 +1134,35 @@ impl Eval<'_> {
                 let lvl = self.deeper()?.code(level_code, owner, level)?;
                 self.deeper()?.code(code, s, lvl)?
             }
-            Expr::Stat(name, _) => return Err(Unresolved::Code(format!("stat('{name}')"))),
+            Expr::Stat(name, field) => self.inputs.stat(name, field)?,
         })
     }
 
-    fn formula(&self, e: &Option<Expr>, skill: usize, level: i64) -> Result<i64, Unresolved> {
+    pub(super) fn formula(&self, e: &Option<Expr>, skill: usize, level: i64) -> Result<i64, Unresolved> {
         match e {
             Some(e) => self.expr(e, skill, level),
             None => Ok(0),
         }
     }
 
-    fn elemental(&self, skill: usize, level: i64, max: bool, mastery: bool) -> Result<i64, Unresolved> {
+    pub(super) fn elemental(&self, skill: usize, level: i64, max: bool, mastery: bool) -> Result<i64, Unresolved> {
         let row = &self.t.skills[skill];
         let e = &row.elem;
         if level <= 0 {
-            if row.id == FIRE_WALL {
+            if row.id == FIRE_WALL && self.t.fire_wall_synergy.is_some() {
                 return Err(Unresolved::Rank(FIRE_WALL));
             }
             return Ok(0);
         }
         let (base, lev) = if max { (e.max, &e.max_lev) } else { (e.min, &e.min_lev) };
-        let mut n = (base + bonus_by_level(level, lev)) << e.hit_shift;
-        if row.id == FIRE_WALL && e.sym.is_none() {
-            let terms = self.t.fire_wall_synergy.as_ref().ok_or_else(|| Unresolved::Missing("Fire Wall synergy".into()))?;
+        let mut n = shl_clamped(base + bonus_by_level(level, lev), e.hit_shift);
+        if row.id == FIRE_WALL && e.sym.is_none()
+            && let Some(terms) = self.t.fire_wall_synergy.as_ref()
+        {
             let b = HardSynergy::total(terms, |id| self.inputs.hard_rank(id))
                 .ok_or_else(|| Unresolved::Missing("Fire Wall hard ranks".into()))?;
             n += apply_ratio(n, b, 100);
-        } else if let Some(sym) = &e.sym && (max || n > 256 || e.min_lev[0] != 0) {
+        } else if let Some(sym) = &e.sym && (max || n > shl_clamped(1, e.hit_shift) || e.min_lev[0] != 0) {
             let b = self.expr(sym, skill, level)?;
             n += apply_ratio(n, b, 100);
         }
@@ -826,7 +1173,7 @@ impl Eval<'_> {
         Ok(n)
     }
 
-    fn elemental_length(&self, skill: usize, level: i64) -> Result<i64, Unresolved> {
+    pub(super) fn elem_len(&self, skill: usize, level: i64) -> Result<i64, Unresolved> {
         let e = &self.t.skills[skill].elem;
         if level <= 0 {
             return Ok(0);
@@ -839,7 +1186,10 @@ impl Eval<'_> {
         Ok(n)
     }
 
-    fn physical(&self, skill: usize, level: i64, max: bool) -> Result<i64, Unresolved> {
+    pub(super) fn physical(&self, skill: usize, level: i64, max: bool) -> Result<i64, Unresolved> {
+        if level <= 0 {
+            return Ok(0);
+        }
         let row = &self.t.skills[skill];
         if row.kick {
             return Err(Unresolved::Code("kick damage".into()));
@@ -850,19 +1200,38 @@ impl Eval<'_> {
             let b = self.expr(sym, skill, level)?;
             n += apply_ratio(n, b, 100);
         }
-        Ok(n << row.elem.hit_shift)
+        Ok(shl_clamped(n, row.elem.hit_shift))
     }
 
-    fn descmissile(&self, skill: usize, index: usize) -> Result<usize, Unresolved> {
+    pub(super) fn mana_cost_256(&self, skill: usize, level: i64) -> i64 {
+        if level <= 0 {
+            return 0;
+        }
+        let row = &self.t.skills[skill];
+        let raw = shl_clamped(row.mana + (level - 1) * row.lvlmana, row.manashift);
+        raw.max(shl_clamped(row.minmana, 8))
+    }
+
+    pub(super) fn to_hit(&self, skill: usize, level: i64) -> Result<i64, Unresolved> {
+        if level <= 0 {
+            return Ok(0);
+        }
+        let row = &self.t.skills[skill];
+        match &row.tohit_calc {
+            Some(e) => self.expr(e, skill, level),
+            None => Ok(row.tohit + (level - 1) * row.levtohit),
+        }
+    }
+
+    pub(super) fn descmissile(&self, skill: usize, index: usize) -> Result<usize, Unresolved> {
         self.t.skills[skill].desc.and_then(|d| self.t.descs[d].missiles[index]).ok_or(Unresolved::Missing("descmissile".into()))
     }
 
-    fn code(&self, code: &str, s: usize, l: i64) -> Result<i64, Unresolved> {
+    pub(super) fn code(&self, code: &str, s: usize, l: i64) -> Result<i64, Unresolved> {
         let row = &self.t.skills[s];
         let p = |i: usize| row.params[i];
         let ln = |a: usize, b: usize| if l > 0 { p(a) + (l - 1) * p(b) } else { 0 };
         let dm = |a: usize, b: usize| if l > 0 { diminishing(l, p(a), p(b)) } else { 0 };
-        let mana = || if l > 0 { (row.mana + (l - 1) * row.lvlmana) << row.manashift } else { 0 };
         Ok(match code {
             "ln12" => ln(0, 1),
             "dm12" => dm(0, 1),
@@ -893,15 +1262,13 @@ impl Eval<'_> {
             "lvl" => l,
             "edmn" => self.elemental(s, l, false, false)? >> 8,
             "edmx" => self.elemental(s, l, true, false)? >> 8,
-            "edln" | "edma" => self.elemental_length(s, l)?,
-            "toht" => match (&row.tohit_calc, l > 0) {
-                (_, false) => 0,
-                (Some(e), true) => self.expr(e, s, l)?,
-                (None, true) => row.tohit + (l - 1) * row.levtohit,
-            },
-            "mana" => mana() >> 8,
-            "usmc" => mana(),
-            "mps" => if l > 0 { (((25 * row.mana + (l - 1) * row.lvlmana) / 2) << row.manashift) >> 8 } else { 0 },
+            "edln" | "edma" => self.elem_len(s, l)?,
+            "damn" => self.physical(s, l, false)? >> 8,
+            "damx" => self.physical(s, l, true)? >> 8,
+            "toht" => self.to_hit(s, l)?,
+            "mana" => self.mana_cost_256(s, l) >> 8,
+            "usmc" => self.mana_cost_256(s, l),
+            "mps" => (self.mana_cost_256(s, l).saturating_mul(25) / 2) >> 8,
             "mair" => {
                 // Levitate's skilldesc requests Item Requirements Mastery at the displayed rank.
                 let formula = row.passives.iter()
@@ -949,7 +1316,7 @@ impl Eval<'_> {
                     "nm" => self.missile_elemental(m, s, l, false, true)? >> 8,
                     "xm" => self.missile_elemental(m, s, l, true, true)? >> 8,
                     "el" => self.missile_length(m, l),
-                    "rn" => self.t.missiles[m].range,
+                    "rn" => self.missile_range(m, s, l)?,
                     "eo" => self.missile_elemental(m, s, l, false, false)?,
                     _ => self.missile_elemental(m, s, l, true, false)?,
                 }
@@ -994,10 +1361,13 @@ impl Eval<'_> {
         })
     }
 
-    fn missile_elemental(&self, m: usize, owner: usize, level: i64, max: bool, mastery: bool) -> Result<i64, Unresolved> {
+    pub(super) fn missile_elemental(&self, m: usize, owner: usize, level: i64, max: bool, mastery: bool) -> Result<i64, Unresolved> {
+        if level <= 0 {
+            return Ok(0);
+        }
         let e = &self.t.missiles[m].elem;
         let (base, lev) = if max { (e.max, &e.max_lev) } else { (e.min, &e.min_lev) };
-        let mut n = (base + bonus_by_level(level, lev)) << e.hit_shift;
+        let mut n = shl_clamped(base + bonus_by_level(level, lev), e.hit_shift);
         if let Some(sym) = &e.sym {
             let b = self.eval(sym, Target::Missile(m), owner, level)?;
             n += apply_ratio(n, b, 100);
@@ -1009,13 +1379,22 @@ impl Eval<'_> {
         Ok(n)
     }
 
-    fn missile_length(&self, m: usize, level: i64) -> i64 {
+    pub(super) fn missile_length(&self, m: usize, level: i64) -> i64 {
         let e = &self.t.missiles[m].elem;
         if level <= 0 { e.len } else { length_by_level(level, e.len, &e.lev_len) }
     }
 
+    pub(super) fn missile_range(&self, m: usize, owner: usize, level: i64) -> Result<i64, Unresolved> {
+        let row = &self.t.missiles[m];
+        let base = match &row.range {
+            Some(e) => self.eval(e, Target::Missile(m), owner, level)?,
+            None => 0,
+        };
+        Ok(base + (level - 1).max(0) * row.lev_range)
+    }
+
     /// Missile codes used by installed formulas.
-    fn missile_code(&self, code: &str, m: usize, owner: usize, level: i64) -> Result<i64, Unresolved> {
+    pub(super) fn missile_code(&self, code: &str, m: usize, owner: usize, level: i64) -> Result<i64, Unresolved> {
         let row = &self.t.missiles[m];
         Ok(match code {
             "par1" | "par2" | "par3" | "par4" | "par5" => row.params[usize::from(code.as_bytes()[3] - b'1')],
@@ -1025,12 +1404,14 @@ impl Eval<'_> {
             "edln" => self.missile_length(m, level),
             "edns" => self.missile_elemental(m, owner, level, false, false)?,
             "edxs" => self.missile_elemental(m, owner, level, true, false)?,
-            // The installed missiles.txt has no LevRange column, so range is constant.
-            "rang" => row.range,
+            "rang" => self.missile_range(m, owner, level)?,
             "rad" => match &row.radius {
                 Some(e) => self.eval(e, Target::Missile(m), owner, level)?,
                 None => 0,
             },
+            "sl12" | "sl34" | "sd12" | "sd34"
+            | "damn" | "damx" | "dmns" | "dmxs" | "pnma" | "pxma" | "pnms" | "pxms"
+            | "enma" | "exma" | "enms" | "exms" => damage::eval_missile_code(self, m, owner, level, code)?,
             other => return Err(Unresolved::Code(format!("miss.{other}"))),
         })
     }
