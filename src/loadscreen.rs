@@ -79,6 +79,24 @@ pub fn reset_attachment() {
     STATE.with_borrow_mut(|state| *state = State::default());
 }
 
+#[cfg(any(d2r_world_host, test))]
+fn clear_state(mut forget: impl FnMut(&str)) {
+    STATE.with_borrow_mut(|state| {
+        for name in std::mem::take(&mut state.sheets) {
+            forget(&name);
+        }
+        *state = State::default();
+    });
+}
+
+/// Drops any loading-screen sheets cached in the realm overlay and clears the thread-local state.
+#[cfg(d2r_world_host)]
+pub fn clear_handoff(overlay: &mut Overlay) {
+    clear_state(|name| {
+        overlay.assets.forget_sheet(name);
+    });
+}
+
 /// The progress of the current screen, 0..=1 (module note, AUTHORED).
 fn progress(st: &State, world_drawn: bool) -> f32 {
     let armed = spawn::gate_generation() != st.era || spawn::wait().is_some();
@@ -397,9 +415,12 @@ pub fn check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    static COVER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Only a waypoint travel into another act shows its screen at the request.
     #[test]
     fn only_a_travel_to_another_act_shows_its_screen_at_the_request() {
+        let _guard = COVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(super::act_travel(Some(1), 40), Some((1, 2)), "Rogue Encampment to Lut Gholein");
         assert_eq!(super::act_travel(Some(75), 103), Some((3, 4)), "Kurast Docks to the Pandemonium Fortress");
         assert_eq!(super::act_travel(Some(109), 1), Some((5, 1)), "Harrogath to the Rogue Encampment");
@@ -452,6 +473,39 @@ mod tests {
         assert!(!on(&row("corner")), "corner: the corner logo, not the panel");
         assert_eq!(crate::ui::intro::corner_on(&row("corner")), true);
         assert!(!on(&row("off")));
+    }
+
+    #[test]
+    fn clear_handoff_resets_covering_and_drains_cached_sheets() {
+        let _guard = COVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        STATE.with_borrow_mut(|state| {
+            state.since = Some(Instant::now());
+            state.sheets = vec!["Loading/loadingscreen_blank".into(), "Loading/loadingBar".into()];
+        });
+        assert!(covering());
+        let mut forgotten = Vec::new();
+        clear_state(|name| forgotten.push(name.to_owned()));
+        assert!(!covering());
+        assert_eq!(forgotten, ["Loading/loadingscreen_blank", "Loading/loadingBar"]);
+        STATE.with_borrow(|state| {
+            assert!(state.since.is_none());
+            assert!(state.sheets.is_empty());
+        });
+
+        #[cfg(d2r_world_host)]
+        {
+            STATE.with_borrow_mut(|state| {
+                state.since = Some(Instant::now());
+                state.sheets = vec!["Loading/loadingscreen_blank".into()];
+            });
+            assert!(covering());
+            reset_attachment();
+            assert!(!covering());
+            STATE.with_borrow(|state| {
+                assert!(state.since.is_none());
+                assert!(state.sheets.is_empty());
+            });
+        }
     }
 }
 
