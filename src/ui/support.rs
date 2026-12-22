@@ -58,6 +58,7 @@ pub const OPTION_IDS: &[&str] = &[
     "gameplay.skill_bindings", "gameplay.offline_difficulty_scaling", "gameplay.difficulty_scaling_auto", "gameplay.color_blind_mode",
     "gameplay.color_blind_strength", "gameplay.chat_font_size", "gameplay.item_label_display", "gameplay.show_item_level", "gameplay.unfiltered_item_label_display", "gameplay.auto_gold_pickup",
     "gameplay.show_life_orb_text", "gameplay.show_mana_orb_text", "gameplay.continuous_melee_attack",
+    "gameplay.perf_log", "gameplay.network_log",
     // Viewer page
     "viewer.hud", "viewer.audio", "viewer.audio_3d", "viewer.audio_compressor", "viewer.audio_steam",
     "viewer.audio_steam_output", "viewer.music", "viewer.monsters", "viewer.monster_mode", "viewer.monster_density",
@@ -168,6 +169,7 @@ pub fn option(id: &str) -> Support {
         "gameplay.skill_bindings" => Applies,
         "gameplay.offline_difficulty_scaling" | "gameplay.difficulty_scaling_auto" => Applies,
         "gameplay.continuous_melee_attack" => Applies,
+        "gameplay.perf_log" | "gameplay.network_log" => Applies,
         "viewer.hud" if !super::switch_on(super::HUD_ENV) => NotYet("switched off (D2R_CLIENT_HUD=0)"),
         "viewer.hud" => Applies,
         "viewer.audio_3d" => NotYet("the client places no sound in 3D"),
@@ -265,5 +267,22 @@ mod tests {
     fn continuous_melee_attack_is_supported() {
         assert!(OPTION_IDS.contains(&"gameplay.continuous_melee_attack"));
         assert_eq!(option("gameplay.continuous_melee_attack"), Support::Applies);
+    }
+
+    #[test]
+    fn diag_log_options_and_all_store_defs_have_client_verdicts() {
+        for id in ["gameplay.perf_log", "gameplay.network_log"] {
+            assert!(OPTION_IDS.contains(&id), "{id} missing from OPTION_IDS");
+            assert_eq!(option(id), Support::Applies, "{id}");
+        }
+        for def in d2r_ui::options::store::viewer_defs() {
+            assert!(OPTION_IDS.contains(&def.id), "{} missing from OPTION_IDS", def.id);
+            assert_ne!(
+                option(def.id),
+                Support::NotYet("no client reader"),
+                "{} falls through to default verdict",
+                def.id
+            );
+        }
     }
 }

@@ -662,6 +662,7 @@ mod tests {
 
         log.set_enabled_in(true, &dir);
         log.write_line("line-2".to_owned());
+        log.flush();
         log.set_header("Header: session=two".to_owned());
         log.write_line("line-3".to_owned());
         log.set_enabled(false);

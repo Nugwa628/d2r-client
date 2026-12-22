@@ -376,7 +376,12 @@ fn format_realm_net_header(ctx: &diag::Context, transport: &str) -> String {
     )
 }
 
+#[cfg(test)]
+static NET_LOG_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 fn update_realm_net_header() {
+    #[cfg(test)]
+    let _net_log_guard = NET_LOG_TEST_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let transport = crate::realm_proof::transport_policy().as_str();
     let mut snapshot = diag::Context::default();
     diag::update_context(|ctx| {
@@ -5868,11 +5873,10 @@ mod tests {
 
     #[test]
     fn realm_diag_sync_enables_net_log_before_game_window_and_closes_on_disable() {
-        use std::sync::{Arc, Mutex, OnceLock, RwLock};
+        use std::sync::{Arc, RwLock};
         use d2r_ui::options::store;
 
-        static REALM_DIAG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _serial = REALM_DIAG_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = NET_LOG_TEST_LOCK.write().unwrap_or_else(|e| e.into_inner());
 
         let dir = std::env::temp_dir().join(format!("d2r-realm-diag-sync-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
