@@ -248,6 +248,8 @@ pub fn legacy_ui_space(
 
 #[cfg(feature = "world")]
 pub use live::LegacyClientBridge;
+#[cfg(feature = "world")]
+pub(super) use live::cast_rates;
 
 #[cfg(feature = "world")]
 mod live {
@@ -265,9 +267,9 @@ mod live {
     use d2r_render::equip::colour::ColourItem;
     use d2r_render::locomotion::{HeroMotion, Locomotion};
     use d2r_render::world_frame::unit_overlay::StagedOverlayOwner;
-    use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose};
+    use d2r_render::world_frame::{CastRates, OtherPlayer, OtherPlayerPose};
     use d2r_render::world_host::legacy::{
-        LegacyFrameInput, LegacyFrameOutput, LegacyGroundItemInput, LegacyHeroInput,
+        LegacyAction, LegacyFrameInput, LegacyFrameOutput, LegacyGroundItemInput, LegacyHeroInput,
         LegacyHeroMode, LegacyMissileInput, LegacyMonsterInput, LegacyObjectInput,
         LegacyOtherPlayerInput, LegacyOverlayTracker, LegacySkillCastEvent, LegacyUiViewport,
         LegacyWorldView,
@@ -322,13 +324,108 @@ mod live {
         queued_at: Instant,
     }
 
+    /// A local cast whose action pose is not resolved yet (that needs the open view and the worn items).
     #[derive(Clone, Copy, Debug)]
+    struct PendingAction {
+        skill: u32,
+        rates: CastRates,
+        started: Instant,
+    }
+
+    /// A player's running action pose.
+    #[derive(Clone, Debug)]
+    pub(super) struct ActionPose {
+        action: LegacyAction,
+        started: Instant,
+        /// The unit stood still since the start: from then on, walking ends the action.
+        stood: bool,
+    }
+
+    impl ActionPose {
+        /// Starts `action`. A held channel cast again while it still plays waits on its hold row instead of
+        /// raising the hands again (the server rewinds the sequence to that row on every held command).
+        pub(super) fn start(action: LegacyAction, at: Instant, previous: Option<&Self>) -> Self {
+            let mut pose = Self { action, started: at, stood: false };
+            if let Some(old) = previous.filter(|old| old.action == pose.action && old.frame(at).is_some()) {
+                if let Some(hold) = pose.action.hold_s().map(Duration::from_secs_f32) {
+                    let elapsed = at.saturating_duration_since(old.started).min(hold);
+                    pose.started = at.checked_sub(elapsed).unwrap_or(at);
+                }
+            }
+            pose
+        }
+
+        fn frame(&self, now: Instant) -> Option<(LegacyHeroMode, u16)> {
+            self.action.sample(now.saturating_duration_since(self.started).as_secs_f32())
+        }
+
+        /// The (mode, COF frame) at `now`; None when the action is over. `walking`: the unit is drawn walking;
+        /// `held`: the skill of the channel the player still holds.
+        pub(super) fn step(
+            &mut self,
+            now: Instant,
+            walking: bool,
+            held: Option<u32>,
+        ) -> Option<(LegacyHeroMode, u16)> {
+            self.stood |= !walking;
+            if walking && self.stood && !self.action.travels() {
+                return None;
+            }
+            if held == Some(self.action.skill) {
+                if let Some(hold) = self.action.hold_s().map(Duration::from_secs_f32) {
+                    if now.saturating_duration_since(self.started) > hold {
+                        self.started = now.checked_sub(hold).unwrap_or(now);
+                    }
+                }
+            }
+            self.frame(now)
+        }
+    }
+
+    /// The rates of a cast: unknown ones are the unmodified 100%.
+    pub fn cast_rates(fcr: Option<u32>, attack_rate_pct: Option<u32>) -> CastRates {
+        CastRates { fcr: fcr.unwrap_or(0), attack_rate_pct: attack_rate_pct.unwrap_or(100) }
+    }
+
+    fn is_walking(mode: LegacyHeroMode) -> bool {
+        matches!(mode, LegacyHeroMode::Walk | LegacyHeroMode::Run)
+    }
+
+    #[derive(Clone, Debug)]
     struct TrackedPeer {
         subtile: [f32; 2],
         dir64: u8,
+        /// The locomotion, death or standing mode under a running action.
         mode: LegacyHeroMode,
         mode_started: Instant,
         last_cast_serial: Option<u32>,
+        pending_action: Option<PendingAction>,
+        action: Option<ActionPose>,
+        /// The action's (mode, COF frame) of this render frame.
+        action_frame: Option<(LegacyHeroMode, u16)>,
+    }
+
+    /// Starts a pending cast and steps the running action of one player over its locomotion or life mode `base`.
+    fn step_action(
+        pending: &mut Option<PendingAction>,
+        action: &mut Option<ActionPose>,
+        now: Instant,
+        base: LegacyHeroMode,
+        held: Option<u32>,
+        resolve: impl FnOnce(u32, CastRates) -> Option<LegacyAction>,
+    ) -> Option<(LegacyHeroMode, u16)> {
+        if let Some(cast) = pending.take() {
+            *action = resolve(cast.skill, cast.rates)
+                .map(|a| ActionPose::start(a, cast.started, action.as_ref()));
+        }
+        let frame = action
+            .as_mut()
+            .filter(|_| base.is_alive())
+            .and_then(|a| a.step(now, is_walking(base), held));
+        if frame.is_none() {
+            *action = None;
+        }
+        frame
     }
 
     pub struct LegacyClientBridge {
@@ -349,7 +446,9 @@ mod live {
         last_hero_dir64: u8,
         last_hero_mode: LegacyHeroMode,
         hero_mode_started: Instant,
-        cast_pose_until: Option<Instant>,
+        pending_action: Option<PendingAction>,
+        hero_action: Option<ActionPose>,
+        held_skill: Option<u32>,
         last_output: Option<LegacyFrameOutput>,
         last_opts: Option<LegacyVideoOptions>,
         aspect_override: Option<LegacyAspectMode>,
@@ -376,7 +475,9 @@ mod live {
                 last_hero_dir64: 0,
                 last_hero_mode: LegacyHeroMode::TownNeutral,
                 hero_mode_started: now,
-                cast_pose_until: None,
+                pending_action: None,
+                hero_action: None,
+                held_skill: None,
                 last_output: None,
                 last_opts: None,
                 aspect_override: None,
@@ -506,7 +607,6 @@ mod live {
     fn hero_mode_from_motion(
         motion: Option<HeroMotion>,
         life: Option<crate::play::movement::LifeState>,
-        casting: bool,
         in_town: bool,
     ) -> LegacyHeroMode {
         use crate::play::movement::LifeState;
@@ -514,9 +614,6 @@ mod live {
             Some(LifeState::Dying) => return LegacyHeroMode::Death,
             Some(LifeState::Dead | LifeState::Resurrecting) => return LegacyHeroMode::Dead,
             _ => {}
-        }
-        if casting {
-            return LegacyHeroMode::Cast;
         }
         match motion.map(|m| m.mode) {
             Some(Locomotion::Run) => LegacyHeroMode::Run,
@@ -532,12 +629,12 @@ mod live {
         }
     }
 
+    /// The mode under a running action: a casting unit stands in the pose's `stand` locomotion.
     fn hero_mode_from_other(pose: OtherPlayerPose) -> LegacyHeroMode {
         match pose {
             OtherPlayerPose::Death => LegacyHeroMode::Death,
             OtherPlayerPose::Dead => LegacyHeroMode::Dead,
-            OtherPlayerPose::Cast { .. } => LegacyHeroMode::Cast,
-            OtherPlayerPose::Loco(m) => match m.mode {
+            OtherPlayerPose::Cast { stand: m, .. } | OtherPlayerPose::Loco(m) => match m.mode {
                 Locomotion::Run => LegacyHeroMode::Run,
                 Locomotion::Walk | Locomotion::TownWalk => LegacyHeroMode::Walk,
                 Locomotion::TownNeutral => LegacyHeroMode::TownNeutral,
@@ -738,8 +835,8 @@ mod live {
                     let dy = tgt[1] * 0.5 - subtile[1];
                     (dx * dx + dy * dy > 1e-4).then(|| delta_to_dir64(dx, dy))
                 });
-                let prev = self.peers.get(&key).copied();
-                let move_dir = prev.and_then(|old| {
+                let mut prev = self.peers.remove(&key);
+                let move_dir = prev.as_ref().and_then(|old| {
                     let dx = subtile[0] - old.subtile[0];
                     let dy = subtile[1] - old.subtile[1];
                     (dx * dx + dy * dy > 1e-4).then(|| delta_to_dir64(dx, dy))
@@ -758,11 +855,18 @@ mod live {
                 }).flatten();
                 let dir64 = cast_dir
                     .or(move_dir)
-                    .or_else(|| prev.map(|t| t.dir64))
+                    .or_else(|| prev.as_ref().map(|t| t.dir64))
                     .or(corpse_dir)
                     .unwrap_or(0);
+                let mut pending_action = prev.as_ref().and_then(|old| old.pending_action);
+                let action = prev.as_mut().and_then(|old| old.action.take());
                 if let Some((skill, serial, target_hd)) = cast_info {
-                    if prev.and_then(|old| old.last_cast_serial) != Some(serial) {
+                    if prev.as_ref().and_then(|old| old.last_cast_serial) != Some(serial) {
+                        let rates = match p.pose {
+                            OtherPlayerPose::Cast { rates: Some(r), .. } => r,
+                            _ => cast_rates(None, None),
+                        };
+                        pending_action = Some(PendingAction { skill, rates, started: now });
                         let target = target_hd
                             .map(|t| [t[0] * 0.5, t[1] * 0.5])
                             .unwrap_or_else(|| {
@@ -784,15 +888,8 @@ mod live {
                         }
                     }
                 }
-                let restart = prev.is_none_or(|old| {
-                    old.mode != mode
-                        || (cast_serial.is_some() && cast_serial != old.last_cast_serial)
-                });
-                let mode_started = if restart {
-                    now
-                } else {
-                    prev.map_or(now, |old| old.mode_started)
-                };
+                let mode_started =
+                    prev.as_ref().filter(|old| old.mode == mode).map_or(now, |old| old.mode_started);
                 self.peers.insert(
                     key,
                     TrackedPeer {
@@ -801,6 +898,9 @@ mod live {
                         mode,
                         mode_started,
                         last_cast_serial: cast_serial.or_else(|| prev.and_then(|old| old.last_cast_serial)),
+                        pending_action,
+                        action,
+                        action_frame: None,
                     },
                 );
             }
@@ -818,6 +918,8 @@ mod live {
                         self.revealed_missiles.clear();
                         self.pending_casts.clear();
                         self.peers.clear();
+                        self.pending_action = None;
+                        self.hero_action = None;
                         self.overlay_tracker.clear_active();
                         self.overlay_tracker.clear_poses();
                         if let Some(view) = self.view.as_mut() {
@@ -970,7 +1072,7 @@ mod live {
             }
         }
 
-        /// Records a player skill cast so the hero plays the classic cast pose and injects
+        /// Records a player skill cast so the hero plays the skill's classic action at `rates` and injects
         /// the cast into `LegacyMissileSim` + one-shot cast overlays.
         pub fn record_player_cast(
             &mut self,
@@ -978,6 +1080,7 @@ mod live {
             from_subtile: [f32; 2],
             target_subtile: [f32; 2],
             skill_level: u16,
+            rates: CastRates,
         ) {
             let now = Instant::now();
             let caster = self.last_hero_subtile.unwrap_or(from_subtile);
@@ -989,8 +1092,7 @@ mod live {
                 self.last_hero_dir64
             };
             self.last_hero_dir64 = dir64;
-            self.cast_pose_until = Some(now + Duration::from_millis(360));
-            self.hero_mode_started = now;
+            self.pending_action = Some(PendingAction { skill: u32::from(skill_id), rates, started: now });
 
             let seed = u64::from(skill_id)
                 ^ now.saturating_duration_since(self.epoch).as_millis() as u64;
@@ -1005,6 +1107,71 @@ mod live {
                 },
                 now,
             );
+        }
+
+        /// The channel the player still holds (`casts::CastFeed::held`): its action waits on the hold row, aimed at
+        /// the last sent point.
+        pub fn set_held(&mut self, held: Option<(u32, [f32; 2])>) {
+            self.held_skill = held.map(|(skill, _)| skill);
+            if let (Some((_, target)), Some(at)) = (held, self.last_hero_subtile) {
+                let (dx, dy) = (target[0] - at[0], target[1] - at[1]);
+                if dx * dx + dy * dy > 1e-4 {
+                    self.last_hero_dir64 = delta_to_dir64(dx, dy);
+                }
+            }
+        }
+
+        /// The local hero's (mode, action frame) at `now` over its locomotion or life mode `base`.
+        pub(super) fn step_hero(
+            &mut self,
+            now: Instant,
+            base: LegacyHeroMode,
+            resolve: impl FnOnce(u32, CastRates) -> Option<LegacyAction>,
+        ) -> (LegacyHeroMode, Option<u16>) {
+            let frame = step_action(
+                &mut self.pending_action,
+                &mut self.hero_action,
+                now,
+                base,
+                self.held_skill,
+                resolve,
+            );
+            let mode = frame.map_or(base, |(mode, _)| mode);
+            if mode != self.last_hero_mode {
+                self.last_hero_mode = mode;
+                self.hero_mode_started = now;
+            }
+            (mode, frame.map(|(_, frame)| frame))
+        }
+
+        /// Steps the running actions of the drawn other players.
+        pub(super) fn step_peers(
+            &mut self,
+            now: Instant,
+            other_players: &[OtherPlayer],
+            resolve: impl Fn(&OtherPlayer, u32, CastRates) -> Option<LegacyAction>,
+        ) {
+            for p in other_players {
+                if let Some(t) = self.peers.get_mut(&(p.id, p.generation)) {
+                    t.action_frame = step_action(
+                        &mut t.pending_action,
+                        &mut t.action,
+                        now,
+                        t.mode,
+                        None,
+                        |skill, rates| resolve(p, skill, rates),
+                    );
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn peer_action_for_test(
+            &self,
+            id: u32,
+            generation: u32,
+        ) -> Option<(LegacyHeroMode, u16)> {
+            self.peers.get(&(id, generation))?.action_frame
         }
 
         fn push_queued_cast(&mut self, event: LegacySkillCastEvent, now: Instant) {
@@ -1116,6 +1283,24 @@ mod live {
 
             // Detect new peer casts and update peer facing before draining `pending_casts`.
             self.update_peers(now, hero, other_players);
+            // The view and the worn colours are lent out for the action lookups while `self` changes.
+            let view = self.view.take().expect("view initialized");
+            let worn_colours = self.worn_colours.clone();
+            let equipped_of = |player: u32, worn: &[(String, String)]| {
+                let colours = worn_colours.as_ref().and_then(|m| m.get(&player)).map(Vec::as_slice);
+                build_equipped_items(worn, colours, |ci| view.resolve_worn_color_code(ci))
+            };
+            self.step_peers(now, other_players, |p, skill, rates| {
+                view.player_action(p.class, &equipped_of(p.id, &p.worn), skill, rates)
+            });
+            let hero_pose = hero.map(|h| {
+                let base = hero_mode_from_motion(hero_motion, hero_life, in_town);
+                let worn = self.local_worn.clone();
+                self.step_hero(now, base, |skill, rates| {
+                    view.player_action(h.class, &equipped_of(h.player, &worn), skill, rates)
+                })
+            });
+            self.view = Some(view);
 
             // Drain fresh skill casts into `LegacyWorldView` (drop stale casts queued while in HD mode).
             let skill_casts: Vec<LegacySkillCastEvent> = self
@@ -1136,12 +1321,7 @@ mod live {
                     }
                 }
                 self.last_hero_subtile = Some(pos);
-                let casting = self.cast_pose_until.is_some_and(|until| now < until);
-                let mode = hero_mode_from_motion(hero_motion, hero_life, casting, in_town);
-                if mode != self.last_hero_mode {
-                    self.last_hero_mode = mode;
-                    self.hero_mode_started = now;
-                }
+                let (mode, action_frame) = hero_pose.unwrap_or_default();
                 let view_ref = self.view.as_ref().expect("view initialized");
                 let colour_slice = self
                     .worn_colours
@@ -1174,6 +1354,7 @@ mod live {
                     anim_time_s: now
                         .saturating_duration_since(self.hero_mode_started)
                         .as_secs_f32(),
+                    action_frame,
                 }
             });
 
@@ -1253,7 +1434,8 @@ mod live {
                     let subtile = [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5];
                     let tracked = self.peers.get(&(p.id, p.generation));
                     let dir64 = tracked.map_or(0, |t| t.dir64);
-                    let mode = tracked.map_or_else(|| hero_mode_from_other(p.pose), |t| t.mode);
+                    let action = tracked.and_then(|t| t.action_frame);
+                    let mode = action.map_or_else(|| hero_mode_from_other(p.pose), |(mode, _)| mode);
                     let anim_time_s = tracked.map_or(now_s, |t| {
                         now.saturating_duration_since(t.mode_started).as_secs_f32()
                     });
@@ -1274,9 +1456,6 @@ mod live {
                         OtherPlayerPose::Loco(m) => {
                             (m.rate * 100.0).round().clamp(25.0, 250.0) as u32
                         }
-                        OtherPlayerPose::Cast {
-                            rates: Some(r), ..
-                        } => r.attack_rate_pct.clamp(25, 250),
                         _ => 100,
                     };
                     LegacyOtherPlayerInput {
@@ -1292,6 +1471,7 @@ mod live {
                         active_states,
                         anim_rate_pct,
                         anim_time_s,
+                        action_frame: action.map(|(_, frame)| frame),
                     }
                 })
                 .collect();
@@ -1886,7 +2066,7 @@ mod tests {
             ("ssd".into(), "rarm".into()),
             ("buc".into(), "larm".into()),
         ]));
-        bridge.record_player_cast(112, [100.0, 100.0], [108.0, 102.0], 5);
+        bridge.record_player_cast(112, [100.0, 100.0], [108.0, 102.0], 5, live::cast_rates(None, None));
         assert_eq!(bridge.debug_counts(), (2, 3, 1));
 
         let colours = vec![
@@ -1917,5 +2097,149 @@ mod tests {
         assert!(equipped[0].ethereal);
         assert_eq!(equipped[1].slot, EquipSlot::RightArm);
         assert_eq!(equipped[1].color_code, None);
+    }
+
+    /// Median XL 2012 skills.txt cells and installed animdata.d2 records, enough for the action poses below.
+    #[cfg(feature = "world")]
+    mod actions {
+        use super::live::cast_rates;
+        use super::*;
+        use d2r_render::attack::ModeTables;
+        use d2r_render::d2r_legacy::anim_data::{AnimDataRecord, AnimDataTable, ANIM_DATA_FLAGS_LEN};
+        use d2r_render::locomotion::{HeroMotion, Locomotion};
+        use d2r_render::world_frame::{CastRates, OtherPlayer, OtherPlayerPose};
+        use d2r_render::world_host::legacy::{LegacyAction, LegacyHeroMode as M};
+        use std::time::Duration;
+
+        const SKILLS: &str = "*Id\tanim\tseqtrans\tseqnum\tseqinput\tUseAttackRate\trepeat
+0\tA1\tA1\t\t\t1\t
+1\tKK\tKK\t\t\t\t
+36\tSC\tSC\t\t\t\t
+306\tTH\tTH\t\t\t1\t
+309\tSQ\tSQ\t6\t10\t\t1
+320\tA2\tA2\t\t\t1\t
+356\t\t\t\t\t\t
+";
+        const ANIMS: [(&str, u32, u32); 5] =
+            [("AMA11HT", 15, 256), ("AMA21HT", 15, 256), ("AMTH1HT", 16, 256), ("AMKK1HT", 12, 256), ("AMSC1HT", 20, 320)];
+
+        fn resolve(skill: u32, rates: CastRates) -> Option<LegacyAction> {
+            let mut anims = AnimDataTable::new();
+            for (name, frames_per_dir, anim_speed) in ANIMS {
+                anims.insert(AnimDataRecord { cof_name: name.into(), frames_per_dir, anim_speed, frame_flags: [0; ANIM_DATA_FLAGS_LEN] });
+            }
+            let tables = ModeTables::parse(anims.to_bytes(), b"Token\nAM\n", SKILLS.as_bytes());
+            LegacyAction::resolve(&tables, "am", "1ht", skill, rates, &|_, wc| wc == "1ht")
+        }
+
+        fn cast(bridge: &mut LegacyClientBridge, skill: u16, rates: CastRates) -> Instant {
+            bridge.record_player_cast(skill, [100., 100.], [108., 102.], 1, rates);
+            Instant::now()
+        }
+
+        fn ms(at: Instant, ms: u64) -> Instant {
+            at + Duration::from_millis(ms)
+        }
+
+        fn hero(bridge: &mut LegacyClientBridge, now: Instant, base: M) -> (M, Option<u16>) {
+            bridge.step_hero(now, base, resolve)
+        }
+
+        #[test]
+        fn the_hero_plays_the_mode_of_the_skill() {
+            for (skill, mode) in [(0, M::Attack), (320, M::Attack2), (306, M::Throw), (1, M::Kick), (36, M::Cast), (309, M::Cast)] {
+                let mut b = LegacyClientBridge::default();
+                let t = cast(&mut b, skill, cast_rates(None, None));
+                assert_eq!(hero(&mut b, t, M::Neutral), (mode, Some(0)), "skill {skill}");
+            }
+            let mut b = LegacyClientBridge::default();
+            let t = cast(&mut b, 356, cast_rates(None, None));
+            assert_eq!(hero(&mut b, t, M::Neutral), (M::Neutral, None), "a stance has no pose");
+        }
+
+        #[test]
+        fn the_pose_lasts_the_animation_at_its_own_rate_and_ends() {
+            let end = |skill: u16, rates: CastRates| {
+                let mut b = LegacyClientBridge::default();
+                let t = cast(&mut b, skill, rates);
+                (0..2000).step_by(5).find(|&at| hero(&mut b, ms(t, at), M::Neutral).1.is_none()).expect("the pose ends")
+            };
+            let near = |got: u64, want: u64| assert!(got.abs_diff(want) <= 10, "{got} ms, want {want} ms");
+            // Attack: 15 frames at 25 per second (the old pose ended at 360 ms), attack rate only.
+            near(end(0, cast_rates(None, None)), 600);
+            near(end(0, cast_rates(Some(200), Some(150))), 400);
+            // Cast: 20 frames at speed 320, cast rate only.
+            near(end(36, cast_rates(None, Some(175))), 640);
+            near(end(36, cast_rates(Some(120), None)), 400);
+        }
+
+        #[test]
+        fn a_repeated_attack_restarts_and_the_other_states_win() {
+            let mut b = LegacyClientBridge::default();
+            let t = cast(&mut b, 0, cast_rates(None, None));
+            assert_eq!(hero(&mut b, ms(t, 400), M::Neutral), (M::Attack, Some(10)));
+            let t = cast(&mut b, 0, cast_rates(None, None));
+            assert_eq!(hero(&mut b, t, M::Neutral), (M::Attack, Some(0)));
+            // Arriving at the target, then walking off: the walk shows and the swing does not come back.
+            let mut b = LegacyClientBridge::default();
+            let t = cast(&mut b, 0, cast_rates(None, None));
+            assert_eq!(hero(&mut b, t, M::Run).0, M::Attack);
+            assert_eq!(hero(&mut b, ms(t, 80), M::Neutral).0, M::Attack);
+            assert_eq!(hero(&mut b, ms(t, 160), M::Run), (M::Run, None));
+            assert_eq!(hero(&mut b, ms(t, 240), M::Neutral), (M::Neutral, None));
+            let mut b = LegacyClientBridge::default();
+            let t = cast(&mut b, 0, cast_rates(None, None));
+            assert_eq!(hero(&mut b, t, M::Neutral).0, M::Attack);
+            assert_eq!(hero(&mut b, ms(t, 80), M::Death), (M::Death, None));
+            assert_eq!(hero(&mut b, ms(t, 160), M::Neutral), (M::Neutral, None));
+        }
+
+        #[test]
+        fn a_held_channel_waits_on_its_hold_row() {
+            let mut b = LegacyClientBridge::default();
+            let t = cast(&mut b, 309, cast_rates(None, None));
+            b.set_held(Some((309, [108., 102.])));
+            assert_eq!(hero(&mut b, ms(t, 200), M::Neutral), (M::Cast, Some(5)));
+            for at in (500..5000).step_by(100) {
+                assert_eq!(hero(&mut b, ms(t, at), M::Neutral), (M::Cast, Some(9)));
+            }
+            b.set_held(None);
+            assert_eq!(hero(&mut b, ms(t, 5020), M::Neutral).0, M::Cast);
+            assert_eq!(hero(&mut b, ms(t, 5200), M::Neutral), (M::Neutral, None));
+        }
+
+        #[test]
+        fn other_players_play_the_mode_and_rate_of_their_skill() {
+            let stand = HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+            let player = |pose| OtherPlayer { id: 9, generation: 1, class: 0, ground_hd: [300., 200.], pose, worn: Vec::new(), corpse_of: None };
+            let casting = |skill, serial, rates| player(OtherPlayerPose::Cast { skill, serial, target_hd: None, stand, rates });
+            let see = |b: &mut LegacyClientBridge, now, p: &OtherPlayer| {
+                let p = std::slice::from_ref(p);
+                // The overlay sync sees a cast first, as in a real frame.
+                b.sync_overlay_poses(now, None, None, p);
+                b.step_peers(now, p, |_, skill, rates| resolve(skill, rates));
+                b.peer_action_for_test(9, 1)
+            };
+            let t = Instant::now();
+            for (skill, mode) in [(0, M::Attack), (320, M::Attack2), (306, M::Throw), (1, M::Kick), (36, M::Cast)] {
+                let mut b = LegacyClientBridge::default();
+                assert_eq!(see(&mut b, t, &casting(skill, 1, None)), Some((mode, 0)), "skill {skill}");
+            }
+            // The attack rate times a swing; the cast rate a spell.
+            let ends = |skill, rates| {
+                let mut b = LegacyClientBridge::default();
+                (0..2000).step_by(5).find(|&at| see(&mut b, ms(t, at), &casting(skill, 1, Some(rates))).is_none()).unwrap()
+            };
+            assert_eq!(ends(0, CastRates { fcr: 120, attack_rate_pct: 150 }), 400);
+            assert_eq!(ends(36, CastRates { fcr: 120, attack_rate_pct: 15 }), 400);
+            // The next serial restarts; standing keeps the swing; walking ends it.
+            let mut b = LegacyClientBridge::default();
+            assert_eq!(see(&mut b, t, &casting(0, 1, None)), Some((M::Attack, 0)));
+            assert_eq!(see(&mut b, ms(t, 200), &casting(0, 1, None)), Some((M::Attack, 5)));
+            assert_eq!(see(&mut b, ms(t, 240), &casting(0, 2, None)), Some((M::Attack, 0)));
+            assert_eq!(see(&mut b, ms(t, 280), &player(OtherPlayerPose::Loco(stand))), Some((M::Attack, 1)));
+            let run = HeroMotion { mode: Locomotion::Run, rate: 1. };
+            assert_eq!(see(&mut b, ms(t, 320), &player(OtherPlayerPose::Loco(run))), None);
+        }
     }
 }

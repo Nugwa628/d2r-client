@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Legacy 2D: attacks, throws, kicks, bow shots and skills play their own animation, at the right speed and for its full length, for your hero and for other players. Before, every action showed the spell cast animation for 0.36 seconds.
 - The Wasm mod SDK reads game tables and string tables cheaply for fuel-metered guests: `tsv` (zero-copy `Table` and `Picker`, `table_text`) and `jsonscan` (streaming reader for a JSON array of objects).
 - The client CLI reports its workspace version with `--version` before starting the UI or connecting to a server.
 - The client inherits its workspace version. [Cargo.toml](Cargo.toml) pins the protocol crates to a d2-proto revision.

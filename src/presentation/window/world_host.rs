@@ -2639,6 +2639,7 @@ impl Gfx {
                         [f32::from(h.position.x), f32::from(h.position.y)],
                         c.target_subtile,
                         1,
+                        super::legacy::cast_rates(c.faster_cast_rate, d2r_render::attack::local_attack_rate()),
                     );
                 }
             }
@@ -2650,6 +2651,7 @@ impl Gfx {
             }
         }
         // The held repeat cast (`casts` step 5): the host's channel goes on while the button is held.
+        world.legacy.set_held(feed.held().map(|h| (h.skill, h.target_subtile)));
         let held = feed.held().map(|h| d2r_render::world_frame::PlayerHeld { skill: h.skill, aim_xz: crate::world_feed::ground_hd(h.target_subtile) });
         world.host.player_held(held);
         // The server's hydra units (`crate::hydra`): the host binds them to its heads and fires their attacks.
