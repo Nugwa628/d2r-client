@@ -4508,6 +4508,7 @@ impl App {
             stash_layout.as_ref(),
         );
         let refs: Vec<&str> = prefetch.iter().map(String::as_str).collect();
+        crate::loadscreen::prefetch(&overlay.assets, &overlay.options.store); // drawn first, so read first
         let _ = overlay.assets.prefetch_sheets(&refs);
         crate::play::spawn_bin_table_prewarm();
         let gold_layout = GoldDropLayout::load(&overlay.assets)

@@ -12,9 +12,10 @@
 //!   The black frame is an opaque quad over the whole window, drawn first: while the spawn gate holds, the
 //!   world is drawn beneath and must not show, as under the loading panel.
 //!   - The viewer box-filters a mip chain per frame. The client's UI renderer has no mips, so each frame is resampled
-//!     once per window height on the CPU (`cursor::resample`, area average over premultiplied colour) and drawn at
-//!     its drawn size (AUTHORED, same aim: no shimmer when the group is drawn at a quarter of its size).
+//!     once per window height on a helper thread (`cursor::resample`, area average over premultiplied colour) and
+//!     drawn at its drawn size (AUTHORED, same aim: no shimmer when the group is drawn at a quarter of its size).
 //!   - A sprite that cannot be read is left out (the viewer's rule); none readable: the black frame.
+//!   - Nothing is read or resampled on the window thread: until the helpers are done, the black frame.
 //! - **When.** While the play window shows a loading screen (the loading movie's condition, `intro::loading_frame`)
 //!   and the row is `corner`. Neither the loading movie nor clientload's loading panel (`loadscreen`, the `fit`
 //!   state since int) draws then.
@@ -22,10 +23,10 @@
 //!   `Window::release_gpu` (the loading movie's rule).
 //!
 //! ON with the row; `D2R_CLIENT_LOADING_CORNER=0` shows the loop for `corner` again (the state before round 9).
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use d2r_ui::assets::{Assets, Sheet, SheetRef};
+use d2r_ui::assets::{Assets, Sheet, SheetRef, SheetState};
 use d2r_ui::draw::{DrawList, Tex};
 use d2r_ui::gpu::Renderer;
 use d2r_ui::loading_logo::{fallback_widgets, frame_at, rects_px, widgets_from_layout, Placement, Widget, LAYOUT};
@@ -50,6 +51,8 @@ pub struct CornerLogo {
     parts: Option<Vec<Part>>,
     /// (output size, the parts' sheets at their drawn sizes)
     scaled: Vec<([u32; 2], Vec<SheetRef>)>,
+    /// The output size a helper is resampling for, and where its sheets arrive.
+    resampling: Option<([u32; 2], mpsc::Receiver<Vec<SheetRef>>)>,
     since: Option<Instant>,
     renderer: Option<(Renderer, wgpu::TextureFormat, u64)>,
 }
@@ -64,6 +67,28 @@ pub fn widgets(assets: &Assets) -> Vec<Widget> {
             fallback_widgets()
         }
     }
+}
+
+/// The group's sprite names.
+pub fn sheet_names(assets: &Assets) -> Vec<String> {
+    widgets(assets).into_iter().map(|w| w.filename).collect()
+}
+
+/// The parts once every sprite is read or known unreadable; None while a helper is still on one.
+fn parts(assets: &Assets) -> Option<Vec<Part>> {
+    let widgets = widgets(assets);
+    // Every sprite is asked for before any answer is judged, so one helper pass reads them all.
+    let states: Vec<SheetState> = widgets.iter().map(|w| crate::loadscreen::request_sheet(assets, &w.filename)).collect();
+    if states.iter().any(|s| matches!(s, SheetState::Reading)) {
+        return None;
+    }
+    Some(widgets.into_iter().zip(states).filter_map(|(widget, state)| match state {
+        SheetState::Ready(sheet) => Some(Part { widget, sheet }),
+        _ => {
+            eprintln!("d2r-client: loading logo {} ({}): not readable; not drawn", widget.name, widget.sprite_path());
+            None
+        }
+    }).collect())
 }
 
 /// `sheet` with every frame resampled to `size` (module note).
@@ -86,20 +111,12 @@ pub fn fade(t: Duration) -> f32 {
 }
 
 impl CornerLogo {
-    /// The quads of this frame: (sheet, source rect, destination rect, alpha). Reads the group on first use.
+    /// The quads of this frame: (sheet, source rect, destination rect, alpha); none until the group is ready.
     pub fn quads(&mut self, assets: &Assets, size: [u32; 2], now: Instant) -> Vec<(SheetRef, [f32; 4], [f32; 4], f32)> {
-        let parts = self.parts.get_or_insert_with(|| {
-            widgets(assets)
-                .into_iter()
-                .filter_map(|widget| match assets.sheet(&widget.filename) {
-                    Some(sheet) => Some(Part { widget, sheet }),
-                    None => {
-                        eprintln!("d2r-client: loading logo {} ({}): not readable; not drawn", widget.name, widget.sprite_path());
-                        None
-                    }
-                })
-                .collect()
-        });
+        if self.parts.is_none() {
+            self.parts = parts(assets);
+        }
+        let Some(parts) = self.parts.as_ref() else { return vec![] };
         if parts.is_empty() {
             return vec![];
         }
@@ -107,11 +124,31 @@ impl CornerLogo {
         let sizes: Vec<[u32; 2]> = parts.iter().map(|p| [p.sheet.frame_w, p.sheet.h]).collect();
         let rects = rects_px(&widgets, &sizes, size, Placement::Corner);
         let drawn = |r: &[f32; 4]| [r[2].round().max(1.) as u32, r[3].round().max(1.) as u32];
-        if !self.scaled.iter().any(|(s, _)| *s == size) && self.scaled.len() < HEIGHTS {
-            let sheets = parts.iter().zip(&rects).map(|(p, r)| Arc::new(scaled_sheet(&p.sheet, drawn(r)))).collect();
-            self.scaled.push((size, sheets));
+        if let Some((for_size, sheets)) = &self.resampling {
+            match sheets.try_recv() {
+                Ok(sheets) => {
+                    self.scaled.push((*for_size, sheets));
+                    self.resampling = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.resampling = None,
+            }
         }
         let scaled = self.scaled.iter().find(|(s, _)| *s == size).map(|(_, v)| v);
+        if scaled.is_none() && self.scaled.len() < HEIGHTS {
+            if self.resampling.is_none() {
+                let (tx, rx) = mpsc::channel();
+                let jobs: Vec<(SheetRef, [u32; 2])> = parts.iter().zip(&rects).map(|(p, r)| (p.sheet.clone(), drawn(r))).collect();
+                let helper = std::thread::Builder::new().name("loading logo resample".into()).spawn(move || {
+                    let _ = tx.send(jobs.iter().map(|(sheet, size)| Arc::new(scaled_sheet(sheet, *size))).collect());
+                });
+                match helper {
+                    Ok(_) => self.resampling = Some((size, rx)),
+                    Err(e) => eprintln!("d2r-client: loading logo resample thread: {e}"),
+                }
+            }
+            return vec![];
+        }
         let since = *self.since.get_or_insert(now);
         let t = now.saturating_duration_since(since);
         let alpha = fade(t);
@@ -128,6 +165,14 @@ impl CornerLogo {
             .collect()
     }
 
+    /// Blocks until the running resample is in.
+    #[cfg(test)]
+    pub fn finish_resample(&mut self) {
+        if let Some((size, sheets)) = self.resampling.take() {
+            self.scaled.push((size, sheets.recv().expect("resample helper")));
+        }
+    }
+
     /// The hidden logo: its clock restarts on the next show.
     pub fn hide(&mut self) {
         self.since = None;
@@ -138,9 +183,6 @@ impl CornerLogo {
     #[allow(clippy::too_many_arguments)]
     pub fn encode(&mut self, overlay: &d2r_ui::overlay::Overlay, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, format: wgpu::TextureFormat, epoch: u64, size: [u32; 2]) {
         let quads = self.quads(&overlay.assets, size, Instant::now());
-        if quads.is_empty() {
-            return;
-        }
         let mut list = DrawList::new();
         list.quad(Tex::White, [0., 0., 1., 1.], [0., 0., size[0] as f32, size[1] as f32], [0., 0., 0., 1.]); // the black frame
         for (sheet, src, dst, alpha) in quads {
@@ -171,6 +213,21 @@ mod tests {
         assert!(d.rgba.chunks(4).all(|p| p == [200, 100, 50, 255]), "an opaque frame keeps its colour");
         assert_eq!(d.frame_rect(2), [8, 0, 4, 2]);
         assert_eq!((fade(Duration::ZERO), fade(Duration::from_millis(125)), fade(Duration::from_secs(1))), (0., 0.5, 1.));
+    }
+
+    #[test]
+    fn the_logo_is_resampled_off_the_drawing_thread_and_shows_once_in() {
+        let assets = Assets::synthetic(Default::default(), Vec::new(), Default::default());
+        for name in sheet_names(&assets) {
+            assets.insert_sheet(&name, Sheet::solid(&name, 64, 64, 2, [255; 4]));
+        }
+        let mut logo = CornerLogo::default();
+        let now = Instant::now();
+        assert!(logo.quads(&assets, [1920, 1080], now).is_empty(), "the black frame while the helper resamples");
+        logo.finish_resample();
+        let quads = logo.quads(&assets, [1920, 1080], now);
+        assert_eq!(quads.len(), sheet_names(&assets).len());
+        assert!(quads.iter().all(|q| q.0.name.contains('@')), "the resampled sheets");
     }
 
     #[test]
