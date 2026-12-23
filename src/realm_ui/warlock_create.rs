@@ -12,12 +12,15 @@ const WARLOCK: u8 = 7;
 
 /// Maximum selectable class ID for a native v105 edition:
 /// Classic (1): 0..=4, Expansion (2): 0..=6, Reign of the Warlock (3): 0..=7.
-/// Reign of the Warlock is offered only while RotW is available.
-pub(super) fn max_class_for_edition(edition: u8) -> Option<u8> {
+/// None for an edition `profile` cannot create now.
+pub(super) fn max_class_for_edition(profile: Profile, edition: u8) -> Option<u8> {
+    if !crate::ruleset::edition_creatable(profile, edition) {
+        return None;
+    }
     match edition {
         game_version::CLASSIC => Some(4),
         game_version::EXPANSION => Some(6),
-        game_version::WARLOCK if crate::ruleset::rotw_available() => Some(WARLOCK),
+        game_version::WARLOCK => Some(WARLOCK),
         _ => None,
     }
 }
@@ -118,6 +121,7 @@ impl<'a> Context<'a> {
 
 pub(super) struct View<'a> {
     pub labels: Labels<'a>,
+    pub profile: Profile,
     /// Show the class description and selected pose only after explicit selection.
     pub selected_class: Option<u8>,
     pub edition: u8,
@@ -131,7 +135,7 @@ impl Draft {
     fn identity(&self, rows: &[CharacterRow]) -> Option<Identity<'_>> {
         // Match native logon byte limits and the offline roster's lowercase lookup.
         // Keep the original UTF-8 bytes for the identity. Never interpret them as a path.
-        let max_class = max_class_for_edition(self.edition)?;
+        let max_class = max_class_for_edition(self.profile, self.edition)?;
         let class = self.selected.filter(|&c| c <= max_class)?;
         if !(1..=15).contains(&self.name.len())
             || crate::warlock_writer::reserved_device_stem(&self.name)
@@ -155,28 +159,32 @@ impl Dialog {
     /// Recheck the roster and bound profile on each event, including a passive refresh.
     /// A closed dialog only accepts an explicit Open. Losing the context discards any draft.
     pub(super) fn update<'a>(&'a mut self, ctx: &Context<'a>, action: Action<'_>) -> Option<View<'a>> {
+        let Some(native) = ctx.native else {
+            self.draft = None;
+            return None;
+        };
         // An edition that became unavailable while the draft was open falls back
         // to the default and drops a class that the fallback does not offer.
         if let Some(draft) = self.draft.as_mut()
-            && max_class_for_edition(draft.edition).is_none()
+            && max_class_for_edition(native, draft.edition).is_none()
         {
             draft.edition = default_edition();
-            let max = max_class_for_edition(draft.edition);
+            let max = max_class_for_edition(native, draft.edition);
             draft.selected = draft.selected.filter(|&c| max.is_some_and(|max| c <= max));
         }
         let preview_edition = match action {
-            Action::Edition(ed) if max_class_for_edition(ed).is_some() => ed,
+            Action::Edition(ed) if max_class_for_edition(native, ed).is_some() => ed,
             _ => self.draft.as_ref().map_or_else(default_edition, |d| d.edition),
         };
         let preview_class = match action {
-            Action::Select(class) => max_class_for_edition(preview_edition)
+            Action::Select(class) => max_class_for_edition(native, preview_edition)
                 .filter(|&max| class <= max)
                 .map(|_| class),
             Action::Edition(_) => self
                 .draft
                 .as_ref()
                 .and_then(|d| d.selected)
-                .filter(|&c| max_class_for_edition(preview_edition).is_some_and(|max| c <= max)),
+                .filter(|&c| max_class_for_edition(native, preview_edition).is_some_and(|max| c <= max)),
             _ => self.draft.as_ref().and_then(|d| d.selected),
         };
         let Some((profile, labels)) = ctx.panel(preview_class, preview_edition) else {
@@ -200,7 +208,7 @@ impl Dialog {
                 });
             }
             Action::Edition(ed) => {
-                if let Some(max) = max_class_for_edition(ed) {
+                if let Some(max) = max_class_for_edition(native, ed) {
                     let draft = self.draft.as_mut()?;
                     draft.edition = ed;
                     if draft.selected.is_some_and(|c| c > max) {
@@ -210,7 +218,7 @@ impl Dialog {
             }
             Action::Select(class) => {
                 let draft = self.draft.as_mut()?;
-                draft.selected = max_class_for_edition(draft.edition)
+                draft.selected = max_class_for_edition(native, draft.edition)
                     .filter(|&max| class <= max)
                     .map(|_| class);
             }
@@ -228,6 +236,7 @@ impl Dialog {
         let draft = self.draft.as_ref()?;
         Some(View {
             labels,
+            profile: draft.profile,
             selected_class: draft.selected,
             edition: draft.edition,
             name: &draft.name,
@@ -415,7 +424,7 @@ mod tests {
         assert_eq!(dialog.update(&ctx, Action::Select(7)).unwrap().identity.unwrap().edition, 3);
 
         crate::ruleset::override_rotw_for_thread(Some(false));
-        assert_eq!(max_class_for_edition(game_version::WARLOCK), None);
+        assert_eq!(max_class_for_edition(PROFILE, game_version::WARLOCK), None);
         assert_eq!(default_edition(), game_version::EXPANSION);
         // The open RotW draft falls back to Expansion and drops the Warlock.
         let v = dialog.update(&ctx, Action::Refresh).unwrap();

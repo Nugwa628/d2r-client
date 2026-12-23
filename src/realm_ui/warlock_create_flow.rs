@@ -218,13 +218,20 @@ impl Flow {
         let Some(identity) = compatible_identity(&mut self.dialog, ctx, self.name.text()) else {
             return self.close(ctx, Step::Refused);
         };
-        let valid_class = max_class_for_edition(identity.edition).is_some_and(|max| identity.class <= max);
+        let valid_class = max_class_for_edition(identity.profile, identity.edition).is_some_and(|max| identity.class <= max);
         let queued = ready(ctx, creator)
             && valid_class
             && creator.try_enqueue_new(identity);
         // Consume even a rejected request. Held Enter or a late release cannot replay it.
         self.close(ctx, if queued { Step::Queued } else { Step::Refused })
     }
+}
+
+/// The editions `profile` can create now, in list order.
+fn offered_editions(profile: Profile) -> Vec<u8> {
+    (game_version::CLASSIC..=game_version::WARLOCK)
+        .filter(|&edition| max_class_for_edition(profile, edition).is_some())
+        .collect()
 }
 
 fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut TextInput, enabled: bool) -> Click {
@@ -241,7 +248,7 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
     let at = [0.; 2];
     let mut click = Click::None;
     let labels = &view.labels;
-    let max_class = max_class_for_edition(view.edition).unwrap_or(CLASS);
+    let max_class = max_class_for_edition(view.profile, view.edition).unwrap_or(CLASS);
     walk(ui, &layouts.create, at, &hidden, |ui, _, node| {
         if node.kind == "HDCharacterSelectorWidget" {
             if let Some(class) = CLASS_KEYS.iter().position(|&key| key == node.name) {
@@ -283,17 +290,15 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
                 name.draw(ui, area, &style, true, style.color, &[]);
             }
             "GameVersionDropdown" => {
-                // The list holds only editions that can be created now; entry i is edition i + 1.
-                let items: Vec<String> = (game_version::CLASSIC..=game_version::WARLOCK)
-                    .filter(|&edition| max_class_for_edition(edition).is_some())
-                    .map(|edition| labels.edition_labels[usize::from(edition - 1)].to_owned())
-                    .collect();
-                let mut index = usize::from(view.edition.saturating_sub(1)).min(items.len().saturating_sub(1));
-                if tree::dropdown(ui, SCOPE, node, at, &mut index, &items, true) {
-                    let next = (index as u8) + 1;
-                    if next != view.edition {
-                        click = Click::Edition(next);
-                    }
+                let editions = offered_editions(view.profile);
+                let items: Vec<String> =
+                    editions.iter().map(|&edition| labels.edition_labels[usize::from(edition - 1)].to_owned()).collect();
+                let mut index = editions.iter().position(|&edition| edition == view.edition).unwrap_or(0);
+                if tree::dropdown(ui, SCOPE, node, at, &mut index, &items, true)
+                    && let Some(&next) = editions.get(index)
+                    && next != view.edition
+                {
+                    click = Click::Edition(next);
                 }
             }
             "ToMainMenu" => {
@@ -409,6 +414,37 @@ mod tests {
             Step::Editing(Some(7))
         );
         flow
+    }
+
+    #[test]
+    fn the_list_offers_only_editions_the_data_profile_can_create() {
+        let extended = PROFILE.with_data_profile(d2_tables::DataProfile::D2r34Extended);
+        for (rotw, retail, modded) in [(true, vec![1, 2, 3], vec![2, 3]), (false, vec![1, 2], vec![2])] {
+            crate::ruleset::override_rotw_for_thread(Some(rotw));
+            assert_eq!(offered_editions(PROFILE), retail);
+            assert_eq!(offered_editions(extended), modded);
+        }
+        crate::ruleset::override_rotw_for_thread(None);
+    }
+
+    #[test]
+    fn an_extended_profile_never_queues_a_classic_character() {
+        let extended = PROFILE.with_data_profile(d2_tables::DataProfile::D2r34Extended);
+        let mut f = Fixture::offline();
+        for (key, desc) in d2r_ui::frontend::CLASS_KEYS.iter().zip(d2r_ui::frontend::CLASS_DESCRIPTIONS.iter()) {
+            f.strings.insert((*key).into(), format!("@{key}"));
+            f.strings.insert((*desc).into(), format!("@{desc}"));
+        }
+        let mut ctx = f.context();
+        ctx.native = Some(extended);
+        let mut local = Local { writer: Some(extended), ..Local::connected() };
+        let mut flow = Flow::default();
+        assert!(flow.open(&ctx, Some(&local)));
+        frame(&mut flow, &ctx, &mut local, &[], Click::Edition(1));
+        frame(&mut flow, &ctx, &mut local, &[], Click::Select(3));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &keys("Paladin"), Click::Create), Step::Queued);
+        // The Classic choice was ignored, so the character keeps the default edition.
+        assert_eq!(local.attempts, [(extended, "Paladin".to_owned(), 3, 3)]);
     }
 
     #[test]

@@ -9,6 +9,8 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/play/attac
 mod refusal_tests;
 #[cfg(test)]
 mod realm_tests;
+#[cfg(test)]
+pub(crate) mod headless;
 
 use std::io;
 use std::net::SocketAddr;
@@ -471,7 +473,12 @@ fn prepare_logon<'a>(
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid shared stash profile"));
                 }
                 // Read the pair under the same directory reservation as the character.
-                open.map(|game| game.sink.shared_upload()).transpose()?
+                let stash = open.map(|game| game.sink.shared_upload()).transpose()?;
+                // A pair the server cannot take is refused here, while nothing was dialed.
+                if let (Some(game), Some(stash)) = (open, &stash) {
+                    d2_gs::stash::upload_frames(&game.save, stash, 0)?;
+                }
+                stash
             } else {
                 None
             };

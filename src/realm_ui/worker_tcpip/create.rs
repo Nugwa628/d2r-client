@@ -150,6 +150,9 @@ fn selected(profile: Profile, class: u8, edition: u8, name: &str, listed: &[Loca
     if !crate::ruleset::edition_available(edition) {
         return Err(crate::ruleset::ROTW_UNAVAILABLE.into());
     }
+    if !crate::ruleset::edition_creatable(profile, edition) {
+        return Err(crate::ruleset::EDITION_NOT_CREATABLE.into());
+    }
     let names: Vec<_> = listed.iter().map(|c| c.row.name.as_str()).collect();
     check_new_name(name.as_bytes(), &names)?;
     Ok(())
@@ -386,6 +389,16 @@ mod tests {
         assert!(!supports_profile(Profile::new(95033, ALL_CAPABILITIES)));
     }
 
+    #[test]
+    fn extended_data_refuses_a_new_classic_character_with_a_reason() {
+        let retail = profile_93847();
+        let wide = retail.with_data_profile(d2_tables::DataProfile::D2r34Extended);
+        assert!(selected(retail, 4, CLASSIC, "Qa-Hero", &[]).is_ok());
+        assert_eq!(selected(wide, 4, CLASSIC, "Qa-Hero", &[]), Err(crate::ruleset::EDITION_NOT_CREATABLE.into()));
+        assert!(selected(wide, 6, 2, "Qa-Hero", &[]).is_ok());
+        assert!(selected(wide, CLASS, WARLOCK, "Qa-Hero", &[]).is_ok());
+    }
+
     fn hero(name: &str, path: &str) -> LocalCharacter {
         LocalCharacter {
             row: CharacterRow {
@@ -619,14 +632,14 @@ mod tests {
             assert!(selected(p, 7, 2, "Qa-Hero", &listed).is_err());
             assert!(selected(p, 7, 1, "Qa-Hero", &listed).is_err());
             assert!(selected(p, 6, 2, "Qa-Hero", &listed).is_ok());
-            assert!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok());
+            assert_eq!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok(), p == retail);
         }
         crate::ruleset::override_rotw_for_thread(Some(true));
         for p in [retail, extended] {
             assert!(selected(p, 7, 3, "Qa-Hero", &listed).is_ok());
             assert!(selected(p, 1, 3, "Qa-Hero", &listed).is_ok());
             assert!(selected(p, 6, 2, "Qa-Hero", &listed).is_ok());
-            assert!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok());
+            assert_eq!(selected(p, 4, 1, "Qa-Hero", &listed).is_ok(), p == retail);
         }
     }
 
@@ -698,6 +711,21 @@ mod tests {
         let bytes = writer.encode(request, &[]).unwrap();
         writer.verify(request, &bytes).unwrap();
         println!("starter build={build} bytes={} md5={:02x?}", bytes.len(), d2r_assets::pool::md5(&bytes));
+    }
+
+    #[test]
+    fn every_class_starts_in_every_edition() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION};
+        d2r_assets::gamefiles::require();
+        let writer = installed_writer(crate::native_profile::installed_profile().unwrap()).unwrap();
+        let request = Request { name: b"QaHero", created: 1_700_000_000, item_seed: 123 };
+        for (edition, last) in [(CLASSIC, 4), (EXPANSION, 6), (WARLOCK, 7)] {
+            for class in 0..=last {
+                let bytes = writer.encode_for_edition(class, edition, request, &[]).unwrap_or_else(|e| panic!("edition {edition} class {class}: {e}"));
+                assert_eq!((bytes[0xf8], bytes[0x18]), (edition, class));
+                d2_gs::stash::upload_frames(&bytes, &[], 0).unwrap_or_else(|e| panic!("edition {edition} class {class}: {e}"));
+            }
+        }
     }
 
     #[test]
