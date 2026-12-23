@@ -112,6 +112,32 @@ pub struct Window {
     pub cursor: cursor::HandCursor,
     /// the Loading Screen row's corner logo ([`corner_logo`])
     pub corner: corner_logo::CornerLogo,
+    /// the skills prepared last ([`Prepared`])
+    #[cfg(feature = "world")]
+    pub prepared: Prepared,
+}
+
+/// What the effects prepared ahead were chosen from: the engine's epoch, both hands, the skills.
+#[cfg(feature = "world")]
+#[derive(Default)]
+pub struct Prepared(Option<(u64, [Option<u16>; 2], Option<std::sync::Arc<crate::presentation::SkillsView>>)>);
+
+#[cfg(feature = "world")]
+impl Prepared {
+    /// Whether the hero's skills are to be prepared (again): another world, or other skills.
+    fn due(&mut self, epoch: u64, snapshot: &crate::presentation::Snapshot) -> bool {
+        let hands = [snapshot.hud.right_skill, snapshot.hud.left_skill];
+        let same = self.0.as_ref().is_some_and(|(e, h, s)| {
+            *e == epoch && *h == hands && match (s, &snapshot.skills) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+        });
+        if !same {
+            self.0 = Some((epoch, hands, snapshot.skills.clone()));
+        }
+        !same
+    }
 }
 
 impl Window {
@@ -301,7 +327,7 @@ pub fn hud_pass(
     // `fit` shows clientload's loading panel; `corner` the logo instead (`loadscreen::on` is false then).
     let loading = !(world_drawn && !covered);
     #[cfg(feature = "world")]
-    if !loading {
+    if !loading && !d2r_render::map_particles::castspawn::legacy_2d() && w.prepared.due(d2r_render::map_particles::cast::prewarm_epoch(), snapshot) {
         d2r_render::map_particles::cast::prewarm_skills(&own_skills(snapshot));
     }
     let corner = loading && !panel && intro::loading_on(&overlay.options.store) && intro::corner_on(&overlay.options.store);
@@ -342,5 +368,17 @@ mod own_skill_tests {
         view.selectable = [36, 56, 0].map(|id| SelectableSkill { id, quantity: None, source: None, charge_rank: None }).to_vec();
         s.skills = Some(std::sync::Arc::new(view));
         assert_eq!(super::own_skills(&s), [47, 0, 56, 36]);
+    }
+
+    #[test]
+    fn skills_are_prepared_once_per_world_and_change() {
+        let mut s = Snapshot { skills: Some(std::sync::Arc::new(SkillsView::default())), ..Default::default() };
+        let mut p = super::Prepared::default();
+        assert!(p.due(1, &s) && !p.due(1, &s));
+        assert!(p.due(2, &s) && !p.due(2, &s), "another world");
+        s.hud.right_skill = Some(47);
+        assert!(p.due(2, &s) && !p.due(2, &s), "another skill in hand");
+        s.skills = Some(std::sync::Arc::new(SkillsView::default()));
+        assert!(p.due(2, &s) && !p.due(2, &s), "other skills");
     }
 }
