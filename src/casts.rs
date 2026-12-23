@@ -613,6 +613,15 @@ pub fn ranged_weapon_equipped(items: &crate::live_items::LiveItems) -> Option<bo
 }
 
 fn weapon_skills(costs: Option<&SkillCosts>, items: &crate::live_items::LiveItems, switching: bool) -> WeaponSkillAvailability {
+    weapon_skills_for_rules(costs, items, switching, crate::ruleset::d2r())
+}
+
+fn weapon_skills_for_rules(
+    costs: Option<&SkillCosts>,
+    items: &crate::live_items::LiveItems,
+    switching: bool,
+    d2r: bool,
+) -> WeaponSkillAvailability {
     use crate::live_items::{InstanceTail, Place};
     use d2_items::items::{BodyLoc, ItemAction, ItemFlags};
 
@@ -629,6 +638,9 @@ fn weapon_skills(costs: Option<&SkillCosts>, items: &crate::live_items::LiveItem
         return out;
     }
     let mut arms = [None, None];
+    // What each hand holds, usable or not: a broken weapon meets no requirement but is no bare fist either.
+    let mut held = [false; 2];
+    let mut holds_weapon = [false; 2];
     for item in items.items().filter(|item| items.is_local(item)) {
         let Place::Equipped(body) = item.place else { continue };
         let arm = if body == BodyLoc::RightArm.raw() {
@@ -638,8 +650,12 @@ fn weapon_skills(costs: Option<&SkillCosts>, items: &crate::live_items::LiveItem
         } else {
             continue;
         };
-        if matches!(item.last_action, ItemAction::Unequip | ItemAction::AutoUnequip)
-            || item.flags.is_some_and(|flags| flags.has(ItemFlags::DELETED))
+        if matches!(item.last_action, ItemAction::Unequip | ItemAction::AutoUnequip) {
+            continue;
+        }
+        held[arm] = true;
+        holds_weapon[arm] |= items.entry(item).is_none_or(|entry| entry.is_type("weap"));
+        if item.flags.is_some_and(|flags| flags.has(ItemFlags::DELETED))
             || (crate::live_items::broken_equip_on() && items.is_item_broken(item))
         {
             continue;
@@ -702,6 +718,15 @@ fn weapon_skills(costs: Option<&SkillCosts>, items: &crate::live_items::LiveItem
         ammo_ok(arm_idx, entry, qty, req)
     };
 
+    // 1.14d's weapon check lets an empty hand meet a first type of `weap`, `mele` or `h2h` while the other hand
+    // holds no weapon (Whirlwind, Leap Attack, Bash). Not confirmed for 3.4.
+    let bare_fist = |arm_idx: usize, req: &WeaponReq| -> bool {
+        !d2r
+            && !held[arm_idx]
+            && !holds_weapon[1 - arm_idx]
+            && req.itypea[0].is_some_and(|t| matches!(t.as_str(), "weap" | "mele" | "h2h"))
+    };
+
     for (&skill, row) in &costs.rows {
         if row.passive {
             continue;
@@ -732,7 +757,7 @@ fn weapon_skills(costs: Option<&SkillCosts>, items: &crate::live_items::LiveItem
                 || (matches_group(1, &req.itypea, &req.etypea, req) && matches_group(0, &req.itypeb, &req.etypeb, req))
         } else {
             // Single-item requirement (any class: bow/xbow/miss, jave, spea, mele, shld, h2h, knif, thro, weap).
-            matches_group(0, &req.itypea, &req.etypea, req) || matches_group(1, &req.itypea, &req.etypea, req)
+            (0..2).any(|arm| matches_group(arm, &req.itypea, &req.etypea, req) || bare_fist(arm, req))
         };
         if !allowed {
             out.set_blocked(skill);
@@ -2891,7 +2916,7 @@ mod tests {
         let catalog = std::sync::Arc::new(ItemCatalog::load(&files, "enUS"));
 
         let mut rows = vec![String::from("skill\t*Id\tcharclass\tmana\tlvlmana\tmanashift\tminmana\tleftskill\tpassive\trepeat\tInTown\tweapsel\titypea1\titypea2\titypea3\tetypea1\tetypea2\titypeb1\titypeb2\titypeb3\tetypeb1\tetypeb2\tnoammo")];
-        for id in 0..=255u16 {
+        for id in 0..=259u16 {
             let line = match id {
                 0 => format!("Attack\t0\t\t0\t0\t8\t0\t1\t0\t0\t0\t\t\t\t\t\t\t\t\t\t\t\t0"),
                 2 => format!("Throw\t2\t\t0\t0\t8\t0\t1\t0\t0\t0\t\tthro\t\t\t\t\t\t\t\t\t\t0"),
@@ -2902,10 +2927,13 @@ mod tests {
                 35 => format!("Lightning Fury\t35\tama\t10\t0\t8\t0\t1\t0\t0\t0\t\tjave\t\t\t\t\t\t\t\t\t\t0"),
                 73 => format!("Poison Dagger\t73\tnec\t12\t0\t8\t0\t1\t0\t0\t0\t\tknif\t\t\t\t\t\t\t\t\t\t0"),
                 97 => format!("Smite\t97\tpal\t2\t0\t8\t0\t1\t0\t0\t0\t1\tshld\t\t\t\t\t\t\t\t\t\t0"),
+                126 => format!("Bash\t126\tbar\t2\t0\t8\t0\t1\t0\t0\t0\t\tmele\t\t\t\t\t\t\t\t\t\t0"),
                 133 => format!("Double Swing\t133\tbar\t2\t0\t8\t0\t1\t0\t0\t0\t\tmele\t\t\t\t\tmele\t\t\t\t\t0"),
                 140 => format!("Double Throw\t140\tbar\t1\t0\t8\t0\t1\t0\t0\t0\t\tthro\t\t\t\t\tthro\t\t\t\t\t0"),
                 147 => String::from("Frenzy\t147\tbar\t3\t0\t8\t0\t1\t0\t0\t0\t\tmele\t\t\t\t\tmele\t\t\t\t\t0"),
+                151 => format!("Whirlwind\t151\tbar\t25\t0\t8\t0\t0\t0\t0\t0\t2\tmele\t\t\t\t\t\t\t\t\t\t0"),
                 255 => format!("Dragon Claw\t255\tass\t2\t0\t8\t0\t1\t0\t0\t0\t\th2h\t\t\t\t\th2h\t\t\t\t\t0"),
+                259 => format!("Fists of Fire\t259\tass\t2\t0\t8\t0\t1\t0\t0\t0\t\th2h\t\t\t\t\t\t\t\t\t\t0"),
                 _ => format!("Pad{id}\t{id}\t\t0\t0\t8\t0\t0\t0\t0\t0\t\t\t\t\t\t\t\t\t\t\t\t0"),
             };
             rows.push(line);
@@ -3008,6 +3036,24 @@ mod tests {
         assert!(weapon_skills(Some(&costs), &one_empty_double, false).blocks(140), "empty off-hand blocks Double Throw");
         let sword_only = make_items(&[(1, 4, "ssd", None)]);
         assert!(weapon_skills(Some(&costs), &sword_only, false).blocks(2), "non-throwing melee sword blocks Throw");
+
+        // 9. Bare fists (1.14d): an empty hand meets `mele` / `h2h` while the other hand holds no weapon.
+        for skill in [126, 151, 259] {
+            let blocks = |items: &LiveItems| weapon_skills_for_rules(Some(&costs), items, false, false).blocks(skill);
+            assert!(!blocks(&unarmed), "bare hands allow skill {skill}");
+            assert!(!blocks(&make_items(&[(1, 5, "buc", None)])), "a shield is no weapon, skill {skill}");
+            assert!(blocks(&bow_arrows), "a bow is a weapon, skill {skill}");
+            for (arm, flags) in [(4, ItemFlags::BROKEN), (5, ItemFlags::BROKEN), (4, ItemFlags::NO_EQUIP)] {
+                let mut unusable = make_items(&[]);
+                unusable.test_insert_equipped(1, Holder::Own, arm, "ktr", ItemFlags(flags), ItemAction::Equip, None);
+                assert!(blocks(&unusable), "an unusable weapon in arm {arm} still fills the hand, skill {skill}");
+            }
+            assert!(weapon_skills_for_rules(Some(&costs), &unarmed, false, true).blocks(skill), "3.4 keeps requiring a weapon");
+        }
+        assert!(weapon_skills(Some(&costs), &one_claw, false).blocks(133), "one claw still blocks Double Swing");
+        for skill in [6, 73, 133, 147, 255] {
+            assert!(weapon_skills(Some(&costs), &unarmed, false).blocks(skill), "bare hands still block skill {skill}");
+        }
 
         check_frenzy_147_hands(costs, catalog);
     }
