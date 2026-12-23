@@ -545,14 +545,9 @@ impl VendorPresenter {
         self.panel.block_input(blocked || self.opening_blocked);
         let action = self.panel.draw(u, layout, &frame, input);
         self.panel.block_input(blocked);
-        if drop_sale.is_some() {
-            self.drop_press = true;
-        } else if self.drop_press && !u.input.down && !u.input.pressed {
-            self.drop_press = false;
-        }
-        self.requests.extend(drop_sale);
         // carrying, or the drop's press and release: no store click buys
-        let carrying = self.server_cursor.is_some() || self.drop_press;
+        let carrying = self.server_cursor.is_some() || self.drop_blocks_buy(drop_sale.is_some(), u.input);
+        self.requests.extend(drop_sale);
         let action = action.filter(|a| !(carrying && matches!(a, VendorAction::Buy { .. } | VendorAction::BuyAsk { .. })));
         if let Some((l, inv)) = inventory.filter(|_| cursor && !self.opening_blocked)
             && let Some((item_id, from)) = self.repair.hit(u, l, inv, !self.panel.is_blocked())
@@ -560,6 +555,15 @@ impl VendorPresenter {
             self.pick_repair_item(v, item_id, from);
         }
         action
+    }
+
+    /// Whether this frame belongs to a drop sale's click, from its press through its release. Store clicks land on the
+    /// release, and the server may have emptied the cursor by then, so the release frame still counts.
+    fn drop_blocks_buy(&mut self, sold: bool, input: &d2r_ui::ui::Input) -> bool {
+        // A new press starts a new click.
+        let blocks = sold || (self.drop_press && !input.pressed);
+        self.drop_press = blocks && input.down;
+        blocks
     }
 
     /// The sale of the carried server cursor item for a press on the panel (module note).
@@ -1136,6 +1140,24 @@ mod tests {
             assert_eq!(p.drop_sale(&v, false), None, "no press");
             assert_eq!(p.drop_sale(&v, true), Some(Action::VendorSellCursor { actor, opened: 1, item_id: 40, spawn: 3 }), "{mode:?}");
         }
+    }
+
+    /// The server can empty the cursor before the button comes up: the drop's release still buys nothing.
+    #[test]
+    fn a_drop_sale_blocks_store_buys_through_its_release() {
+        use d2r_ui::ui::Input;
+        let press = Input { down: true, pressed: true, ..Default::default() };
+        let hold = Input { down: true, ..Default::default() };
+        let release = Input { released: true, ..Default::default() };
+        let (mut p, _) = shown();
+        assert!(p.drop_blocks_buy(true, &press));
+        assert!(p.drop_blocks_buy(false, &hold));
+        assert!(p.drop_blocks_buy(false, &release), "the release of the drop");
+        assert!(!p.drop_blocks_buy(false, &press) && !p.drop_blocks_buy(false, &release), "the next click buys");
+        // Press and release in one frame.
+        let fast = Input { pressed: true, released: true, ..Default::default() };
+        assert!(p.drop_blocks_buy(true, &fast));
+        assert!(!p.drop_blocks_buy(false, &fast), "the next click buys");
     }
 
     #[test]
