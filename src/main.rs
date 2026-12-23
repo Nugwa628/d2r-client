@@ -48,7 +48,7 @@ mod frame_bench; // headless world frame timing (`d2r-client frame-bench`, a tes
 mod memcensus; // mem-footprint 1212: memory census files of `frame-bench --census`
 #[cfg(all(windows, feature = "world"))]
 mod realm_replay; // Offline monster walk replay and map frames (`d2r-client realm-replay`)
-#[cfg(all(windows, feature = "world"))]
+#[cfg(d2r_world_host)]
 #[global_allocator]
 static ALLOCATOR: allocator::Switch = allocator::Switch;
 mod gate_approach; // stall: the release gate approach progress and reachable targets (test driver)
@@ -632,7 +632,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     ui::boot::early_exports(); // The stored Video options for the world host, before any thread
     #[cfg(d2r_world_host)]
     stop::watch(); // Only with D2R_STOP_FILE set (capped runners)
-    #[cfg(all(windows, feature = "world"))]
+    #[cfg(d2r_world_host)]
     {
         d2r_render::workers::register_allocator_hooks(
             d2r_client_core::allocator_trim::collect_current_thread,

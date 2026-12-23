@@ -10,7 +10,7 @@
 //! changes (a block is always freed by the allocator that made it).
 //!
 //! mem-footprint 1212: `D2R_HEAPCENSUS=1` (or a sampling interval in KiB) is read at the same moment and makes
-//! every allocation and free report to [`crate::heapcensus`] (live heap by size class and sampled call stacks). Off
+//! every allocation and free report to `heapcensus` (Windows; live heap by size class and sampled call stacks). Off
 //! by default; the census flag is one bit of the same mode word, so the unset path stays one load and one compare.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -24,6 +24,7 @@ const UNSET: u8 = 0;
 const RUSTY: u8 = 1;
 const SYSTEM: u8 = 2;
 /// mem-footprint 1212: the heap census bit of the mode word (`D2R_HEAPCENSUS`).
+#[cfg(windows)]
 const CENSUS: u8 = 4;
 static MODE: AtomicU8 = AtomicU8::new(UNSET);
 
@@ -42,10 +43,12 @@ static NAME: [u16; 10] = wide("D2R_ALLOC");
 /// `D2R_MIMALLOC` with its terminator: the old name, kept as an alias.
 static LEGACY: [u16; 13] = wide("D2R_MIMALLOC");
 /// `D2R_HEAPCENSUS` with its terminator (mem-footprint 1212).
+#[cfg(windows)]
 static CENSUS_NAME: [u16; 15] = wide("D2R_HEAPCENSUS");
 
 /// The census switch's value: `None` off (unset, `0` or not a number), else the number (1 = default interval, n > 1 =
 /// n KiB).
+#[cfg(windows)]
 fn census_value(v: Option<&[u16]>) -> Option<usize> {
     let v = v?;
     let mut n = 0usize;
@@ -58,6 +61,7 @@ fn census_value(v: Option<&[u16]>) -> Option<usize> {
     (n > 0).then_some(n)
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn SetLastError(code: u32);
@@ -86,6 +90,7 @@ fn choose(alloc: Option<&[u16]>, legacy: Option<&[u16]>) -> u8 {
 }
 
 /// Distinguish an absent key from an empty or overlong override without allocating.
+#[cfg(windows)]
 fn read_len(name: &[u16], buf: &mut [u16; 8]) -> Option<usize> {
     const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
     // SAFETY: a terminated name and a writable buffer of the stated length.
@@ -99,22 +104,73 @@ fn read_len(name: &[u16], buf: &mut [u16; 8]) -> Option<usize> {
     }
 }
 
+/// The value's length in bytes, its start widened into `buf`, without allocating. `name` is ASCII, under 32 units.
+#[cfg(unix)]
+fn read_len(name: &[u16], buf: &mut [u16; 8]) -> Option<usize> {
+    let mut ascii = [0u8; 32];
+    for (to, &c) in ascii[..31].iter_mut().zip(name) {
+        *to = c as u8;
+    }
+    // SAFETY: a terminated name; the value is a terminated string, read up to its terminator.
+    let value = unsafe {
+        let p = libc::getenv(ascii.as_ptr().cast());
+        if p.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(p).to_bytes()
+    };
+    for (to, &b) in buf.iter_mut().zip(value) {
+        *to = u16::from(b);
+    }
+    Some(value.len())
+}
+
 /// The value of `name` when it is set, non-empty and fits the buffer.
 fn read<'a>(name: &[u16], buf: &'a mut [u16; 8]) -> Option<&'a [u16]> {
     let n = read_len(name, buf)?;
     (n > 0 && n < buf.len()).then(|| &buf[..n])
 }
 
+/// [`CENSUS`] when `D2R_HEAPCENSUS` asks for it, with the interval set.
+#[cfg(windows)]
+fn census_bit() -> u8 {
+    let mut c = [0u16; 8];
+    let Some(kib) = census_value(read(&CENSUS_NAME, &mut c)) else { return 0 };
+    crate::heapcensus::set_interval(crate::heapcensus::interval_for(kib));
+    CENSUS
+}
+#[cfg(not(windows))]
+fn census_bit() -> u8 {
+    0
+}
+
+/// Reports a new block to the census when mode `m` has it on.
+#[inline]
+fn count_alloc(m: u8, ptr: *mut u8, size: usize) {
+    #[cfg(windows)]
+    if m & CENSUS != 0 {
+        crate::heapcensus::on_alloc(ptr, size);
+    }
+    #[cfg(not(windows))]
+    let _ = (m, ptr, size);
+}
+
+/// Reports a freed block to the census when mode `m` has it on.
+#[inline]
+fn count_free(m: u8, ptr: *mut u8, size: usize) {
+    #[cfg(windows)]
+    if m & CENSUS != 0 {
+        crate::heapcensus::on_free(ptr, size);
+    }
+    #[cfg(not(windows))]
+    let _ = (m, ptr, size);
+}
+
 #[cold]
 fn decide() -> u8 {
     // No allocation on this path: both values are read into stack buffers.
     let (mut a, mut l) = ([0u16; 8], [0u16; 8]);
-    let mut wanted = choose(read(&NAME, &mut a), read(&LEGACY, &mut l));
-    let mut c = [0u16; 8];
-    if let Some(kib) = census_value(read(&CENSUS_NAME, &mut c)) {
-        crate::heapcensus::set_interval(crate::heapcensus::interval_for(kib));
-        wanted |= CENSUS;
-    }
+    let wanted = choose(read(&NAME, &mut a), read(&LEGACY, &mut l)) | census_bit();
     match MODE.compare_exchange(UNSET, wanted, Ordering::SeqCst, Ordering::SeqCst) {
         Ok(_) => wanted,
         Err(set) => set,
@@ -134,6 +190,7 @@ pub fn is_rusty() -> bool {
 }
 
 /// Whether the heap census (`D2R_HEAPCENSUS`) is on for this process.
+#[cfg(windows)]
 pub fn census_on() -> bool {
     mode() & CENSUS != 0
 }
@@ -151,17 +208,13 @@ unsafe impl GlobalAlloc for Switch {
         let m = mode();
         // SAFETY: the caller's contract, passed on unchanged.
         let p = unsafe { if m & 3 == RUSTY { RustyAlloc.alloc(layout) } else { System.alloc(layout) } };
-        if m & CENSUS != 0 {
-            crate::heapcensus::on_alloc(p, layout.size());
-        }
+        count_alloc(m, p, layout.size());
         p
     }
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         let m = mode();
-        if m & CENSUS != 0 {
-            crate::heapcensus::on_free(ptr, layout.size());
-        }
+        count_free(m, ptr, layout.size());
         // SAFETY: the caller's contract; the block came from the same allocator (the mode never changes).
         unsafe { if m & 3 == RUSTY { RustyAlloc.dealloc(ptr, layout) } else { System.dealloc(ptr, layout) } }
     }
@@ -170,9 +223,7 @@ unsafe impl GlobalAlloc for Switch {
         let m = mode();
         // SAFETY: the caller's contract, passed on unchanged.
         let p = unsafe { if m & 3 == RUSTY { RustyAlloc.alloc_zeroed(layout) } else { System.alloc_zeroed(layout) } };
-        if m & CENSUS != 0 {
-            crate::heapcensus::on_alloc(p, layout.size());
-        }
+        count_alloc(m, p, layout.size());
         p
     }
     #[inline]
@@ -180,10 +231,10 @@ unsafe impl GlobalAlloc for Switch {
         let m = mode();
         // SAFETY: the caller's contract; the block came from the same allocator (the mode never changes).
         let p = unsafe { if m & 3 == RUSTY { RustyAlloc.realloc(ptr, layout, new_size) } else { System.realloc(ptr, layout, new_size) } };
-        if m & CENSUS != 0 && !p.is_null() {
-            // A failed realloc keeps the old block, so only a success moves it.
-            crate::heapcensus::on_free(ptr, layout.size());
-            crate::heapcensus::on_alloc(p, new_size);
+        // A failed realloc keeps the old block, so only a success moves it.
+        if !p.is_null() {
+            count_free(m, ptr, layout.size());
+            count_alloc(m, p, new_size);
         }
         p
     }
@@ -257,6 +308,7 @@ mod tests {
         assert_eq!(choose(Some(&[0x0130u16, 0x73][..]), None), RUSTY, "non-ASCII never matches");
     }
 
+    #[cfg(windows)]
     #[test]
     fn census_switch_values() {
         assert_eq!(census_value(None), None);
@@ -273,6 +325,26 @@ mod tests {
         let mut b = [0u16; 8];
         let name = wide::<32>("D2R_ALLOC_TEST_UNSET_XYZ");
         assert_eq!(read(&name, &mut b), None);
+    }
+
+    /// The process default and the off switch, read by the first allocation of a new process.
+    #[test]
+    fn the_switch_selects_the_allocator_of_a_new_process() {
+        const CHILD: &str = "D2R_ALLOC_SWITCH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return println!("allocator={}", if is_rusty() { "rusty" } else { "system" });
+        }
+        let path = format!("{}::the_switch_selects_the_allocator_of_a_new_process", module_path!().split_once("::").map_or("", |(_, rest)| rest));
+        for (value, wanted) in [(None, "rusty"), (Some("system"), "system"), (Some("rusty"), "rusty"), (Some("systematically"), "rusty")] {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            run.env(CHILD, "1").env_remove("D2R_MIMALLOC").env_remove("D2R_ALLOC").args(["--exact", &path, "--nocapture"]);
+            if let Some(v) = value {
+                run.env("D2R_ALLOC", v);
+            }
+            let out = run.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains(&format!("allocator={wanted}")), "D2R_ALLOC={value:?}: {text}");
+        }
     }
 
     #[test]
@@ -375,6 +447,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[repr(C)]
     #[derive(Default)]
     struct MemoryCounters {
@@ -389,6 +462,7 @@ mod tests {
         pagefile_usage: usize,
         peak_pagefile_usage: usize,
     }
+    #[cfg(windows)]
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcess() -> isize;
@@ -405,6 +479,7 @@ mod tests {
         n
     }
 
+    #[cfg(windows)]
     /// Whether the heap box `hb` is still registered and owned by thread `tid`.
     fn heap_registered(hb: usize, tid: usize) -> bool {
         let mut found = false;
@@ -419,13 +494,17 @@ mod tests {
         found
     }
 
+    #[cfg(windows)]
     /// What a thread-exit callback saw and made (`exit_probe`): 1 when rusty_alloc's exit hook had already run on
     /// the thread (its heap slot was back at the sentinel), 2 when it had not; then the block it allocated, the heap
     /// box that allocation used and the thread id rusty_alloc gives the thread.
     static PROBE: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+    #[cfg(windows)]
     const PROBE_BLOCK: usize = 64 << 10;
+    #[cfg(windows)]
     const PROBE_FILL: u8 = 0x5A;
 
+    #[cfg(windows)]
     /// Runs inside a thread-exit callback. It must not panic (an FLS callback is `extern "system"`), so it only
     /// records; the test thread checks.
     fn exit_probe() {
@@ -443,6 +522,7 @@ mod tests {
         PROBE[3].store(rusty_alloc::init::thread_id(), SeqCst);
     }
 
+    #[cfg(windows)]
     /// The probe's record, reset for the next run: (hook ran: 1 yes / 2 no / 0 never called, block, heap box, tid).
     fn take_probe() -> (usize, usize, usize, usize) {
         use std::sync::atomic::Ordering::SeqCst;
@@ -469,11 +549,13 @@ mod tests {
     /// the FLS pass. Part 1 forces the order with an FLS slot of its own, created long after rusty_alloc's; part 2 is
     /// the real-world path, a std `thread_local!` destructor (its key's order against rusty_alloc's slot depends on
     /// which was created first, so that part asserts only what the order makes testable).
+    #[cfg(windows)]
     #[test]
     fn rusty_heap_created_after_exit_hook_is_released() {
         isolated("rusty_heap_created_after_exit_hook_is_released", heap_created_after_exit_hook_is_released);
     }
 
+    #[cfg(windows)]
     fn heap_created_after_exit_hook_is_released() {
         let layout = Layout::from_size_align(256, 16).unwrap();
         // rusty_alloc's exit slot exists once any thread has a rusty heap: make sure, then create ours after it.
@@ -530,7 +612,16 @@ mod tests {
             assert!(!heap_registered(hb, tid), "a heap created by a std TLS destructor after rusty_alloc's exit hook outlived its thread");
         }
     }
+    /// The process's anonymous memory in bytes, resident or swapped.
+    #[cfg(not(windows))]
+    fn commit() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let kib = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse::<usize>().ok()).unwrap();
+        (kib("RssAnon:") + kib("VmSwap:")) << 10
+    }
+
     /// The process commit charge in bytes (`PagefileUsage`).
+    #[cfg(windows)]
     fn commit() -> usize {
         let mut c = MemoryCounters { cb: size_of::<MemoryCounters>() as u32, ..Default::default() };
         // SAFETY: the pseudo handle of this process and a counters struct of the stated size.
