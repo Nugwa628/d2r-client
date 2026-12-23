@@ -13,7 +13,7 @@ pub(super) fn compatible_identity<'a>(
     // Refresh first so a context change cannot resurrect a previously valid draft.
     let view = dialog.update(ctx, Action::Refresh)?;
     let id = view.identity?;
-    let max_class = max_class_for_edition(id.edition)?;
+    let max_class = max_class_for_edition(id.profile, id.edition)?;
     if ctx.native != Some(id.profile)
         || !supports_profile(id.profile)
         || id.class > max_class

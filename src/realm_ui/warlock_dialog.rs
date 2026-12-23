@@ -84,7 +84,7 @@ impl CreateNew for State {
     }
 
     fn try_enqueue_new(&mut self, identity: Identity<'_>) -> bool {
-        let valid_class = max_class_for_edition(identity.edition).is_some_and(|max| identity.class <= max);
+        let valid_class = max_class_for_edition(identity.profile, identity.edition).is_some_and(|max| identity.class <= max);
         if !self.supports_no_replace()
             || self.verified_writer_profile() != Some(identity.profile)
             || !valid_class

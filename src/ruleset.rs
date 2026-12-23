@@ -281,6 +281,15 @@ pub fn edition_available(edition: u8) -> bool {
     edition != d2_save::d2r::game_version::WARLOCK || rotw_available()
 }
 
+/// Whether a new character of `edition` can be made for `profile`. The server has no Classic starter over extended
+/// tables; existing Classic characters are not affected.
+pub fn edition_creatable(profile: Profile, edition: u8) -> bool {
+    edition_available(edition) && (edition != d2_save::d2r::game_version::CLASSIC || !profile.data_profile().is_extended())
+}
+
+/// Refusal shown when the loaded data has no starter for the chosen edition.
+pub const EDITION_NOT_CREATABLE: &str = "The loaded game data cannot create a character of this edition.";
+
 /// `CHARLIST2` `CharacterSummary.flags` bit 13 (`0x2000`) marks Reign of the Warlock (edition 3)
 /// on native 3.4 realms (`Profile::Native34`); legacy 1.14d realms never set it.
 pub const NATIVE_FLAG_ROTW: u16 = 0x2000;
