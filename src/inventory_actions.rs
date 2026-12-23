@@ -3775,6 +3775,23 @@ mod cursor_place_tests {
         }
     }
 
+    /// Arrows that do not all fit: 1.14d sends the worn quiver (0x9C AddQuantity) with flag 0x8 and the rest stays on
+    /// the cursor. The quiver is still worn, so the bow keeps its arrows.
+    #[test]
+    fn a_topped_up_quiver_stays_worn_with_the_rest_on_the_cursor() {
+        const QUIVER: u32 = 40;
+        let mut g = Game::new();
+        let worn = |g: &Game| crate::play::movement::others::worn_items(&g.items, ME).any(|(b, i)| (b, i.id) == (5, QUIVER));
+        let _ = g.server(packet(0x9d, ItemAction::Equip, QUIVER, b"aqv ", ItemMode::Equip, body(WireLoc::LeftArm)));
+        assert!(worn(&g));
+        let mut full = packet(0x9c, ItemAction::AddQuantity, QUIVER, b"aqv ", ItemMode::Equip, body(WireLoc::LeftArm));
+        full.item.flags = Some(ItemFlags(ItemFlags::IDENTIFIED | ItemFlags::ITEM | ItemFlags::DELETED));
+        let _ = g.server(full);
+        assert_eq!(g.items.get(QUIVER).map(|i| i.place), Some(Place::Equipped(5)));
+        assert!(worn(&g), "the topped-up quiver is still worn");
+        assert_eq!(g.items.cursor().map(|c| c.id), Some(CAP), "the cursor item stays");
+    }
+
     #[test]
     fn a_bag_place_waits_for_the_server_and_cues_from_its_answer() {
         let mut g = Game::new();
