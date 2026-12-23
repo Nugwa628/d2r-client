@@ -248,6 +248,21 @@ pub fn device_on() -> bool {
     switch_on("D2R_CLIENT_DEVICE")
 }
 
+/// The hero's usable skills, the likely next casts first: both hands, the hotkeys, then the rest.
+#[cfg(feature = "world")]
+fn own_skills(snapshot: &crate::presentation::Snapshot) -> Vec<u32> {
+    let mut out: Vec<u32> = [snapshot.hud.right_skill, snapshot.hud.left_skill].into_iter().flatten().map(u32::from).collect();
+    if let Some(skills) = snapshot.skills.as_deref() {
+        let rest = skills.hotkeys.iter().flatten().map(|h| h.skill).chain(skills.selectable.iter().map(|s| s.id)).map(u32::from);
+        for id in rest {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
 /// The window's frame, before its UI pass (`presentation::window::App::draw`, clientui HOOK): the Text Overlay row
 /// and the HUD key, the Sound / Music sliders on the mixer, the HUD rows and their pass. The pass draws beneath the
 /// UI list (the game HUD, the menu, the options window, the Bestiary page), as the viewer draws its HUD beneath its
@@ -285,6 +300,10 @@ pub fn hud_pass(
     // the Loading Screen row's `corner` draws the logo group instead of the loop ([`corner_logo`]).
     // `fit` shows clientload's loading panel; `corner` the logo instead (`loadscreen::on` is false then).
     let loading = !(world_drawn && !covered);
+    #[cfg(feature = "world")]
+    if !loading {
+        d2r_render::map_particles::cast::prewarm_skills(&own_skills(snapshot));
+    }
     let corner = loading && !panel && intro::loading_on(&overlay.options.store) && intro::corner_on(&overlay.options.store);
     intro::loading_frame(&mut w.loading, &overlay.options.store, device, queue, encoder, target, format, w.hud.device(), size, (world_drawn && !covered) || corner || panel); // = !loading || corner || panel (int: the parenthesised form the clientui tests read)
     if corner {
@@ -306,5 +325,22 @@ pub fn hud_pass(
     } else if let Some(line) = w.rec.hud_line().filter(|_| !w.rec.recording()) {
         // a recorder notice (a refused key, the file being written) also with the HUD hidden
         w.hud.encode(device, queue, encoder, target, format, &[line]);
+    }
+}
+
+#[cfg(all(test, feature = "world"))]
+mod own_skill_tests {
+    use crate::presentation::{SelectableSkill, SkillHotkey, SkillSide, SkillsView, Snapshot};
+
+    #[test]
+    fn hands_and_hotkeys_come_first_and_only_once() {
+        let mut s = Snapshot::default();
+        (s.hud.left_skill, s.hud.right_skill) = (Some(0), Some(47));
+        let mut view = SkillsView::default();
+        view.hotkeys[3] = Some(SkillHotkey { skill: 56, side: SkillSide::Right, source: None });
+        view.hotkeys[5] = Some(SkillHotkey { skill: 47, side: SkillSide::Right, source: None });
+        view.selectable = [36, 56, 0].map(|id| SelectableSkill { id, quantity: None, source: None, charge_rank: None }).to_vec();
+        s.skills = Some(std::sync::Arc::new(view));
+        assert_eq!(super::own_skills(&s), [47, 0, 56, 36]);
     }
 }
