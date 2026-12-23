@@ -36,6 +36,7 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use d2r_render::map_particles::castspawn as spawn;
+use d2r_ui::assets::{Assets, SheetRef, SheetState};
 use d2r_ui::draw::{DrawList, Rect};
 use d2r_ui::jsonc::{self, rect_of, xy_of};
 use d2r_ui::overlay::Overlay;
@@ -67,6 +68,49 @@ struct State {
     epoch: Option<u64>,
     /// sheet names drawn on this screen (forgotten when it ends)
     sheets: Vec<String>,
+}
+
+/// Never reads here for GameFiles: an unasked sheet goes to a helper; other readers read it now.
+pub(crate) fn request_sheet(assets: &Assets, name: &str) -> SheetState {
+    match assets.sheet_ready(name) {
+        SheetState::Unread if assets.prefetch_sheets(&[name]).is_some() => SheetState::Reading,
+        SheetState::Unread => assets.sheet(name).map_or(SheetState::Absent, SheetState::Ready),
+        state => state,
+    }
+}
+
+fn ready_sheet(assets: &Assets, name: &str) -> Option<SheetRef> {
+    match request_sheet(assets, name) {
+        SheetState::Ready(sheet) => Some(sheet),
+        _ => None,
+    }
+}
+
+/// The panel's picture (and the bar's sprites when [`BAR_ENV`] draws them), as the installed layout names them.
+pub fn sheet_names(assets: &Assets) -> Vec<String> {
+    let name_of = |widget: &str, key: &str| assets.fields(LAYOUT, widget).get(key).and_then(Value::as_str).map(str::to_owned);
+    let mut names: Vec<String> = name_of("LoadScreenPanel", "englishFilename").into_iter().collect();
+    if bar_drawn() {
+        names.extend(name_of("LoadingBar", "filename"));
+        let layout = assets.layout(LAYOUT);
+        let border = jsonc::find(&layout, "LoadingBarBorder").and_then(|b| b.get("children")).and_then(Value::as_array);
+        names.extend(border.into_iter().flatten().filter_map(|c| {
+            assets.profile.resolve(c.get("fields").unwrap_or(&Value::Null)).get("filename").and_then(Value::as_str).map(str::to_owned)
+        }));
+    }
+    names
+}
+
+/// Called when character select opens: helpers read what the Loading Screen row will draw (panel or corner logo).
+pub fn prefetch(assets: &Assets, store: &d2r_ui::options::store::Shared) {
+    let names = if on(store) {
+        sheet_names(assets)
+    } else if crate::ui::intro::corner_on(store) {
+        crate::ui::corner_logo::sheet_names(assets)
+    } else {
+        return;
+    };
+    let _ = assets.prefetch_sheets(&names.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 thread_local! {
@@ -201,6 +245,9 @@ pub fn cover(overlay: &mut Overlay, renderer: &d2r_ui::gpu::Renderer, list: &mut
         if !loading || !on(&overlay.options.store) {
             if let Some(t) = st.since.take() {
                 let mut freed = 0;
+                if st.sheets.is_empty() {
+                    st.sheets = sheet_names(&overlay.assets); // the screen ended before its picture arrived
+                }
                 for name in std::mem::take(&mut st.sheets) {
                     if let Some(s) = overlay.assets.forget_sheet(&name) {
                         freed += usize::from(renderer.forget_sheet(&s));
@@ -220,8 +267,12 @@ pub fn cover(overlay: &mut Overlay, renderer: &d2r_ui::gpu::Renderer, list: &mut
         let mut names = Vec::new();
         let out = overlay.custom(&Input::default(), w, h, |ui| names = draw(ui, p));
         list.quads.extend(out.list.quads);
-        if first {
+        if st.sheets.is_empty() && !names.is_empty() {
+            let after = st.since.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+            println!("d2r-client loadscreen: the picture draws {after:.0} ms after the screen shows");
             st.sheets = names;
+        }
+        if first {
             println!("d2r-client loadscreen: the loading screen shows ({LAYOUT}; first frame drawn in {:.0} ms){}", t0.elapsed().as_secs_f64() * 1e3, vram());
         }
         true
@@ -246,10 +297,14 @@ pub fn covering() -> bool {
     STATE.with_borrow(|st| st.since.is_some()) || ACT_TRAVEL.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
-/// Draws the panel at `progress`; returns the sheet names it drew.
-pub fn draw(ui: &mut Ui, progress: f32) -> Vec<String> {
+fn bar_drawn() -> bool {
     static BAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let bar_drawn = *BAR.get_or_init(|| bar_on(std::env::var(BAR_ENV).ok().as_deref()));
+    *BAR.get_or_init(|| bar_on(std::env::var(BAR_ENV).ok().as_deref()))
+}
+
+/// Draws the panel at `progress`; returns the sheets drawn (one still being read is left out).
+pub fn draw(ui: &mut Ui, progress: f32) -> Vec<String> {
+    let bar_drawn = bar_drawn();
     let assets = ui.assets;
     let lay = assets.layout(LAYOUT);
     let field = |name: &str| assets.fields(LAYOUT, name);
@@ -263,7 +318,7 @@ pub fn draw(ui: &mut Ui, progress: f32) -> Vec<String> {
     if let Some(name) = panel.get("englishFilename").and_then(Value::as_str) {
         let r = rect_of(image.get("rect"));
         let at = ui.anchored(xy_of(image.get("anchor")), [r.x, r.y]);
-        if let Some(s) = ui.sheet(name) {
+        if let Some(s) = ready_sheet(assets, name) {
             ui.image(name, frame_of(s.frames, progress), at, [1.; 4]);
             names.push(name.to_string());
         }
@@ -275,7 +330,7 @@ pub fn draw(ui: &mut Ui, progress: f32) -> Vec<String> {
         let at = ui.anchored(xy_of(f.get("anchor")), [r.x, r.y]);
         for c in border.get("children").and_then(Value::as_array).into_iter().flatten() {
             let cf = assets.profile.resolve(c.get("fields").unwrap_or(&Value::Null));
-            if let Some(name) = cf.get("filename").and_then(Value::as_str) {
+            if let Some(name) = cf.get("filename").and_then(Value::as_str).filter(|n| ready_sheet(assets, n).is_some()) {
                 let cr = rect_of(cf.get("rect"));
                 ui.image(name, 0, [at[0] + ui.px(cr.x), at[1] + ui.px(cr.y)], [1.; 4]);
                 names.push(name.to_string());
@@ -286,7 +341,7 @@ pub fn draw(ui: &mut Ui, progress: f32) -> Vec<String> {
     let bar = field("LoadingBar");
     if bar_drawn
         && let Some(name) = bar.get("filename").and_then(Value::as_str)
-        && let Some(s) = ui.sheet(name)
+        && let Some(s) = ready_sheet(assets, name)
     {
         let r = rect_of(bar.get("rect"));
         let at = ui.anchored(xy_of(bar.get("anchor")), [r.x, r.y]);
@@ -352,6 +407,11 @@ pub fn check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let readback = device.create_buffer(&wgpu::BufferDescriptor { label: Some("loadscreen read-back"), size: u64::from(pitch * h), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut renderer = d2r_ui::gpu::Renderer::new(&device, &queue, FORMAT);
     log.push(format!("before the first draw: {}", vram().trim_start_matches("; ")));
+    let t0 = Instant::now();
+    for name in sheet_names(&overlay.assets) {
+        overlay.assets.sheet(&name);
+    }
+    log.push(format!("sheets read and decoded in {:.0} ms (a helper's work in the play window)", t0.elapsed().as_secs_f64() * 1e3));
     let mut names = Vec::new();
     for (i, p) in [0.0f32, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
         let t0 = Instant::now();
@@ -391,7 +451,7 @@ pub fn check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let name = format!("loadscreen-{:03}.png", (p * 100.0).round() as u32);
         d2r_cinema::save_png(&dir.join(&name), &rgba, w, h)?;
         let frames = names.first().and_then(|n| overlay.assets.sheet(n)).map_or(0, |s| s.frames);
-        log.push(format!("progress {p:.2}: image frame {} of {frames}, {} quads, list built in {cpu:.0} ms{}, {name}", frame_of(frames, p), out.list.quads.len(), if i == 0 { " (first draw: reads and decodes the sheets)" } else { "" }));
+        log.push(format!("progress {p:.2}: image frame {} of {frames}, {} quads, list built in {cpu:.0} ms{}, {name}", frame_of(frames, p), out.list.quads.len(), if i == 0 { " (first draw)" } else { "" }));
     }
     for n in &names {
         if let Some(s) = overlay.assets.sheet(n) {

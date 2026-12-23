@@ -858,6 +858,11 @@ fn ui_gpu_dump() {
         let mut logo = super::corner_logo::CornerLogo::default();
         let black: Vec<u8> = std::iter::repeat_n([0u8, 0, 0, 255], (w * h) as usize).flatten().collect();
         let t0 = std::time::Instant::now();
+        for name in super::corner_logo::sheet_names(&o.assets) {
+            o.assets.sheet(&name);
+        }
+        logo.quads(&o.assets, [w, h], t0);
+        logo.finish_resample();
         for (ms, frame) in [(0u64, ""), (125, "corner_fade"), (1000, "corner_1s")] {
             let quads = logo.quads(&o.assets, [w, h], t0 + std::time::Duration::from_millis(ms));
             if frame.is_empty() {

@@ -218,8 +218,11 @@ mod stat_spend_press;
 mod shared_bank;
 mod assign_all; // The assign-all stat spend confirmation
 mod press_trace;
+#[cfg(feature = "world")]
+mod perf_detail;
 mod ground_query;
 mod waypoint_press;
+mod picture_ahead;
 mod friendly_aim; // Ally aim (Enchant / Holy Bolt on a drawn party member or owned pet)
 mod focus; // The window owns the input when it is the OS foreground window (`focus` note)
 pub(crate) use d2r_client_core::presentation::window::move_input; // Walk / run input (`move_input` module note; library side)
@@ -1410,6 +1413,8 @@ struct UiState {
     legacy_ui: super::legacy_overlay::LegacyUiCoordinator,
     /// Last synchronized `display.legacy_active` state for 1-frame cursor/act/transient sync.
     legacy_mode_active: bool,
+    /// Item views whose pictures were sent to the read-ahead.
+    pictures_sent: picture_ahead::Sent,
     /// Active classic 2D viewport from the last presented Legacy world frame (None before first frame).
     legacy_viewport: Option<d2r_ui::legacy_assets::LegacyViewport>,
     /// Active classic vendor tab index (`0..4`).
@@ -1610,6 +1615,10 @@ impl UiState {
         }
         let input = mod_key_input(vk, self.ctrl, self.shift);
         self.mod_keys.on_input(d2_mod::global_hooks(), self.overlay.options.mod_bindings(), input, pressed)
+    }
+
+    fn read_item_pictures_ahead(&mut self) {
+        self.pictures_sent.send(&self.overlay.assets, &self.snapshot, self.active_ui_mode, self.legacy_mode_active);
     }
 
     fn sync_legacy_ui_mode(&mut self, active: bool) -> bool {
@@ -4386,6 +4395,7 @@ impl App {
                 self.perf_window.set_area(0, 0, "");
             }
             ui.accept_snapshot(snapshot);
+            ui.read_item_pictures_ahead();
             #[cfg(feature = "world")]
             if ui.ground_sample().is_none() && let Some(gfx) = &mut self.gfx {
                 gfx.clear_ground_sample();
@@ -4506,6 +4516,7 @@ impl App {
             stash_layout.as_ref(),
         );
         let refs: Vec<&str> = prefetch.iter().map(String::as_str).collect();
+        crate::loadscreen::prefetch(&overlay.assets, &overlay.options.store); // drawn first, so read first
         let _ = overlay.assets.prefetch_sheets(&refs);
         crate::play::spawn_bin_table_prewarm();
         let gold_layout = GoldDropLayout::load(&overlay.assets)
@@ -4685,6 +4696,7 @@ impl App {
             legacy_schedule: legacy::LegacyToggleSchedule::from_env(),
             legacy_ui: super::legacy_overlay::LegacyUiCoordinator::new(),
             legacy_mode_active: initial_legacy_active,
+            pictures_sent: Default::default(),
             legacy_viewport: None,
             legacy_vendor_tab: 0,
             legacy_stash_tab: 0,
@@ -4807,6 +4819,8 @@ impl App {
             self.perf_window.reset();
             self.perf_header_key = None;
         }
+        #[cfg(d2r_world_host)]
+        d2r_render::world_host::client::set_frame_detail(perf_on);
         let t_perf_draw0 = perf_on.then(Instant::now);
         trace::begin();
         self.mod_lifecycle.on_frame_tick(Instant::now());
@@ -5356,6 +5370,7 @@ impl App {
                 sample.point_lights = t.point_lights;
                 sample.onscreen_missing = t.onscreen_missing;
                 sample.uploads_pending = t.uploads_pending;
+                sample.detail = t.detail;
             }
             let flushed = self.perf_window.record_frame(
                 now,
@@ -5787,6 +5802,7 @@ impl App {
         let use_legacy_coordinator = legacy_opts.active && legacy_ui_coordinator_on();
         let legacy_mode_changed = ui.sync_legacy_ui_mode(legacy_opts.active);
         if legacy_mode_changed {
+            ui.read_item_pictures_ahead();
             request_redraw();
         }
         let legacy_space = legacy::legacy_ui_space(ui.legacy_viewport, &legacy_opts, [w, h]);
@@ -15595,6 +15611,8 @@ struct PerfFrameSample {
     missiles: Option<u32>,
     portals: u32,
     ping_ms: Option<u32>,
+    #[cfg(feature = "world")]
+    detail: Option<d2r_render::world_frame::WorldFrameDetail>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15644,6 +15662,15 @@ struct PerfWindow {
     spike_sec_start: Option<Instant>,
     spike_sec_emitted: u32,
     spike_suppressed: u64,
+    /// The slowest frame of the running interval and where it was.
+    worst: Option<WorstFrame>,
+}
+
+#[derive(Clone, Copy)]
+struct WorstFrame {
+    sample: PerfFrameSample,
+    act: u32,
+    area_id: u32,
 }
 
 impl PerfWindow {
@@ -15687,6 +15714,7 @@ impl PerfWindow {
             spike_sec_start: None,
             spike_sec_emitted: 0,
             spike_suppressed: 0,
+            worst: None,
         }
     }
 
@@ -15735,6 +15763,7 @@ impl PerfWindow {
         self.point_lights_sum = 0;
         self.onscreen_missing_max = 0;
         self.uploads_pending_max = 0;
+        self.worst = None;
     }
 
     fn percentiles(&self) -> PerfPercentiles {
@@ -15821,6 +15850,9 @@ impl PerfWindow {
         self.missiles_last = sample.missiles;
         self.portals_last = sample.portals;
         self.ping_last = sample.ping_ms;
+        if self.worst.is_none_or(|w| dt > w.sample.frame_dt_ms) {
+            self.worst = Some(WorstFrame { sample, act: self.act, area_id: self.area_id });
+        }
 
         if dt > PERF_SPIKE_THRESHOLD_MS {
             let new_sec = self
@@ -15833,7 +15865,8 @@ impl PerfWindow {
             if self.spike_sec_emitted < PERF_SPIKE_MAX_PER_SEC {
                 self.spike_sec_emitted += 1;
                 let suppressed = std::mem::take(&mut self.spike_suppressed);
-                emit(self.format_spike(sample, suppressed));
+                emit(self.format_frame("SPIKE", sample, self.act, self.area_id, suppressed));
+                emit_frame_detail("spike", sample, self.act, self.area_id, emit);
             } else {
                 self.spike_suppressed = self.spike_suppressed.saturating_add(1);
             }
@@ -15843,6 +15876,10 @@ impl PerfWindow {
             let vram = query_vram();
             let suppressed = std::mem::take(&mut self.spike_suppressed);
             emit(self.format_summary(vram, suppressed));
+            if let Some(w) = self.worst {
+                emit(self.format_frame("WORST", w.sample, w.act, w.area_id, 0));
+                emit_frame_detail("worst", w.sample, w.act, w.area_id, emit);
+            }
             self.clear_accumulators();
             self.window_start = Some(now);
             return true;
@@ -15854,17 +15891,15 @@ impl PerfWindow {
         if self.area_name.is_empty() { "-" } else { &self.area_name }
     }
 
-    fn format_spike(&self, s: PerfFrameSample, suppressed: u64) -> String {
+    fn format_frame(&self, tag: &str, s: PerfFrameSample, act: u32, area_id: u32, suppressed: u64) -> String {
         use std::fmt::Write as _;
         let mut line = String::with_capacity(220);
         let _ = write!(
             line,
-            "{} +{}ms SPIKE act={} area={}(\"{}\") dt={:.2}ms cpu={:.2} acq={:.2}",
+            "{} +{}ms {tag} act={act} area={area_id}(\"{}\") dt={:.2}ms cpu={:.2} acq={:.2}",
             d2r_client_core::diag::utc_iso_now(),
             d2r_client_core::diag::uptime_ms(),
-            self.act,
-            self.area_id,
-            self.area_label(),
+            if area_id == self.area_id { self.area_label() } else { "-" },
             s.frame_dt_ms,
             s.cpu_ms,
             s.acq_ms,
@@ -15992,6 +16027,18 @@ impl PerfWindow {
         line
     }
 }
+
+#[cfg(feature = "world")]
+fn emit_frame_detail(of: &str, s: PerfFrameSample, act: u32, area_id: u32, emit: &mut impl FnMut(String)) {
+    let Some(detail) = s.detail else { return };
+    let head = format!("{} +{}ms", d2r_client_core::diag::utc_iso_now(), d2r_client_core::diag::uptime_ms());
+    for line in perf_detail::lines(&head, of, act, area_id, s.frame_dt_ms, &detail) {
+        emit(line);
+    }
+}
+
+#[cfg(not(feature = "world"))]
+fn emit_frame_detail(_: &str, _: PerfFrameSample, _: u32, _: u32, _: &mut impl FnMut(String)) {}
 
 /// Key file command id for Message Log (`M` in retail D2R).
 const MESSAGE_LOG_COMMAND: u32 = 3;
@@ -22296,6 +22343,8 @@ mod controls_keybinds_tests {
                 missiles: None,
                 portals: 2,
                 ping_ms: Some(28),
+                #[cfg(feature = "world")]
+                detail: None,
             };
             if i == 100 {
                 let pct_before = {
@@ -22324,6 +22373,41 @@ mod controls_keybinds_tests {
         assert!(summary.contains("ms=50.50/95.00/99.00/100.00"), "{summary}");
         assert!(summary.contains("cpu=4.00 acq=0.25 world=2.50 (st=0.20 sg=0.80 en=1.20 sb=0.30) ui=0.75 pres=0.10 gpu=4.50"), "{summary}");
         assert!(summary.contains("mon=14 mis=- ptc=8 lgt=6 prt=2 drw=120/40/8 miss=1/3 ping=28ms vram=2048/14336MB"), "{summary}");
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn perf_window_reports_the_worst_frame_with_its_detail_only_when_collected() {
+        use d2r_render::world_frame::WorldFrameDetail;
+        let run = |detail: Option<WorldFrameDetail>| {
+            let t0 = Instant::now();
+            let mut pw = PerfWindow::new(Duration::from_millis(100));
+            pw.set_area(2, 50, "Harem Level 1");
+            let mut out = Vec::new();
+            for (at, dt) in [(0u64, 16.0f32), (20, 45.0), (40, 60.0), (120, 17.0)] {
+                let sample = PerfFrameSample { frame_dt_ms: dt, has_world_telemetry: true, detail, ..Default::default() };
+                pw.push_sample(t0 + Duration::from_millis(at), sample, || None, &mut |l| out.push(l));
+            }
+            out
+        };
+        let mut detail = WorldFrameDetail { monsters: 34, monster_pose_us: 1_250, gpu_shadow_us: Some(2_000), spot_lights: 3, max_tile_lights: Some(17), ..Default::default() };
+        detail.phase_us[15] = 4_500;
+        detail.phase_us[13] = 250;
+        detail.phase_us[7] = 900;
+        let out = run(Some(detail));
+        let tags: Vec<&str> = out.iter().map(|l| l.split(' ').nth(2).unwrap()).collect();
+        assert_eq!(tags, ["SPIKE", "PHASES", "DETAIL", "PERF", "WORST", "PHASES", "DETAIL"], "{out:?}");
+        assert!(out[4].contains("act=2 area=50(\"Harem Level 1\") dt=60.00ms"), "{}", out[4]);
+        assert!(out[5].contains("PHASES of=worst act=2 area=50 dt=60.00 demand=0.00"), "{}", out[5]);
+        assert!(out[5].contains(" env=0.90 ") && out[5].contains(" sub_collect=0.25 ") && out[5].ends_with(" complete=4.50"), "{}", out[5]);
+        for field in ["stage_terrain=0.00", "stage_monsters=0.00", "units=34", "mon_pose=1.25", "mon_fur=0.00", "enc_shadow=0.00", "ptc_update=0.00", "gpu_shadow=2.00", "gpu_ao=-", "spots=3", "tile_lights_max=17"] {
+            assert!(out[6].split(' ').any(|f| f == field), "{field}: {}", out[6]);
+        }
+        if std::env::var_os("D2R_PERF_LOG_SAMPLE").is_some() {
+            out.iter().for_each(|l| println!("{l}"));
+        }
+        let plain = run(None);
+        assert!(plain.iter().all(|l| !l.contains(" PHASES ") && !l.contains(" DETAIL ")), "{plain:?}");
     }
 
     #[test]
@@ -22380,7 +22464,8 @@ mod controls_keybinds_tests {
             &mut |s| out.push(s),
         );
         assert!(flushed);
-        let summary = out.last().unwrap();
+        let [summary, worst] = &out[out.len() - 2..] else { panic!("{out:?}") };
         assert!(summary.contains(" PERF ") && summary.contains("suppressed=2"), "{summary}");
+        assert!(worst.contains(" WORST ") && worst.contains("dt=80.00ms"), "{worst}");
     }
 }
