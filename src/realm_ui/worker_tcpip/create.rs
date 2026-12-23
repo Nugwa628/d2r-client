@@ -701,6 +701,21 @@ mod tests {
     }
 
     #[test]
+    fn every_class_starts_in_every_edition() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION};
+        d2r_assets::gamefiles::require();
+        let writer = installed_writer(crate::native_profile::installed_profile().unwrap()).unwrap();
+        let request = Request { name: b"QaHero", created: 1_700_000_000, item_seed: 123 };
+        for (edition, last) in [(CLASSIC, 4), (EXPANSION, 6), (WARLOCK, 7)] {
+            for class in 0..=last {
+                let bytes = writer.encode_for_edition(class, edition, request, &[]).unwrap_or_else(|e| panic!("edition {edition} class {class}: {e}"));
+                assert_eq!((bytes[0xf8], bytes[0x18]), (edition, class));
+                d2_gs::stash::upload_frames(&bytes, &[], 0).unwrap_or_else(|e| panic!("edition {edition} class {class}: {e}"));
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires installed 93847 through D2R_GAME_FILES"]
     fn installed_93847_starter_in_memory() {
         installed_starter(93847);

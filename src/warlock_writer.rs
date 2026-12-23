@@ -751,7 +751,7 @@ impl Writer {
                             value: 1,
                         }]]
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| vec![Vec::new()]);
                 Some(Extended {
                     n_socketed: 0,
                     seed: item_seed,
