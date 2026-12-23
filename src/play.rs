@@ -372,6 +372,8 @@ mod shared_bank_tests {
 mod friendly_aim;
 mod warlock_guidance;
 mod grim_ward_spot; // Grim Ward totem point (D2R_GRIM_WARD_SPOT=0 off)
+#[cfg(all(test, d2r_world_host))]
+pub(crate) use attached_network::headless;
 #[cfg(d2r_world_host)]
 pub(crate) use attached_network::{
     CheckedNetworkEvent, CheckedNetworkStartError, NetworkReceipt,
@@ -9861,7 +9863,7 @@ impl PlayNetwork {
         let stash_variant = presentation::GameMode::of_character(session.flags.expansion).inventory_variant();
         let stash_grid = d2r_ui::stash_panel::server_grid(stash_variant);
         #[cfg(d2r_world_host)]
-        let stash_grid = if shared_enabled(session.d2r_profile()) { [10, 10] } else { stash_grid };
+        let stash_grid = if shared_enabled(session.d2r_profile()) { d2r_ui::stash_panel::edition_server_grid(stash_variant, true) } else { stash_grid };
         let mut ui = UiCommandGuard::new();
         ui.set_expansion(session.flags.expansion);
         // The game's confirmed flags (server game flags message at join); the character sheet's resistance rule reads them.

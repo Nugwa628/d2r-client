@@ -1119,6 +1119,10 @@ mod guest_short;
 #[path = "worker_tcpip_live.rs"]
 mod live;
 
+#[cfg(all(test, d2r_world_host))]
+#[path = "worker_tcpip/edition_live.rs"]
+mod edition_live;
+
 #[cfg(test)]
 mod tests {
     use super::*;

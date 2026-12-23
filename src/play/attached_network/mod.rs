@@ -9,6 +9,8 @@ include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/play/attac
 mod refusal_tests;
 #[cfg(test)]
 mod realm_tests;
+#[cfg(test)]
+pub(crate) mod headless;
 
 use std::io;
 use std::net::SocketAddr;
