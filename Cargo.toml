@@ -120,11 +120,11 @@ wire-raw-send = ["d2-gs/server"]
 map-record = ["dep:d2r-render", "dep:bytemuck", "d2r-render/map-record"]
 
 [patch.crates-io]
-naga = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
-wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "3860a3c309e1bf0d5e2750df2e00018d006470e8" }
+naga = { git = "https://github.com/Nugwa628/wgpu", rev = "7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5" }
+wgpu = { git = "https://github.com/Nugwa628/wgpu", rev = "7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5" }
+wgpu-core = { git = "https://github.com/Nugwa628/wgpu", rev = "7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5" }
+wgpu-hal = { git = "https://github.com/Nugwa628/wgpu", rev = "7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5" }
+wgpu-types = { git = "https://github.com/Nugwa628/wgpu", rev = "7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5" }
 # The engine workspace's other patched crates, reached through d2r-render (feature world).
 iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
 iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
