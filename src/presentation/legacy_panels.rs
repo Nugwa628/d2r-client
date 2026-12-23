@@ -1074,7 +1074,8 @@ fn to_legacy_grid_item<'a>(iv: &'a ItemView, invfile: Option<&'a str>) -> Legacy
     }
 }
 
-fn classic_item_invfile(iv: &ItemView) -> Option<String> {
+/// The Legacy 2D panels' DC6 stem of an item.
+pub fn classic_item_invfile(iv: &ItemView) -> Option<String> {
     if let Some(code) = iv.hover.base_code.as_deref() {
         if let Some(path) = catalog_classic_invfile(code) {
             return Some(path);

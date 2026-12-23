@@ -222,6 +222,7 @@ mod press_trace;
 mod perf_detail;
 mod ground_query;
 mod waypoint_press;
+mod picture_ahead;
 mod friendly_aim; // Ally aim (Enchant / Holy Bolt on a drawn party member or owned pet)
 mod focus; // The window owns the input when it is the OS foreground window (`focus` note)
 pub(crate) use d2r_client_core::presentation::window::move_input; // Walk / run input (`move_input` module note; library side)
@@ -1412,6 +1413,8 @@ struct UiState {
     legacy_ui: super::legacy_overlay::LegacyUiCoordinator,
     /// Last synchronized `display.legacy_active` state for 1-frame cursor/act/transient sync.
     legacy_mode_active: bool,
+    /// Item views whose pictures were sent to the read-ahead.
+    pictures_sent: picture_ahead::Sent,
     /// Active classic 2D viewport from the last presented Legacy world frame (None before first frame).
     legacy_viewport: Option<d2r_ui::legacy_assets::LegacyViewport>,
     /// Active classic vendor tab index (`0..4`).
@@ -1612,6 +1615,10 @@ impl UiState {
         }
         let input = mod_key_input(vk, self.ctrl, self.shift);
         self.mod_keys.on_input(d2_mod::global_hooks(), self.overlay.options.mod_bindings(), input, pressed)
+    }
+
+    fn read_item_pictures_ahead(&mut self) {
+        self.pictures_sent.send(&self.overlay.assets, &self.snapshot, self.active_ui_mode, self.legacy_mode_active);
     }
 
     fn sync_legacy_ui_mode(&mut self, active: bool) -> bool {
@@ -4388,6 +4395,7 @@ impl App {
                 self.perf_window.set_area(0, 0, "");
             }
             ui.accept_snapshot(snapshot);
+            ui.read_item_pictures_ahead();
             #[cfg(feature = "world")]
             if ui.ground_sample().is_none() && let Some(gfx) = &mut self.gfx {
                 gfx.clear_ground_sample();
@@ -4688,6 +4696,7 @@ impl App {
             legacy_schedule: legacy::LegacyToggleSchedule::from_env(),
             legacy_ui: super::legacy_overlay::LegacyUiCoordinator::new(),
             legacy_mode_active: initial_legacy_active,
+            pictures_sent: Default::default(),
             legacy_viewport: None,
             legacy_vendor_tab: 0,
             legacy_stash_tab: 0,
@@ -5793,6 +5802,7 @@ impl App {
         let use_legacy_coordinator = legacy_opts.active && legacy_ui_coordinator_on();
         let legacy_mode_changed = ui.sync_legacy_ui_mode(legacy_opts.active);
         if legacy_mode_changed {
+            ui.read_item_pictures_ahead();
             request_redraw();
         }
         let legacy_space = legacy::legacy_ui_space(ui.legacy_viewport, &legacy_opts, [w, h]);
