@@ -3018,11 +3018,11 @@ impl Gfx {
                         scene.pause_for_legacy_2d();
                     }
                 });
-                if was_legacy
-                    && let Some((scene, _)) = world.host.bestiary_scene()
-                    && scene.has_pending_uploads()
-                {
-                    scene.pause_for_legacy_2d();
+                if was_legacy && let Some((scene, _)) = world.host.bestiary_scene() {
+                    if scene.has_pending_uploads() {
+                        scene.pause_for_legacy_2d();
+                    }
+                    scene.idle_upkeep_for_legacy_2d();
                 }
                 d2r_render::map_particles::castspawn::terrain(focus, true);
                 world.ready |= !crate::ui::spawn_waiting();
