@@ -607,7 +607,7 @@ fn stat_update(tail: &mut InstanceTail, stat: &cmd::ItemStat) -> StatUpdate {
 /// The selected writer's itemstatcost.txt facts, built once per registry.
 struct StatTables {
     defs: Arc<StatDefs>,
-    /// Only the classic writer qualifies for separate socket child projection (socket_properties).
+    /// The classic writer's columns.
     server: bool,
     /// Use the writer's columns for the fields preceding the stat lists too.
     writer_widths: bool,
@@ -5227,7 +5227,7 @@ Odd	odd	1	1	x
         let mut live = LiveItems::with_server_columns(Some(Arc::clone(&catalog)), columns);
         live.set_player(ME);
         let tables = live.stat_tables.as_ref().unwrap();
-        assert!(tables.writer_widths && !tables.server, "native widths without classic socket projection");
+        assert!(tables.writer_widths && !tables.server, "native columns");
         let mut cap = Bits::complete(F, b"cap ", 0, 0, 4);
         cap.put(0, 22).put(13, 11).put(12, 8).put(12, 9);
         let values = [(36u16, -200i64), (37, -1), (39, -113), (41, 0), (43, 56), (45, 311)];
@@ -5369,8 +5369,7 @@ Odd	odd	1	1	x
         }
     }
 
-    // Native hosts can already include the filler rolls. Check the hover inputs after
-    // each receipt without opting the native stream into classic child aggregation.
+    // The native writer keeps the filler rolls out of the host's lists. Check the hover inputs after each receipt.
     #[cfg(test)]
     fn check_native_jewel_socket(live: &mut LiveItems, bytes: &[u8], row: u16, title: &str, art: &str, classic_art: Option<&str>) {
         const HOST: u32 = 92;
@@ -5387,13 +5386,22 @@ Odd	odd	1	1	x
         cap.put(79, 9).put(137, 9).put(511, 9);
         live.apply(&world(ItemAction::PutInContainer, HOST, d2_items::items::decode_item_bits(&cap.bytes)));
 
-        let check = |live: &mut LiveItems, slot: HoverSocketSlot, gold: i64| {
+        // `filler`: the gold the jewel adds of its own, `None` while its rolls are not known.
+        let check = |live: &mut LiveItems, slot: HoverSocketSlot, gold: i64, filler: Option<i64>| {
             let bag = live.view();
             assert!(bag.items.iter().all(|i| i.id != CHILD));
             let hover = &bag.items.iter().find(|i| i.id == HOST).unwrap().hover;
             assert_eq!(hover.socket_items, HoverField::Value(vec![slot]), "{title}");
-            assert_eq!(hover.socket_properties, HoverField::Unknown);
-            assert!(hover.socket_tooltip_stats().is_none());
+            match (&hover.socket_properties, filler) {
+                (HoverField::Value(children), Some(own)) => {
+                    let [child] = children.as_slice() else { panic!("{title}: {children:?}") };
+                    assert_eq!((child.id, child.source), (CHILD, crate::presentation::HoverSocketPropertySource::JewelBase));
+                    assert_eq!(child.stats.iter().filter(|s| s.id == 79).map(|s| s.value).sum::<i64>(), own, "{title}");
+                    assert!(child.stats.iter().any(|s| s.id == 201), "{title}");
+                }
+                (HoverField::Unknown, None) => assert!(hover.socket_tooltip_stats().is_none()),
+                got => panic!("{title}: {got:?}"),
+            }
             let HoverField::Value(lists) = &hover.stats else { panic!("missing host stats for {title}") };
             let mut stats = expected.clone();
             stats.push(HoverStat { id: 79, param: 0, value: gold });
@@ -5411,17 +5419,17 @@ Odd	odd	1	1	x
         let filled = HoverSocketSlot::Filled(HoverSocketItem {
             id: CHILD, label: title.into(), art: Some(art.into()), classic_art: classic_art.map(str::to_owned),
         });
-        check(live, HoverSocketSlot::Unknown, 37);
+        check(live, HoverSocketSlot::Unknown, 37, None);
         attach(live, bytes);
         assert_eq!(live.get(CHILD).unwrap().own_stats().active_total(79, 0), Some(37));
-        check(live, filled.clone(), 37);
+        check(live, filled.clone(), 37, Some(37));
         live.apply_stat(&cmd::ItemStat { item: ItemGuid(HOST), stat: 79, layer: 0, value: 44 });
-        check(live, filled.clone(), 44);
+        check(live, filled.clone(), 44, Some(0));
 
         // A truncated stat list can still carry a complete identity. No stale rolls.
         attach(live, &bytes[..bytes.len() - 2]);
         assert!(matches!(live.get(CHILD).unwrap().own_stats(), OwnStats::Unknown));
-        check(live, filled, 44);
+        check(live, filled, 44, None);
         let hidden = Bits::complete(F & !ItemFlags::IDENTIFIED, b"cjw ", 0, 0, 7);
         attach(live, &hidden.bytes);
         let bag = live.view();
@@ -5431,9 +5439,9 @@ Odd	odd	1	1	x
         assert_eq!(child.id, CHILD);
         assert_eq!(child.label, "Jewel");
         assert!(!child.art.as_deref().is_some_and(|p| p.contains("/fragment_")));
-        check(live, slots[0].clone(), 44);
+        check(live, slots[0].clone(), 44, None);
         live.remove(CHILD);
-        check(live, HoverSocketSlot::Unknown, 44);
+        check(live, HoverSocketSlot::Unknown, 44, None);
         live.remove(HOST);
     }
 

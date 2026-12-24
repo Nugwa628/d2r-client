@@ -52,7 +52,7 @@ impl Shields {
                 }
                 let smite = row.get(min).and_then(|s| s.parse::<i64>().ok()).zip(row.get(max).and_then(|s| s.parse::<i64>().ok()))
                     .filter(|&(min, max)| min > 0 && max >= min);
-                Some((code.to_owned(), Shield { block, smite }))
+                Some((code.to_ascii_lowercase(), Shield { block, smite }))
             })
             .collect();
         let classes = Tsv::parse(classes);

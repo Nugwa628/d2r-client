@@ -18805,9 +18805,7 @@ fn filler_desc_lines(h: &super::ItemHover, tables: &Tables, lookup: &dyn Fn(&str
             let stats = sets[set].iter().map(|s| StatValue { id: s.id, param: s.param, value: s.value }).collect();
             // One fixed table source: its damage pairs and poison triplet are worded as a socket filler's.
             let source = StatSource::Socketed { stats, poison_sources: Some(1) };
-            let lines = item_stat_lines::property_lines_for(
-                tables.item_stat_text(), tables.item_skill_names(), &source, item_stat_lines::Viewer::default(),
-            );
+            let lines = item_stat_lines::property_lines_with_level(tables.item_stat_text(), tables.item_skill_names(), &source, None);
             if lines.iter().any(|l| !matches!(l, item_stat_lines::StatLine::Text { .. })) {
                 return None;
             }
