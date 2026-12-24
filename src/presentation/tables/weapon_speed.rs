@@ -204,7 +204,7 @@ impl WeaponRows {
             .rows
             .iter()
             .filter_map(|row| {
-                let c = cell(row, code);
+                let c = cell(row, code).to_ascii_lowercase();
                 let wc = cell(row, wclass);
                 if c.is_empty() || wc.is_empty() {
                     return None;
@@ -230,7 +230,7 @@ impl WeaponRows {
                     return None;
                 }
                 let (lo, hi): (i64, i64) = (cell(row, min).parse().ok()?, cell(row, max).parse().ok()?);
-                (lo > 0 && hi >= lo).then(|| (cell(row, code), (lo, hi)))
+                (lo > 0 && hi >= lo).then(|| (cell(row, code).to_ascii_lowercase(), (lo, hi)))
             })
             .collect();
         let m = Tsv::parse(misc);
@@ -251,7 +251,7 @@ impl WeaponRows {
                 } else {
                     return None;
                 };
-                let c = cell(row, code);
+                let c = cell(row, code).to_ascii_lowercase();
                 (!c.is_empty()).then_some((c, kind))
             })
             .collect();
@@ -272,7 +272,7 @@ impl WeaponRows {
                         "4" => false,
                         _ => return None,
                     };
-                    let (c, k) = (cell(row, code), cell(row, key));
+                    let (c, k) = (cell(row, code).to_ascii_lowercase(), cell(row, key));
                     let calc = cell(row, calc).parse().ok()?;
                     let scale = match cell(row, stat1).as_str() {
                         "hpregen" | "hitpoints" if spelldesc_2 => PotionScale::Health,

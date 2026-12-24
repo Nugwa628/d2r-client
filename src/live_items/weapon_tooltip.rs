@@ -33,7 +33,7 @@ pub(super) fn active() -> Option<&'static Tables> {
 }
 
 impl Tables {
-    fn load(files: &dyn CatalogFiles) -> Option<Self> {
+    pub(super) fn load(files: &dyn CatalogFiles) -> Option<Self> {
         let weapons = Tsv::parse(&files.read(WEAPONS).ok()?);
         let stats = Tsv::parse(&files.read(STAT_COST).ok()?);
         let ops = ["op stat1", "op stat2", "op stat3"];
@@ -72,7 +72,7 @@ impl Tables {
                 base[0] = None;
             }
             (!code.is_empty() && base.iter().any(Option::is_some)).then(|| {
-                (code.to_owned(), Weapon { base })
+                (code.to_ascii_lowercase(), Weapon { base })
             })
         });
         Some(Self { weapons: rows.collect(), unsupported })
@@ -133,12 +133,6 @@ impl Tables {
             base.map(|_| if maximum { max } else { min })
         }))
     }
-
-    pub(super) fn melee_max(&self, code: &str) -> Option<i64> {
-        let weapon = self.weapons.get(code)?;
-        Some(weapon.base[..2].iter().flatten().map(|&(_, max)| max).max().unwrap_or(0))
-    }
-
 }
 
 #[derive(Default)]
