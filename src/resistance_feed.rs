@@ -1015,6 +1015,31 @@ impl ResistanceFeed {
         u32::try_from(rate).ok()
     }
 
+    /// The local hero's known chance to pierce, in percent: [every missile, more for thrown weapons only].
+    pub fn pierce(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> [i32; 2] {
+        let Some(j) = self.joined_sources(attributes, items, class) else { return [0; 2] };
+        let ids = self.pierce_stats();
+        let plain: Vec<StatValue> = j.states.iter().filter(|s| s.param == 0).copied().collect();
+        let total = |stat: u16| character_attack::total(&j.base, &plain, &j.held, &self.items, j.ops, j.level, stat).unwrap_or(0);
+        [ids.iter().map(|&id| total(id)).sum(), j.states.iter().filter(|s| s.param != 0 && ids.contains(&s.stat)).map(|s| s.value).sum()]
+    }
+
+    /// [`Self::pierce`] of another player, from its worn items and states.
+    pub fn unit_pierce(&self, items: &LiveItems, unit_id: u32) -> [i32; 2] {
+        let ids = self.pierce_stats();
+        let mut out = [self.unit_item_totals(items, unit_id).iter().filter(|(id, _)| ids.contains(id)).map(|&(_, v)| v).sum(), 0];
+        for s in self.others_states.get(&unit_id).and_then(UnitStates::stats).unwrap_or_default() {
+            if ids.contains(&s.stat) {
+                out[usize::from(s.param != 0)] += s.value;
+            }
+        }
+        out
+    }
+
+    fn pierce_stats(&self) -> Vec<u16> {
+        ["item_pierce", "skill_pierce"].iter().filter_map(|name| self.items.stat_id(name)).collect()
+    }
+
     /// Confirmed `attackrate` (stat 68) across base attributes (classic base `100` when the
     /// server omits unmodified stat 68 from `0x1D..0x1F`) + active skill states (Burst of Speed, Fanaticism,
     /// Frenzy, Werewolf, Decrepify, Holy Freeze, Chilled) + worn items, for `animdata.d2` attack/cast audio timing.
@@ -1954,6 +1979,23 @@ MaxLvl	99	99
         // before the join completes nothing is published
         feed.player_assigned(9);
         assert_eq!(feed.advanced_totals(&attributes, &items, Some(1), &skills), Vec::<(u16, i32)>::new());
+    }
+
+    #[test]
+    fn pierce_chance_is_read_for_the_hero_and_other_players() {
+        let items = LiveItems::new(None);
+        let isc = format!("{ISC}item_pierce\t156\t1\t9\nskill_pierce\t166\t1\t9\n");
+        let mut feed = ResistanceFeed::parse(&isc).unwrap();
+        feed.items = ItemRules::parse(&isc, |_| None);
+        feed.hidden = Some(HiddenPassives::default());
+        feed.player_assigned(5);
+        assert_eq!(feed.pierce(&BTreeMap::new(), &items, Some(0)), [0, 0], "before the join completes");
+        feed.act_loaded();
+        feed.on_state_message(&all_states(5, &[(166, 23)]));
+        feed.on_state_message(&all_states(8, &[(166, 40), (156, 5)]));
+        assert_eq!(feed.pierce(&BTreeMap::new(), &items, Some(0)), [23, 0]);
+        assert_eq!(feed.unit_pierce(&items, 8), [45, 0]);
+        assert_eq!(feed.unit_pierce(&items, 9), [0, 0]);
     }
 
     #[test]
