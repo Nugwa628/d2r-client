@@ -14,7 +14,7 @@
 //! by default; the census flag is one bit of the same mode word, so the unset path stays one load and one compare.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use rusty_alloc_api::RustyAlloc;
 
@@ -189,6 +189,21 @@ pub fn is_rusty() -> bool {
     mode() & 3 == RUSTY
 }
 
+/// rusty_alloc's `purge_delay` option: how long a freed span stays resident, in ms; 0 returns it at once.
+const PURGE_DELAY: usize = 15;
+
+/// While a world loads, freed memory goes back to the system at once. A loader thread that falls idle never reaches
+/// the end of the delay, so it would keep the pages it freed until its next allocation. Play keeps the delay, which
+/// spares the frames the page faults. Call every frame; only a change does work.
+pub fn set_loading(loading: bool) {
+    static LOADING: AtomicBool = AtomicBool::new(false);
+    static DELAY: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    if LOADING.swap(loading, Ordering::Relaxed) != loading && is_rusty() {
+        let delay = *DELAY.get_or_init(|| rusty_alloc::options::get(PURGE_DELAY));
+        rusty_alloc::options::set(PURGE_DELAY, if loading { 0 } else { delay });
+    }
+}
+
 /// Whether the heap census (`D2R_HEAPCENSUS`) is on for this process.
 #[cfg(windows)]
 pub fn census_on() -> bool {
@@ -289,6 +304,18 @@ mod tests {
 {stdout}{stderr}",
             out.status
         );
+    }
+
+    #[test]
+    fn freed_memory_returns_at_once_only_while_loading() {
+        isolated("freed_memory_returns_at_once_only_while_loading", || {
+            let delay = || rusty_alloc::options::get(PURGE_DELAY);
+            let play = delay();
+            set_loading(true);
+            assert_eq!(delay(), if is_rusty() { 0 } else { play });
+            set_loading(false);
+            assert_eq!(delay(), play);
+        });
     }
 
     #[test]

@@ -5207,7 +5207,10 @@ impl App {
             .as_ref()
             .map(|bounds| tight_player_boxes(&bounds.players, ui.snapshot.others.as_deref(), h as f32 / 2160.0))
             .unwrap_or_default();
-        move_input::set_world_shown(world_drawn && world_revealed && !crate::ui::spawn_waiting());
+        let world_shown = world_drawn && world_revealed && !crate::ui::spawn_waiting();
+        move_input::set_world_shown(world_shown);
+        #[cfg(d2r_world_host)]
+        d2r_client_core::allocator::set_loading(!world_shown);
         #[cfg(feature = "world")]
         {
             ui.legacy_viewport = g.legacy_viewport([w, h]);
