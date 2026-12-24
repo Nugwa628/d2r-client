@@ -2893,6 +2893,7 @@ impl Gfx {
                 world.hide_frame_inputs();
                 return None;
             };
+            let _span = d2r_assets::hitch::span("unit commands");
             let (units, objects) = world.objects.split(commands);
             world.legacy.sync_unit_commands(&units);
             world.legacy.sync_objects(&objects);
@@ -3104,6 +3105,7 @@ impl Gfx {
             }
         });
         let mut travel = None;
+        let world_frame_span = d2r_assets::hitch::span("engine world frame");
         let result = world.host.frame_with_warcry_recipients(&mut |device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture| {
             // Deferred acquire: acquire the swapchain texture only after world CPU prep and scene recording
             // have finished, right before copying/blitting the finished scene into the swap image.
@@ -3124,6 +3126,7 @@ impl Gfx {
             }
             frame_dump::record(device, encoder, texture); // Cast script frames
         }, overlays_active.then_some(&mut update), warcry, overlays_active.then_some(&mut travel));
+        drop(world_frame_span);
         frame_dump::finish();
         let frame = match result {
             Ok(frame) => frame,

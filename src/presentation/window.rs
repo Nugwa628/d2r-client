@@ -5376,6 +5376,11 @@ impl App {
                 sample.uploads_pending = t.uploads_pending;
                 sample.detail = t.detail;
             }
+            #[cfg(feature = "world")]
+            {
+                d2r_assets::hitch::mark_frame_thread();
+                self.perf_window.spans = d2r_assets::hitch::take().0;
+            }
             let flushed = self.perf_window.record_frame(
                 now,
                 sample,
@@ -15686,6 +15691,9 @@ struct PerfWindow {
     spike_suppressed: u64,
     /// The slowest frame of the running interval and where it was.
     worst: Option<WorstFrame>,
+    /// The named long calls of the frame about to be recorded.
+    #[cfg(feature = "world")]
+    spans: Vec<d2r_assets::hitch::Rec>,
 }
 
 #[derive(Clone, Copy)]
@@ -15737,6 +15745,8 @@ impl PerfWindow {
             spike_sec_emitted: 0,
             spike_suppressed: 0,
             worst: None,
+            #[cfg(feature = "world")]
+            spans: Vec::new(),
         }
     }
 
@@ -15889,6 +15899,10 @@ impl PerfWindow {
                 let suppressed = std::mem::take(&mut self.spike_suppressed);
                 emit(self.format_frame("SPIKE", sample, self.act, self.area_id, suppressed));
                 emit_frame_detail("spike", sample, self.act, self.area_id, emit);
+                #[cfg(feature = "world")]
+                if !self.spans.is_empty() {
+                    emit(format!("{} +{}ms SPANS of=spike dt={dt:.2} {}", d2r_client_core::diag::utc_iso_now(), d2r_client_core::diag::uptime_ms(), d2r_assets::hitch::summary(&self.spans, 12)));
+                }
             } else {
                 self.spike_suppressed = self.spike_suppressed.saturating_add(1);
             }
@@ -22430,6 +22444,19 @@ mod controls_keybinds_tests {
         }
         let plain = run(None);
         assert!(plain.iter().all(|l| !l.contains(" PHASES ") && !l.contains(" DETAIL ")), "{plain:?}");
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn perf_window_names_the_long_calls_of_a_spike_only() {
+        let mut pw = PerfWindow::new(Duration::from_millis(5000));
+        let (t0, mut out) = (Instant::now(), Vec::new());
+        for (at, dt) in [(0u64, 49.0f32), (100, 60.0)] {
+            pw.spans = vec![d2r_assets::hitch::Rec { what: "table parse".into(), ms: 40.0, frame_thread: true, thread: "main".into(), cycles: 0 }];
+            pw.push_sample(t0 + Duration::from_millis(at), PerfFrameSample { frame_dt_ms: dt, ..Default::default() }, || None, &mut |s| out.push(s));
+        }
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1].ends_with("SPANS of=spike dt=60.00 frame thread: table parse 40.0 ms"), "{out:?}");
     }
 
     #[test]
