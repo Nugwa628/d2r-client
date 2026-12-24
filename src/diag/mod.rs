@@ -1,3 +1,4 @@
+pub mod async_output;
 pub mod breadcrumbs;
 pub mod crash;
 pub mod net_log;

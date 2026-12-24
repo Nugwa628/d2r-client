@@ -75,15 +75,18 @@ mod switch_env;
 fn main() {
     // SAFETY: this is the first operation, before any worker, option export or relaunch.
     unsafe { switch_env::initialize() };
+    let _output = diag::async_output::AtExit; // Also when the main thread unwinds
     let prompt_on_exit = match run() {
         Ok(prompt_on_exit) => prompt_on_exit,
         Err(error) => {
+            diag::async_output::finish();
             mods::shutdown("client error");
             cookie_check::report_exit(&error.to_string());
             exit::raise_for_exit(); // The process end is not starved (`exit` note)
             std::process::exit(1);
         }
     };
+    diag::async_output::finish();
     mods::shutdown("client exit");
     if let Some(code) = realm_ui::online_handoff::run_if_armed() {
         std::process::exit(code);

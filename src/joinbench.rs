@@ -294,6 +294,7 @@ fn hard_exit(code: i32) -> ! {
     crate::exit::raise_for_exit();
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
+    crate::diag::async_output::finish();
     std::process::exit(code)
 }
 /// Ends the process `deadline` after the start, or two seconds after a stop request (the bench has no window to

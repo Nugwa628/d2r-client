@@ -1927,6 +1927,8 @@ pub(super) fn open(o: Options) -> Result<bool, Box<dyn std::error::Error>> {
         #[cfg(not(d2r_world_host))]
         child: None,
     };
+    #[cfg(d2r_world_host)]
+    crate::diag::async_output::start();
     let event_result = event_loop.run_app(&mut app);
     app.cinema.leave_roster();
     app.retire_character_audio();
