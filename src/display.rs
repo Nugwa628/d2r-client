@@ -9,6 +9,16 @@ use winit::dpi::{PhysicalSize, Size};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+/// Keeps the pointer's place in `cursor` while a loading screen or another screen owns the input: no event repeats it
+/// for a mouse at rest, so the first click after that needs it.
+pub fn track_cursor(cursor: &mut [f32; 2], event: &winit::event::WindowEvent) {
+    match event {
+        winit::event::WindowEvent::CursorMoved { position, .. } => *cursor = [position.x as f32, position.y as f32],
+        winit::event::WindowEvent::CursorLeft { .. } => *cursor = [-1., -1.],
+        _ => {}
+    }
+}
+
 /// Default background framerate cap when the window is unfocused but still visible.
 pub const DEFAULT_BACKGROUND_CAP: u32 = disp_opts::BACKGROUND_FRAMERATE_CAP_DEFAULT as u32;
 /// Maximum single blocking sleep slice so background pacing never starves network ticks.

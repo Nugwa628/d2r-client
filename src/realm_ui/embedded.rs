@@ -618,6 +618,7 @@ impl Embedded {
         };
         match host {
             Ok(mut host) => {
+                host.place_cursor(app.input.cursor);
                 let surface = if let Some(checked) = run.checked.as_mut() {
                     host.current_surface().ok_or("checked gameplay has no owned surface")
                         .and_then(|surface| checked.flow.presenter_attached(surface))

@@ -2811,7 +2811,7 @@ impl App {
     #[cfg(d2r_world_host)]
     fn clear_handoff_input(&mut self) {
         self.cinema.focus_lost();
-        self.input = Pointer { cursor: [-1., -1.], ..Pointer::default() };
+        self.input = Pointer { cursor: self.input.cursor, ..Pointer::default() };
         self.keys.clear();
         self.shift = false;
         self.front.lobby_ext.right_click = None;
@@ -3274,6 +3274,7 @@ impl ApplicationHandler<Wake> for App {
                 return;
             }
             if !host.realm_visible() {
+                crate::display::track_cursor(&mut self.input.cursor, &event);
                 host.window_event(self, id, event);
                 self.embedded = Some(host);
                 return;
@@ -3330,8 +3331,7 @@ impl ApplicationHandler<Wake> for App {
                     g.window_state.refresh_from_window(&g.window, Instant::now());
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => self.input.cursor = [position.x as f32, position.y as f32],
-            WindowEvent::CursorLeft { .. } => self.input.cursor = [-1., -1.],
+            WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. } => crate::display::track_cursor(&mut self.input.cursor, &event),
             WindowEvent::Focused(false) => {
                 if let Some(g) = self.gfx.as_mut() {
                     g.window_state.on_focused_event(&g.window, false, Instant::now());

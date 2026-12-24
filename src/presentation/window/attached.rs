@@ -113,6 +113,13 @@ impl<G: Copy + Eq> AttachedGame<G> {
         }
     }
 
+    /// The pointer's place at the handoff from the realm screens.
+    pub(crate) fn place_cursor(&mut self, cursor: [f32; 2]) {
+        if let Some(ui) = self.app.as_mut().and_then(|app| app.ui.as_mut()) {
+            ui.cursor = cursor;
+        }
+    }
+
     pub(crate) fn window(&self) -> &Window {
         &self.window
     }
@@ -216,6 +223,9 @@ impl<G: Copy + Eq> AttachedGame<G> {
         self.wake();
         let Some(app) = self.app.as_mut() else { return };
         if !app.input_ready() && !loading_event(&event) {
+            if let Some(ui) = app.ui.as_mut() {
+                crate::display::track_cursor(&mut ui.cursor, &event);
+            }
             if let Some(ui) = app.ui.as_ref().filter(|ui| ui.trace_presses) {
                 match &event {
                     WindowEvent::MouseInput { state, button, .. } => {
@@ -376,7 +386,22 @@ fn release_play_renderer(mut app: App) -> (world_host::WorldClose, Result<Option
 #[cfg(test)]
 mod tests {
     use super::loading_event;
-    use winit::event::WindowEvent;
+    use crate::display::track_cursor;
+    use winit::event::{DeviceId, WindowEvent};
+
+    #[test]
+    fn a_mouse_that_rests_since_the_loading_screen_has_a_place() {
+        let mut cursor = [-1., -1.];
+        let position = winit::dpi::PhysicalPosition::new(773., 411.);
+        let moved = WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position };
+        assert!(!loading_event(&moved), "the loading world itself still gets no input");
+        track_cursor(&mut cursor, &moved);
+        assert_eq!(cursor, [773., 411.]);
+        track_cursor(&mut cursor, &WindowEvent::Focused(true));
+        assert_eq!(cursor, [773., 411.]);
+        track_cursor(&mut cursor, &WindowEvent::CursorLeft { device_id: DeviceId::dummy() });
+        assert_eq!(cursor, [-1., -1.]);
+    }
 
     #[test]
     fn loading_event_forwards_focus_gain_and_loss() {
