@@ -341,7 +341,7 @@ impl LevelFacts {
 /// The skills.txt cells of the skill terms: `reqlevel` (`None`: not a number) and `charclass` (`None`: empty).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SkillRow {
-    reqlevel: Option<u32>,
+    reqlevel: Option<i32>,
     charclass: Option<String>,
 }
 
@@ -446,7 +446,7 @@ fn parse_skills(text: &str) -> Result<HashMap<u16, SkillRow>, String> {
             let cells: Vec<&str> = line.split('\t').map(str::trim).collect();
             let cell = |c: usize| cells.get(c).copied().unwrap_or("");
             let row = cell(id).parse::<u16>().ok()?;
-            let reqlevel = if cell(level).is_empty() { Some(0) } else { cell(level).parse::<u32>().ok() };
+            let reqlevel = if cell(level).is_empty() { Some(0) } else { cell(level).parse::<i32>().ok() };
             let charclass = Some(cell(class)).filter(|c| !c.is_empty()).map(str::to_owned);
             Some((row, SkillRow { reqlevel, charclass }))
         })
@@ -533,7 +533,7 @@ fn parse_gems(text: &str) -> Result<HashMap<String, [Vec<GemMod>; 3]>, String> {
                     .map(|&[c, min, max]| GemMod { code: cell(c).to_owned(), min: number(cell(min)), max: number(cell(max)) })
                     .collect()
             };
-            Some((gem.to_owned(), [set(0), set(1), set(2)]))
+            Some((gem.to_ascii_lowercase(), [set(0), set(1), set(2)]))
         })
         .collect())
 }
@@ -572,7 +572,7 @@ fn parse_gem_apply(text: &str) -> Result<HashMap<String, Option<u8>>, String> {
         .filter_map(|cells| {
             let cell = |c: usize| cells.get(c).copied().unwrap_or("");
             let base = cell(code);
-            (!base.is_empty()).then(|| (base.to_owned(), number(cell(apply)).and_then(|v| u8::try_from(v).ok())))
+            (!base.is_empty()).then(|| (base.to_ascii_lowercase(), number(cell(apply)).and_then(|v| u8::try_from(v).ok())))
         })
         .collect())
 }
@@ -620,7 +620,7 @@ fn affix_record<'a>(table: Result<&'a Vec<AffixRow>, &String>, wire: u16) -> Res
 }
 
 /// A skill's `reqlevel` and `charclass`; `Ok(None)`: no record under this id (the term skips it, module note).
-fn skill_record<'a>(table: Result<&'a HashMap<u16, SkillRow>, &String>, skill: u32) -> Result<Option<(u32, Option<&'a str>)>, Unknown> {
+fn skill_record<'a>(table: Result<&'a HashMap<u16, SkillRow>, &String>, skill: u32) -> Result<Option<(i32, Option<&'a str>)>, Unknown> {
     let table = table.map_err(|_| Unknown::SkillTableUnknown)?;
     match u16::try_from(skill).ok().and_then(|s| table.get(&s)) {
         None => Ok(None),
@@ -809,7 +809,7 @@ trait RequirementTables {
     /// `lvl req` of a uniqueitems / setitems record ([`record_level`]).
     fn quality_level(&self, kind: QualityKind, row: u16) -> Result<u32, Unknown>;
     /// skills.txt `reqlevel` / `charclass` of a skill ([`skill_record`]).
-    fn skill_level(&self, skill: u32) -> Result<Option<(u32, Option<&str>)>, Unknown>;
+    fn skill_level(&self, skill: u32) -> Result<Option<(i32, Option<&str>)>, Unknown>;
     /// The affix record of a wire id above 0 ([`affix_record`]).
     fn affix(&self, table: AffixTable, wire: u16) -> Result<&AffixRow, Unknown>;
     /// Maximum level from the first class column in experience.txt.
@@ -846,7 +846,7 @@ impl RequirementTables for Tables<'_> {
             row,
         )
     }
-    fn skill_level(&self, skill: u32) -> Result<Option<(u32, Option<&str>)>, Unknown> {
+    fn skill_level(&self, skill: u32) -> Result<Option<(i32, Option<&str>)>, Unknown> {
         skill_record(self.levels.skills.as_ref(), skill)
     }
     fn affix(&self, table: AffixTable, wire: u16) -> Result<&AffixRow, Unknown> {
@@ -966,6 +966,7 @@ fn always_active(tail: &InstanceTail, id: u16) -> Result<Vec<(u32, i64)>, Unknow
 
 /// The skill contribution is the highest skills.txt `reqlevel` of the item's
 /// `item_singleskill` skills, and of its `item_nonclassskill` skills plus 6 unless the skill is of the player's class.
+/// A negative `reqlevel` requires nothing.
 fn skill_level(tables: &dyn RequirementTables, tail: &InstanceTail, player: Owner) -> Result<u32, Unknown> {
     use Unknown as U;
     let mut need = 0;
@@ -991,7 +992,7 @@ fn skill_level(tables: &dyn RequirementTables, tail: &InstanceTail, player: Owne
         };
         need = need.max(level.saturating_add(if own { 0 } else { 6 }));
     }
-    Ok(need)
+    Ok(need.max(0) as u32)
 }
 
 /// Add `base * percent / 100` truncated toward zero, then subtract 10 for ethereal items.
@@ -1212,10 +1213,14 @@ fn attribute_lines(tables: &dyn RequirementTables, item: &ItemInput, children: &
     })();
     let attribute = |value: Option<u32>| attribute_gate.and_then(|(percent, ethereal, _)| attribute_value(value, percent, ethereal));
     // A positive total must reach the requirement. Leave the result unknown if the total is missing
-    // or a worn item's socket bonus could affect the comparison.
+    // or a worn item's own socket bonus decides the comparison.
     let sockets = attribute_gate.map(|(_, _, s)| s).unwrap_or_default();
     let total_met = |total: Option<i32>, bonus: i64| {
-        move |need: u32| if item.equipped && bonus != 0 { None } else { total.map(|t| t > 0 && i64::from(t) >= i64::from(need)) }
+        move |need: u32| {
+            let reaches = |total: i64| total > 0 && total >= i64::from(need);
+            let total = i64::from(total?);
+            (!item.equipped || reaches(total) == reaches(total - bonus)).then(|| reaches(total))
+        }
     };
 
     Lines {
@@ -1642,7 +1647,7 @@ mod tests {
         AffixRow { levelreq, class: class.map(str::to_owned), classlevelreq }
     }
 
-    fn skill(reqlevel: Option<u32>, charclass: Option<&str>) -> SkillRow {
+    fn skill(reqlevel: Option<i32>, charclass: Option<&str>) -> SkillRow {
         SkillRow { reqlevel, charclass: charclass.map(str::to_owned) }
     }
 
@@ -1662,7 +1667,7 @@ mod tests {
         fn quality_level(&self, kind: QualityKind, row: u16) -> Result<u32, Unknown> {
             record_level(if kind == QualityKind::Unique { self.uniques.as_ref() } else { self.sets.as_ref() }, row)
         }
-        fn skill_level(&self, skill: u32) -> Result<Option<(u32, Option<&str>)>, Unknown> {
+        fn skill_level(&self, skill: u32) -> Result<Option<(i32, Option<&str>)>, Unknown> {
             skill_record(self.skills.as_ref(), skill)
         }
         fn affix(&self, table: AffixTable, wire: u16) -> Result<&AffixRow, Unknown> {
@@ -2157,6 +2162,7 @@ mod tests {
                     Teleport\t54\tsor\tteleport\t18\n\
                     SwapWeapons\t5\t\t\t\n\
                     Broken\t6\tama\t\tx\n\
+                    Quest\t7\t\t\t-10\n\
                     \t\t\t\t\n";
         let skills = parse_skills(text).unwrap();
         let expected = HashMap::from([
@@ -2164,6 +2170,7 @@ mod tests {
             (54, skill(Some(18), Some("sor"))),
             (5, skill(Some(0), None)),
             (6, skill(None, Some("ama"))),
+            (7, skill(Some(-10), None)),
         ]);
         assert_eq!(skills, expected, "empty reqlevel: 0; no *Id: left out");
         assert_eq!(skill_record(Ok(&skills), 54), Ok(Some((18, Some("sor")))));
@@ -2202,6 +2209,10 @@ mod tests {
         assert_eq!(level(&f, &base(&[(other, 54)]), ME), shown(24, Some(false)), "class 0 aaa: 18 + 6");
         assert_eq!(level(&f, &base(&[(other, 54)]), sorc), shown(18, Some(false)));
         assert_eq!(level(&f, &base(&[(other, 0)]), sorc), shown(7, Some(false)), "1 + 6");
+        // A negative reqlevel (a skill only items give) requires nothing: the base row's 5 stays.
+        let mut quest = fixture();
+        quest.skills.as_mut().unwrap().insert(63, skill(Some(-10), None));
+        assert_eq!(level(&quest, &base(&[(other, 63), (single, 63)]), ME), shown(5, Some(false)));
         // The highest term wins; runeword lists count; item_levelreq adds after the max.
         assert_eq!(level(&f, &base(&[(other, 0), (other, 54)]), sorc), shown(18, Some(false)));
         let rw = skills_of(&[(StatListKind::Base, &[]), (StatListKind::Runeword, &[(other, 54)])]);
@@ -2308,13 +2319,16 @@ mod tests {
         let unread = Fixture { gem_apply: Err("not read".into()), ..fixture() };
         assert_eq!(attrs(&unread, &socketed("zw1", &one), &[gem(1, "zg2")], ME).0, u(Unknown::SocketTableUnknown));
         assert_eq!(attrs(&unread, &socketed("zw1", &one), &[jewel], ME).0, shown(10, None), "a jewel needs no gem table");
-        // Met: a worn parent whose fillers add the stat has no met state; a stored one compares as usual.
+        // Met: a worn parent has no met state when its own fillers decide it; a stored one compares as usual.
         let str_jewel_tail = lists_of(&[(StatListKind::Base, &[(STAT_STRENGTH, 5)])]);
         let str_jewel = item(6, "zj1", ItemQuality::Magic, 0, &str_jewel_tail);
         let stored = socketed("zw1", &one);
         assert_eq!(attrs(&f, &stored, &[str_jewel], strong).0, shown(20, Some(true)));
         let worn = ItemInput { equipped: true, ..stored };
-        assert_eq!(attrs(&f, &worn, &[str_jewel], strong), (shown(20, None), Line::Zero));
+        let with = |strength| Owner { totals: StatTotals { strength: Some(strength), ..strong.totals }, ..ME };
+        for (total, met) in [(30, Some(true)), (25, Some(true)), (24, None), (20, None), (19, Some(false))] {
+            assert_eq!(attrs(&f, &worn, &[str_jewel], with(total)), (shown(20, met), Line::Zero), "strength {total}");
+        }
         assert_eq!(attrs(&f, &worn, &[gem(1, "zg2")], strong).0, shown(16, Some(true)), "no socket strength: compared");
     }
 

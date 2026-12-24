@@ -132,8 +132,8 @@ pub fn skill_to_hit_factor(s: &SkillToHit, level: SkillLevel) -> Result<i32, Str
 
 /// The player's total of `stat` from base, states and the items layer read for `stat` and its op sources.
 pub(crate) fn total(base: &[StatValue], states: &[StatValue], held: &[Held], items: &ItemRules, ops: &OpRules, level: Option<i32>, stat: u16) -> Result<i32, String> {
-    let relevant = |id: u16| id == stat || ops.stats.get(&id).is_some_and(|o| o.targets.contains(&stat));
-    let items = item_layer(held, items, level, &relevant);
+    let inputs = ops.inputs(stat);
+    let items = item_layer(held, items, level, &|id| inputs.contains(&id));
     if let Layer::Unknown(why) = &items {
         return Err(format!("stat {stat}: items: {why}"));
     }

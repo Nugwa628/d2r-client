@@ -24,7 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use d2r_ui::character_panel::resistance::{Element, ResistanceTotal};
-use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue, LEVEL};
+use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue, VitalRates, LEVEL};
+use d2r_ui::inventory_tabs::ExtraPageLayout;
 use d2_gs::skill_packets::{Bonus, Effective, HardRank, LocalSkills};
 use crate::presentation::skill_hover_damage::HoverElement;
 use d2_gs::unit_states::{SendWidth, StateMessage, UnitStates};
@@ -33,7 +34,7 @@ use crate::character_attack::{self, AttackRules, SkillLevel};
 use crate::character_damage::{self, DamageRules};
 use crate::character_defense::{self, DefenseRules};
 use crate::character_stats::{self, HiddenPassives, Instance, VitalsRules};
-use crate::live_items::{Holder, LiveItems, Place};
+use crate::live_items::{Holder, LiveItem, LiveItems, Place};
 use crate::resistance_items::{Held, ItemRules, Types, item_layer};
 use crate::server_stats::ServerColumns;
 use crate::weapon_mastery::{self, ClawContext, Inputs as MasteryInputs};
@@ -197,6 +198,7 @@ pub struct ResistanceFeed {
     weapon_mastery: Option<weapon_mastery::Rules>,
     widths: BTreeMap<u16, SendWidth>,
     items: ItemRules,
+    charm_pages: Vec<ExtraPageLayout>,
     /// The confirmed local player's states; None before 0x59 named the local player.
     states: Option<UnitStates>,
     tiger_assignment: Option<TigerAssignment>,
@@ -267,12 +269,21 @@ fn whole_to_q8(whole: u32) -> i32 {
     i32::try_from(whole).unwrap_or(i32::MAX).saturating_mul(256)
 }
 
-/// Own items equipped or in the inventory grid, and the socket fillers of those (`Held` for `item_layer`).
-fn held_items(items: &LiveItems, player: u32) -> Vec<Held<'_>> {
+/// Whether an item stored on an extra page lies inside one of its charm areas.
+fn in_charm_area(items: &LiveItems, item: &LiveItem, pages: &[ExtraPageLayout]) -> bool {
+    let Place::Extra { page, x, y } = item.place else { return false };
+    let Some((w, h)) = items.entry(item).and_then(|entry| entry.inv_size) else { return false };
+    let last = (x.saturating_add(w.max(1) - 1), y.saturating_add(h.max(1) - 1));
+    let areas = pages.iter().filter(|layout| layout.page == page).flat_map(|layout| &layout.charm_rects);
+    areas.into_iter().any(|area| area.contains(x, y) && area.contains(last.0, last.1))
+}
+
+/// Own items equipped, in the inventory grid or in an extra page's charm area, and the socket fillers of those (`Held` for `item_layer`).
+fn held_items<'i>(items: &'i LiveItems, player: u32, charm_pages: &[ExtraPageLayout]) -> Vec<Held<'i>> {
     let own = |h: &Holder| matches!(h, Holder::Own) || *h == Holder::Unit { unit_type: PLAYER, unit_id: player };
     let merging: Vec<u32> = items
         .items()
-        .filter(|i| own(&i.holder) && matches!(i.place, Place::Equipped(_) | Place::Bag { .. }))
+        .filter(|i| own(&i.holder) && (matches!(i.place, Place::Equipped(_) | Place::Bag { .. }) || in_charm_area(items, i, charm_pages)))
         .map(|i| i.id)
         .collect();
     items
@@ -426,6 +437,14 @@ impl ResistanceFeed {
         let widths = crate::server_stats::parse_send_widths(itemstatcost)?;
         let all_ops = OpRules::parse_for(itemstatcost, |_| true)?;
         Ok(ResistanceFeed { ops: Some(ops), all_ops: Some(all_ops), widths, ..Self::default() })
+    }
+
+    /// The server's extra inventory pages; charms in their charm areas count like those in the inventory.
+    pub fn set_charm_pages(&mut self, pages: Vec<ExtraPageLayout>) {
+        if self.charm_pages != pages {
+            self.charm_pages = pages;
+            self.revision += 1;
+        }
     }
 
     /// 0x03: the join's act load (a later act load changes nothing already complete).
@@ -652,50 +671,23 @@ impl ResistanceFeed {
         // 1. Boosted Max Life (stat 7, ValShift 8): base_maxhp + item maxhp + op 11 %maxhp + op 2 hp/lvl (no op 9 for monsters)
         let max_life = base_max_life_q8.and_then(|base_q8| {
             const MAXHP: u16 = 7;
-            let relevant = |id: u16| id == MAXHP || ops.stats.get(&id).is_some_and(|o| o.targets.contains(&MAXHP));
-            let Layer::Known(item_vals) = item_layer(&held, &self.items, lvl, &relevant) else { return None };
-            let mut sums: BTreeMap<u16, i64> = BTreeMap::new();
-            sums.insert(MAXHP, i64::from(base_q8));
-            for s in &item_vals {
-                if s.param != 0 {
-                    return None;
-                }
-                *sums.entry(s.stat).or_default() += i64::from(s.value);
-            }
-            let owner_stat = sums.get(&MAXHP).copied().unwrap_or(0);
-            let mut acc = owner_stat;
-            for (&src, op) in &ops.stats {
-                if !op.targets.contains(&MAXHP) {
-                    continue;
-                }
-                let v = sums.get(&src).copied().unwrap_or(0);
-                if v == 0 {
-                    continue;
-                }
-                match op.op {
-                    1 | 11 => {
-                        if owner_stat != 0 {
-                            acc += (owner_stat * v) / 100;
-                        }
-                    }
-                    2 => {
-                        let (LEVEL, shift) = op.base? else { return None };
-                        let base_lvl = i64::from(lvl?) >> shift;
-                        if base_lvl > 0 {
-                            acc += (base_lvl * v) >> op.param;
-                        }
-                    }
-                    9 => {} // Vitality increases maximum life only for player units.
-                    _ => return None,
-                }
-            }
-            u32::try_from((acc >> 8).max(0)).ok()
+            let inputs = ops.inputs(MAXHP);
+            let src = Sources {
+                base: Layer::Known(vec![StatValue { stat: MAXHP, param: 0, value: i32::try_from(base_q8).ok()? }]),
+                items: item_layer(&held, &self.items, lvl, &|id| inputs.contains(&id)),
+                states: Layer::Known(Vec::new()),
+                level: lvl,
+            };
+            // Vitality increases maximum life only for player units.
+            let life = src.vital_total(ops, VitalRates::default(), MAXHP)?;
+            u32::try_from((life >> 8).max(0)).ok()
         });
 
         // 2. Boosted Strength (0) and Dexterity (2)
         let boosted_attr = |stat_id: u16, base_val: Option<u32>| -> Option<u32> {
             let b = i32::try_from(base_val?).ok()?;
-            let relevant = |id: u16| id == stat_id || ops.stats.get(&id).is_some_and(|o| o.targets.contains(&stat_id));
+            let inputs = ops.inputs(stat_id);
+            let relevant = |id: u16| inputs.contains(&id);
             let src = Sources {
                 base: Layer::Known(vec![StatValue { stat: stat_id, param: 0, value: b }]),
                 items: item_layer(&held, &self.items, lvl, &relevant),
@@ -717,11 +709,8 @@ impl ResistanceFeed {
         let resists = std::array::from_fn(|i| {
             let (base_r, pen) = (base_resists[i]?, penalty?);
             let (res_id, max_id) = ELEMENTS[i];
-            let relevant = |id: u16| {
-                id == res_id
-                    || id == max_id
-                    || ops.stats.get(&id).is_some_and(|o| o.targets.contains(&res_id) || o.targets.contains(&max_id))
-            };
+            let (res_inputs, max_inputs) = (ops.inputs(res_id), ops.inputs(max_id));
+            let relevant = |id: u16| res_inputs.contains(&id) || max_inputs.contains(&id);
             let src = Sources {
                 base: Layer::Known(vec![StatValue { stat: res_id, param: 0, value: base_r }]),
                 items: item_layer(&held, &self.items, lvl, &relevant),
@@ -812,7 +801,7 @@ impl ResistanceFeed {
                 let relevant = |id: u16| {
                     Element::ALL.iter().any(|e| [e.stat_ids().0, e.stat_ids().1].contains(&id)) || ops.is_some_and(|o| o.stats.contains_key(&id))
                 };
-                item_layer(&held_items(items, player), &self.items, attributes.get(&u16::from(LEVEL)).map(|&v| v as i32), &relevant)
+                item_layer(&held_items(items, player, &self.charm_pages), &self.items, attributes.get(&u16::from(LEVEL)).map(|&v| v as i32), &relevant)
             },
             states: match self.states.as_ref().and_then(UnitStates::stats) {
                 Some(stats) => Layer::Known(stats.iter().map(|s| StatValue { stat: s.stat, param: s.param, value: s.value }).collect()),
@@ -1158,7 +1147,7 @@ impl ResistanceFeed {
     pub fn item_grants_skill(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, skill: u16, own_class_skill: bool) -> Option<bool> {
         let player = self.states.as_ref().and_then(UnitStates::unit).map(|(_, id)| id)?;
         let level = attributes.get(&u16::from(LEVEL)).map(|&v| v as i32);
-        let held = held_items(items, player);
+        let held = held_items(items, player, &self.charm_pages);
         character_stats::item_grants_skill(&held, &self.items, level, skill, own_class_skill)
     }
 
@@ -1172,7 +1161,7 @@ impl ResistanceFeed {
     ) -> Option<std::collections::BTreeSet<u16>> {
         let player = self.states.as_ref().and_then(UnitStates::unit).map(|(_, id)| id)?;
         let level = attributes.get(&u16::from(LEVEL)).map(|&v| v as i32);
-        let held = held_items(items, player);
+        let held = held_items(items, player, &self.charm_pages);
         character_stats::granted_oskills(&held, &self.items, level, is_own_class)
     }
 
@@ -1188,7 +1177,7 @@ impl ResistanceFeed {
         // Every attribute is a base value (`resistance_feed` module note); an absent one is 0.
         let base: Vec<StatValue> = attributes.iter().map(|(&stat, &raw)| StatValue { stat: u16::from(stat), param: 0, value: raw as i32 }).collect();
         let level = attributes.get(&u16::from(LEVEL)).map(|&v| v as i32);
-        let held = held_items(items, player);
+        let held = held_items(items, player, &self.charm_pages);
         let hidden = character_stats::hidden_for(hidden, class, &held, &self.items, level);
         let unstamped_worn = self.player_replaced && items.items().any(|item| {
             item.holder == Holder::Own && matches!(item.place, Place::Equipped(_) | Place::Bag { .. })
@@ -1252,6 +1241,7 @@ impl ResistanceFeed {
                     candidates.extend(crate::resistance_items::listed_stats(&j.held));
                     candidates.extend(self.items.base_stat_ids(&j.held));
                     candidates.extend(self.items.gem_stat_ids().iter().copied());
+                    candidates.extend(self.items.set_stat_ids(&j.held));
                     let equipped_sets = j.held.iter().filter(|h| {
                         matches!(h.place, Place::Equipped(1..=12))
                             && h.quality == Some(d2_items::items::ItemQuality::Set)

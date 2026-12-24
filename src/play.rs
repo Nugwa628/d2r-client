@@ -10668,6 +10668,7 @@ impl PlayNetwork {
                 let party_automap = net.wire.confirmed_automap_view(world_identity, world_level, party_view.as_deref());
                 // Character sheet resistances (`crate::resistance_feed`): unknown until the join completes and every
                 // source is verified; in the key so a state or attribute change republishes.
+                world.resistance.set_charm_pages(crate::mods::player_pages_handle().pages());
                 let resistance_totals = world.resistance.totals(&world.hud.attributes, &world.items);
                 // Advanced Stats totals from the same sources (`crate::character_stats`; memoised on the feed, item and
                 // attribute revisions); in the key with the resistance totals.

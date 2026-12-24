@@ -70,7 +70,7 @@ use d2_items::items::{ItemFlags, ItemQuality};
 use crate::character_attack::{mastery_bonus, total, SkillLevel};
 use crate::character_defense::apply_ratio;
 use crate::live_items::{OwnStats, Place};
-use crate::resistance_items::{item_groups, Held, ItemRules};
+use crate::resistance_items::{item_groups, set_bonuses, Held, ItemRules};
 use crate::weapon_mastery::{Inputs as MasteryInputs, THROW};
 
 pub const WEAPONS: &str = "data/global/excel/weapons.txt";
@@ -480,7 +480,7 @@ pub struct SkillDamage {
 /// The table facts of the damage, read once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DamageRules {
-    /// weapons.txt rows by `code`.
+    /// weapons.txt rows by lowercase `code`, as `ItemCode` holds it.
     pub weapons: HashMap<String, WeaponRow>,
     /// Strength and dexterity minimums (`MinAccr`, `ValShift`) when `fMin` is set.
     pub str_min: Option<(i32, u8)>,
@@ -536,7 +536,7 @@ impl DamageRules {
                 (min > 0 && max > min).then_some([min, max])
             })();
             let w = WeaponRow { min, max, two_min, two_max, throw_damage, str_bonus, dex_bonus, two_handed: num(two)? != 0, one_or_two: num(one_or_two)? != 0 };
-            weapons.entry(text(code).to_owned()).or_insert(w);
+            weapons.entry(text(code).to_ascii_lowercase()).or_insert(w);
         }
         Ok(DamageRules { weapons, str_min, dex_min, ..Default::default() })
     }
@@ -947,7 +947,10 @@ pub fn damage_range(
     // The unit's 17, 18, 21..24 (module note): base and states, the other lists, the weapon's own values.
     let mut unit = [0i32; 6];
     let mut thrown = [0i32; 2];
-    for v in [base, states] {
+    let sets = set_bonuses(held, items, &local_stat)?;
+    // With op 1 rows the percentages of the unit scale its summed damage.
+    let scales_total = |stat: u16| ops.stats.get(&stat).is_some_and(|op| op.op == 1);
+    for v in [base, states, &sets] {
         for (slot, stat) in unit.iter_mut().zip(&LOCAL[..6]) {
             *slot += sum(v, *stat)?;
         }
@@ -956,7 +959,7 @@ pub fn damage_range(
             thrown[0] += ft[0];
             thrown[1] += ft[1];
         }
-        for stat in &LOCAL[6..] {
+        for stat in LOCAL[6..].iter().filter(|_| !std::ptr::eq(v, sets.as_slice())) {
             if sum(v, *stat)? != 0 {
                 return Err(format!("stat {stat} outside an item list: not evaluated"));
             }
@@ -969,7 +972,14 @@ pub fn damage_range(
                 return Err(format!("stat {stat}: op 5 / 6 / 7 not evaluated"));
             }
         }
-        let [d17, d18, d21, d22, d23, d24] = [get(17)?, get(18)?, get(21)?, get(22)?, get(23)?, get(24)?];
+        let [mut d17, mut d18, d21, d22, d23, d24] = [get(17)?, get(18)?, get(21)?, get(22)?, get(23)?, get(24)?];
+        // An item with damage of its own keeps its percentage to itself.
+        if scales_total(17) && [d22, d24, get(160)?].iter().any(|v| *v != 0) {
+            d17 = 0;
+        }
+        if scales_total(18) && [d21, d23, get(159)?].iter().any(|v| *v != 0) {
+            d18 = 0;
+        }
         if two && ((d21 != 0) != (d23 != 0) || (d22 != 0) != (d24 != 0)) {
             return Err("a non-weapon list with one-hand damage only: the per-list secondary fallback is not evaluated".into());
         }
@@ -1023,6 +1033,15 @@ pub fn damage_range(
             unit[3] += local(MAXDAMAGE, r.max, w22, false, 0, true)?;
             unit[4] += local(SECONDARY_MINDAMAGE, r.two_min, get(SECONDARY_MINDAMAGE)?, r.two_min != 0 || r.min == 0, w21, false)?;
             unit[5] += local(SECONDARY_MAXDAMAGE, r.two_max, get(SECONDARY_MAXDAMAGE)?, r.two_max != 0 || r.max == 0, w22, true)?;
+        }
+    }
+    for (percent, stat, [one, two], throw) in [(0, 17, [3, 5], 1), (1, 18, [2, 4], 0)] {
+        if scales_total(stat) && (unit[one] != 0 || unit[two] != 0) {
+            for slot in [one, two] {
+                unit[slot] += apply_ratio(unit[slot], unit[percent], 100);
+            }
+            thrown[throw] += apply_ratio(thrown[throw], unit[percent], 100);
+            unit[percent] = 0;
         }
     }
     let [u17, u18, u21, u22, u23, u24] = unit;
@@ -1105,6 +1124,9 @@ pub fn damage_range(
                 if sum(layer, POISONMAXDAM).unwrap_or(0) > 0 {
                     count += 1;
                 }
+            }
+            if set_bonuses(held, items, &|id| id == POISONMAXDAM).is_ok_and(|v| sum(&v, POISONMAXDAM).unwrap_or(0) > 0) {
+                count += 1;
             }
             if let Ok(pgroups) = item_groups(held, items, level, &|id| id == POISONMAXDAM, &|_| false) {
                 for (_, vals) in pgroups {
@@ -1302,6 +1324,23 @@ mod tests {
         assert!(dmg(3, &base, &[], &gear[..], &BTreeSet::from([329])).is_err());
         let runeword = tail(vec![(StatListKind::Base, vec![(17, 20), (18, 20)]), (StatListKind::Runeword, vec![(17, 30), (18, 30)])]);
         assert_eq!(dmg(3, &base, &[], &[held(1, 4, "ssd", true, ID | ItemFlags::RUNEWORD, &runeword)], &none), Ok([3, 13]));
+    }
+
+    #[test]
+    fn op_one_tables_scale_the_summed_damage_and_codes_ignore_case() {
+        let isc = ISC.replace("\t13\t", "\t1\t");
+        let rules = DamageRules::parse(&isc, &WEAPONS_TXT.replace("ssd", "4@A")).unwrap();
+        let ops = OpRules::parse_for(&isc, |_| true).unwrap();
+        let base = [s(12, 10), s(0, 0), s(2, 20)];
+        let dmg = |gear: &[Held]| {
+            damage_range(None, &rules, ATTACK, Exact(1), None, Some(3), &base, &[], gear, &ItemRules::default(), &ops, Some(10), &BTreeSet::new(), &|_, _| None)
+        };
+        let (plain, amulet, ring) = (item(vec![]), item(vec![(17, 100), (18, 100)]), item(vec![(17, 100), (21, 3), (22, 3)]));
+        let sword = || held(1, 4, "4@a", true, ID, &plain);
+        assert_eq!(dmg(&[sword()]), Ok([2, 7]));
+        // the amulet's percentage doubles the unit's 2-7 and the ring's flat 3
+        assert_eq!(dmg(&[sword(), held(2, 2, "amu", false, ID, &amulet)]), Ok([4, 14]));
+        assert_eq!(dmg(&[sword(), held(2, 2, "amu", false, ID, &amulet), held(3, 7, "rin", false, ID, &ring)]), Ok([10, 20]));
     }
 
     #[test]

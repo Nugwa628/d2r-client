@@ -64,7 +64,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue};
+use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue, VitalRates};
 
 use crate::resistance_items::{item_layer, listed_stats, Held, ItemRules};
 use crate::skill_requirements::class_ids;
@@ -598,7 +598,7 @@ impl VitalsRules {
 
 /// Presentation-only boosted Max Life (stat 7), Max Mana (stat 9), Max Stamina (stat 11)
 /// and 8.8 fixed-point Max Stamina from confirmed base attributes, merged items, states, `itemstatcost.txt` op
-/// rules (ops 1, 2, 8, 9, 11) and `charstats.txt` per-point class rates.
+/// rules (`Sources::vital_total`) and `charstats.txt` per-point class rates.
 /// Any unknown item/state layer or unsupported nonzero op leaves that vital `None` (never partial).
 #[allow(clippy::too_many_arguments)]
 pub fn vital_maxima(
@@ -618,130 +618,21 @@ pub fn vital_maxima(
     let Some(rates) = class.and_then(|c| vitals.classes.get(usize::from(c))).copied() else {
         return ([None; 3], None);
     };
-    const ENERGY: u16 = 1;
-    const VITALITY: u16 = 3;
-    const MAXHP: u16 = 7;
-    const MAXMANA: u16 = 9;
-    const MAXSTAMINA: u16 = 11;
-    const LEVEL: u16 = 12;
-
-    let compute_one = |target: u16| -> Option<i64> {
-        if hidden.contains(&target) || !base.iter().any(|s| s.stat == target) {
+    let rates = VitalRates { life: rates.life_per_vitality, stamina: rates.stamina_per_vitality, mana: rates.mana_per_magic };
+    let [hp_q8, mana_q8, stam_q8] = [7, 9, 11].map(|target| -> Option<i32> {
+        let inputs = ops.inputs(target);
+        if inputs.iter().any(|stat| hidden.contains(stat)) || !base.iter().any(|s| s.stat == target) {
             return None;
         }
-        let mut direct_ops: Vec<(u16, &d2r_ui::character_panel::resistance_sources::OpStat)> = Vec::new();
-        let mut relevant_stats = BTreeSet::from([target]);
-        for (&src, op) in &ops.stats {
-            if op.targets.contains(&target) {
-                if hidden.contains(&src) {
-                    return None;
-                }
-                relevant_stats.insert(src);
-                direct_ops.push((src, op));
-                if matches!(op.op, 8 | 9) {
-                    for (&sub_src, sub_op) in &ops.stats {
-                        if sub_op.targets.contains(&src) {
-                            if hidden.contains(&sub_src) {
-                                return None;
-                            }
-                            relevant_stats.insert(sub_src);
-                        }
-                    }
-                }
-            }
-        }
-        let items = match item_layer(held, rules, level, &|id| relevant_stats.contains(&id)) {
-            Layer::Known(v) => v,
-            Layer::Unknown(_) => return None,
+        let sources = Sources {
+            base: Layer::Known(base.to_vec()),
+            items: item_layer(held, rules, level, &|id| inputs.contains(&id)),
+            states: Layer::Known(states.to_vec()),
+            level,
         };
-        let mut base_sums: BTreeMap<u16, i64> = BTreeMap::new();
-        let mut all_sums: BTreeMap<u16, i64> = BTreeMap::new();
-        for s in base {
-            if relevant_stats.contains(&s.stat) {
-                if s.param != 0 {
-                    return None;
-                }
-                *base_sums.entry(s.stat).or_default() += i64::from(s.value);
-                *all_sums.entry(s.stat).or_default() += i64::from(s.value);
-            }
-        }
-        for s in states.iter().chain(&items) {
-            if relevant_stats.contains(&s.stat) {
-                if s.param != 0 {
-                    return None;
-                }
-                *all_sums.entry(s.stat).or_default() += i64::from(s.value);
-            }
-        }
-        let owner_stat = all_sums.get(&target).copied().unwrap_or(0);
-        let mut accumulated = owner_stat;
-        for (src, op) in direct_ops {
-            match op.op {
-                1 | 11 => {
-                    let v = all_sums.get(&src).copied().unwrap_or(0);
-                    if v != 0 && owner_stat != 0 {
-                        accumulated += (owner_stat * v) / 100;
-                    }
-                }
-                2 => {
-                    let v = all_sums.get(&src).copied().unwrap_or(0);
-                    if v != 0 {
-                        let (LEVEL, shift) = op.base? else { return None };
-                        let base_lvl = i64::from(level?) >> shift;
-                        if base_lvl > 0 {
-                            accumulated += (base_lvl * v) >> op.param;
-                        }
-                    }
-                }
-                8 | 9 => {
-                    if !matches!((op.op, src), (8, ENERGY) | (9, VITALITY)) {
-                        return None;
-                    }
-                    let mut total_primary = all_sums.get(&src).copied().unwrap_or(0);
-                    for (&sub_src, sub_op) in &ops.stats {
-                        if !sub_op.targets.contains(&src) {
-                            continue;
-                        }
-                        let sub_v = all_sums.get(&sub_src).copied().unwrap_or(0);
-                        if sub_v == 0 {
-                            continue;
-                        }
-                        if sub_op.op == 2 {
-                            let (LEVEL, shift) = sub_op.base? else { return None };
-                            let base_lvl = i64::from(level?) >> shift;
-                            if base_lvl > 0 {
-                                total_primary += (base_lvl * sub_v) >> sub_op.param;
-                            }
-                        } else {
-                            return None;
-                        }
-                    }
-                    let bonus_primary = total_primary - base_sums.get(&src).copied().unwrap_or(0);
-                    if bonus_primary != 0 {
-                        let per = if op.op == 8 {
-                            rates.mana_per_magic
-                        } else if target == MAXSTAMINA {
-                            rates.stamina_per_vitality
-                        } else {
-                            rates.life_per_vitality
-                        };
-                        accumulated += (bonus_primary * i64::from(per)) << 6;
-                    }
-                }
-                _ => {
-                    if all_sums.get(&src).copied().unwrap_or(0) != 0 {
-                        return None;
-                    }
-                }
-            }
-        }
-        Some(accumulated.max(0))
-    };
-
-    let hp_q8 = compute_one(MAXHP);
-    let mana_q8 = compute_one(MAXMANA);
-    let stam_q8 = compute_one(MAXSTAMINA);
-    let to_display = |q8: Option<i64>| q8.and_then(|v| u32::try_from(v >> 8).ok());
+        Some(sources.vital_total(ops, rates, target)?.max(0))
+    });
+    let to_display = |q8: Option<i32>| q8.and_then(|v| u32::try_from(v >> 8).ok());
     (
         [to_display(hp_q8), to_display(mana_q8), to_display(stam_q8)],
         stam_q8.and_then(|v| u32::try_from(v).ok()),
@@ -766,10 +657,13 @@ pub fn totals(
     candidates.extend(listed_stats(held));
     candidates.extend(rules.base_stat_ids(held)); // Armor base speed (stat 67) outside the lists
     candidates.extend(rules.gem_stat_ids());
-    let carried: Vec<u16> = candidates.iter().copied().collect();
-    for s in carried {
-        if let Some(op) = ops.stats.get(&s) {
-            candidates.extend(op.targets.iter().copied());
+    candidates.extend(rules.set_stat_ids(held));
+    let mut carried: Vec<u16> = candidates.iter().copied().collect();
+    while let Some(s) = carried.pop() {
+        for &target in ops.stats.get(&s).into_iter().flat_map(|op| &op.targets) {
+            if candidates.insert(target) {
+                carried.push(target);
+            }
         }
     }
     let admit_primary_op = boosted_vitals_max();
@@ -788,7 +682,8 @@ pub fn totals(
             Some(_) => false,
         }
     }) {
-        let relevant = |id: u16| id == stat || ops.stats.get(&id).is_some_and(|o| o.targets.contains(&stat));
+        let inputs = ops.inputs(stat);
+        let relevant = |id: u16| inputs.contains(&id);
         let sources = Sources {
             base: Layer::Known(base.to_vec()),
             items: item_layer(held, rules, level, &relevant),

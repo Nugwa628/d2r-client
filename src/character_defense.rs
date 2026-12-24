@@ -10,24 +10,24 @@
 //!   Each packet stat list contributes its own flat `armorclass`. Then apply the itemstatcost.txt operations.
 //!   - Op 13 (`item_armor_percent`) adds `apply_ratio(base, sum, 100)` on items only.
 //!   - op 4 (`item_armor_perlevel`, `op base` level): `(level >> shift) * sum >> op param` while the item list hangs
-//!     on a player whose level is above 0;
-//!   - any other op row with a nonzero source (installed: op 5 `item_armorpercent_perlevel`, op 6 / 7 by time) is
-//!     not ported: the defense stays unknown.
-//! - **Propagation**. Item op 13 sources and item op 4 / 5 sources on a player above level zero stay local
-//!   to the item. The player's
-//!   `item_armor_percent` holds only base and state values (Iron Skin, Frozen Armor-like states), never item ED.
+//!     on a player whose level is above 0; op 5 (`item_armorpercent_perlevel`) adds that value as a percentage;
+//!   - any other op row with a nonzero source (op 6 / 7 by time) is not ported: the defense stays unknown.
+//! - **Propagation**. The `item_armor_percent` of an item with a base defense stays local to that item; without one it
+//!   joins the player's own, with base, state and set values. A table with op 1 applies the player's percentage to the
+//!   merged `armorclass` and consumes it; with op 13 it joins the skill percentage.
 //! - **Merging**: only items that merge count (`resistance_items`): equipped outside the weapon switch, not broken,
 //!   not `NOEQUIP`, identified; charms in the grid with their level; socket fillers through their parent.
 //! - A nonzero dexterity total below `MinAccr` reads as `MinAccr << ValShift` when `fMin`
 //!   is set (installed dexterity: fMin 1, MinAccr 1).
-//! - Deferred (unknown): Holy Shield active (its `calc1` is a skill formula), an op row other than 13 / 4 on any
+//! - Deferred (unknown): Holy Shield active (its `calc1` is a skill formula), an op row other than 1 / 13 / 4 / 5 on any
 //!   source, an input stat that is a hidden passive (`character_stats`), a stat with a nonzero param.
 
 use std::collections::BTreeSet;
 
-use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue, LEVEL};
+use d2r_ui::character_panel::resistance_sources::{OpRules, StatValue, LEVEL};
 
-use crate::resistance_items::{base_armor_class, item_groups, item_layer, Held, ItemRules};
+use crate::character_attack::total;
+use crate::resistance_items::{base_armor_class, item_groups, set_bonuses, Held, ItemRules};
 
 pub const DEXTERITY: u16 = 2;
 pub const ARMORCLASS: u16 = 31;
@@ -131,27 +131,14 @@ fn item_armorclass(h: &Held, stats: &[StatValue], ops: &OpRules, level: Option<i
                     ac += (l * v) >> op.param;
                 }
             }
+            (5, Some((LEVEL, shift))) => {
+                let level = level.ok_or_else(|| format!("item {}: stat {id} needs the character level", h.id))?;
+                ac += apply_ratio(base, ((level >> shift).max(0) * v) >> op.param, 100);
+            }
             _ => return Err(format!("item {}: stat {id} (op {}) on armor class is not ported", h.id, op.op)),
         }
     }
     Ok(ac)
-}
-
-/// The player's total of `stat` from base, states and (with `items`) the items layer read for `stat` and its op
-/// sources, through the shared reducer; `Err` when not known.
-fn total(base: &[StatValue], states: &[StatValue], items: Option<(&[Held], &ItemRules)>, ops: &OpRules, level: Option<i32>, stat: u16) -> Result<i32, String> {
-    let items = match items {
-        Some((held, rules)) => {
-            let relevant = |id: u16| id == stat || ops.stats.get(&id).is_some_and(|o| o.targets.contains(&stat));
-            item_layer(held, rules, level, &relevant)
-        }
-        None => Layer::Known(Vec::new()),
-    };
-    if let Layer::Unknown(why) = &items {
-        return Err(format!("stat {stat}: items: {why}"));
-    }
-    let sources = Sources { base: Layer::Known(base.to_vec()), items, states: Layer::Known(states.to_vec()), level };
-    sources.reduce_stats(Some(ops), &[stat]).get(&stat).copied().flatten().ok_or_else(|| format!("stat {stat}: total not known"))
 }
 
 /// The character sheet defense (module note). `holy_shield_on`: whether the player has the `holyshield` state.
@@ -186,20 +173,33 @@ pub fn defense(
     }
     let relevant = |id: u16| id == ARMORCLASS || ac_ops.contains(&id);
     let groups = item_groups(held, items, level, &relevant, &|h: &Held| base_armor_class(h) != Ok(0))?;
-    let mut armorclass = sum(base, ARMORCLASS)?.checked_add(sum(states, ARMORCLASS)?).ok_or("armor class overflows")?;
-    for (h, stats) in &groups {
-        armorclass = armorclass.checked_add(item_armorclass(h, stats, ops, level)?).ok_or("armor class overflows")?;
+    let sets = set_bonuses(held, items, &relevant)?;
+    let mut armorclass = 0i32;
+    let mut item_pct = 0i32;
+    for own in [base, states, &sets] {
+        armorclass = armorclass.checked_add(sum(own, ARMORCLASS)?).ok_or("armor class overflows")?;
+        item_pct = item_pct.checked_add(sum(own, ITEM_ARMOR_PERCENT)?).ok_or("armor percent overflows")?;
     }
-    let mut dexterity = total(base, states, Some((held, items)), ops, level, DEXTERITY)?;
+    for (h, stats) in &groups {
+        let own = item_armorclass(h, stats, ops, level)?;
+        armorclass = armorclass.checked_add(own).ok_or("armor class overflows")?;
+        if base_armor_class(h)? == 0 {
+            item_pct = item_pct.checked_add(sum(stats, ITEM_ARMOR_PERCENT)?).ok_or("armor percent overflows")?;
+        }
+    }
+    if armorclass != 0 && ops.stats.get(&ITEM_ARMOR_PERCENT).is_some_and(|op| op.op == 1) {
+        armorclass += apply_ratio(armorclass, item_pct, 100);
+        item_pct = 0;
+    }
+    let total = |stat| total(base, states, held, items, ops, level, stat);
+    let mut dexterity = total(DEXTERITY)?;
     if let Some((min, shift)) = rules.dex_min {
         if dexterity != 0 && dexterity < min {
             dexterity = min << shift;
         }
     }
-    // Item ED never reaches the player (module note): base and states only.
-    let item_pct = total(base, states, None, ops, level, ITEM_ARMOR_PERCENT)?;
-    let skill_pct = total(base, states, Some((held, items)), ops, level, SKILL_ARMOR_PERCENT)?;
-    let over = total(base, states, Some((held, items)), ops, level, ARMOR_OVERRIDE_PERCENT)?;
+    let skill_pct = total(SKILL_ARMOR_PERCENT)?;
+    let over = total(ARMOR_OVERRIDE_PERCENT)?;
     Ok(units_get_defense(dexterity, armorclass, item_pct + skill_pct, over))
 }
 
@@ -292,7 +292,8 @@ mod tests {
         assert_eq!(defense(&rules, &base, NO, &[], &items, &ops, Some(1), &none, |_| false), Ok(6));
         let body = armor(100, vec![(StatListKind::Base, vec![(16, 50)])]);
         let gear = [held(1, Place::Equipped(3), ID, &body)];
-        assert_eq!(defense(&rules, &base, &[s(16, 20)], &gear, &items, &ops, Some(1), &none, |_| false), Ok(187));
+        // the armor: 100 + 50 %; the state's 20 % raises the merged 150 to 180, then dexterity adds 6
+        assert_eq!(defense(&rules, &base, &[s(16, 20)], &gear, &items, &ops, Some(1), &none, |_| false), Ok(186));
         assert!(defense(&DefenseRules::default(), &base, NO, &[], &items, &ops, Some(1), &none, |_| false).is_err());
     }
 
@@ -325,15 +326,19 @@ mod tests {
             let off_body = [held(1, place, flags, &body), held(2, Place::Equipped(7), ID, &ring)];
             assert_eq!(d(NO, &off_body[..]), Ok(7), "{place:?} {flags:#x}");
         }
-        // unknown: an undecoded armor, flags unknown on an armor with base defense, an unported op row (215),
-        // Holy Shield on, a hidden input, an unknown level for the per-level row
+        // a weapon without a base defense passes its percentage to the player: flat 30 / 4 + 185 + 100 = 292, doubled
+        let staff = armor(0, vec![(StatListKind::Base, vec![(16, 100), (31, 100)])]);
+        let armed = [gear[0].clone(), gear[1].clone(), held(3, Place::Equipped(4), ID, &staff)];
+        assert_eq!(d(NO, &armed[..]), Ok(584));
+        // item_armorpercent_perlevel 8: 20 * 8 >> 3 = 20 % of the base
+        let pct_level = armor(100, vec![(StatListKind::Base, vec![(215, 8)])]);
+        assert_eq!(d(NO, &[held(1, Place::Equipped(3), ID, &pct_level)][..]), Ok(126));
+        // unknown: an undecoded armor, flags unknown on an armor with base defense, Holy Shield on, a hidden input, an unknown level for the per-level row
         let cut = InstanceTail::NotDecoded;
         assert!(d(NO, &[held(1, Place::Equipped(3), ID, &cut)][..]).is_err());
         let mut no_flags = held(1, Place::Equipped(3), ID, &body);
         no_flags.flags = None;
         assert!(d(NO, &[no_flags][..]).is_err());
-        let pct_level = armor(100, vec![(StatListKind::Base, vec![(215, 8)])]);
-        assert!(d(NO, &[held(1, Place::Equipped(3), ID, &pct_level)][..]).is_err());
         assert!(defense(&rules, &base, &[], &gear, &items, &ops, Some(20), &none, |st| st == 101).is_err());
         assert!(defense(&rules, &base, &[], &gear, &items, &ops, Some(20), &BTreeSet::from([16]), off).is_err());
         assert!(defense(&rules, &base, &[], &gear, &items, &ops, None, &none, off).is_err());
