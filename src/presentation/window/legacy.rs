@@ -332,6 +332,9 @@ mod live {
         started: Instant,
     }
 
+    /// states.txt `whirlwind`.
+    const STATE_WHIRLWIND: u32 = 174;
+
     /// A player's running action pose.
     #[derive(Clone, Debug)]
     pub(super) struct ActionPose {
@@ -339,13 +342,15 @@ mod live {
         started: Instant,
         /// The unit stood still since the start: from then on, walking ends the action.
         stood: bool,
+        /// The unit moved since the start: a travelling action ends its repeating part on arrival.
+        moved: bool,
     }
 
     impl ActionPose {
         /// Starts `action`. A held channel cast again while it still plays waits on its hold row instead of
         /// raising the hands again (the server rewinds the sequence to that row on every held command).
         pub(super) fn start(action: LegacyAction, at: Instant, previous: Option<&Self>) -> Self {
-            let mut pose = Self { action, started: at, stood: false };
+            let mut pose = Self { action, started: at, stood: false, moved: false };
             if let Some(old) = previous.filter(|old| old.action == pose.action && old.frame(at).is_some()) {
                 if let Some(hold) = pose.action.hold_s().map(Duration::from_secs_f32) {
                     let elapsed = at.saturating_duration_since(old.started).min(hold);
@@ -355,22 +360,41 @@ mod live {
             pose
         }
 
+        /// Repeats the travelling rows while the unit moves; on arrival the rest plays.
+        fn step_travel(&mut self, now: Instant, moving: bool) {
+            let Some(travel) = self.action.travel_s().map(Duration::from_secs_f32).filter(|t| !t.is_zero()) else {
+                return;
+            };
+            let elapsed = now.saturating_duration_since(self.started);
+            if moving {
+                self.moved = true;
+                if elapsed >= travel {
+                    let into_round = Duration::from_nanos((elapsed.as_nanos() % travel.as_nanos()) as u64);
+                    self.started = now.checked_sub(into_round).unwrap_or(now);
+                }
+            } else if std::mem::take(&mut self.moved) && elapsed < travel {
+                self.started = now.checked_sub(travel).unwrap_or(now);
+            }
+        }
+
         fn frame(&self, now: Instant) -> Option<(LegacyHeroMode, u16)> {
             self.action.sample(now.saturating_duration_since(self.started).as_secs_f32())
         }
 
         /// The (mode, COF frame) at `now`; None when the action is over. `walking`: the unit is drawn walking;
-        /// `held`: the skill of the channel the player still holds.
+        /// `whirling`: it has the Whirlwind state; `held`: the skill of the channel the player still holds.
         pub(super) fn step(
             &mut self,
             now: Instant,
             walking: bool,
+            whirling: bool,
             held: Option<u32>,
         ) -> Option<(LegacyHeroMode, u16)> {
             self.stood |= !walking;
             if walking && self.stood && !self.action.travels() {
                 return None;
             }
+            self.step_travel(now, walking || whirling);
             if held == Some(self.action.skill) {
                 if let Some(hold) = self.action.hold_s().map(Duration::from_secs_f32) {
                     if now.saturating_duration_since(self.started) > hold {
@@ -411,6 +435,7 @@ mod live {
         action: &mut Option<ActionPose>,
         now: Instant,
         base: LegacyHeroMode,
+        whirling: bool,
         held: Option<u32>,
         resolve: impl FnOnce(u32, CastRates) -> Option<LegacyAction>,
     ) -> Option<(LegacyHeroMode, u16)> {
@@ -421,7 +446,7 @@ mod live {
         let frame = action
             .as_mut()
             .filter(|_| base.is_alive())
-            .and_then(|a| a.step(now, is_walking(base), held));
+            .and_then(|a| a.step(now, is_walking(base), whirling, held));
         if frame.is_none() {
             *action = None;
         }
@@ -1133,6 +1158,7 @@ mod live {
                 &mut self.hero_action,
                 now,
                 base,
+                false,
                 self.held_skill,
                 resolve,
             );
@@ -1152,12 +1178,15 @@ mod live {
             resolve: impl Fn(&OtherPlayer, u32, CastRates) -> Option<LegacyAction>,
         ) {
             for p in other_players {
+                // Another player's position holds still while its skill travels; its state says when it ends.
+                let whirling = self.unit_states.get(&(0, p.id)).is_some_and(|s| s.contains(&STATE_WHIRLWIND));
                 if let Some(t) = self.peers.get_mut(&(p.id, p.generation)) {
                     t.action_frame = step_action(
                         &mut t.pending_action,
                         &mut t.action,
                         now,
                         t.mode,
+                        whirling,
                         None,
                         |skill, rates| resolve(p, skill, rates),
                     );
@@ -2119,6 +2148,8 @@ mod tests {
 309\tSQ\tSQ\t6\t10\t\t1
 320\tA2\tA2\t\t\t1\t
 356\t\t\t\t\t\t
+107	SQ	A1	4		1	
+151	SQ	SQ	10		1	
 ";
         const ANIMS: [(&str, u32, u32); 5] =
             [("AMA11HT", 15, 256), ("AMA21HT", 15, 256), ("AMTH1HT", 16, 256), ("AMKK1HT", 12, 256), ("AMSC1HT", 20, 320)];
@@ -2192,6 +2223,46 @@ mod tests {
             assert_eq!(hero(&mut b, t, M::Neutral).0, M::Attack);
             assert_eq!(hero(&mut b, ms(t, 80), M::Death), (M::Death, None));
             assert_eq!(hero(&mut b, ms(t, 160), M::Neutral), (M::Neutral, None));
+        }
+
+        #[test]
+        fn a_travelling_skill_repeats_its_rows_until_arrival() {
+            // Whirlwind: 8 rows (320 ms) for as long as the hero moves, then the stand.
+            let mut b = LegacyClientBridge::default();
+            let t = cast(&mut b, 151, cast_rates(None, None));
+            for at in (0..1500).step_by(20) {
+                assert_eq!(hero(&mut b, ms(t, at), M::Walk).0, M::Attack, "{at} ms");
+            }
+            assert_eq!(hero(&mut b, ms(t, 1600), M::Neutral), (M::Neutral, None));
+            // Charge: the run repeats, and the swing starts on arrival.
+            let mut b = LegacyClientBridge::default();
+            let t = cast(&mut b, 107, cast_rates(None, None));
+            for at in (0..1500).step_by(20) {
+                assert_eq!(hero(&mut b, ms(t, at), M::Run).0, M::Run, "{at} ms");
+            }
+            assert_eq!(hero(&mut b, ms(t, 1510), M::Neutral), (M::Attack, Some(1)));
+            assert_eq!(hero(&mut b, ms(t, 1700), M::Neutral).0, M::Attack);
+            assert_eq!(hero(&mut b, ms(t, 1900), M::Neutral), (M::Neutral, None));
+            // Another player spins for as long as it has the Whirlwind state.
+            let stand = HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+            let pose = OtherPlayerPose::Cast { skill: 151, serial: 1, target_hd: None, stand, rates: None };
+            let p = [OtherPlayer { id: 9, generation: 1, class: 0, ground_hd: [300., 200.], pose, worn: Vec::new(), corpse_of: None }];
+            let mut b = LegacyClientBridge::default();
+            let mut peer = |now, states: &[((u8, u32), Vec<u8>)]| {
+                b.sync_unit_states(states);
+                b.update_peers(now, None, &p);
+                b.step_peers(now, &p, |_, skill, rates| resolve(skill, rates));
+                b.peer_action_for_test(9, 1)
+            };
+            for at in (0..1500).step_by(20) {
+                assert_eq!(peer(ms(t, at), &[((0, 9), vec![174])]).unwrap().0, M::Attack, "{at} ms");
+            }
+            assert_eq!(peer(ms(t, 1600), &[]), None);
+            // Without movement the rows play once.
+            let mut b = LegacyClientBridge::default();
+            let t = cast(&mut b, 151, cast_rates(None, None));
+            assert_eq!(hero(&mut b, t, M::Neutral), (M::Attack, Some(0)));
+            assert_eq!(hero(&mut b, ms(t, 340), M::Neutral), (M::Neutral, None));
         }
 
         #[test]
