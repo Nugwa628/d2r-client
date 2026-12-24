@@ -180,6 +180,8 @@ impl MessageLogPresenter {
     /// Classic world-text placement in the copied world frame, using the installed chat font and palette.
     pub fn draw_overheads<'a>(&self, u: &mut Ui<'_>, labels: impl IntoIterator<Item = (&'a Overhead, [f32; 2])>, size: [f32; 2]) {
         let Some(layout) = self.layout.as_ref() else { return };
+        // The layout style is authored for the HD scale, which the classic UI mode replaces.
+        let ui_scale = std::mem::replace(&mut u.scale, size[1] / d2r_ui::ui::LAYOUT_HEIGHT);
         let style = layout.style.align(HAlign::Left, VAlign::Center);
         let scale = size[1] / 600.;
         let pitch = (OVERHEAD_LINE_PX as f32 * scale).max(u.line_h(&style));
@@ -208,6 +210,7 @@ impl MessageLogPresenter {
             }
         }
         u.pop_clip();
+        u.scale = ui_scale;
     }
 
     /// Draws the lines of this frame (oldest first) that are still shown.
