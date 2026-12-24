@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Uses less main memory: the Legacy view lets go of the files the HD world loaded with, and memory freed while an area loads returns to the system at once.
+- Legacy 2D: the optional Legacy UI pass (`D2R_LEGACY_UI_COORDINATOR=1`) draws the texts over a player's head ("!text" in chat) too.
 - Legacy 2D: attacks, throws, kicks, bow shots and skills play their own animation, at the right speed and for its full length, for your hero and for other players. Before, every action showed the spell cast animation for 0.36 seconds.
 - The Wasm mod SDK reads game tables and string tables cheaply for fuel-metered guests: `tsv` (zero-copy `Table` and `Picker`, `table_text`) and `jsonscan` (streaming reader for a JSON array of objects).
 - The client CLI reports its workspace version with `--version` before starting the UI or connecting to a server.

@@ -6558,6 +6558,18 @@ impl App {
         let _ = level_title_dump;
         let t_model_end = ui_frame_trace_now();
         let mut legacy_res: Option<super::legacy_overlay::LegacyUiFrameResult> = None;
+        // The overhead texts go under the HUD in both the shared and the Legacy UI pass.
+        #[cfg(feature = "world")]
+        let draw_overhead_text = |u: &mut Ui<'_>| {
+            if speech_options_input.is_none() && object_input.live()
+                && let (Some(frame), Some(start)) = (&world_bounds, overhead_clock)
+                && !frame.overhead_points.is_empty()
+            {
+                let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let labels = overhead::visible_labels(overhead_rows, &frame.overhead_points, now);
+                message_log.draw_overheads(u, labels, [w as f32, h as f32]);
+            }
+        };
         let mut out = if use_legacy_coordinator {
             // Apply queued keyboard edits to the active gold dialog before building the classic frame.
             if gold.is_open() {
@@ -6935,6 +6947,8 @@ impl App {
                     key_escape: legacy_keys.escape,
                     time_sec: legacy_time_sec,
                 };
+                #[cfg(feature = "world")]
+                draw_overhead_text(u);
                 let res = legacy_ui.draw_frame(u, &ctx);
                 hud_events = res.hud_events;
                 belt_intent = res.belt_intent;
@@ -6962,14 +6976,7 @@ impl App {
             chat_covers_frame = chat_visible && chat_window.covers(u, chat_box.is_open());
             // automap: the ground labels go under everything drawn from here on (`ground_labels::paint`).
             #[cfg(feature = "world")]
-            if speech_options_input.is_none() && object_input.live()
-                && let (Some(frame), Some(start)) = (&world_bounds, overhead_clock)
-                && !frame.overhead_points.is_empty()
-            {
-                let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let labels = overhead::visible_labels(overhead_rows, &frame.overhead_points, now);
-                message_log.draw_overheads(u, labels, [w as f32, h as f32]);
-            }
+            draw_overhead_text(u);
             let labels_under = u.list.quads.len();
             // The level entry title (HUDLevelNames priority -100) under the message lines.
             level_title.draw(u);
