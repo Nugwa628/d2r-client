@@ -2321,7 +2321,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "naga"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -2347,7 +2347,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
@@ -4541,7 +4541,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -4570,7 +4570,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -4602,7 +4602,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "wgpu-hal",
 ]
@@ -4610,7 +4610,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "wgpu-hal",
 ]
@@ -4618,7 +4618,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -4666,7 +4666,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -4675,7 +4675,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.1"
-source = "git+https://github.com/Nugwa628/wgpu?rev=7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5#7034e94d9b229bb5b8a2557135cc9dce2fb5e1c5"
+source = "git+https://github.com/Nugwa628/wgpu?rev=9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6#9363110ceb4de2f4e8a7a18fe8ec8c2c85dd24a6"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
