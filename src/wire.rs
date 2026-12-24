@@ -95,6 +95,8 @@ pub enum Effect {
     MonsterKind { unit_id: u32, name_seed: u16, umods: [u8; 3], champion: bool },
     /// The local owner's current item received a witnessed 0x7D break or repair.
     ItemTooltipBroken { item_id: u32, owner: u32, broken: bool },
+    /// A worn item of the local player stops or starts giving its bonuses.
+    ItemNoEquip { item_id: u32, owner: u32, off: bool },
     /// The decoded subject's corpse presentation on its current receiving generation.
     MonsterCorpse { id: ServerUnitId, spawn: u32, presentation: crate::monsters::CorpsePresentation },
     /// The decoded monster's body colour shift (`states.txt` `colorshift` by `colorpri`),
@@ -855,6 +857,9 @@ impl Wire {
         for effect in effects {
             match effect {
                 Effect::SessionEnd(e) => end = Some(e),
+                Effect::ItemNoEquip { item_id, owner, off } => {
+                    world.items.apply_no_equip(item_id, owner, off);
+                }
                 Effect::ItemTooltipBroken { item_id, owner, broken } => {
                     world.items.apply_tooltip_broken(item_id, owner, broken);
                 }

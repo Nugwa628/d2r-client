@@ -1757,6 +1757,19 @@ impl LiveItems {
         }
     }
 
+    /// The server switched a worn item of the local player off or on (0x7D with [`ItemFlags::NO_EQUIP`]).
+    pub(crate) fn apply_no_equip(&mut self, id: u32, owner: u32, off: bool) {
+        if owner == u32::MAX || self.player_id != Some(owner) {
+            return;
+        }
+        let Some(item) = self.items.get(&id).filter(|i| self.is_local(i) && matches!(i.place, Place::Equipped(_))) else { return };
+        let Some(flags) = item.flags.filter(|f| f.has(ItemFlags::NO_EQUIP) != off) else { return };
+        if let Some(item) = self.items.get_mut(&id) {
+            item.flags = Some(ItemFlags(flags.0 ^ ItemFlags::NO_EQUIP));
+            self.revision += 1;
+        }
+    }
+
     /// Ends the parent's filler list ([`SocketRefresh`]): the fillers it did not send again are gone.
     fn close_socket_refresh(&mut self) {
         let Some(SocketRefresh { parent, waiting }) = self.socket_refresh.take() else { return };
@@ -3677,6 +3690,40 @@ Nameless\t1\thax\t
         let before = l.revision();
         l.clear_unit_inventory(0, 99);
         assert_eq!(l.revision(), before);
+    }
+
+    #[test]
+    fn a_worn_item_follows_the_servers_no_equip_state() {
+        use crate::wire::Wire;
+        use crate::world::ClientWorld;
+        use d2_gs::d2gs::{Position, WorldEvent, decode_world_typed};
+        use d2_gs::d2gs_messages::{ServerMessage, s2c};
+        const HAT: u32 = 77;
+        const BAG: u32 = 78;
+        let mut world = ClientWorld::new("Sage");
+        world.items = live();
+        world.apply(&WorldEvent::PlayerAssigned {
+            id: ME, class: 1, name: b"Sage\0".as_slice().into(), position: Position { x: 180, y: 200 },
+        });
+        world.apply(&WorldEvent::Item(owned(ItemAction::Equip, HAT, (0, ME), bits(F, ItemMode::Equip, equip(BodyLoc::Head), code(b"cap ")))));
+        world.apply(&WorldEvent::Item(super::tests::world(ItemAction::PutInContainer, BAG,
+            bits(F, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), code(b"cap ")))));
+        let mut wire = Wire::new();
+        let mut send = |world: &mut ClientWorld, unit_id, item_id, set| {
+            let raw = ServerMessage::SetItemState(s2c::SetItemState { unit_type: 0, unit_id, item_id, flag: ItemFlags::NO_EQUIP, set }).encode();
+            let (event, _) = decode_world_typed(&raw).unwrap().unwrap();
+            world.apply(&event);
+            assert!(wire.session_step(world, &event, &raw, 0).is_none());
+            let off = |id| world.items.get(id).and_then(|i| i.flags).unwrap().has(ItemFlags::NO_EQUIP);
+            (off(HAT), off(BAG))
+        };
+        let before = world.items.revision();
+        assert_eq!(send(&mut world, 9, HAT, ItemFlags::NO_EQUIP), (false, false), "another player's item");
+        assert_eq!(send(&mut world, ME, BAG, ItemFlags::NO_EQUIP), (false, false), "not worn");
+        assert_eq!(world.items.revision(), before);
+        assert_eq!(send(&mut world, ME, HAT, ItemFlags::NO_EQUIP), (true, false));
+        assert!(world.items.revision() > before);
+        assert_eq!(send(&mut world, ME, HAT, 0), (false, false));
     }
 
     #[test]

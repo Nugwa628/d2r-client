@@ -184,6 +184,10 @@ impl UnitFacts {
             }
             M::SetItemState(m) => {
                 self.item_states.insert((m.unit_type, m.unit_id, m.item_id), (m.flag, m.set));
+                if m.flag == d2_items::items::ItemFlags::NO_EQUIP {
+                    let own = m.unit_type == 0 && Some(m.unit_id) == facts.world.player_id;
+                    return (false, own.then_some(Effect::ItemNoEquip { item_id: m.item_id, owner: m.unit_id, off: m.set != 0 }));
+                }
                 if let Some(broken) = super::equip_recheck::repair_break(m.unit_type, m.flag, m.set) {
                     self.broken_items.insert(m.item_id, broken);
                     self.queue_recheck(m.unit_type, m.unit_id);
