@@ -5984,6 +5984,7 @@ impl App {
         // cursor blocks the inventory too (the stash hit-tests it, stash module note).
         // Clear the local selections before checking which panel carries an item or blocks inventory input.
         let held = bind_confirmed_cursor(ui.snapshot.cursor_item.as_ref(), ui_mode, &mut ui.panel, &mut ui.stash, &mut ui.cube);
+        let slot_item = held.as_ref().and(ui.snapshot.cursor_item.as_ref()).map(|item| model::cursor_item_for(item, d2r_ui::assets::UiMode::Hd)); // the item slot window has only an HD layout
         // The placement feedback: the panels record the verdict every frame; they draw it only with a style.
         ui.panel.set_feedback_style(PLACEMENT_FEEDBACK_STYLE);
         let act_id = ui.snapshot.world_identity.map(|world| world.act);
@@ -6991,7 +6992,13 @@ impl App {
                     message_log.is_expanded(),
                 );
             });
-            let border_catchers = panel_borders.map(|b| b.draw(u, [open.left, open.right])).unwrap_or_default();
+            // The HD hire and item slot windows bring their own side border; the Legacy view draws its own for them.
+            hire.legacy_border = u.mode.is_classic();
+            imbue.legacy_border = u.mode.is_classic();
+            let left_border = open.left
+                || u.mode.is_classic()
+                    && wire_view.as_deref().is_some_and(|v| v.hire.open.is_some() || v.item_slot.state != crate::wire::item_slot::SlotState::Closed);
+            let border_catchers = panel_borders.map(|b| b.draw(u, [left_border, open.right])).unwrap_or_default();
             hud_events = d2r_ui::playtest_hud::draw_lower(u, &lower);
             d2r_ui::playtest_hud::draw_skill_binds(u, &binds);
             // The HUD consumed the button click, so the toggle does not close the panel in the same frame.
@@ -7606,7 +7613,7 @@ impl App {
                 over_panel = true;
             }
             // The orifice item slot window (left place, `super::imbue` note).
-            if let Some(r) = hd_layout(u, |u| imbue.draw(u, wire_view.as_deref().map(|v| &v.item_slot), held.as_ref()))
+            if let Some(r) = hd_layout(u, |u| imbue.draw(u, wire_view.as_deref().map(|v| &v.item_slot), slot_item.as_ref()))
                 && r.contains(u.input.cursor)
             {
                 over_panel = true;

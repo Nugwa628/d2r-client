@@ -72,6 +72,7 @@ pub(super) struct HireLayout {
     anchor: [f32; 2],
     rect: LRect,
     scale: f32,
+    border: Option<Image>,
     images: Vec<Image>,
     title: Option<(LRect, Style)>,
     gold_icon: Option<Image>,
@@ -136,7 +137,7 @@ impl HireLayout {
             return Err(format!("{LAYOUT}: HireMenuPanel not read"));
         }
         let rect = root.get("rect");
-        let images = ["LeftBorderImage", "BackgroundImage", "LeftHinge"]
+        let images = ["BackgroundImage", "LeftHinge"]
             .iter()
             .filter_map(|n| image(a, n))
             .collect();
@@ -191,6 +192,7 @@ impl HireLayout {
             anchor: xy_of(root.get("anchor")),
             rect: rect_of(rect),
             scale: num(rect.and_then(|r| r.get("scale"))).filter(|s| *s > 0.).unwrap_or(1.),
+            border: image(a, "LeftBorderImage"),
             images,
             title,
             gold_icon: image(a, "GoldIcon"),
@@ -259,6 +261,8 @@ const PASS_SOUND: &str = "cursor_pass";
 pub struct HirePresenter {
     /// None: the installed layout could not be read (logged); the list is not drawn.
     layout: Option<HireLayout>,
+    /// The Legacy view draws its own side border: the HD one would cover its life globe.
+    pub legacy_border: bool,
     requests: Vec<super::Action>,
     /// The list box's selected row, shared by the mouse and the keys (module note "Keys").
     selected: Option<usize>,
@@ -278,6 +282,7 @@ impl HirePresenter {
             .ok();
         HirePresenter {
             layout,
+            legacy_border: false,
             requests: Vec::new(),
             selected: None,
             cursor: None,
@@ -379,7 +384,7 @@ impl HirePresenter {
         // A modal (confirmation or wait) takes the input; the list under it is drawn without clicks.
         let modal = state.confirming.is_some() || state.waiting.is_some();
         u.interact(id(&["hire", "click_catcher"]), bounds, true);
-        for i in &l.images {
+        for i in l.border.iter().filter(|_| !self.legacy_border).chain(&l.images) {
             u.image(&i.sheet, 0, pt(i.at), [1.; 4]);
         }
         if let Some((r, style)) = &l.title {

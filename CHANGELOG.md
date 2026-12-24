@@ -4,6 +4,8 @@
 
 - Uses less main memory: the Legacy view lets go of the files the HD world loaded with, and memory freed while an area loads returns to the system at once.
 - Legacy 2D: summon, mercenary and party portraits, the chat window and chat lines, message log, quest log, party, waypoint, trade, hire and imbue windows, NPC menu and speech have the same size and place as in the HD view. Before, they were about 3.5 times too large or off the screen.
+- Legacy 2D: the hire and imbue windows have the Legacy side border, which leaves the life globe free, and the imbue window shows the picture of the item in it.
+- Legacy 2D: the inventory shows the weapons of weapon set II.
 - Legacy 2D: texts over a player's head ("!text" in chat) have the same size as in the HD view. Before, they were about 3.5 times too large.
 - Legacy 2D: the optional Legacy UI pass (`D2R_LEGACY_UI_COORDINATOR=1`) draws the texts over a player's head ("!text" in chat) too.
 - Legacy 2D: attacks, throws, kicks, bow shots and skills play their own animation, at the right speed and for its full length, for your hero and for other players. Before, every action showed the spell cast animation for 0.36 seconds.

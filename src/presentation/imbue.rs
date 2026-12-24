@@ -136,6 +136,8 @@ impl ImbueLayout {
 pub struct ImbuePresenter {
     /// None until the first draw; then the installed layout or None (logged).
     layout: Option<Option<ImbueLayout>>,
+    /// The Legacy view draws its own side border: the HD one would cover its life globe.
+    pub legacy_border: bool,
     requests: Vec<super::Action>,
     /// One cancel per open (Esc and the close button).
     cancel_queued: bool,
@@ -197,7 +199,7 @@ impl ImbuePresenter {
         let at = |r: LRect| Rect::new(o[0] + r.x * s, o[1] + r.y * s, r.w * s, r.h * s);
         let bounds = Rect::new(o[0], o[1], l.rect.w * s, l.rect.h * s);
         u.interact(id(&["imbue", "click_catcher"]), bounds, true);
-        for img in &l.images {
+        for img in l.images.iter().skip(usize::from(self.legacy_border)) {
             let r = at(img.rect);
             u.image(&img.sheet, 0, [r.x, r.y], [1.; 4]);
         }
