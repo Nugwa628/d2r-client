@@ -1672,7 +1672,14 @@ impl Network {
         // the other player units' worn item speeds (when the items or the units change)
         let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // With their state stat lists and weapon speed (their drawn speed and cast / attack rates)
-        self.movement.set_other_item_speeds((w.items.revision(), w.resistance.others_revision()), &|id, class| movement::others::unit_speed(&w.resistance, &w.items, id, class), now);
+        self.movement.set_other_item_speeds((w.items.revision(), w.resistance.others_revision()), &|id, class| {
+            #[cfg(feature = "world")]
+            {
+                let [any, thrown] = w.resistance.unit_pierce(&w.items, id);
+                d2r_render::classfx::double_throw::set_pierce(Some(id), any, thrown);
+            }
+            movement::others::unit_speed(&w.resistance, &w.items, id, class)
+        }, now);
     }
 
     /// state-overlays 1211: hand the state loops whose cast has ended to the draw slots.
@@ -4261,6 +4268,8 @@ impl Network {
         if matches!(cast.skill, 0 | 2 | 12 | 26 | 140) {
             let [right, left] = crate::casts::hand_weapon_codes(&self.world.items);
             d2r_render::classfx::double_throw::set_arms(right.as_deref(), left.as_deref());
+            let [any, thrown] = self.world.resistance.pierce(&self.world.hud.attributes, &self.world.items, self.world.hud.class);
+            d2r_render::classfx::double_throw::set_pierce(None, any, thrown);
         }
         if self.weapon_skill_availability().blocks(cast.skill) {
             return Err(crate::casts::CastRefusal::WeaponEquipment(cast.skill));
