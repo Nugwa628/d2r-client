@@ -36,7 +36,7 @@
 //! census adds the live heap by call stack.
 //!
 //! Monster kinds follow the connected client's world open (`presentation/window/world_host.rs` `open_host`): the
-//! renderer is installed without kinds and every monster kind of the plan levels (`world_feed::plan_kinds`, from the
+//! renderer is installed without kinds and every monster kind of the plan levels (`world_feed::supply_plan_kinds`, from the
 //! installed levels.txt) is queued on the kind loader, which warms each kind (textures, key-4 meshes, fur) on its own
 //! thread before the frame adopts it, with the client's bank ring units (`DRAW_UNITS_MAX`).
 //! `D2R_CLIENT_KIND_PRELOAD=0` turns the preload off, as in the client. The
@@ -444,10 +444,8 @@ fn bench(list: &[String]) -> Result<(), String> {
         let install = host.install_monsters(&[], d2r_render::map_monsters::DRAW_UNITS_MAX as u32)?;
         println!("FRAMEBENCH monsters installed without kinds: {:?}", install.notes);
         if std::env::var("D2R_CLIENT_KIND_PRELOAD").map_or(true, |v| v.trim() != "0") {
-            let kinds = crate::world_feed::plan_kinds(&open);
-            preloaded = kinds.iter().map(|(m, _)| m.clone()).collect();
-            let queued = host.preload_kinds(&kinds);
-            println!("FRAMEBENCH kind preload: plan {} -> {} kinds, {queued} queued: {preloaded:?}", open.plan_level(), preloaded.len());
+            preloaded = crate::world_feed::supply_plan_kinds(&mut host, &open, true).into_iter().map(|(m, _)| m).collect();
+            println!("FRAMEBENCH kind preload: plan {} -> {} kinds: {preloaded:?}", open.plan_level(), preloaded.len());
         }
     }
     let plan = d2r_render::world_host::generated::plan_start().ok_or("no plan start")?;

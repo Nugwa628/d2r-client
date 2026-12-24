@@ -225,14 +225,10 @@ fn open_host(open: WorldOpenOptions, prime: Option<Prime>, inputs: crate::world_
         }
         Err(e) => eprintln!("world monsters not loaded: {e}"),
     }
-    // Every monster kind of the plan levels starts loading now, off the frame thread, so the units the server
-    // announces are drawn from their first frame. Set `D2R_CLIENT_KIND_PRELOAD=0` to disable preloading.
-    if std::env::var("D2R_CLIENT_KIND_PRELOAD").map_or(true, |v| v.trim() != "0") {
-        let kinds = crate::world_feed::plan_kinds(&plan);
-        let queued = host.preload_kinds(&kinds);
-        eprintln!("world move kind preload: plan {} -> {} kinds, {queued} queued or loaded: {:?}",
-            plan.plan_level(), kinds.len(), kinds.iter().map(|k| k.0.as_str()).collect::<Vec<_>>());
-    }
+    // The monster kinds near the hero load off the frame thread, so the units the server announces are drawn from
+    // their first frame. Set `D2R_CLIENT_KIND_PRELOAD=0` to disable preloading.
+    let preload = std::env::var("D2R_CLIENT_KIND_PRELOAD").map_or(true, |v| v.trim() != "0");
+    crate::world_feed::supply_plan_kinds(&mut host, &plan, preload);
     if let Some(prime) = prime {
         if let (Some(hero), Some((owner, _)), Some(worn)) = (prime.hero, prime.owner, &prime.worn)
             && hero.player == owner

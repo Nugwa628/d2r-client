@@ -889,15 +889,34 @@ pub fn level_kinds(levels: &str, level_ids: &[i32], difficulty: usize, catalog: 
     out
 }
 
-/// [`level_kinds`] of the world `open` names (its open-border plan group), from the installed tables.
+/// [`level_kinds`] of each level of the world `open` names (its open-border plan group, in plan order), from the
+/// installed tables.
 #[cfg(feature = "world")]
-pub fn plan_kinds(open: &d2r_render::world_frame::WorldOpenOptions) -> Vec<(String, String)> {
+pub fn plan_level_kinds(open: &d2r_render::world_frame::WorldOpenOptions) -> Vec<Vec<(String, String)>> {
     use d2r_map::generation::seed_world::{difficulty_ref, level_refs};
     let Some(files) = d2r_assets::gamefiles::active() else { return Vec::new() };
     let Ok(levels) = files.read("data/global/excel/levels.txt") else { return Vec::new() };
     let Some(catalog) = d2r_assets::monster_catalog::MonsterCatalog::from_active("enUS") else { return Vec::new() };
+    let (levels, difficulty) = (String::from_utf8_lossy(&levels), difficulty_ref(&open.difficulty).unwrap_or(0));
     let ids = level_refs(&open.plan_level()).unwrap_or_default();
-    level_kinds(&String::from_utf8_lossy(&levels), &ids, difficulty_ref(&open.difficulty).unwrap_or(0), &catalog)
+    ids.iter().map(|&id| level_kinds(&levels, &[id], difficulty, &catalog)).collect()
+}
+
+/// Hands the host the monster kinds of each plan level. Kinds load ahead of the hero (`preload`) and leave behind the hero;
+/// with that off in the engine every kind of the plan is preloaded at once. Returns every kind of the plan.
+#[cfg(feature = "world")]
+pub fn supply_plan_kinds(host: &mut d2r_render::world_host::client::WorldScene, open: &d2r_render::world_frame::WorldOpenOptions, preload: bool) -> Vec<(String, String)> {
+    let levels = plan_level_kinds(open);
+    let mut seen = BTreeSet::new();
+    let kinds: Vec<(String, String)> = levels.iter().flatten().filter(|(m, _)| seen.insert(m.clone())).cloned().collect();
+    let names = kinds.iter().map(|k| k.0.as_str()).collect::<Vec<_>>();
+    if host.set_level_kinds(levels, preload) {
+        eprintln!("world move kind preload: plan {} -> {} kinds, loaded near the hero (preload {preload}): {names:?}", open.plan_level(), kinds.len());
+    } else if preload {
+        let queued = host.preload_kinds(&kinds);
+        eprintln!("world move kind preload: plan {} -> {} kinds, {queued} queued or loaded: {names:?}", open.plan_level(), kinds.len());
+    }
+    kinds
 }
 
 #[cfg(all(test, feature = "world"))]
