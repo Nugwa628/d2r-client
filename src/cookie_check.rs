@@ -16,6 +16,7 @@
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use bnet_crypt_vm::{
     ROTW_DLC, STATUS_BUSY, STATUS_DECRYPT_FAILED, STATUS_EXPIRED, STATUS_INVALID,
@@ -311,13 +312,13 @@ pub(crate) fn require(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let path = resolve_cookie_path(explicit_cookie_path, platform, local_app_data.as_deref())
-        .inspect_err(|text| show_dialog(text))?;
+        .inspect_err(|_| queue_box(SIGN_IN_BOX))?;
 
     let machine_guid = resolve_machine_guid(explicit_machine_guid, platform, read_windows_guid)
-        .inspect_err(|text| show_dialog(text))?;
+        .inspect_err(|_| queue_box(SIGN_IN_BOX))?;
     let (volume_serial, volume_root) =
         resolve_volume_serial(explicit_volume_serial, platform, read_windows_volume_serial)
-            .inspect_err(|text| show_dialog(text))?;
+            .inspect_err(|_| queue_box(SIGN_IN_BOX))?;
     if let Some(root) = volume_root {
         match root {
             VolumeRootSource::GameInstall(r) => eprintln!(
@@ -335,7 +336,7 @@ pub(crate) fn require(
             "The login verifier could not be initialized (the embedded verification image is \
              missing or corrupt). This client binary is damaged.",
         );
-        show_dialog(&text);
+        queue_box(&text);
         return Err(text);
     };
 
@@ -343,7 +344,7 @@ pub(crate) fn require(
         Ok(bytes) => bytes,
         Err(err) => {
             let text = file_refusal(&path, &err);
-            show_dialog(&text);
+            queue_box(SIGN_IN_BOX);
             return Err(text);
         }
     };
@@ -370,7 +371,7 @@ pub(crate) fn require(
         }
         Err(code) => {
             let text = status_refusal(&path, code);
-            show_dialog(&text);
+            queue_box(status_box(code, &text));
             Err(text)
         }
     }
@@ -534,7 +535,36 @@ mod win {
     }
 }
 
-/// Show the refusal in a message box on Windows; elsewhere the returned string is printed by `run`.
+/// What the player reads in the box; the exact reason stays in the log.
+const SIGN_IN_BOX: &str = "Diablo II: Resurrected could not confirm your Battle.net sign-in.\n\n\
+     Start Diablo II: Resurrected once from Battle.net, sign in, then start this game again.\n\n\
+     This client needs your own licensed copy of Diablo II: Resurrected.";
+
+fn status_box(code: u32, reason: &str) -> &str {
+    if code == STATUS_BUSY { reason } else { SIGN_IN_BOX }
+}
+
+/// The box of the refusal that ends this run, shown by [`report_exit`].
+static BOX: Mutex<Option<String>> = Mutex::new(None);
+
+fn queue_box(text: &str) {
+    *BOX.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
+}
+
+/// Log the error that ends the client, then show the queued box. The launcher reads the reason from the log, and the
+/// box blocks until the player closes it.
+pub(crate) fn report_exit(error: &str) {
+    let text = BOX.lock().unwrap_or_else(|e| e.into_inner()).take();
+    log_then_show(error, text.as_deref(), |line| eprintln!("{line}"), show_dialog);
+}
+
+fn log_then_show(error: &str, text: Option<&str>, log: impl FnOnce(&str), show: impl FnOnce(&str)) {
+    log(&format!("d2r-client: {error}"));
+    if let Some(text) = text {
+        show(text);
+    }
+}
+
 fn show_dialog(text: &str) {
     #[cfg(windows)]
     crate::ownership_check::show_licence_dialog(text);
@@ -709,6 +739,56 @@ mod tests {
             resolve_windows_volume_root(&[], None),
             VolumeRootSource::SystemDriveFallback("C:\\".to_owned())
         );
+    }
+
+    #[test]
+    fn the_reason_is_logged_before_the_box_opens() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let step = |kind: &'static str| {
+            let steps = &steps;
+            move |text: &str| steps.borrow_mut().push((kind, text.to_owned()))
+        };
+        let reason = file_refusal(Path::new("/x/cookie.bin"), &CookieFileError::Missing("gone".into()));
+        log_then_show(&reason, Some(SIGN_IN_BOX), step("log"), step("box"));
+        log_then_show("other error", None, step("log"), step("box"));
+        let steps = steps.into_inner();
+        assert_eq!(steps.iter().map(|s| s.0).collect::<Vec<_>>(), ["log", "box", "log"]);
+        assert!(steps[0].1.starts_with("d2r-client: No Battle.net cookie was found at `"));
+        assert_eq!(steps[1].1, SIGN_IN_BOX);
+    }
+
+    #[test]
+    fn the_box_speaks_to_players() {
+        for code in [STATUS_EXPIRED, STATUS_NO_ENTRY, STATUS_INVALID_SIGNATURE, STATUS_WRONG_GAME_ID, STATUS_DECRYPT_FAILED, STATUS_INVALID, STATUS_BUSY, 99] {
+            let reason = status_refusal(Path::new("/x/cookie.bin"), code);
+            let text = status_box(code, &reason);
+            for word in ["cookie", "--", "/x/", "code"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
+            assert_eq!(text == SIGN_IN_BOX, code != STATUS_BUSY);
+        }
+        assert!(SIGN_IN_BOX.contains("Start Diablo II: Resurrected once from Battle.net, sign in, then start this game again."));
+        assert!(SIGN_IN_BOX.contains("your own licensed copy of Diablo II: Resurrected."));
+        assert!(!SIGN_IN_BOX.contains("  "));
+    }
+
+    /// The launcher recognises a sign-in problem by these first words.
+    #[test]
+    fn refusals_keep_the_first_words_the_launcher_matches() {
+        let p = Path::new("/x/cookie.bin");
+        for (err, start) in [
+            (CookieFileError::Missing(String::new()), "No Battle.net cookie was found"),
+            (CookieFileError::NotAFile, "The cookie path `"),
+            (CookieFileError::TooLarge(1), "The cookie file `"),
+            (CookieFileError::Io(String::new()), "The cookie file `"),
+        ] {
+            assert!(file_refusal(p, &err).starts_with(start), "{start}");
+        }
+        for code in [STATUS_NO_ENTRY, STATUS_INVALID_SIGNATURE, STATUS_WRONG_GAME_ID, STATUS_DECRYPT_FAILED, STATUS_INVALID] {
+            assert!(status_refusal(p, code).starts_with("The Battle.net cookie at `"), "{code}");
+        }
+        assert!(status_refusal(p, STATUS_EXPIRED).starts_with("Your Battle.net session has expired."));
+        assert!(status_refusal(p, 99).starts_with("The Battle.net login check for `"));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When the Battle.net sign-in is missing or has expired, Windows says so in plain words, and the exact reason is in the log before the message opens, so the launcher can explain it right away.
 - Uses less main memory: the Legacy view lets go of the files the HD world loaded with, and memory freed while an area loads returns to the system at once.
 - Legacy 2D: summon, mercenary and party portraits, the chat window and chat lines, message log, quest log, party, waypoint, trade, hire and imbue windows, NPC menu and speech have the same size and place as in the HD view. Before, they were about 3.5 times too large or off the screen.
 - Legacy 2D: the hire and imbue windows have the Legacy side border, which leaves the life globe free, and the imbue window shows the picture of the item in it.

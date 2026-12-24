@@ -79,7 +79,7 @@ fn main() {
         Ok(prompt_on_exit) => prompt_on_exit,
         Err(error) => {
             mods::shutdown("client error");
-            eprintln!("d2r-client: {error}");
+            cookie_check::report_exit(&error.to_string());
             exit::raise_for_exit(); // The process end is not starved (`exit` note)
             std::process::exit(1);
         }
