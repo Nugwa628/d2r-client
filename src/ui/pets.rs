@@ -37,7 +37,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use d2r_ui::assets::Assets;
+use d2r_ui::assets::{Assets, SheetRef, UiMode};
 use d2r_ui::draw::Rect;
 use d2r_ui::hireables_panel::{icon_sheet, portrait_tint, HireablesLayout, BAR_BACK_SPRITE, BAR_SPRITE, FPS_CLEARANCE_X, LAYOUT};
 use d2r_ui::jsonc::{self, Profile};
@@ -395,27 +395,39 @@ impl Pets {
             return Vec::new();
         }
         let shift = if self.fps_overlay.get() { FPS_CLEARANCE_X } else { 0.0 };
+        let mode = u.mode;
         self.with_layout(u.assets, |l| {
-            if shift != 0.0 {
-                let shifted = l.with_x_shift(shift);
-                draw_portraits(u, &shifted, portraits, first)
-            } else {
-                draw_portraits(u, l, portraits, first)
-            }
+            super::support::hd_layout(u, |u| {
+                if shift != 0.0 {
+                    let shifted = l.with_x_shift(shift);
+                    draw_portraits(u, &shifted, portraits, first, mode)
+                } else {
+                    draw_portraits(u, l, portraits, first, mode)
+                }
+            })
         })
         .unwrap_or_default()
     }
 }
 
-/// Draws `portraits` with layout `l` (module rules) from set entry `first` and returns the drawn rectangles.
-pub fn draw_portraits(u: &mut Ui<'_>, l: &PetLayout, portraits: &[PetPortrait], first: usize) -> Vec<Rect> {
+/// The icon sheet of the view `art` and its size in output pixels, which is that of the HD icon in both views.
+pub fn portrait_art(u: &Ui<'_>, icon: &str, art: UiMode) -> Option<(SheetRef, [f32; 2])> {
+    let name = icon_sheet(icon);
+    let sheet = u.assets.sheet_for(art, &name)?;
+    let of = u.sheet(&name).unwrap_or_else(|| sheet.clone());
+    Some((sheet, [of.frame_w as f32 * u.scale, of.h as f32 * u.scale]))
+}
+
+/// Draws `portraits` with layout `l` (module rules) from set entry `first`, with the icons of the view `art`, and
+/// returns the drawn rectangles.
+pub fn draw_portraits(u: &mut Ui<'_>, l: &PetLayout, portraits: &[PetPortrait], first: usize, art: UiMode) -> Vec<Rect> {
     let mut drawn = Vec::new();
     let portrait_a = l.frame.opacities()[0];
     let scale = u.scale;
     // Missing art leaves no gap (classic: a missing icon draws nothing and does not advance).
     let mut index = first;
     for p in portraits {
-        let Some(sheet) = u.sheet(&icon_sheet(&p.icon)) else {
+        let Some((sheet, size)) = portrait_art(u, &p.icon, art) else {
             continue;
         };
         let o = u.anchored([0., 0.], l.entry(index));
@@ -423,7 +435,6 @@ pub fn draw_portraits(u: &mut Ui<'_>, l: &PetLayout, portraits: &[PetPortrait], 
             break;
         }
         index += 1;
-        let size = [sheet.frame_w as f32 * scale, sheet.h as f32 * scale];
         let portrait = Rect::new(o[0], o[1], size[0], size[1]);
         u.image_in(&sheet, 0, portrait, portrait_tint(p.poisoned, portrait_a));
         drawn.push(portrait);

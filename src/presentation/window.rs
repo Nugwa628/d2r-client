@@ -154,6 +154,7 @@
 
 use super::{ActionSender, GroundChannel, GroundDispatch};
 use crate::play::ground_route::{GroundLive, GroundQueued};
+use crate::ui::support::hd_layout;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6972,8 +6973,8 @@ impl App {
                 u.st.active = None;
                 u.st.tip = None;
             }
-            let chat_covers_trade = trading && chat_visible && !chat_pointer_blocked && chat_window.covers(u, chat_box.is_open());
-            chat_covers_frame = chat_visible && chat_window.covers(u, chat_box.is_open());
+            let chat_covers_trade = trading && chat_visible && !chat_pointer_blocked && hd_layout(u, |u| chat_window.covers(u, chat_box.is_open()));
+            chat_covers_frame = chat_visible && hd_layout(u, |u| chat_window.covers(u, chat_box.is_open()));
             // automap: the ground labels go under everything drawn from here on (`ground_labels::paint`).
             #[cfg(feature = "world")]
             draw_overhead_text(u);
@@ -6981,13 +6982,15 @@ impl App {
             // The level entry title (HUDLevelNames priority -100) under the message lines.
             level_title.draw(u);
             // The message lines (HUDMessagePanel priority -2) under the HUD and the panels.
-            chat_window.draw_closed(
-                u,
-                wire_view.as_deref().map(|v| v.lines.as_slice()),
-                chat_box.is_open(),
-                trading,
-                message_log.is_expanded(),
-            );
+            hd_layout(u, |u| {
+                chat_window.draw_closed(
+                    u,
+                    wire_view.as_deref().map(|v| v.lines.as_slice()),
+                    chat_box.is_open(),
+                    trading,
+                    message_log.is_expanded(),
+                );
+            });
             let border_catchers = panel_borders.map(|b| b.draw(u, [open.left, open.right])).unwrap_or_default();
             hud_events = d2r_ui::playtest_hud::draw_lower(u, &lower);
             d2r_ui::playtest_hud::draw_skill_binds(u, &binds);
@@ -7114,14 +7117,14 @@ impl App {
             }
             covered.extend(ref_window);
             if let Some(l) = quest_layout.filter(|_| quest_log.is_open()) {
-                covered.push(QuestLogPanel::bounds(u, l));
+                covered.push(hd_layout(u, |u| QuestLogPanel::bounds(u, l)));
             }
             if let Some(l) = stash_layout.filter(|_| stash.is_open()) {
                 covered.push(StashPanel::bounds(u, l));
             }
-            covered.extend(hireling.bounds(u));
-            covered.extend(party.bounds(u));
-            covered.extend(waypoint.bounds(u));
+            covered.extend(hd_layout(u, |u| hireling.bounds(u)));
+            covered.extend(hd_layout(u, |u| party.bounds(u)));
+            covered.extend(hd_layout(u, |u| waypoint.bounds(u)));
             covered.extend(cube.bounds(u));
             covered.extend(vendor.bounds(u));
             covered.extend(vendor.notice_bounds());
@@ -7151,7 +7154,7 @@ impl App {
             belt_intent = result.belt;
             bag_belt_destination = result.bag;
             belt_hover = crate::ui::belt_tip::hovered(u, belt_panel.open, &belt_state, &occlusion.covered, belt_in.blocked || belt_in.carried);
-            allies.0.hireling_tip(u, hireling_portrait, allies.2, &covered, belt_in.blocked || belt_in.carried, std::time::Instant::now()); // The hireling portrait tooltip
+            hd_layout(u, |u| allies.0.hireling_tip(u, hireling_portrait, allies.2, &covered, belt_in.blocked || belt_in.carried, std::time::Instant::now())); // The hireling portrait tooltip
             portrait_press = allies.0.portrait_press(u, hireling_portrait, &covered, belt_in.blocked, belt_in.secondary_pressed, belt_in.cursor_item.is_some(), allies.3, hireling.is_open(), std::time::Instant::now()); // The hireling portrait presses
             if clock_shown && u.mode.is_classic() {
                 let fmt = u.assets.strings.get(d2r_ui::hud::CLOCK_FORMAT_KEY).cloned().unwrap_or_default();
@@ -7232,7 +7235,7 @@ impl App {
                 || cube.bounds(u).is_some_and(|r| r.contains(u.input.cursor))
                 || vendor.bounds(u).is_some_and(|r| r.contains(u.input.cursor))
                 || npc_menu.covers(u.input.cursor)
-                || chat_window.covers(u, chat_box.is_open());
+                || hd_layout(u, |u| chat_window.covers(u, chat_box.is_open()));
             if book_layout.is_some() != stat_book.is_open() {
                 if book_layout.is_some() { stat_book.open() } else { stat_book.close() }
             }
@@ -7528,7 +7531,7 @@ impl App {
                     adv.follow(char_event.filter(|_| adv_ready), char_panel.is_open() && adv_ready);
                     if let (Some(l), Some(descs)) = (adv_layout, adv_descs) {
                         with_advanced_pointer(u, inventory_catcher, adv, |u, adv| {
-                            let _ = adv.draw(u, l, descs, &adv_stats);
+                            let _ = hd_layout(u, |u| adv.draw(u, l, descs, &adv_stats));
                         });
                     }
                 }
@@ -7559,17 +7562,17 @@ impl App {
             // The character panel's place (module note). No dialogue, fixed icon frames; confirmed progress only.
             if let (Some(l), Some(names)) = (quest_layout, quest_names) {
                 let quest_t0 = std::time::Instant::now(); // ui (ZIP 47d bug D): a slow open is logged
-                quest_event = quest_log.draw(u, l, names, &quest_view);
+                quest_event = hd_layout(u, |u| quest_log.draw(u, l, names, &quest_view));
                 if QUEST_LOG_REPORT.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     quest_log_report(quest_log, l, names, &quest_view);
                 }
                 if quest_log.is_open() && quest_t0.elapsed() > std::time::Duration::from_millis(30) {
                     eprintln!("quest log ui: draw took {:?}", quest_t0.elapsed());
                 }
-                quest_dialogue.draw(u, quest_log, l); // The replay over the description area
+                hd_layout(u, |u| quest_dialogue.draw(u, quest_log, l)); // The replay over the description area
             }
             // The hireling panel and the waypoint list (left place, module note), before the inventory.
-            hireling_event = hireling.draw(u, hireling_view.as_deref(), &|s| tables.hireling_icon(s));
+            hireling_event = hd_layout(u, |u| hireling.draw(u, hireling_view.as_deref(), &|s| tables.hireling_icon(s)));
             // Party draws in the left panel. Invite and Accept are dispatched after the UI pass.
             let local_party_row = (!party_local_name.trim().is_empty()).then(|| super::party::LocalPartyRow {
                 name: party_local_name.as_str(),
@@ -7577,38 +7580,40 @@ impl App {
                 level: party_local_level,
                 area: party_local_area,
             });
-            party.draw(
-                u,
-                party_view.as_deref(),
-                &|c| tables.class_code(c),
-                &|id| tables.level_name(id),
-                party_game_name.as_deref(),
-                local_party_row,
-                party_trace,
-            );
+            hd_layout(u, |u| {
+                party.draw(
+                    u,
+                    party_view.as_deref(),
+                    &|c| tables.class_code(c),
+                    &|id| tables.level_name(id),
+                    party_game_name.as_deref(),
+                    local_party_row,
+                    party_trace,
+                );
+            });
             // The player trade panel (left place) while the server keeps a trade page open.
-            if let Some(r) = u.with_pointer_blocked(chat_covers_trade, |u| trade.draw(
+            if let Some(r) = hd_layout(u, |u| u.with_pointer_blocked(chat_covers_trade, |u| trade.draw(
                 u, wire_view.as_deref().and_then(|v| v.trade.as_ref()), wire_view.as_deref().and_then(|v| v.trade_items.as_deref()), &trade_us,
-            ))
+            )))
                 && r.contains(u.input.cursor)
             {
                 over_panel = true;
             }
             // The Scroll of Inifuss window (left place, `super::scroll` note).
-            if let Some(r) = scroll.draw(u, wire_view.as_deref().map(|v| &v.quest_scroll))
+            if let Some(r) = hd_layout(u, |u| scroll.draw(u, wire_view.as_deref().map(|v| &v.quest_scroll)))
                 && r.contains(u.input.cursor)
             {
                 over_panel = true;
             }
             // The orifice item slot window (left place, `super::imbue` note).
-            if let Some(r) = imbue.draw(u, wire_view.as_deref().map(|v| &v.item_slot), held.as_ref())
+            if let Some(r) = hd_layout(u, |u| imbue.draw(u, wire_view.as_deref().map(|v| &v.item_slot), held.as_ref()))
                 && r.contains(u.input.cursor)
             {
                 over_panel = true;
             }
             // The hire list (left place) while the NPC's hire list is open.
             if let Some(v) = wire_view.as_deref()
-                && let Some(r) = hire.draw(u, &v.hire, &v.hire_list, hire_gold, &|s| tables.hireling_icon(s))
+                && let Some(r) = hd_layout(u, |u| hire.draw(u, &v.hire, &v.hire_list, hire_gold, &|s| tables.hireling_icon(s)))
                 && r.contains(u.input.cursor)
             {
                 over_panel = true;
@@ -7621,7 +7626,7 @@ impl App {
                 && !stash_cube_inv.as_ref().is_some_and(|c| stash.carrying_cube(c))
                 && !cube_carrying;
             if sockets_free {
-                hireling.draw_sockets(u, hireling_view.as_deref());
+                hd_layout(u, |u| hireling.draw_sockets(u, hireling_view.as_deref()));
             }
             let waypoint_covered = waypoint.is_open() && (over_picker
                 || inventory_catcher.is_some_and(|r| r.contains(u.input.cursor))
@@ -7629,8 +7634,8 @@ impl App {
                 || stash_layout.filter(|_| stash.is_open()).is_some_and(|l| StashPanel::bounds(u, l).contains(u.input.cursor))
                 || cube.bounds(u).is_some_and(|r| r.contains(u.input.cursor))
                 || vendor.bounds(u).is_some_and(|r| r.contains(u.input.cursor))
-                || chat_window.covers(u, chat_box.is_open()));
-            waypoint_event = u.with_pointer_blocked(waypoint_covered, |u| waypoint.draw(u));
+                || hd_layout(u, |u| chat_window.covers(u, chat_box.is_open())));
+            waypoint_event = hd_layout(u, |u| u.with_pointer_blocked(waypoint_covered, |u| waypoint.draw(u)));
             // The stash (left place) before the inventory, so the inventory's carried item is drawn over it.
             if let (Some(l), Some(s), Some(v)) = (stash_layout, stash_inv.as_ref(), stash_view.as_deref()) {
                 let carried = panel.selected_item(&inventory).and_then(|id| inventory.items.iter().find(|i| i.id == id).copied());
@@ -7730,24 +7735,24 @@ impl App {
             }
             // Last: the modal is drawn over the inventory.
             if let Some(l) = gold_layout {
-                gold_event = gold.draw_with_key_events(u, l, &gold_frame, gold_keys);
+                gold_event = hd_layout(u, |u| gold.draw_with_key_events(u, l, &gold_frame, gold_keys));
             }
             // The assign-all stat spend confirmation over the panels.
-            assign_all_yes = assign_all.draw(u);
+            assign_all_yes = hd_layout(u, |u| assign_all.draw(u));
             // The trade gold dialog at the same place (`super::trade` note).
-            trade_gold_event = trade.draw_gold(u, wire_view.as_deref().and_then(|v| v.trade.as_ref()), hire_gold, trade_gold_keys);
+            trade_gold_event = hd_layout(u, |u| trade.draw_gold(u, wire_view.as_deref().and_then(|v| v.trade.as_ref()), hire_gold, trade_gold_keys));
             // The trade request dialog of states 1 / 2 (`super::trade_request` note).
             trade_request.block_input(gold_was_open || chat_covers_trade);
-            if let Some(r) = trade_request.draw(u, wire_view.as_deref().and_then(|v| v.trade.as_ref()))
+            if let Some(r) = hd_layout(u, |u| trade_request.draw(u, wire_view.as_deref().and_then(|v| v.trade.as_ref())))
                 && r.contains(u.input.cursor)
             {
                 over_panel = true;
             }
             // The merchant transaction box over the panels (`super::vendor` note).
-            vendor.draw_notice(u, vendor_view.as_deref());
+            hd_layout(u, |u| vendor.draw_notice(u, vendor_view.as_deref()));
             // The NPC menu over the panels and under the item description (`super::npc_menu` note).
-            drawn_quest = npc_menu.draw_quest(u, &quest_lines, npc_menu_view.as_deref());
-            if let Some(r) = object_scroll.draw(u, object_line)
+            drawn_quest = hd_layout(u, |u| npc_menu.draw_quest(u, &quest_lines, npc_menu_view.as_deref()));
+            if let Some(r) = hd_layout(u, |u| object_scroll.draw(u, object_line))
                 && r.contains(u.input.cursor)
             {
                 over_panel = true;
@@ -7756,7 +7761,7 @@ impl App {
                 super::npc_menu::npc_name_anchor(world_bounds.as_ref().map_or(&[][..], |frame| frame.name_anchors.as_slice()), v.npc)
             }));
             if drawn_quest.is_none() {
-                npc_choice = npc_menu.draw(u, npc_menu_view.as_deref());
+                npc_choice = hd_layout(u, |u| npc_menu.draw(u, npc_menu_view.as_deref()));
             }
             // The open mod reference panel over the panels; its window took the pointer under it (`notice_modal`).
             if crate::mods::with_reference_panels(|host| host.active_panel_mut().map(|panel| panel.draw(u))).is_some_and(|frame| frame.consumed) {
@@ -8087,22 +8092,22 @@ impl App {
                         }
                     }
                 }
-                for (loc, centre) in hireling.slot_centres(u) {
+                for (loc, centre) in hd_layout(u, |u| hireling.slot_centres(u)) {
                     ui_targets.push((format!("merc:{loc}"), centre));
                 }
                 if let Some(r) = hireling_portrait {
                     ui_targets.push(("merc:portrait".into(), [r.x + r.w * 0.5, r.y + r.h * 0.5]));
                 }
-                for (tag, centre) in npc_menu.row_centres(u, npc_menu_view.as_deref()) {
+                for (tag, centre) in hd_layout(u, |u| npc_menu.row_centres(u, npc_menu_view.as_deref())) {
                     ui_targets.push((tag, centre));
                 }
                 let mut them_idx = 0usize;
                 let mut us_idx = 0usize;
-                for (_id, ours, centre) in trade.item_centres(
+                for (_id, ours, centre) in hd_layout(u, |u| trade.item_centres(
                     u,
                     wire_view.as_deref().and_then(|v| v.trade.as_ref()),
                     wire_view.as_deref().and_then(|v| v.trade_items.as_deref()),
-                ) {
+                )) {
                     if ours {
                         ui_targets.push((format!("trade:us:{us_idx}"), centre));
                         us_idx += 1;
@@ -8217,7 +8222,7 @@ impl App {
             }
             // ChatPanel priority 1999999999 over the panels.
             if chat_visible {
-                chat_whisper = u.with_pointer_blocked(chat_pointer_blocked, |u| chat_window.draw_open(u, chat_box.open_text(), &mut over_panel));
+                chat_whisper = hd_layout(u, |u| u.with_pointer_blocked(chat_pointer_blocked, |u| chat_window.draw_open(u, chat_box.open_text(), &mut over_panel)));
             }
             // "You have died / Press ESC to continue." + CONTINUE button from youdiedmodalhd.json.
             if death_banner_on() {
@@ -19011,7 +19016,7 @@ impl WorldPress {
 
 /// Catch only panels that can actually be drawn in this frame.
 fn character_catchers(
-    u: &Ui<'_>,
+    u: &mut Ui<'_>,
     character: &CharacterPanel,
     layout: Option<&CharacterPanelLayout>,
     advanced: &AdvancedStatsPanel,
@@ -19022,7 +19027,7 @@ fn character_catchers(
         parent.map(|l| CharacterPanel::bounds(u, l)),
         advanced_layout
             .filter(|_| parent.is_some() && advanced.is_open())
-            .map(|l| AdvancedStatsPanel::bounds(u, l)),
+            .map(|l| hd_layout(u, |u| AdvancedStatsPanel::bounds(u, l))),
     ]
 }
 

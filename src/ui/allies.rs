@@ -47,7 +47,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use d2r_ui::assets::Assets;
+use d2r_ui::assets::{Assets, UiMode};
 use d2r_ui::bindings::Input;
 use d2r_ui::draw::Rect;
 use d2r_ui::hireables_panel::{icon_sheet, portrait_tint, HireablesLayout, LAYOUT};
@@ -308,7 +308,8 @@ impl Allies {
         if allies.is_empty() {
             return (Vec::new(), 0);
         }
-        self.with_layout(u.assets, |l| draw_allies(u, l, allies)).unwrap_or_default()
+        let mode = u.mode;
+        self.with_layout(u.assets, |l| super::support::hd_layout(u, |u| draw_allies(u, l, allies, mode))).unwrap_or_default()
     }
 
     /// The hireling portrait tooltip (presentation window, clientui HOOK, after the frame's occlusion): `portrait`
@@ -355,19 +356,17 @@ impl Allies {
 }
 
 /// Draws the player entries with layout `l` at first-set indices 0.. (module note). Missing art leaves no gap.
-pub fn draw_allies(u: &mut Ui<'_>, l: &AllyLayout, allies: &[AllyEntry]) -> (Vec<Rect>, usize) {
+pub fn draw_allies(u: &mut Ui<'_>, l: &AllyLayout, allies: &[AllyEntry], art: UiMode) -> (Vec<Rect>, usize) {
     let mut drawn = Vec::new();
     let portrait_a = l.frame.opacities()[0];
-    let scale = u.scale;
     let mut index = 0;
     for a in allies {
-        let Some(sheet) = u.sheet(&icon_sheet(&a.icon)) else { continue };
+        let Some((sheet, size)) = super::pets::portrait_art(u, &a.icon, art) else { continue };
         let o = l.frame.entry_origin(index, |off| u.anchored([0., 0.], off));
         if o[1] >= u.h {
             break;
         }
         index += 1;
-        let size = [sheet.frame_w as f32 * scale, sheet.h as f32 * scale];
         let portrait = Rect::new(o[0], o[1], size[0], size[1]);
         u.image_in(&sheet, 0, portrait, portrait_tint(a.poisoned, portrait_a));
         drawn.push(portrait);

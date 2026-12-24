@@ -33,7 +33,7 @@ use std::cell::Cell;
 use d2r_ui::assets::Assets;
 use d2r_ui::character_panel::Measured;
 use d2r_ui::draw::Rect;
-use d2r_ui::hireables_panel::{DrawnEntry, HireablesFrame, HireablesLayout, Slot, FPS_CLEARANCE_X};
+use d2r_ui::hireables_panel::{portrait_tint, DrawnEntry, HireablesFrame, HireablesLayout, Slot, FPS_CLEARANCE_X};
 use d2r_ui::hireling_panel::{HirelingEvent, HirelingLayout, HirelingPanel, HirelingSheet};
 use d2r_ui::inventory::Item;
 use d2r_ui::ui::Ui;
@@ -149,7 +149,18 @@ impl HirelingPresenter {
         } else {
             l
         };
-        let drawn = frame.draw_in_tinted(u, layout, layout.bar_colors_for_life(v.life_percent), Slot::Second(0), v.poisoned);
+        let mode = u.mode;
+        let drawn = crate::ui::support::hd_layout(u, |u| {
+            let drawn = frame.draw_in_tinted(u, layout, layout.bar_colors_for_life(v.life_percent), Slot::Second(0), v.poisoned);
+            // The Legacy view shows its own icon in the place of the HD one.
+            if mode.is_classic()
+                && let (Some(r), Some(icon)) = (drawn.portrait, v.class_icon.as_deref())
+                && let Some((sheet, _)) = crate::ui::pets::portrait_art(u, icon, mode)
+            {
+                u.image_in(&sheet, 0, r, portrait_tint(v.poisoned, layout.opacities()[0]));
+            }
+            drawn
+        });
         (party_frame_rects(&drawn), drawn.portrait)
     }
 

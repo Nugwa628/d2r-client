@@ -286,3 +286,13 @@ mod tests {
         }
     }
 }
+
+/// Runs `f` with `u` in HD mode. The Legacy view needs it around each widget that has only an HD layout: at the
+/// classic scale such a widget is 3.6 times too large. Bounds and pointer tests of the widget need it too.
+pub fn hd_layout<T>(u: &mut d2r_ui::ui::Ui<'_>, f: impl FnOnce(&mut d2r_ui::ui::Ui<'_>) -> T) -> T {
+    let mode = u.mode;
+    u.set_mode(d2r_ui::assets::UiMode::Hd);
+    let out = f(u);
+    u.set_mode(mode);
+    out
+}

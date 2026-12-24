@@ -528,3 +528,26 @@ fn gamble_refresh_and_identify_cursor_ux_wiring() {
         "window.rs must render Repair/Identify HD cursor, target Stash/Cube items, and cancel on Right-Click"
     );
 }
+
+/// The portrait row has only an HD layout: the Legacy view draws it at the same place and size.
+#[test]
+fn legacy_portraits_take_the_hd_places() {
+    use d2r_ui::{assets::UiMode, draw::Rect, overlay::Overlay, ui::Input};
+    let reader = d2r_ui::assets::GameReader::new().expect("installed game files (D2R_GAME_FILES)");
+    let settings: store::Shared = std::sync::Arc::new(std::sync::RwLock::new(Store::load(Box::new(MemBackend::default()), |_| None)));
+    let mut overlay = Overlay::new(Box::new(reader), Some(settings)).expect("overlay");
+    let icon = allies::ref_allies()[0].icon.clone();
+    let pet = pets::PetPortrait { pet_type: 1, icon, name_key: "strUI14".into(), life_percent: Some(100), poisoned: false, count: Some(3) };
+    let mut rows = |mode: UiMode| {
+        let mut out = (Vec::new(), Vec::new());
+        overlay.custom(&Input::default(), 1920, 1080, |u| {
+            u.set_mode(mode);
+            out = (pets::Pets::default().draw(u, std::slice::from_ref(&pet), 1), allies::Allies::default().draw(u, &allies::ref_allies()).0);
+            assert_eq!(u.mode, mode, "the view's own mode is back");
+        });
+        out
+    };
+    let hd = rows(UiMode::Hd);
+    assert!(hd.0.len() >= 3 && !hd.1.is_empty(), "portrait, bar and texts: {hd:?}");
+    assert_eq!(rows(UiMode::classic(Rect::new(0., 0., 1920., 1080.), [1066., 600.])), hd);
+}
