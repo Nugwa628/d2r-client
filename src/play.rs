@@ -9210,6 +9210,11 @@ impl Network {
                             d2r_render::map_particles::castapi::trap::MonsterProjectileKind::RangedAttack { monmode }
                         }
                     };
+                    let foes = if is_allied(d2_gs::monsters::ServerUnitId(m.monster)) {
+                        monsters.units().filter(|u| u.alive() && !is_allied(u.id)).map(|u| u.id.0).collect()
+                    } else {
+                        Vec::new()
+                    };
                     d2r_render::map_particles::castapi::trap::push_monster_projectile(
                         d2r_render::map_particles::castapi::trap::MonsterProjectile {
                             monster: m.monster,
@@ -9217,6 +9222,7 @@ impl Network {
                             kind,
                             target: m.target,
                             aim_delta_xz: m.aim_delta.map(hd),
+                            foes,
                         },
                     );
                 }
