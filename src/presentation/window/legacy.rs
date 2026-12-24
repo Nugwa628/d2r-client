@@ -829,7 +829,7 @@ mod live {
             }
         }
 
-        fn update_peers(
+        pub(super) fn update_peers(
             &mut self,
             now: Instant,
             hero: Option<crate::connected_movement::ConfirmedHero>,
