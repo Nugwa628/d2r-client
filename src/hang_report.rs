@@ -305,7 +305,13 @@ fn write_hang_report_in(
     diag::write_crash_report_in(logs_dir, Some("hang"), &headline, extra_stacks, false)
 }
 
+/// The process ends right after it.
 fn report() {
+    write_report();
+    diag::async_output::flush_report();
+}
+
+fn write_report() {
     if !should_emit_hang_report(
         &LAST_REPORT_MS,
         diag::uptime_ms().saturating_add(1),

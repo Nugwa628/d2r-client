@@ -418,6 +418,7 @@ fn install_panic_hook() {
                 diag::redact_path(&path)
             );
         }
+        diag::async_output::flush_report(); // A panic that aborts ends the process here
     }));
 }
 

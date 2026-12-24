@@ -4,22 +4,32 @@
 //! thread waited 50-950 ms in it. [`start`] puts a pipe in front of each stream that is a regular file (a terminal or a pipe
 //! stays as it is); one thread empties the pipe into memory, another writes the lines to the file in their order. Both
 //! streams share one pipe when they are the same file. [`finish`] gives the streams their file back and returns once
-//! every line printed before is written. `D2R_ASYNC_OUTPUT=0`: off.
+//! every line printed before is written; [`crash`] does the same for the crash handlers and [`flush`] only waits.
+//! `D2R_ASYNC_OUTPUT=0`: off.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, PipeWriter, Read, Write};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Longest wait of [`finish`] for a disk that does not answer.
 const FINISH_WAIT: Duration = Duration::from_secs(5);
-/// The line [`finish`] sends through a pipe to learn that everything before it is written.
+/// The same for a process that crashes.
+const CRASH_WAIT: Duration = Duration::from_secs(2);
+/// The line [`flush`] sends through a pipe to learn that everything before it is written.
 const MARK: &[u8] = b"\0d2r-client output flush\n";
 
-/// Lines read from a pipe and not yet in their file, for the crash handler.
-static PENDING: AtomicUsize = AtomicUsize::new(0);
+/// A stream without a pipe in [`FILES`] and [`PIPES`].
+const NONE: isize = -1;
+/// The raw file behind each redirected stream, taken once by whoever restores it.
+static FILES: [AtomicIsize; 2] = [AtomicIsize::new(NONE), AtomicIsize::new(NONE)];
+/// The raw pipe of each redirected stream; open to the process end.
+static PIPES: [AtomicIsize; 2] = [AtomicIsize::new(NONE), AtomicIsize::new(NONE)];
+/// [`MARK`]s sent, and those with everything before them written.
+static SENT: AtomicUsize = AtomicUsize::new(0);
+static FLUSHED: AtomicUsize = AtomicUsize::new(0);
 
 enum Item {
     Line(Vec<u8>),
@@ -30,35 +40,27 @@ enum Item {
 struct Channel {
     file: File,
     pipe: PipeWriter,
-    flushed: mpsc::Receiver<()>,
 }
 
 impl Channel {
     fn new(file: File) -> std::io::Result<Self> {
         let (reader, pipe) = std::io::pipe()?;
-        let flushed = pump(reader, file.try_clone()?)?;
-        Ok(Self { file, pipe, flushed })
-    }
-
-    /// Whether every line sent before is written.
-    fn flush(&mut self) -> bool {
-        self.pipe.write_all(MARK).is_ok() && self.flushed.recv_timeout(FINISH_WAIT).is_ok()
+        pump(reader, file.try_clone()?, &FLUSHED)?;
+        Ok(Self { file, pipe })
     }
 }
 
-/// Moves the lines of `source` to `sink` on two threads; the receiver hears of each [`MARK`] once all before it is written.
-fn pump(source: impl Read + Send + 'static, mut sink: impl Write + Send + 'static) -> std::io::Result<mpsc::Receiver<()>> {
+/// Moves the lines of `source` to `sink` on two threads; `flushed` counts each [`MARK`] once all before it is written.
+fn pump(source: impl Read + Send + 'static, mut sink: impl Write + Send + 'static, flushed: &'static AtomicUsize) -> std::io::Result<()> {
     let (lines, queue) = mpsc::channel();
-    let (flushed, heard) = mpsc::channel();
     std::thread::Builder::new().name("log-write".into()).spawn(move || {
         for item in queue {
             match item {
                 Item::Line(line) => {
                     let _ = sink.write_all(&line); // a full disk loses log lines, as a print does
-                    PENDING.fetch_sub(1, Ordering::AcqRel);
                 }
                 Item::Flush => {
-                    let _ = flushed.send(());
+                    flushed.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }
@@ -74,18 +76,15 @@ fn pump(source: impl Read + Send + 'static, mut sink: impl Write + Send + 'stati
             if mark {
                 line.truncate(line.len() - MARK.len());
             }
-            if !line.is_empty() {
-                PENDING.fetch_add(1, Ordering::AcqRel);
-                if lines.send(Item::Line(line)).is_err() {
-                    break;
-                }
+            if !line.is_empty() && lines.send(Item::Line(line)).is_err() {
+                break;
             }
             if mark && lines.send(Item::Flush).is_err() {
                 break;
             }
         }
     })?;
-    Ok(heard)
+    Ok(())
 }
 
 /// The channel index of stdout and stderr, and the channels.
@@ -126,7 +125,10 @@ pub fn start() {
                 }
             },
         };
-        if sys::set(stream, &next.channels[channel].pipe, &next.channels[channel].file) {
+        let (pipe, file) = (sys::raw(&next.channels[channel].pipe), sys::raw(&next.channels[channel].file));
+        if sys::point(stream, pipe) {
+            FILES[stream].store(file, Ordering::Release);
+            PIPES[stream].store(pipe, Ordering::Release);
             next.streams[stream] = Some(channel);
         }
     }
@@ -137,14 +139,10 @@ pub fn start() {
 
 /// Gives the streams their files back and waits until every line printed before is written.
 pub fn finish() {
-    let Some(mut done) = active().take() else { return };
+    let Some(done) = active().take() else { return };
     let _ = std::io::stdout().flush();
-    for (stream, channel) in done.streams.iter().enumerate() {
-        if let Some(c) = channel.map(|i| &done.channels[i]) {
-            sys::restore(stream, &c.file);
-        }
-    }
-    let written = done.channels.iter_mut().all(Channel::flush);
+    restore();
+    let written = flush(FINISH_WAIT);
     // Another thread may still be printing through a handle it read before: the pipes stay open to the process end.
     std::mem::forget(done);
     if !written {
@@ -168,31 +166,61 @@ pub fn child_stderr() -> Stdio {
     file.map_or_else(Stdio::inherit, Stdio::from)
 }
 
-/// For the signal handler: direct streams again, and up to 0.2 s for the lines under way. Async-signal-safe.
-#[cfg(unix)]
-pub fn restore_in_signal() {
-    if !sys::restore_all() {
-        return;
+/// Gives the streams their files back; false when they already have them.
+fn restore() -> bool {
+    let mut any = false;
+    for (stream, file) in FILES.iter().enumerate() {
+        let file = file.swap(NONE, Ordering::AcqRel);
+        any |= file != NONE && sys::point(stream, file);
     }
-    for _ in 0..10 {
-        // SAFETY: `nanosleep` is async-signal-safe and gets a valid interval.
-        unsafe { libc::nanosleep(&libc::timespec { tv_sec: 0, tv_nsec: 20_000_000 }, std::ptr::null_mut()) };
-        if PENDING.load(Ordering::Acquire) == 0 {
-            break;
+    any
+}
+
+/// Whether every line printed before is written within `limit`; the streams keep their pipes. Async-signal-safe on Unix.
+pub fn flush(limit: Duration) -> bool {
+    let pipes = [PIPES[0].load(Ordering::Acquire), PIPES[1].load(Ordering::Acquire)];
+    for (stream, &pipe) in pipes.iter().enumerate() {
+        if pipe == NONE || (stream == 1 && pipe == pipes[0]) {
+            continue;
         }
+        SENT.fetch_add(1, Ordering::AcqRel);
+        if !sys::mark(pipe) {
+            SENT.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+    }
+    let sent = SENT.load(Ordering::Acquire);
+    let end = Instant::now() + limit;
+    while FLUSHED.load(Ordering::Acquire) < sent {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// [`flush`] for a panic or a hang report, after which the process may end without [`finish`].
+pub fn flush_report() {
+    flush(CRASH_WAIT);
+}
+
+/// For the crash handlers: direct streams again, once every line printed before is written. Async-signal-safe on Unix.
+pub fn crash() {
+    if restore() {
+        flush(CRASH_WAIT);
     }
 }
 
 #[cfg(unix)]
 mod sys {
     use std::fs::File;
-    use std::io::PipeWriter;
     use std::os::fd::{AsFd, AsRawFd};
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicI32, Ordering};
 
-    /// The file descriptor behind each redirected stream, for the signal handler; -1: direct.
-    static FILES: [AtomicI32; 2] = [AtomicI32::new(-1), AtomicI32::new(-1)];
+    pub fn raw(handle: &impl AsRawFd) -> isize {
+        handle.as_raw_fd() as isize
+    }
 
     pub fn regular_file(stream: usize) -> Option<File> {
         let fd = if stream == 0 { std::io::stdout().as_fd().try_clone_to_owned() } else { std::io::stderr().as_fd().try_clone_to_owned() };
@@ -204,41 +232,33 @@ mod sys {
         matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
     }
 
-    fn point(stream: usize, fd: i32) -> bool {
+    pub fn point(stream: usize, fd: isize) -> bool {
         // SAFETY: both descriptors are open; `dup2` replaces the stream's atomically.
-        unsafe { libc::dup2(fd, stream as i32 + 1) >= 0 }
+        unsafe { libc::dup2(fd as i32, stream as i32 + 1) >= 0 }
     }
 
-    pub fn set(stream: usize, pipe: &PipeWriter, file: &File) -> bool {
-        let set = point(stream, pipe.as_raw_fd());
-        if set {
-            FILES[stream].store(file.as_raw_fd(), Ordering::Release);
+    /// Sends the mark unless the pipe stays full (its reader is gone or stuck).
+    pub fn mark(pipe: isize) -> bool {
+        let mut ready = libc::pollfd { fd: pipe as i32, events: libc::POLLOUT, revents: 0 };
+        // SAFETY: the pipe stays open to the process end, the buffers are valid; both calls are async-signal-safe.
+        unsafe {
+            libc::poll(&mut ready, 1, super::CRASH_WAIT.as_millis() as i32) == 1
+                && libc::write(pipe as i32, super::MARK.as_ptr().cast(), super::MARK.len()) == super::MARK.len() as isize
         }
-        set
-    }
-
-    pub fn restore(stream: usize, file: &File) {
-        FILES[stream].store(-1, Ordering::Release);
-        point(stream, file.as_raw_fd());
-    }
-
-    pub fn restore_all() -> bool {
-        let mut any = false;
-        for (stream, file) in FILES.iter().enumerate() {
-            let fd = file.swap(-1, Ordering::AcqRel);
-            any |= fd >= 0 && point(stream, fd);
-        }
-        any
     }
 }
 
 #[cfg(windows)]
 mod sys {
     use std::fs::File;
-    use std::io::PipeWriter;
-    use std::os::windows::io::{AsHandle, AsRawHandle, RawHandle};
+    use std::io::Write;
+    use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType};
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+
+    pub fn raw(handle: &impl AsRawHandle) -> isize {
+        handle.as_raw_handle() as isize
+    }
 
     pub fn regular_file(stream: usize) -> Option<File> {
         let handle = if stream == 0 { std::io::stdout().as_handle().try_clone_to_owned() } else { std::io::stderr().as_handle().try_clone_to_owned() };
@@ -259,17 +279,19 @@ mod sys {
         id(a).is_some_and(|a| Some(a) == id(b))
     }
 
-    fn point(stream: usize, handle: RawHandle) -> bool {
+    pub fn point(stream: usize, handle: isize) -> bool {
         // SAFETY: the handle stays open to the process end (`finish` keeps file and pipe).
         unsafe { SetStdHandle(if stream == 0 { STD_OUTPUT_HANDLE } else { STD_ERROR_HANDLE }, handle as _) != 0 }
     }
 
-    pub fn set(stream: usize, pipe: &PipeWriter, _file: &File) -> bool {
-        point(stream, pipe.as_raw_handle())
-    }
-
-    pub fn restore(stream: usize, file: &File) {
-        point(stream, file.as_raw_handle());
+    /// Sends the mark from a thread of its own: a write to a full pipe waits without limit.
+    pub fn mark(pipe: isize) -> bool {
+        let send = move || {
+            // SAFETY: the pipe stays open to the process end and `ManuallyDrop` leaves it open.
+            let mut pipe = std::mem::ManuallyDrop::new(unsafe { File::from_raw_handle(pipe as _) });
+            let _ = pipe.write_all(super::MARK);
+        };
+        std::thread::Builder::new().name("log-mark".into()).spawn(send).is_ok()
     }
 }
 
@@ -296,7 +318,8 @@ mod tests {
         let (reader, mut pipe) = std::io::pipe().unwrap();
         let (gate, closed) = mpsc::channel();
         let file = Arc::new(Mutex::new(Vec::new()));
-        let flushed = pump(reader, Stuck(file.clone(), closed)).unwrap();
+        static FLUSHED: AtomicUsize = AtomicUsize::new(0);
+        pump(reader, Stuck(file.clone(), closed), &FLUSHED).unwrap();
         let line = [b'x'; 1024];
         let mut all = Vec::new();
         for _ in 0..1024 {
@@ -308,32 +331,35 @@ mod tests {
         pipe.write_all(b"no line end").unwrap();
         pipe.write_all(MARK).unwrap();
         assert!(file.lock().unwrap().is_empty());
-        assert!(flushed.try_recv().is_err());
+        assert_eq!(FLUSHED.load(Ordering::Acquire), 0);
         drop(gate);
-        flushed.recv_timeout(Duration::from_secs(20)).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while FLUSHED.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         all.extend_from_slice(b"no line end");
         assert!(*file.lock().unwrap() == all);
     }
 
-    #[test]
-    fn a_process_keeps_every_line_in_order_to_its_end() {
-        const CHILD: &str = "D2R_ASYNC_OUTPUT_TEST_CHILD";
-        const NAME: &str = "diag::async_output::tests::a_process_keeps_every_line_in_order_to_its_end";
-        if std::env::var_os(CHILD).is_some() {
-            start();
-            assert!(active().as_ref().is_some_and(|a| a.channels.len() == 1 && a.streams == [Some(0), Some(0)]));
-            for i in 0..2000 {
-                let _ = writeln!(std::io::stdout(), "\nline {} out", 2 * i);
-                let _ = writeln!(std::io::stderr(), "line {} err", 2 * i + 1);
-            }
-            finish();
-            let _ = writeln!(std::io::stderr(), "line 4000 direct");
-            std::process::exit(0);
+    const CHILD: &str = "D2R_ASYNC_OUTPUT_TEST_CHILD";
+
+    /// The child of a test: asynchronous output and 4000 lines on both streams in turn.
+    fn print_lines() {
+        start();
+        assert!(active().as_ref().is_some_and(|a| a.channels.len() == 1 && a.streams == [Some(0), Some(0)]));
+        for i in 0..2000 {
+            let _ = writeln!(std::io::stdout(), "\nline {} out", 2 * i);
+            let _ = writeln!(std::io::stderr(), "line {} err", 2 * i + 1);
         }
-        let path = std::env::temp_dir().join(format!("d2r-async-output-{}.log", std::process::id()));
+    }
+
+    /// Runs the test `name` as a child with one file for both streams: its end, the numbers of its lines, its output.
+    fn child(name: &str) -> (std::process::ExitStatus, Vec<usize>, String) {
+        let path = std::env::temp_dir().join(format!("d2r-async-output-{name}-{}.log", std::process::id()));
         let file = File::create(&path).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", NAME, "--nocapture"])
+            .args(["--exact", &format!("diag::async_output::tests::{name}"), "--nocapture"])
             .env(CHILD, "1")
             .stdout(file.try_clone().unwrap())
             .stderr(file)
@@ -341,9 +367,36 @@ mod tests {
             .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert!(status.success(), "{text}");
-        let seen: Vec<usize> = text.lines().filter_map(|l| l.strip_prefix("line ")?.split(' ').next()?.parse().ok()).collect();
-        assert_eq!(seen, (0..=4000).collect::<Vec<_>>());
         assert!(!text.contains('\0'));
+        let seen = text.lines().filter_map(|l| l.strip_prefix("line ")?.split(' ').next()?.parse().ok()).collect();
+        (status, seen, text)
+    }
+
+    #[test]
+    fn a_process_keeps_every_line_in_order_to_its_end() {
+        if std::env::var_os(CHILD).is_some() {
+            print_lines();
+            finish();
+            let _ = writeln!(std::io::stderr(), "line 4000 direct");
+            std::process::exit(0);
+        }
+        let (status, seen, text) = child("a_process_keeps_every_line_in_order_to_its_end");
+        assert!(status.success(), "{text}");
+        assert_eq!(seen, (0..=4000).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_hard_fault_keeps_every_line_before_its_report() {
+        if std::env::var_os(CHILD).is_some() {
+            crate::diag::os_crash::install();
+            print_lines();
+            // SAFETY: none; the write to an unmapped page is the fault under test.
+            unsafe { std::ptr::write_volatile(std::hint::black_box(8usize) as *mut u32, 1) };
+            std::process::exit(0);
+        }
+        let (status, seen, text) = child("a_hard_fault_keeps_every_line_before_its_report");
+        assert!(!status.success(), "{text}");
+        assert_eq!(seen, (0..4000).collect::<Vec<_>>());
+        assert!(text.find("d2r-client fatal ") > text.find("line 3999 "), "{text}");
     }
 }

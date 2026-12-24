@@ -180,7 +180,7 @@ mod platform {
             let (act, area, screen_id, tag) = breadcrumbs::shadow_fields();
             let payload = format_signal_payload(sig, signal_name(sig), act, area, screen_id, tag);
             let bytes = payload.as_bytes();
-            crate::diag::async_output::restore_in_signal();
+            crate::diag::async_output::crash();
             write_all_fd(libc::STDERR_FILENO, bytes);
             if let Some(path_bytes) = crash::signal_crash_path_bytes() {
                 if path_bytes.last() == Some(&0) {
@@ -281,7 +281,9 @@ mod platform {
         } else {
             format!("SEH UNKNOWN (null exception pointers) tid={tid}")
         };
+        crate::diag::async_output::crash();
         let _ = crash::write_crash_report(Some("seh"), &headline, None, false);
+        eprintln!("d2r-client fatal {headline}");
         EXCEPTION_CONTINUE_SEARCH
     }
 
