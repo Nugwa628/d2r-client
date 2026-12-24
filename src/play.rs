@@ -9215,6 +9215,11 @@ impl Network {
                     } else {
                         Vec::new()
                     };
+                    let origin_xz = monsters.get(d2_gs::monsters::ServerUnitId(m.monster)).and_then(|u| {
+                        let tiles = d2r_render::world_host::generated::with_plan(|plan| plan.origin_tiles)?;
+                        let act = crate::world_feed::ground_hd([f32::from(u.position.x), f32::from(u.position.y)]);
+                        Some(d2r_render::object_pick::actors::act_to_plan_hd(act, tiles))
+                    });
                     d2r_render::map_particles::castapi::trap::push_monster_projectile(
                         d2r_render::map_particles::castapi::trap::MonsterProjectile {
                             monster: m.monster,
@@ -9223,6 +9228,7 @@ impl Network {
                             target: m.target,
                             aim_delta_xz: m.aim_delta.map(hd),
                             foes,
+                            origin_xz,
                         },
                     );
                 }
