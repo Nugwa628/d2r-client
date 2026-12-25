@@ -6201,7 +6201,8 @@ impl App {
         let extra_fill = ui.panel.fills().map(|fills| fills.stored);
         let extra_char_level = ui.snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied();
         let extra_summary = if side_page_open {
-            let extra_viewer = item_stat_lines::StatViewer::with_attributes(extra_char_level, &ui.snapshot.hud.attributes);
+            let extra_viewer = item_stat_lines::StatViewer::with_attributes(extra_char_level, &ui.snapshot.hud.attributes)
+                .with_totals(&ui.snapshot.stat_totals);
             build_extra_page_summary_with_viewer(
                 extra_items.as_ref(),
                 ui.inv_tabs.summary_mode(),
@@ -7840,6 +7841,7 @@ impl App {
                     item_stat_lines::StatViewer::from_level(char_level)
                 } else {
                     item_stat_lines::StatViewer::with_attributes(char_level, &ui.snapshot.hud.attributes)
+                        .with_totals(&ui.snapshot.stat_totals)
                 };
                 let mut lines = build_item_tooltip_lines_with_viewer(
                     item,
@@ -7976,7 +7978,8 @@ impl App {
                     if equipped_hdr.is_none() {
                         MISSING_ONCE.call_once(|| u.assets.missing.borrow_mut().push("item compare tooltip: ui.json currentEquip unresolved".into()));
                     }
-                    let hero_viewer = item_stat_lines::StatViewer::with_attributes(hero_level, &ui.snapshot.hud.attributes);
+                    let hero_viewer = item_stat_lines::StatViewer::with_attributes(hero_level, &ui.snapshot.hud.attributes)
+                        .with_totals(&ui.snapshot.stat_totals);
                     let cards: Vec<item_tooltip::Card<'_>> = compare_targets
                         .iter()
                         .map(|eq_item| {
