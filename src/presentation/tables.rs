@@ -311,6 +311,11 @@ impl Tables {
         self.item_body_locs.insert(code.to_string(), locs);
     }
 
+    #[doc(hidden)]
+    pub fn insert_item_types_for_test(&mut self, code: &str, chain: Vec<String>) {
+        self.item_type_chains.insert(code.to_string(), chain);
+    }
+
     /// The stat's raw value is fixed point (itemstatcost `ValShift` above 0).
     pub fn stat_is_shifted(&self, id: u16) -> bool {
         self.shifted_stats.contains(&id)

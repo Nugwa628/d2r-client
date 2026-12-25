@@ -838,6 +838,8 @@ pub struct LiveItems {
     /// When each item entered a hand (right or left arm) of its holder, from the same counter as
     /// `arrival_seq`; [`LiveItems::hand_arrival`].
     hand_arrivals: HashMap<u32, u64>,
+    /// Last wire `component` byte for items currently in a hand (right or left arm).
+    hand_components: HashMap<u32, u8>,
     /// When each item entered any equipped body location (1..=10), from `arrival_seq`; [`LiveItems::equip_arrival`].
     equip_arrivals: HashMap<u32, u64>,
     view: Option<(u64, Arc<InventoryView>)>,
@@ -909,6 +911,7 @@ impl LiveItems {
             own_gold_drops: Vec::new(),
             arrival_seq: 0,
             hand_arrivals: HashMap::new(),
+            hand_components: HashMap::new(),
             equip_arrivals: HashMap::new(),
             view: None,
             belt_view: None,
@@ -1045,6 +1048,10 @@ impl LiveItems {
         self.hand_arrivals.get(&id).copied()
     }
 
+    pub fn hand_component(&self, id: u32) -> Option<u8> {
+        self.hand_components.get(&id).copied()
+    }
+
     /// Session sequence number for the item's arrival in its current body location (1..=10), or `None` when not worn.
     pub fn equip_arrival(&self, id: u32) -> Option<u64> {
         self.equip_arrivals.get(&id).copied()
@@ -1118,10 +1125,12 @@ impl LiveItems {
                 self.hand_arrivals.insert(item.id, self.arrival_seq);
             } else {
                 self.hand_arrivals.remove(&item.id);
+                self.hand_components.remove(&item.id);
             }
         } else {
             self.equip_arrivals.remove(&item.id);
             self.hand_arrivals.remove(&item.id);
+            self.hand_components.remove(&item.id);
         }
         self.items.insert(item.id, item);
         self.revision += 1;
@@ -1635,16 +1644,22 @@ impl LiveItems {
                 self.equip_arrivals.insert(id, self.arrival_seq);
                 if matches!(loc, 4 | 5) {
                     self.hand_arrivals.insert(id, self.arrival_seq);
+                    self.hand_components.insert(id, packet.component);
                 } else {
                     self.hand_arrivals.remove(&id);
+                    self.hand_components.remove(&id);
                 }
-            } else if matches!(loc, 4 | 5) && !self.hand_arrivals.contains_key(&id) {
-                self.arrival_seq += 1;
-                self.hand_arrivals.insert(id, self.arrival_seq);
+            } else if matches!(loc, 4 | 5) {
+                if !self.hand_arrivals.contains_key(&id) {
+                    self.arrival_seq += 1;
+                    self.hand_arrivals.insert(id, self.arrival_seq);
+                }
+                self.hand_components.insert(id, packet.component);
             }
         } else {
             self.equip_arrivals.remove(&id);
             self.hand_arrivals.remove(&id);
+            self.hand_components.remove(&id);
         }
         if matches!(place, Place::Ground { .. }) && std::env::var_os("D2R_GROUND_9C_LOG").is_some_and(|v| v == "1") {
             eprintln!(
@@ -1700,6 +1715,7 @@ impl LiveItems {
                 moved.place = Place::Cursor;
                 self.equip_arrivals.remove(&d);
                 self.hand_arrivals.remove(&d);
+                self.hand_components.remove(&d);
                 moved.last_action = packet.action;
                 let (spawn, code) = (moved.spawn, moved.code.clone());
                 if let Some(kind) = transition_kind(packet.action, Some(Place::Equipped(other)), Place::Cursor) {
@@ -1769,9 +1785,40 @@ impl LiveItems {
         }
         let Some(item) = self.items.get(&id).filter(|i| self.is_local(i) && matches!(i.place, Place::Equipped(_))) else { return };
         let Some(flags) = item.flags.filter(|f| f.has(ItemFlags::NO_EQUIP) != off) else { return };
+        let Place::Equipped(loc) = item.place else { return };
+        let is_weapon = self.entry(item).is_some_and(|e| e.is_type("weap"));
         if let Some(item) = self.items.get_mut(&id) {
             item.flags = Some(ItemFlags(flags.0 ^ ItemFlags::NO_EQUIP));
             self.revision += 1;
+        }
+        if is_weapon && matches!(loc, 4 | 5) {
+            const COMPONENT_DUAL_WIELD: u8 = 6;
+            let other_loc = if loc == 4 { 5 } else { 4 };
+            let other_weapon = self.items.values().find(|i| {
+                self.is_local(i)
+                    && i.place == Place::Equipped(other_loc)
+                    && self.entry(i).is_some_and(|e| e.is_type("weap") && !e.is_type("tpot"))
+                    && i.flags.is_some_and(|f| f.has(ItemFlags::IDENTIFIED) && !f.has(ItemFlags::BROKEN) && !f.has(ItemFlags::NO_EQUIP))
+            }).map(|i| i.id);
+            if off {
+                // Disabling a hand weapon promotes the other enabled arm weapon to primary.
+                self.hand_components.remove(&id);
+                if let Some(other) = other_weapon {
+                    self.hand_components.insert(other, other_loc);
+                }
+            } else {
+                self.arrival_seq += 1;
+                self.hand_arrivals.insert(id, self.arrival_seq);
+                if let Some(other) = other_weapon {
+                    // An enabled weapon in the other hand keeps primary, so the re-enabled weapon becomes secondary.
+                    if self.hand_components.get(&other) == Some(&COMPONENT_DUAL_WIELD) {
+                        self.hand_components.insert(other, other_loc);
+                    }
+                    self.hand_components.insert(id, COMPONENT_DUAL_WIELD);
+                } else {
+                    self.hand_components.insert(id, loc);
+                }
+            }
         }
     }
 
@@ -1807,6 +1854,7 @@ impl LiveItems {
             self.held_drops.remove(&id);
             self.equip_arrivals.remove(&id);
             self.hand_arrivals.remove(&id);
+            self.hand_components.remove(&id);
             self.transitions.push(ItemTransition {
                 id,
                 spawn: item.spawn,
@@ -1939,6 +1987,7 @@ impl LiveItems {
         self.held_drops.clear();
         self.equip_arrivals.clear();
         self.hand_arrivals.clear();
+        self.hand_components.clear();
         self.spilled.clear();
         self.bag_removals.clear();
         self.socket_refresh = None;
@@ -2003,10 +2052,12 @@ impl LiveItems {
                 self.hand_arrivals.insert(id, self.arrival_seq);
             } else {
                 self.hand_arrivals.remove(&id);
+                self.hand_components.remove(&id);
             }
         } else {
             self.equip_arrivals.remove(&id);
             self.hand_arrivals.remove(&id);
+            self.hand_components.remove(&id);
         }
         self.revision += 1;
     }

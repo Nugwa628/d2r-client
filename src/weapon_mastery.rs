@@ -458,6 +458,7 @@ pub(crate) mod tests {
             names: WireNames::Magic { prefix: 0, suffix: 0 },
             tail,
             types: Some(Types { weapon: true, ..Types::default() }),
+            secondary_weapon: false,
         }
     }
 

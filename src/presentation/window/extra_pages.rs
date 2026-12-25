@@ -183,6 +183,37 @@ pub(super) fn ctrl_click_fit(handle: &PlayerPagesHandle, tabs: &InventoryTabs, c
     }
 }
 
+/// Validates a cursor drop onto an extra page without sending it, returning `(page, x, y)` for deferred placement.
+pub(super) fn plan_put(
+    handle: &PlayerPagesHandle,
+    tabs: &InventoryTabs,
+    contents: &PageItems,
+    click: PageClick,
+    ctrl: bool,
+    size: Option<[u8; 2]>,
+) -> Result<(u8, u8, u8), Idle> {
+    if !handle.is_accepted() {
+        return Err(Idle::NotAccepted);
+    }
+    if ctrl && let Some(size) = size {
+        let Tab::Page(page) = tabs.active() else { return Err(Idle::BackpackActive) };
+        let Some(layout) = tabs.page(page) else { return Err(Idle::UnknownPage) };
+        if contents.page != page {
+            return Err(Idle::UnknownPage);
+        }
+        let (x, y) = first_free(layout, contents, size).ok_or(Idle::NoFit)?;
+        return Ok((page, x, y));
+    }
+    let Some(layout) = handle.pages().into_iter().find(|p| p.page == click.page) else { return Err(Idle::UnknownPage) };
+    if contents.page != click.page {
+        return Err(Idle::UnknownPage);
+    }
+    if !layout.visible().contains(click.x, click.y) {
+        return Err(Idle::OutsideGrid);
+    }
+    Ok((click.page, click.x, click.y))
+}
+
 /// The first cell (rows top to bottom, columns left to right) where a `size` item fits the page's lease, in storage coordinates.
 pub(super) fn first_free(layout: &ExtraPageLayout, contents: &PageItems, size: [u8; 2]) -> Option<(u8, u8)> {
     let lease = layout.visible();

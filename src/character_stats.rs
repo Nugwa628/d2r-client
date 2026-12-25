@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use d2r_ui::character_panel::resistance_sources::{Layer, OpRules, Sources, StatValue, VitalRates};
 
-use crate::resistance_items::{item_layer, listed_stats, Held, ItemRules};
+use crate::resistance_items::{item_layer, item_layer_with_unit, listed_stats, Held, ItemRules};
 use crate::skill_requirements::class_ids;
 
 pub const STATES: &str = "data/global/excel/states.txt";
@@ -626,7 +626,7 @@ pub fn vital_maxima(
         }
         let sources = Sources {
             base: Layer::Known(base.to_vec()),
-            items: item_layer(held, rules, level, &|id| inputs.contains(&id)),
+            items: item_layer_with_unit(base, states, held, rules, level, &|id| inputs.contains(&id)),
             states: Layer::Known(states.to_vec()),
             level,
         };
@@ -683,10 +683,13 @@ pub fn totals(
         }
     }) {
         let inputs = ops.inputs(stat);
+        if inputs.iter().any(|s| hidden.contains(s)) {
+            continue;
+        }
         let relevant = |id: u16| inputs.contains(&id);
         let sources = Sources {
             base: Layer::Known(base.to_vec()),
-            items: item_layer(held, rules, level, &relevant),
+            items: item_layer_with_unit(base, states, held, rules, level, &relevant),
             states: Layer::Known(states.to_vec()),
             level,
         };

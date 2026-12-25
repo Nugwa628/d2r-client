@@ -871,11 +871,19 @@ pub fn damage_range(
     let local_stat = |id| LOCAL.contains(&id) || (throwing && THROW_STATS.contains(&id));
     let groups = item_groups(held, items, level, &local_stat, &|h: &Held| is_arm(h))?;
     let mut weapon: Option<(&Held, &[StatValue])> = None;
+    let mut has_secondary_weapon = false;
     let mut others: Vec<&[StatValue]> = Vec::new();
     for (h, v) in &groups {
         if is_arm(h) && is_weapon(h)? {
+            if h.secondary_weapon {
+                if has_secondary_weapon {
+                    return Err("two secondary arm weapons".into());
+                }
+                has_secondary_weapon = true;
+                continue;
+            }
             if weapon.replace((*h, v.as_slice())).is_some() {
-                return Err("two arm weapons: dual wield not ported".into());
+                return Err("two arm weapons: primary hand not selected".into());
             }
         } else {
             others.push(v.as_slice());
@@ -885,8 +893,11 @@ pub fn damage_range(
     for h in held.iter().filter(|h| is_arm(h)) {
         arm_weapons += usize::from(is_weapon(h)?);
     }
-    if arm_weapons != usize::from(weapon.is_some()) {
+    if arm_weapons != usize::from(weapon.is_some()) + usize::from(has_secondary_weapon) {
         return Err("an arm weapon that does not merge (broken, requirements, unidentified): its use is not ported".into());
+    }
+    if throwing && has_secondary_weapon {
+        return Err("Throw: dual-wield throwing hand is unconfirmed".into());
     }
     if let Some(s) = skill_row {
         // skills.txt `itypea*` / `etypea*`: the item types the skill can be used with (module note).
@@ -918,10 +929,14 @@ pub fn damage_range(
         }
         None => None,
     };
-    let two = match row {
-        Some(r) if r.two_handed => true,
-        Some(r) if r.one_or_two => class.ok_or("1or2handed weapon: class unknown")? == BARBARIAN,
-        _ => false,
+    let two = if has_secondary_weapon {
+        false
+    } else {
+        match row {
+            Some(r) if r.two_handed => true,
+            Some(r) if r.one_or_two => class.ok_or("1or2handed weapon: class unknown")? == BARBARIAN,
+            _ => false,
+        }
     };
     // Hidden passive inputs (nosend states, masteries) make the value unknown.
     let mut inputs = vec![STRENGTH, DEXTERITY, DAMAGEPERCENT, ITEM_NORMALDAMAGE, POISONMINDAM, POISONMAXDAM, POISONLENGTH, POISON_COUNT];
@@ -1234,6 +1249,7 @@ mod tests {
             names: WireNames::Magic { prefix: 0, suffix: 0 },
             tail,
             types: Some(Types { weapon, ..Types::default() }),
+            secondary_weapon: false,
         }
     }
 
@@ -1753,5 +1769,66 @@ abyss\t5\t\t
         .unwrap()
         .unwrap();
         assert_eq!(range, [220, 440]);
+    }
+
+    #[test]
+    fn dual_wield_uses_primary_weapon_one_handed_and_keeps_secondary_attributes() {
+        use crate::live_items::InstanceTail;
+        use crate::resistance_items::Types;
+        use d2_items::item_stats::{ItemStat, ItemStats, StatList, StatListKind};
+        use d2_items::items::{ItemFlags, ItemQuality, ItemTail, StatLists};
+        use d2r_assets::item_catalog::{WireNames, WireRow};
+
+        let isc = "Stat\t*ID\tValShift\tfMin\tMinAccr\tdamagerelated\top\top param\top base\top stat1\top stat2\top stat3\n\
+                   strength\t0\t0\t1\t1\t0\t\t\t\t\t\t\n\
+                   dexterity\t2\t0\t1\t1\t0\t\t\t\t\t\t\n\
+                   item_maxdamage_percent\t17\t0\t\t\t1\t13\t\t\tmaxdamage\tsecondary_maxdamage\titem_throw_maxdamage\n\
+                   item_mindamage_percent\t18\t0\t\t\t1\t13\t\t\tmindamage\tsecondary_mindamage\titem_throw_mindamage\n\
+                   mindamage\t21\t0\t\t\t1\t\t\t\t\t\t\n\
+                   maxdamage\t22\t0\t\t\t1\t\t\t\t\t\t\n\
+                   secondary_mindamage\t23\t0\t\t\t1\t\t\t\t\t\t\n\
+                   secondary_maxdamage\t24\t0\t\t\t1\t\t\t\t\t\t\n\
+                   firemindam\t48\t0\t\t\t1\t\t\t\t\t\t\n\
+                   firemaxdam\t49\t0\t\t\t1\t\t\t\t\t\t\n";
+        let weapons = "code\tmindam\tmaxdam\t2handmindam\t2handmaxdam\tStrBonus\tDexBonus\t2handed\t1or2handed\n\
+                       bsw\t10\t20\t30\t40\t100\t0\t1\t1\n";
+        let rules = DamageRules::parse(isc, weapons).unwrap();
+        let ops = OpRules::parse_for(isc, |_| true).unwrap();
+        let items = ItemRules::parse(isc, |_| None);
+        let sv = |stat: u16, value: i32| StatValue { stat, param: 0, value };
+        let make_tail = |vals: Vec<(u16, i64)>| InstanceTail::Decoded {
+            item_level: 30,
+            sockets_filled: 0,
+            tail: ItemTail { stat_lists: StatLists::Present, ..ItemTail::default() },
+            stats: ItemStats {
+                lists: vec![StatList {
+                    kind: StatListKind::Base,
+                    stats: vals.into_iter().map(|(id, value)| ItemStat { id, param: 0, value, val_shift: 0 }).collect(),
+                    complete: true,
+                }],
+                stop: None,
+                end_bit: Some(100),
+                trailing_bits: Some(2),
+            },
+        };
+        let make_held = |id: u32, slot: u8, secondary_weapon: bool, tail| Held {
+            id,
+            code: Some("bsw"),
+            place: Place::Equipped(slot),
+            flags: Some(ItemFlags(ItemFlags::IDENTIFIED)),
+            quality: Some(ItemQuality::Magic),
+            row: WireRow::NotDecoded,
+            names: WireNames::Magic { prefix: 0, suffix: 0 },
+            tail,
+            types: Some(Types { weapon: true, ..Types::default() }),
+            secondary_weapon,
+        };
+        let base = [sv(0, 100), sv(2, 20), sv(12, 30)];
+        let primary = make_tail(vec![(21, 5), (22, 5)]);
+        let secondary = make_tail(vec![(0, 100), (21, 50), (22, 50), (48, 30), (49, 40)]);
+        let gear = [make_held(1, 4, false, &primary), make_held(2, 5, true, &secondary)];
+        // Dual-wielding two 1or2handed swords uses primary 1H base + primary flat scaled by combined Str; secondary damage is excluded.
+        let got = damage_range(None, &rules, ATTACK, SkillLevel::Exact(1), None, Some(BARBARIAN), &base, &[], &gear, &items, &ops, Some(30), &BTreeSet::new(), &|_, _| Some(false));
+        assert_eq!(got, Ok([45, 75]));
     }
 }

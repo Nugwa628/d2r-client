@@ -91,6 +91,8 @@ pub struct Held<'a> {
     pub tail: &'a InstanceTail,
     /// `None`: no catalog row for the code.
     pub types: Option<Types>,
+    /// Secondary arm weapon when dual-wielding (`NO_CALC_BONUS`: `damagerelated` stats do not merge).
+    pub secondary_weapon: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -172,6 +174,8 @@ pub struct ItemRules {
     stat_ids_lower: Arc<HashMap<String, u16>>,
     /// Every stat a gems.txt mod can write (explicit and implicit targets), for the Advanced Stats candidates.
     gem_stats: BTreeSet<u16>,
+    /// itemstatcost.txt stats with `damagerelated = 1` (excluded on a dual-wield secondary weapon).
+    damage_related: BTreeSet<u16>,
 }
 
 impl Default for ItemRules {
@@ -193,6 +197,7 @@ impl Default for ItemRules {
             stats: HashMap::new(),
             stat_ids_lower: Arc::new(HashMap::new()),
             gem_stats: BTreeSet::new(),
+            damage_related: BTreeSet::new(),
         }
     }
 }
@@ -235,9 +240,10 @@ impl ItemRules {
     /// From the installed tables; `read(path)` gives a table's text. `itemstatcost` is the text the feed read.
     pub fn parse(itemstatcost: &str, read: impl Fn(&str) -> Option<String>) -> Self {
         let stats = stat_names(itemstatcost);
+        let damage_related = damage_related_stats(itemstatcost);
         let stat_ids_lower = Arc::new(stats.iter().map(|(name, &(id, _))| (name.to_ascii_lowercase(), id)).collect());
         let ops = OpRules::parse_for(itemstatcost, |_| true).unwrap_or_default();
-        let mut rules = ItemRules { stats, stat_ids_lower, ops, ..Self::default() };
+        let mut rules = ItemRules { stats, stat_ids_lower, ops, damage_related, ..Self::default() };
         let texts: Vec<Option<String>> = TABLES.iter().map(|p| read(p)).collect();
         let table = |i: usize| texts[i].as_deref().map(Tsv::parse).ok_or_else(|| format!("{} not read", TABLES[i]));
         rules.bases = (|| -> Result<HashMap<String, BaseRow>, String> {
@@ -584,6 +590,24 @@ fn stat_names(itemstatcost: &str) -> HashMap<String, (u16, u8)> {
         .collect()
 }
 
+fn damage_related_stats(itemstatcost: &str) -> BTreeSet<u16> {
+    let t = Tsv::parse(itemstatcost);
+    let Ok(dmg) = t.col("damagerelated") else { return BTreeSet::new() };
+    let id_col = t.col("*ID").or_else(|_| t.col("ID")).ok();
+    t.records()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            if num(r, dmg).ok()? == 0 {
+                return None;
+            }
+            match id_col.map(|c| cell(r, c)) {
+                Some(v) if !v.is_empty() => v.parse().ok(),
+                _ => u16::try_from(idx).ok(),
+            }
+        })
+        .collect()
+}
+
 /// Counted equipped set items by set name (module note): the mask bits, or why they are unknown.
 fn set_masks(held: &[Held], rules: &ItemRules) -> Result<BTreeMap<String, u8>, String> {
     let mut masks = BTreeMap::new();
@@ -794,7 +818,12 @@ pub fn item_groups<'h, 'a>(
     for h in held.iter().filter(merges) {
         match (active(h, rules, level), contribution(h, held, rules, &masks, relevant)) {
             (Ok(false), _) => {}
-            (Ok(true), Ok(v)) => out.push((h, v)),
+            (Ok(true), Ok(mut v)) => {
+                if h.secondary_weapon {
+                    v.retain(|s| !rules.damage_related.contains(&s.stat));
+                }
+                out.push((h, v));
+            }
             (Err(_), Ok(v)) if v.is_empty() && !carries(h) => {}
             (Err(why), _) | (_, Err(why)) => return Err(why),
         }
@@ -805,14 +834,41 @@ pub fn item_groups<'h, 'a>(
 /// The items layer from every own item that can merge, every socket filler (`held`) and the worn sets. `relevant`
 /// names the requested stats (module note).
 pub fn item_layer(held: &[Held], rules: &ItemRules, level: Option<i32>, relevant: &dyn Fn(u16) -> bool) -> Layer {
+    item_layer_with_unit(&[], &[], held, rules, level, relevant)
+}
+
+/// [`item_layer`] with the unit's base and state stats so non-level `op 4` rows can evaluate their `op base`.
+pub fn item_layer_with_unit(
+    base: &[StatValue],
+    states: &[StatValue],
+    held: &[Held],
+    rules: &ItemRules,
+    level: Option<i32>,
+    relevant: &dyn Fn(u16) -> bool,
+) -> Layer {
+    item_layer_depth(base, states, held, rules, level, relevant, 0)
+}
+
+fn item_layer_depth(
+    base: &[StatValue],
+    states: &[StatValue],
+    held: &[Held],
+    rules: &ItemRules,
+    level: Option<i32>,
+    relevant: &dyn Fn(u16) -> bool,
+    depth: u8,
+) -> Layer {
+    use d2r_ui::character_panel::resistance_sources::Sources;
+
     let per_item = |id: u16| {
         rules.ops.stats.get(&id).filter(|op| op.op == 4 && op.targets.iter().all(|t| !ITEM_BASE_STATS.contains(t))).and_then(|op| {
-            op.base.filter(|(base, _)| *base == LEVEL).map(|(_, shift)| (op, shift))
+            op.base.map(|(base_stat, shift)| (op, base_stat, shift))
         })
     };
     let layer = || -> Result<Vec<StatValue>, String> {
         let mut out = set_bonuses(held, rules, relevant)?;
         out.retain(|s| per_item(s.stat).is_none());
+        let mut base_cache: BTreeMap<u16, i32> = BTreeMap::new();
         for (h, stats) in item_groups(held, rules, level, relevant, &|_| false)? {
             let mut sums: BTreeMap<u16, i64> = BTreeMap::new();
             for s in stats {
@@ -823,9 +879,34 @@ pub fn item_layer(held: &[Held], rules: &ItemRules, level: Option<i32>, relevant
                 }
             }
             for (id, sum) in sums {
-                let Some((op, shift)) = per_item(id) else { continue };
-                let level = i64::from(level.ok_or_else(|| format!("item {}: stat {id} needs the character level", h.id))? >> shift);
-                let value = i32::try_from((level.max(0) * sum) >> op.param).map_err(|_| format!("item {}: stat {id} out of range", h.id))?;
+                let Some((op, base_stat, shift)) = per_item(id) else { continue };
+                let op_base = if base_stat == LEVEL {
+                    level.ok_or_else(|| format!("item {}: stat {id} needs the character level", h.id))?
+                } else if let Some(&cached) = base_cache.get(&base_stat) {
+                    cached
+                } else {
+                    if depth >= 4 {
+                        return Err(format!("item {}: stat {id} op base {base_stat} cycle", h.id));
+                    }
+                    let inputs = rules.ops.inputs(base_stat);
+                    let items = item_layer_depth(base, states, held, rules, level, &|s| inputs.contains(&s), depth + 1);
+                    let sources = Sources {
+                        base: Layer::Known(base.to_vec()),
+                        items,
+                        states: Layer::Known(states.to_vec()),
+                        level,
+                    };
+                    let val = sources
+                        .reduce_stats(Some(&rules.ops), &[base_stat])
+                        .get(&base_stat)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| format!("item {}: stat {id} op base {base_stat} unknown", h.id))?;
+                    base_cache.insert(base_stat, val);
+                    val
+                };
+                let scaled = i64::from(op_base >> shift);
+                let value = i32::try_from((scaled.max(0) * sum) >> op.param).map_err(|_| format!("item {}: stat {id} out of range", h.id))?;
                 out.extend(op.targets.iter().filter(|t| relevant(**t)).map(|&stat| StatValue { stat, param: 0, value }));
             }
         }
@@ -928,6 +1009,7 @@ mod tests {
             names: WireNames::Magic { prefix: 0, suffix: 0 },
             tail,
             types: Some(Types::default()),
+            secondary_weapon: false,
         }
     }
 
@@ -1214,5 +1296,28 @@ mod tests {
         let mut off = shield.clone();
         off[0].place = Place::Equipped(12);
         assert_eq!(known(item_layer(&off, &r, Some(10), &relevant)), NONE);
+    }
+
+    #[test]
+    fn non_level_op4_truncates_per_item_and_secondary_weapon_drops_damage_related() {
+        let isc = "Stat\t*ID\tValShift\tdamagerelated\top\top param\top base\top stat1\top stat2\top stat3\n\
+                   strength\t0\t0\t0\t\t\t\t\t\t\n\
+                   tohit\t19\t0\t1\t\t\t\t\t\t\n\
+                   armor_override_percent\t182\t0\t0\t\t\t\t\t\t\n\
+                   item_skill_runemaster\t512\t0\t0\t\t\t\t\t\t\n\
+                   item_rune_runemaster\t514\t0\t0\t4\t5\titem_skill_runemaster\tarmor_override_percent\t\t\n";
+        let r = ItemRules::parse(isc, |_| None);
+        let a = decoded(vec![(StatListKind::Base, vec![stat(512, 1), stat(514, 16)])], 0);
+        let b = decoded(vec![(StatListKind::Base, vec![stat(514, 16)])], 0);
+        let gear = [held(1, "cap", Place::Equipped(1), ID, &a), held(2, "arm", Place::Equipped(3), ID, &b)];
+        // Per-item truncation: (2 * 16) >> 5 = 1 each, while (1 * 16) >> 5 = 0 each (never pooled to (1 * 32) >> 5 = 1).
+        let state = [StatValue { stat: 512, param: 0, value: 1 }];
+        assert_eq!(known(item_layer_with_unit(&[], &state, &gear, &r, Some(99), &|id| id == 182 || id == 514)), [(182, 1), (182, 1)]);
+        assert_eq!(known(item_layer_with_unit(&[], &[], &gear, &r, Some(99), &|id| id == 182 || id == 514)), [(182, 0), (182, 0)]);
+
+        let sec_tail = decoded(vec![(StatListKind::Base, vec![stat(0, 15), stat(19, 80)])], 0);
+        let mut sec = held(3, "swd", Place::Equipped(5), ID, &sec_tail);
+        sec.secondary_weapon = true;
+        assert_eq!(known(item_layer(&[sec], &r, Some(99), &|id| id == 0 || id == 19)), [(0, 15)]);
     }
 }

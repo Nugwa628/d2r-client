@@ -1189,6 +1189,37 @@ struct GroundSample {
     accepted: GroundRouteOffer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingExtraPageMove {
+    item_id: u32,
+    page: u8,
+    x: u8,
+    y: u8,
+}
+
+enum DeferredExtraPageAction {
+    Wait,
+    Send(PendingExtraPageMove),
+    Cancel,
+}
+
+fn step_pending_extra_page_move(
+    pending: PendingExtraPageMove,
+    held_id: Option<u32>,
+    inventory: Option<&super::InventoryView>,
+) -> DeferredExtraPageAction {
+    if held_id == Some(pending.item_id) {
+        return DeferredExtraPageAction::Wait;
+    }
+    let in_bag = held_id.is_none()
+        && inventory.is_some_and(|inv| {
+            inv.items.iter().any(|i| {
+                i.id == pending.item_id && matches!(i.location, d2r_ui::inventory::Location::Bag { .. })
+            })
+        });
+    if in_bag { DeferredExtraPageAction::Send(pending) } else { DeferredExtraPageAction::Cancel }
+}
+
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
@@ -1201,6 +1232,7 @@ struct UiState {
     layout: Option<InventoryLayout>,
     panel: InventoryPanel,
     bag_pick: Option<crate::inventory_actions::BagBirth>,
+    pending_extra_page_move: Option<PendingExtraPageMove>,
     equipment_press: Option<Arc<crate::inventory_actions::EquipmentFrame>>,
     bag_drop_press: crate::inventory_actions::BagDropPress,
     bag_pointer: Option<BagPointer>,
@@ -2880,6 +2912,7 @@ impl UiState {
         self.reset_skill_picker();
         self.reset_panel_pointer = true;
         self.bag_pick = None;
+        self.pending_extra_page_move = None;
         self.equip_pick = None;
         self.ui.quick = Default::default();
         self.item_slot_service_was_open = false;
@@ -3055,6 +3088,7 @@ impl UiState {
             self.panel.forget_press();
             self.panel.clear_local_selection();
             self.bag_pick = None;
+            self.pending_extra_page_move = None;
             self.stash_press = None;
             self.page_carry = None;
             self.stash.set_page(None, false);
@@ -3082,6 +3116,7 @@ impl UiState {
                 self.reset_panel_pointer = true;
                 if rejoin_reset_on() {
                     self.bag_pick = None;
+                    self.pending_extra_page_move = None;
                     self.equip_pick = None;
                     self.ui.quick = Default::default();
                     self.item_slot_service_was_open = false;
@@ -4566,6 +4601,7 @@ impl App {
             layout,
             panel: InventoryPanel::default(),
             bag_pick: None,
+            pending_extra_page_move: None,
             bag_drop_press: Default::default(),
             equipment_press: None,
             bag_pointer: None,
@@ -6206,7 +6242,8 @@ impl App {
         let extra_fill = ui.panel.fills().map(|fills| fills.stored);
         let extra_char_level = ui.snapshot.hud.attributes.get(&u16::from(model::stat::LEVEL)).copied();
         let extra_summary = if side_page_open {
-            let extra_viewer = item_stat_lines::StatViewer::with_attributes(extra_char_level, &ui.snapshot.hud.attributes);
+            let extra_viewer = item_stat_lines::StatViewer::with_attributes(extra_char_level, &ui.snapshot.hud.attributes)
+                .with_totals(&ui.snapshot.stat_totals);
             build_extra_page_summary_with_viewer(
                 extra_items.as_ref(),
                 ui.inv_tabs.summary_mode(),
@@ -7845,6 +7882,7 @@ impl App {
                     item_stat_lines::StatViewer::from_level(char_level)
                 } else {
                     item_stat_lines::StatViewer::with_attributes(char_level, &ui.snapshot.hud.attributes)
+                        .with_totals(&ui.snapshot.stat_totals)
                 };
                 let mut lines = build_item_tooltip_lines_with_viewer(
                     item,
@@ -7981,7 +8019,8 @@ impl App {
                     if equipped_hdr.is_none() {
                         MISSING_ONCE.call_once(|| u.assets.missing.borrow_mut().push("item compare tooltip: ui.json currentEquip unresolved".into()));
                     }
-                    let hero_viewer = item_stat_lines::StatViewer::with_attributes(hero_level, &ui.snapshot.hud.attributes);
+                    let hero_viewer = item_stat_lines::StatViewer::with_attributes(hero_level, &ui.snapshot.hud.attributes)
+                        .with_totals(&ui.snapshot.stat_totals);
                     let cards: Vec<item_tooltip::Card<'_>> = compare_targets
                         .iter()
                         .map(|eq_item| {
@@ -9007,9 +9046,9 @@ impl App {
             sent.push(Action::PickEquipmentItem { item_id, body_loc });
         }
         if !extended && crate::inventory_actions::fast_stash_drop_on()
-            // With the shop open a bag pick goes to the server cursor too, so a drop on the
-            // shop can sell it (`super::vendor` note)
-            && (ui.stash.is_open() || ui.cube.is_open() || ui.trade.ui_flag || ui.vendor.is_open()
+            // Lift charms to the server cursor only while no side extra page is open so extra-page moves stay unlocked.
+            && ((!side_page_open && bag_pick_is_charm(ui.bag_pick, ui.snapshot.inventory.as_deref(), &ui.tables))
+                || ui.stash.is_open() || ui.cube.is_open() || ui.trade.ui_flag || ui.vendor.is_open()
                 || (npc_service_safety_on() && ui.item_slot_open())
                 || (merc_equip_parity_on() && ui.hireling.is_open()))
             && held_id.is_none()
@@ -9247,6 +9286,22 @@ impl App {
             ui.panel.forget_press();
             ui.panel.clear_local_selection();
         }
+        if let Some(pending) = ui.pending_extra_page_move {
+            match step_pending_extra_page_move(pending, held_id, ui.snapshot.inventory.as_deref()) {
+                DeferredExtraPageAction::Wait => {}
+                DeferredExtraPageAction::Send(p) => {
+                    ui.pending_extra_page_move = None;
+                    if let Err(error) = pages_handle.request_move(p.item_id, p.page, p.x, p.y) {
+                        let text = error.to_string();
+                        ui.message_log.push_local(&text, 1);
+                        ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
+                    }
+                }
+                DeferredExtraPageAction::Cancel => {
+                    ui.pending_extra_page_move = None;
+                }
+            }
+        }
         if let Some(event) = side_panel_event {
             match event {
                 d2r_ui::inventory_tabs::SidePanelEvent::Close => {}
@@ -9255,46 +9310,68 @@ impl App {
                 d2r_ui::inventory_tabs::SidePanelEvent::Cell(click) => {
                     let items = extra_items.clone().unwrap_or_else(|| extra_pages::PageItems::empty(click.page));
                     let local_carry = ui.panel.selected_item(&inventory);
-                    let carried_id = held_id.or(local_carry);
-                    let carried_size = held_size
-                        .or_else(|| local_carry.and_then(|id| inventory.items.iter().find(|i| i.id == id).map(|i| i.size)));
-                    let outcome = if let Some(cid) = carried_id {
-                        if item_ctrl && carried_size.is_some() {
-                            extra_pages::ctrl_click_fit(&pages_handle, &ui.inv_tabs, &items, cid, carried_size.unwrap_or([1, 1]))
-                        } else {
-                            extra_pages::left_click(&pages_handle, &items, Some(cid), click)
-                        }
-                    } else if item_ctrl
-                        && let Some(clicked_item) = items.items.iter().find(|i| {
-                            let d2r_ui::inventory::Location::Bag { column, row } = i.location else { return false };
-                            let (w, h) = (i.size[0].max(1), i.size[1].max(1));
-                            click.x >= column && click.x < column.saturating_add(w) && click.y >= row && click.y < row.saturating_add(h)
-                        })
-                        && let Some(inv) = ui.snapshot.inventory.as_deref()
-                        && let Some([bx, by]) = item_hints::bag_cell_for(inv, clicked_item.size, &[], None)
-                    {
-                        match pages_handle.request_move(clicked_item.id, 0, bx, by) {
-                            Ok(seq) => extra_pages::Outcome::Sent(extra_pages::Sent {
-                                seq,
-                                guid: clicked_item.id,
-                                page: 0,
-                                x: bx,
-                                y: by,
-                                kind: extra_pages::SendKind::AutoFit,
-                            }),
-                            Err(err) => extra_pages::Outcome::Failed(err),
+                    // Server bridge_move rejects cursor items; return the cursor item to a free bag cell first, then move it.
+                    if let Some(cid) = held_id {
+                        if let Ok((page, x, y)) = extra_pages::plan_put(&pages_handle, &ui.inv_tabs, &items, click, item_ctrl, held_size) {
+                            let bag_cell = ui
+                                .snapshot
+                                .inventory
+                                .as_deref()
+                                .zip(held_size)
+                                .and_then(|(inv, sz)| item_hints::bag_cell_for(inv, sz, &[], None));
+                            if let Some([bx, by]) = bag_cell {
+                                sent.push(Action::PlaceCursorItem {
+                                    item_id: cid,
+                                    to: d2r_ui::inventory::Location::Bag { column: bx, row: by },
+                                });
+                                ui.pending_extra_page_move = Some(PendingExtraPageMove { item_id: cid, page, x, y });
+                            } else {
+                                let text = "Backpack is full; free a slot to place the cursor item into the extra page.".to_owned();
+                                ui.message_log.push_local(&text, 1);
+                                ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
+                            }
                         }
                     } else {
-                        extra_pages::left_click(&pages_handle, &items, None, click)
-                    };
-                    if matches!(outcome, extra_pages::Outcome::Sent(_)) && local_carry.is_some() {
-                        ui.panel.clear_local_selection();
-                        ui.panel.forget_press();
-                    }
-                    if let extra_pages::Outcome::Failed(error) = outcome {
-                        let text = error.to_string();
-                        ui.message_log.push_local(&text, 1);
-                        ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
+                        let carried_size = local_carry
+                            .and_then(|id| inventory.items.iter().find(|i| i.id == id).map(|i| i.size));
+                        let outcome = if let Some(cid) = local_carry {
+                            if item_ctrl && carried_size.is_some() {
+                                extra_pages::ctrl_click_fit(&pages_handle, &ui.inv_tabs, &items, cid, carried_size.unwrap_or([1, 1]))
+                            } else {
+                                extra_pages::left_click(&pages_handle, &items, Some(cid), click)
+                            }
+                        } else if item_ctrl
+                            && let Some(clicked_item) = items.items.iter().find(|i| {
+                                let d2r_ui::inventory::Location::Bag { column, row } = i.location else { return false };
+                                let (w, h) = (i.size[0].max(1), i.size[1].max(1));
+                                click.x >= column && click.x < column.saturating_add(w) && click.y >= row && click.y < row.saturating_add(h)
+                            })
+                            && let Some(inv) = ui.snapshot.inventory.as_deref()
+                            && let Some([bx, by]) = item_hints::bag_cell_for(inv, clicked_item.size, &[], None)
+                        {
+                            match pages_handle.request_move(clicked_item.id, 0, bx, by) {
+                                Ok(seq) => extra_pages::Outcome::Sent(extra_pages::Sent {
+                                    seq,
+                                    guid: clicked_item.id,
+                                    page: 0,
+                                    x: bx,
+                                    y: by,
+                                    kind: extra_pages::SendKind::AutoFit,
+                                }),
+                                Err(err) => extra_pages::Outcome::Failed(err),
+                            }
+                        } else {
+                            extra_pages::left_click(&pages_handle, &items, None, click)
+                        };
+                        if matches!(outcome, extra_pages::Outcome::Sent(_)) && local_carry.is_some() {
+                            ui.panel.clear_local_selection();
+                            ui.panel.forget_press();
+                        }
+                        if let extra_pages::Outcome::Failed(error) = outcome {
+                            let text = error.to_string();
+                            ui.message_log.push_local(&text, 1);
+                            ui.chat_window.push_local(text, [1.0, 0.35, 0.35, 1.0]);
+                        }
                     }
                 }
             }
@@ -21300,6 +21377,65 @@ mod full_bag_pickup;
 
 #[cfg(test)]
 mod hand_ctrl_tests;
+
+fn bag_pick_is_charm(
+    bag_pick: Option<crate::inventory_actions::BagBirth>,
+    inventory: Option<&super::InventoryView>,
+    tables: &Tables,
+) -> bool {
+    let (Some(birth), Some(inv)) = (bag_pick, inventory) else {
+        return false;
+    };
+    inv.items.iter().any(|item| {
+        item.id == birth.id
+            && item
+                .hover
+                .base_code
+                .as_deref()
+                .and_then(|code| tables.item_types(code))
+                .is_some_and(|chain| chain.iter().any(|t| t.eq_ignore_ascii_case("char")))
+    })
+}
+
+#[cfg(test)]
+mod bag_pick_charm_tests {
+    use super::*;
+    use crate::inventory_actions::BagBirth;
+    use crate::presentation::{InventoryView, ItemHover, ItemView};
+    use d2r_ui::inventory::Location;
+
+    #[test]
+    fn bag_pick_detects_charms_from_item_type_chain() {
+        let mut tables = Tables::default();
+        tables.insert_item_types_for_test("cm1", vec!["scha".into(), "char".into(), "misc".into()]);
+        tables.insert_item_types_for_test("cap", vec!["helm".into(), "armo".into()]);
+        let item = |id: u32, code: &str| ItemView {
+            id,
+            label: code.to_owned(),
+            size: [1, 1],
+            location: Location::Bag { column: 0, row: 0 },
+            art: None,
+            classic_art: None,
+            usable: false,
+            hover: ItemHover { base_code: Some(code.to_owned()), ..Default::default() },
+        };
+        let inv = InventoryView {
+            size: [10, 4],
+            items: vec![item(10, "cm1"), item(11, "cap")],
+        };
+        let birth = |id: u32| BagBirth { id, spawn: 1, player: 1, cell: [0, 0] };
+        assert!(bag_pick_is_charm(Some(birth(10)), Some(&inv), &tables));
+        assert!(!bag_pick_is_charm(Some(birth(11)), Some(&inv), &tables));
+        assert!(!bag_pick_is_charm(None, Some(&inv), &tables));
+
+        let pending = PendingExtraPageMove { item_id: 10, page: 6, x: 2, y: 1 };
+        assert!(matches!(step_pending_extra_page_move(pending, Some(10), Some(&inv)), DeferredExtraPageAction::Wait));
+        assert!(matches!(step_pending_extra_page_move(pending, None, Some(&inv)), DeferredExtraPageAction::Send(p) if p == pending));
+        assert!(matches!(step_pending_extra_page_move(pending, Some(11), Some(&inv)), DeferredExtraPageAction::Cancel));
+        let empty = InventoryView { size: [10, 4], items: Vec::new() };
+        assert!(matches!(step_pending_extra_page_move(pending, None, Some(&empty)), DeferredExtraPageAction::Cancel));
+    }
+}
 
 #[cfg(test)]
 mod hand_picker_tests {
