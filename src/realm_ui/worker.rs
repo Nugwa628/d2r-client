@@ -2550,6 +2550,9 @@ impl Realm {
                 result: Err("Warlock creation requires offline TCP/IP with 3.4 rules.".into()),
             },
             Cmd::CreateCharacter(c) => {
+                if !crate::ruleset::classic_creatable() && !c.expansion {
+                    return Err(RealmError::Protocol(crate::ruleset::EDITION_NOT_CREATABLE.into()));
+                }
                 let flags = create_char_flags(&c, crate::ruleset::native_realm());
                 self.mcp_mut()?.char_create(u32::from(c.class), flags, &c.name)?;
                 self.preview_acts.forget(&c.name);

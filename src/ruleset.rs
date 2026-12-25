@@ -251,6 +251,7 @@ static ROTW_AVAILABLE: AtomicBool = AtomicBool::new(true);
 thread_local! {
     /// Each test thread can force the flag without changing what parallel tests read.
     static ROTW_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static CLASSIC_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Refusal shown whenever a RotW-only action is attempted while RotW is unavailable.
@@ -285,6 +286,18 @@ pub fn edition_available(edition: u8) -> bool {
 /// tables; existing Classic characters are not affected.
 pub fn edition_creatable(profile: Profile, edition: u8) -> bool {
     edition_available(edition) && (edition != d2_save::d2r::game_version::CLASSIC || !profile.data_profile().is_extended())
+}
+
+pub fn classic_creatable() -> bool {
+    if let Some(forced) = CLASSIC_OVERRIDE.with(std::cell::Cell::get) {
+        return forced;
+    }
+    !crate::native_profile::data_profile().is_extended()
+}
+
+#[doc(hidden)]
+pub fn override_classic_for_thread(available: Option<bool>) {
+    CLASSIC_OVERRIDE.with(|cell| cell.set(available));
 }
 
 /// Refusal shown when the loaded data has no starter for the chosen edition.
