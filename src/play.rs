@@ -9264,9 +9264,9 @@ impl Network {
                     );
                 }
             }
-            // The local player's server skill events (0xA3: Thunder Storm strikes).
+            // The players' server skill events (0xA3: Thunder Storm strikes).
             if let WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::QueueSkillEvent(m)) = event {
-                let fact = crate::hydra::skill_event(m, &unit, player);
+                let fact = crate::hydra::skill_event(m, &unit, player, |id| self.movement.players.units.get(&id).map(|p| p.confirmed));
                 if script {
                     eprintln!("cast script: 0xA3 {m:?} (player {:?}) -> {fact:?} at {} ms", player.0, self.now_ms());
                 }
