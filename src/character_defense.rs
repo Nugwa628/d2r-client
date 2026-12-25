@@ -362,7 +362,7 @@ mod tests {
         let ops = OpRules::parse_for(&isc, |_| true).unwrap();
         let items = ItemRules::parse(&isc, |_| None);
         let none = BTreeSet::new();
-        let off = |_: u8| false;
+        let off = |_: u16| false;
         let base = [s(12, 120), s(2, 0)];
         // One item with base AC 750, op-base 512 = 4, and op-4 source 514 = 32: (4 * 32) >> 5 = 4% override -> 780.
         let rw = armor(750, vec![(StatListKind::Base, vec![(512, 4), (514, 32)])]);
