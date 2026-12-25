@@ -901,6 +901,7 @@ fn starter_network(session: Session, world: ClientWorld) -> Box<Network> {
         server_skill_delay_seen: false,
         skill_delay_confirm_by: 0,
         left_ground_hold: None,
+        pointer_channel: false,
         hydra: Default::default(),
         script: None,
         gold: None,
