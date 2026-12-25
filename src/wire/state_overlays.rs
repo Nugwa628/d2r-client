@@ -46,6 +46,31 @@ pub struct OverlayColumns {
     pub holds: Vec<String>,
     /// `removerlay`.
     pub removal: Option<String>,
+    /// The row's number has a state function here ([`function_name`]) but the row names another state: its columns decide.
+    pub repurposed: bool,
+}
+
+/// The states.txt name of a state number whose overlays follow its own function instead of the row's columns.
+fn function_name(state: u16) -> Option<&'static str> {
+    Some(match state {
+        14 => "bonearmor",
+        31 => "venomclaws",
+        62 => "openwounds",
+        99 => "redeemed",
+        117 => "maul",
+        120 => "feralrage",
+        122 => "progressive_damage",
+        123 => "progressive_steal",
+        124 => "progressive_other",
+        125 => "progressive_fire",
+        126 => "progressive_cold",
+        127 => "progressive_lightning",
+        139 => "wolf",
+        140 => "bear",
+        151 => "cyclonearmor",
+        172 => "restinpeace",
+        _ => return None,
+    })
 }
 
 impl OverlayColumns {
@@ -57,6 +82,8 @@ impl OverlayColumns {
             cast: cell("castoverlay"),
             holds: ["overlay1", "overlay2"].into_iter().filter_map(cell).collect(),
             removal: cell("removerlay"),
+            repurposed: cell("*ID").and_then(|id| function_name(id.parse().ok()?))
+                .zip(cell("state")).is_some_and(|(own, name)| !name.eq_ignore_ascii_case(own)),
         }
     }
 }
@@ -135,7 +162,7 @@ pub fn own_state_function(state: u8) -> bool {
 
 /// The cue of a set state (`None`: the generic rule draws nothing). `others_aura`: the unit holds another `aura` state.
 pub fn on_set(unit: (u8, u32), state: u8, cols: &OverlayColumns, others_aura: bool) -> Option<StateOverlay> {
-    if let Some(custom) = custom_state_holds(state) {
+    if let Some(custom) = custom_state_holds(state).filter(|_| !cols.repurposed) {
         return Some(StateOverlay::Set {
             unit,
             state,
@@ -144,7 +171,7 @@ pub fn on_set(unit: (u8, u32), state: u8, cols: &OverlayColumns, others_aura: bo
             linked: cols.aura,
         });
     }
-    if cols.no_overlays && state != 14 {
+    if cols.no_overlays && (state != 14 || cols.repurposed) {
         return None;
     }
     let cast = cols.cast.clone().filter(|_| !(cols.aura && others_aura));
@@ -171,6 +198,9 @@ fn on_set_for_rules(
     stats: Option<&[d2_gs::unit_states::StateStat]>,
     native: bool,
 ) -> Vec<StateOverlay> {
+    if cols.repurposed {
+        return on_set(unit, state, cols, others_aura).into_iter().collect();
+    }
     if let Some((stat_id, tiers)) = progressive_state_spec(state) {
         let mut counts = stats.unwrap_or_default().iter().filter(|s| s.stat == stat_id);
         let first = counts.next();
@@ -226,6 +256,12 @@ fn on_set_for_rules(
 
 /// The cue of a removed state.
 pub fn on_off(unit: (u8, u32), state: u8, cols: &OverlayColumns) -> Option<StateOverlay> {
+    let own = |cols: &OverlayColumns| {
+        (cols.removal.is_some() || !cols.holds.is_empty()).then(|| StateOverlay::Off { unit, state, removal: cols.removal.clone(), ends: cols.holds.clone() })
+    };
+    if cols.repurposed {
+        return own(cols);
+    }
     if let Some((_, tiers)) = progressive_state_spec(state) {
         return Some(StateOverlay::Off {
             unit,
@@ -249,7 +285,7 @@ pub fn on_off(unit: (u8, u32), state: u8, cols: &OverlayColumns) -> Option<State
     if state == 140 {
         return Some(StateOverlay::Off { unit, state, removal: Some("bear_undo".to_owned()), ends: Vec::new() });
     }
-    (cols.removal.is_some() || !cols.holds.is_empty()).then(|| StateOverlay::Off { unit, state, removal: cols.removal.clone(), ends: cols.holds.clone() })
+    own(cols)
 }
 
 /// One overlay.txt row as the world host draws it.

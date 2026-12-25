@@ -1015,6 +1015,11 @@ impl PredictedPath {
         (self.to, self.since_ms, self.blend_ms, self.from, self.speed, self.blend)
     }
 
+    /// The point at `now` without the drift blend.
+    pub fn unblended(&self, now: u64) -> [f32; 2] {
+        self.travel(now as f64)
+    }
+
     pub fn at(&self, now_ms: f64) -> [f32; 2] {
         let base = self.travel(now_ms);
         if self.blend_ms == 0 {
@@ -3682,6 +3687,13 @@ impl MovementLane {
         Some(self.path().map_or(self.resting()?, |p| p.at(now as f64)))
     }
 
+    /// Where the server had the hero when it sent what arrives now: the path one round trip ago, without the
+    /// blends that smooth the picture.
+    pub fn server_point(&self, now: u64) -> Option<[f32; 2]> {
+        let then = now.saturating_sub(self.round_trip());
+        Some(self.request_path().map_or(self.resting()?, |p| p.unblended(then)))
+    }
+
     /// The existing position sample for request policy, including the original terminal blend.
     pub fn request_focus(&self, now: u64) -> Option<[f32; 2]> {
         Some(self.request_path().map_or(self.resting()?, |p| p.at(now as f64)))
@@ -4414,6 +4426,19 @@ pub mod tests {
     }
 
     /// A tolerated 0x96 during a walk blends out the drift without a jump.
+    #[test]
+    fn the_server_point_trails_the_drawn_hero_by_one_round_trip() {
+        let mut l = lane();
+        let at = Position { x: 5000, y: 5000 };
+        assert_eq!(l.server_point(0), None);
+        l.confirmed = Some((at, 0));
+        assert_eq!(l.server_point(50), Some([5000., 5000.]), "standing");
+        l.request_move(Position { x: 5020, y: 5000 }, true, Some(1), Some(at), 100).unwrap();
+        l.heartbeat.last_round_trip_ms = Some(200);
+        assert_eq!(l.server_point(900), l.predicted(700));
+        assert_ne!(l.server_point(900), l.predicted(900));
+    }
+
     #[test]
     fn a_tolerated_verify_blends_the_drift_out() {
         let mut l = MovementLane { drift_correct: true, ..lane() };
