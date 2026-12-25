@@ -1785,9 +1785,40 @@ impl LiveItems {
         }
         let Some(item) = self.items.get(&id).filter(|i| self.is_local(i) && matches!(i.place, Place::Equipped(_))) else { return };
         let Some(flags) = item.flags.filter(|f| f.has(ItemFlags::NO_EQUIP) != off) else { return };
+        let Place::Equipped(loc) = item.place else { return };
+        let is_weapon = self.entry(item).is_some_and(|e| e.is_type("weap"));
         if let Some(item) = self.items.get_mut(&id) {
             item.flags = Some(ItemFlags(flags.0 ^ ItemFlags::NO_EQUIP));
             self.revision += 1;
+        }
+        if is_weapon && matches!(loc, 4 | 5) {
+            const COMPONENT_DUAL_WIELD: u8 = 6;
+            let other_loc = if loc == 4 { 5 } else { 4 };
+            let other_weapon = self.items.values().find(|i| {
+                self.is_local(i)
+                    && i.place == Place::Equipped(other_loc)
+                    && self.entry(i).is_some_and(|e| e.is_type("weap") && !e.is_type("tpot"))
+                    && i.flags.is_some_and(|f| f.has(ItemFlags::IDENTIFIED) && !f.has(ItemFlags::BROKEN) && !f.has(ItemFlags::NO_EQUIP))
+            }).map(|i| i.id);
+            if off {
+                // Disabling a hand weapon promotes the other enabled arm weapon to primary.
+                self.hand_components.remove(&id);
+                if let Some(other) = other_weapon {
+                    self.hand_components.insert(other, other_loc);
+                }
+            } else {
+                self.arrival_seq += 1;
+                self.hand_arrivals.insert(id, self.arrival_seq);
+                if let Some(other) = other_weapon {
+                    // An enabled weapon in the other hand keeps primary, so the re-enabled weapon becomes secondary.
+                    if self.hand_components.get(&other) == Some(&COMPONENT_DUAL_WIELD) {
+                        self.hand_components.insert(other, other_loc);
+                    }
+                    self.hand_components.insert(id, COMPONENT_DUAL_WIELD);
+                } else {
+                    self.hand_components.insert(id, loc);
+                }
+            }
         }
     }
 

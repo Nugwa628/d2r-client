@@ -3099,4 +3099,62 @@ MaxLvl	99	99
         assert_eq!(find_stat(&on_cursor, 0), Some(100));
         assert_eq!(feed.requirement_totals(&attributes, &items, Some(4)), [Some(100), Some(100)]);
     }
+
+    #[test]
+    fn no_equip_0x7d_toggle_updates_primary_and_secondary_hand_components() {
+        use d2_items::items::{BodyLoc, ItemAction, ItemBase, ItemBits, ItemCode, ItemFlags, ItemLocation, ItemMode, ItemOwner, ItemPacket, ItemStop, ITEM_OWNED};
+        use d2r_assets::item_catalog::{CatalogFiles, ITEMTYPES, ItemCatalog, WEAPONS};
+        use std::sync::Arc;
+
+        struct WeaponTables;
+        impl CatalogFiles for WeaponTables {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                let data = match path {
+                    WEAPONS => "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\tstackable\nHand Axe\taxe\thax\thax\t1\t3\tinvhax\t0\n",
+                    ITEMTYPES => "Code\tEquiv1\tEquiv2\naxe\tweap\t\nweap\t\t\n",
+                    _ => return Err(path.to_owned()),
+                };
+                Ok(data.as_bytes().to_vec())
+            }
+            fn contains(&self, _: &str) -> bool { false }
+        }
+
+        let catalog = Arc::new(ItemCatalog::load(&WeaponTables, "enUS"));
+        let mut items = LiveItems::with_server_columns(Some(catalog), &crate::server_stats::ServerColumns::Installed);
+        items.set_player(5);
+        let equip = |id: u32, loc: BodyLoc, component: u8| ItemPacket {
+            opcode: ITEM_OWNED,
+            action: ItemAction::Equip,
+            length: 0,
+            component,
+            item_id: id,
+            owner: Some(ItemOwner { unit_type: PLAYER, unit_id: 5 }),
+            item: ItemBits {
+                flags: Some(ItemFlags(ItemFlags::IDENTIFIED | ItemFlags::COMPACT_SAVE)),
+                format: Some(101),
+                mode: Some(ItemMode::Equip),
+                location: Some(ItemLocation::Stored { body_loc: loc, x: 0, y: 0, page: None }),
+                base: Some(ItemBase::Code(ItemCode(*b"hax "))),
+                stop: Some(ItemStop::Tables),
+                ..ItemBits::default()
+            },
+        };
+        // Weapon 10 enters right arm as primary (component 4); weapon 20 enters left arm as secondary (component 6).
+        items.apply(&equip(10, BodyLoc::RightArm, 4));
+        items.apply(&equip(20, BodyLoc::LeftArm, 6));
+        let secondary = |items: &LiveItems| {
+            held_items(items, 5, &[]).into_iter().find(|h| h.secondary_weapon).map(|h| h.id)
+        };
+        assert_eq!(secondary(&items), Some(20));
+
+        // 0x7D disables primary weapon 10 -> weapon 20 is promoted to primary; re-enabling 10 makes 10 secondary.
+        items.apply_no_equip(10, 5, true);
+        assert_eq!(items.hand_component(20), Some(5));
+        assert_eq!(secondary(&items), None);
+
+        items.apply_no_equip(10, 5, false);
+        assert_eq!(items.hand_component(10), Some(6));
+        assert_eq!(items.hand_component(20), Some(5));
+        assert_eq!(secondary(&items), Some(10));
+    }
 }
