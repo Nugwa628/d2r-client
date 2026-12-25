@@ -886,12 +886,25 @@ fn create_input(rx: &Receiver<Cmd>, later: &mut Vec<Cmd>) -> CreateInput {
     }
 }
 
+fn realm_max_level(native_realm: bool) -> u8 {
+    let profile = if native_realm {
+        crate::native_profile::data_profile()
+    } else {
+        d2_tables::DataProfile::Legacy114d
+    };
+    profile.max_character_level()
+}
+
 /// The level range of a game's details. `0xFF` is unrestricted (the create request: BNETDocs MCP_CREATEGAME, PvPGN). realmd enforces no
 /// range and sends difference 0 with the highest level present, which its source notes the client shows as one
 /// level (open-source server code); with no level (an empty game) there is nothing to show.
 fn details_row(name: &str, d: &d2_bnet::mcp_server::GameDetails) -> GameDetailsRow {
+    details_row_for(name, d, realm_max_level(crate::ruleset::native_realm()))
+}
+
+fn details_row_for(name: &str, d: &d2_bnet::mcp_server::GameDetails, max_level: u8) -> GameDetailsRow {
     let level_range = (d.level_difference != 0xff && d.level > 0)
-        .then(|| (d.level.saturating_sub(d.level_difference).max(1), d.level.saturating_add(d.level_difference).min(99)));
+        .then(|| (d.level.saturating_sub(d.level_difference).max(1), d.level.saturating_add(d.level_difference).min(max_level)));
     let players = d.players.iter().enumerate().map(|(i, p)| (p.clone(), d.classes.get(i).copied().unwrap_or(0), d.levels.get(i).copied().unwrap_or(0))).collect();
     GameDetailsRow { name: name.into(), elapsed_s: d.uptime, level_range, description: d.description.clone(), players }
 }
@@ -3303,6 +3316,8 @@ mod tests {
 
     #[test]
     fn level_range_follows_the_difference() {
+        use d2_tables::DataProfile;
+
         let d = d2_bnet::mcp_server::GameDetails { uptime: 9, level: 5, level_difference: 10, max_players: 8, classes: [0; 16], levels: [0; 16], description: String::new(), players: vec!["a".into()] };
         assert_eq!(details_row("g", &d).level_range, Some((1, 15)));
         let d = d2_bnet::mcp_server::GameDetails { level_difference: 0xff, ..d };
@@ -3312,6 +3327,21 @@ mod tests {
         assert_eq!(details_row("g", &d).level_range, Some((30, 30)));
         let d = d2_bnet::mcp_server::GameDetails { level: 0, ..d };
         assert_eq!(details_row("g", &d).level_range, None);
+
+        let vanilla = DataProfile::D2r34Vanilla.max_character_level();
+        let legacy = DataProfile::Legacy114d.max_character_level();
+        let extended = DataProfile::D2r34Extended.max_character_level();
+        assert_eq!((vanilla, legacy, extended), (99, 99, 127));
+        assert_eq!(realm_max_level(false), 99);
+
+        let high = d2_bnet::mcp_server::GameDetails { level: 95, level_difference: 10, ..d.clone() };
+        assert_eq!(details_row_for("g", &high, vanilla).level_range, Some((85, 99)));
+        assert_eq!(details_row_for("g", &high, extended).level_range, Some((85, 105)));
+
+        let cap = d2_bnet::mcp_server::GameDetails { level: 120, level_difference: 10, ..d.clone() };
+        assert_eq!(details_row_for("g", &cap, extended).level_range, Some((110, 127)));
+        let exact = d2_bnet::mcp_server::GameDetails { level: 120, level_difference: 0, ..d };
+        assert_eq!(details_row_for("g", &exact, extended).level_range, Some((120, 120)));
     }
 
     #[test]
