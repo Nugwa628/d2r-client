@@ -1310,8 +1310,7 @@ mod tests {
         let a = decoded(vec![(StatListKind::Base, vec![stat(512, 1), stat(514, 16)])], 0);
         let b = decoded(vec![(StatListKind::Base, vec![stat(514, 16)])], 0);
         let gear = [held(1, "cap", Place::Equipped(1), ID, &a), held(2, "arm", Place::Equipped(3), ID, &b)];
-        // With base 512 = 1 + state 512 = 1 -> total 2: each item gives (2 * 16) >> 5 = 1, total 2.
-        // With state 512 = 0 -> total 1: each item gives (1 * 16) >> 5 = 0 (per-item truncation, not (1 * 32) >> 5 = 1).
+        // Per-item truncation: (2 * 16) >> 5 = 1 each, while (1 * 16) >> 5 = 0 each (never pooled to (1 * 32) >> 5 = 1).
         let state = [StatValue { stat: 512, param: 0, value: 1 }];
         assert_eq!(known(item_layer_with_unit(&[], &state, &gear, &r, Some(99), &|id| id == 182 || id == 514)), [(182, 1), (182, 1)]);
         assert_eq!(known(item_layer_with_unit(&[], &[], &gear, &r, Some(99), &|id| id == 182 || id == 514)), [(182, 0), (182, 0)]);

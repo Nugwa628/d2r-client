@@ -1827,8 +1827,7 @@ abyss\t5\t\t
         let primary = make_tail(vec![(21, 5), (22, 5)]);
         let secondary = make_tail(vec![(0, 100), (21, 50), (22, 50), (48, 30), (49, 40)]);
         let gear = [make_held(1, 4, false, &primary), make_held(2, 5, true, &secondary)];
-        // Barbarian dual-wielding two 1or2handed swords uses primary 1H base (10..20) + primary flat (+5/+5 = 15..25),
-        // scaled by str 100 + secondary str 100 = 200% (x3 -> 45..75); secondary flat/fire damage is excluded.
+        // Dual-wielding two 1or2handed swords uses primary 1H base + primary flat scaled by combined Str; secondary damage is excluded.
         let got = damage_range(None, &rules, ATTACK, SkillLevel::Exact(1), None, Some(BARBARIAN), &base, &[], &gear, &items, &ops, Some(30), &BTreeSet::new(), &|_, _| Some(false));
         assert_eq!(got, Ok([45, 75]));
     }

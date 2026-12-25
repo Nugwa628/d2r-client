@@ -22,12 +22,23 @@ struct PerLevel {
     shift: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Shields {
     shields: HashMap<String, Shield>,
     class_block: HashMap<String, i64>,
     per_level: HashMap<u16, PerLevel>,
     unsupported: HashSet<u16>,
+}
+
+impl Default for Shields {
+    fn default() -> Self {
+        Self {
+            shields: HashMap::new(),
+            class_block: HashMap::new(),
+            per_level: HashMap::new(),
+            unsupported: HashSet::from([ARMOR_PER_LEVEL, ARMOR_PERCENT_PER_LEVEL, ARMOR_BY_TIME, ARMOR_PERCENT_BY_TIME]),
+        }
+    }
 }
 
 #[derive(Debug)]
