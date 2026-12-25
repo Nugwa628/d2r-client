@@ -10837,6 +10837,7 @@ impl PlayNetwork {
                         }),
                         stash,
                         shared_negotiated,
+                        stash_bag_rows: net.session.mod_manifest().is_some_and(d2_gs::d2r::ModManifest::offers_bag_rows),
                         shared_bank,
                         extra_pages,
                         chronicle,

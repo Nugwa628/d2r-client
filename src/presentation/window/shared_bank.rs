@@ -25,6 +25,14 @@ fn epoch(snapshot: &Snapshot) -> Option<(u32, bool, Option<(u64, bool)>)> {
     Some((snapshot.stash.as_ref()?.opened, snapshot.shared_negotiated, image))
 }
 
+/// A bag cell as a stash request may name it: inside the bag, and in the first four rows for a server without
+/// [`Snapshot::stash_bag_rows`].
+fn bag_slot(snapshot: &Snapshot, x: u8, y: u8) -> Option<Slot> {
+    let [columns, rows] = snapshot.inventory.as_ref()?.size;
+    let rows = if snapshot.stash_bag_rows { rows } else { rows.min(4) };
+    (x < columns && y < rows).then_some(Slot { tab: Tab::Backpack, x, y })
+}
+
 pub(super) fn retire_changed(
     previous: &Snapshot,
     next: &Snapshot,
@@ -205,11 +213,7 @@ impl Target {
         }
         let slot = |place| match place {
             StashPlace::Stash { column: x, row: y } if x < 10 && y < 10 => Some(Slot { tab: self.tab()?, x, y }),
-            StashPlace::Inventory(Location::Bag { column: x, row: y }) if x < 10 && y < 4 => Some(Slot {
-                tab: Tab::Backpack,
-                x,
-                y,
-            }),
+            StashPlace::Inventory(Location::Bag { column: x, row: y }) => bag_slot(snapshot, x, y),
             _ => None,
         };
         let from = slot(request.from)?;
@@ -253,9 +257,7 @@ impl Target {
             let Location::Bag { column: x, row: y } = item.location else {
                 return None;
             };
-            if x >= 10 || y >= 4 {
-                return None;
-            }
+            let from = bag_slot(snapshot, x, y)?;
             let personal_grid = ctrl && shift && self.view == (PERSONAL, 0);
             let is_cube = item
                 .hover
@@ -266,13 +268,7 @@ impl Target {
             if ((!ctrl && shift) || (material && !personal_grid)) && !is_cube {
                 return self.wrap(
                     snapshot,
-                    Request::Deposit {
-                        from: Slot {
-                            tab: Tab::Backpack,
-                            x,
-                            y,
-                        },
-                    },
+                    Request::Deposit { from },
                 );
             }
             let [column, row] = item_hints::stash_cell_for(self.grid(snapshot)?, item.size)?;
@@ -331,22 +327,14 @@ impl Target {
         let Location::Bag { column: x, row: y } = item.location else {
             return None;
         };
-        if x >= 10 || y >= 4 {
-            return None;
-        }
+        let from = bag_slot(snapshot, x, y)?;
         let code = item.hover.base_code.as_deref()?;
         if code.trim().eq_ignore_ascii_case("box") || !tabs.has_material_slot(code) {
             return None;
         }
         self.wrap(
             snapshot,
-            Request::Deposit {
-                from: Slot {
-                    tab: Tab::Backpack,
-                    x,
-                    y,
-                },
-            },
+            Request::Deposit { from },
         )
     }
 
@@ -364,11 +352,7 @@ impl Target {
         }
         let from = Slot::material(*index);
         let [x, y] = item_hints::bag_cell_for(snapshot.inventory.as_deref()?, size, &[], None)?;
-        let to = Slot {
-            tab: Tab::Backpack,
-            x,
-            y,
-        };
+        let to = bag_slot(snapshot, x, y)?;
         self.wrap(snapshot, Request::Move { from, to, count: 1 })
     }
 }
@@ -450,6 +434,25 @@ mod tests {
         assert!(panel.tabs.select(SHARED));
         panel.tabs.set_page(1);
         (snapshot, panel)
+    }
+
+    #[test]
+    fn stash_requests_reach_every_row_of_the_bag_only_when_the_server_takes_them() {
+        let (mut snapshot, panel) = fixture();
+        let target = Target::current(&snapshot, &panel).unwrap();
+        for (height, offered, row, allowed) in [
+            (4, false, 3, true), (4, true, 3, true), (4, true, 4, false),
+            (6, false, 3, true), (6, false, 4, false), (6, false, 5, false),
+            (6, true, 4, true), (6, true, 5, true), (6, true, 6, false),
+        ] {
+            snapshot.stash_bag_rows = offered;
+            snapshot.inventory = Some(InventoryView { size: [10, height], items: vec![item(3, 0, row)] }.into());
+            let bag = Slot { tab: Tab::Backpack, x: 0, y: row };
+            let into = target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false);
+            assert_eq!(into, expected(Request::Move { from: bag, to: Slot { tab: Tab::Shared(1), x: 0, y: 0 }, count: 0 }).filter(|_| allowed), "{height} rows, offered {offered}, row {row}");
+            let back = StashMove { item_id: 2, from: StashPlace::Stash { column: 9, row: 9 }, to: StashPlace::Inventory(Location::Bag { column: 0, row }) };
+            assert_eq!(target.movement(&snapshot, back).is_some(), allowed, "back to row {row}");
+        }
     }
 
     fn expected(action: Request) -> Option<Action> {

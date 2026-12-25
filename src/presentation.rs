@@ -161,6 +161,8 @@ pub struct Snapshot {
     pub stash: Option<Arc<StashView>>,
     /// Negotiated independently of whether a complete Bank image can be drawn.
     pub shared_negotiated: bool,
+    /// The server takes stash requests for bag rows past the fourth.
+    pub stash_bag_rows: bool,
     pub shared_bank: Option<Arc<SharedBank>>,
     /// The local player's items on the `player-pages` extra pages, by page id, at bag cells; None: none known.
     pub extra_pages: Option<Arc<[(u8, Vec<ItemView>)]>>,
@@ -2033,6 +2035,7 @@ pub fn offline_snapshot() -> Snapshot {
         item_targeting: None,
         item_targeting_cursor: None,
         shared_negotiated: false,
+        stash_bag_rows: false,
         shared_bank: None,
         extra_pages: None,
         chronicle: None,
