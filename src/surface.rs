@@ -95,6 +95,44 @@ mod behavior_tests {
         assert!(super::extent_valid(1, 1));
         assert!(super::extent_valid(1920, 1080));
     }
+
+    /// Direct `Surface::configure` calls outside this file, with the reason each one may stay.
+    const DIRECT: [(&str, usize, &str); 2] = [
+        ("cinema.rs", 2, "its own device, which no loader thread shares"),
+        ("realm_ui.rs", 1, "only with the retry switched off (surface_ready_on)"),
+    ];
+
+    /// Calls of `configure` on something named `..surface` (comments and line breaks do not hide one).
+    fn direct_calls(text: &str) -> usize {
+        let code: String = text.lines().map(|l| l.split("//").next().unwrap_or("")).flat_map(str::split_whitespace).collect();
+        code.match_indices(".configure(").filter(|(at, _)| code[..*at].ends_with("surface")).count()
+    }
+
+    #[test]
+    fn a_direct_surface_configure_is_named_and_explained() {
+        assert_eq!(direct_calls("self.surface\n    .configure(&d, &c); // surface.configure(x)\ncrate::surface::configure(&s, &d, &c);"), 1);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut dirs, mut found, mut files) = (vec![root.clone()], Vec::new(), 0);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files += 1;
+                    let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                    let n = direct_calls(&std::fs::read_to_string(&path).unwrap());
+                    if n > 0 && name != "surface.rs" {
+                        found.push((name, n));
+                    }
+                }
+            }
+        }
+        found.sort();
+        assert!(files > 50, "sources not found");
+        let allowed: Vec<_> = DIRECT.iter().map(|(name, n, _)| (name.to_string(), *n)).collect();
+        assert_eq!(found, allowed, "use crate::surface::configure (it retries when a loader thread submits), or explain the call in DIRECT");
+    }
 }
 
 /// Display sleep and changes in display mode, scaling or input can temporarily invalidate the surface.

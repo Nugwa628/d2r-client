@@ -11118,7 +11118,10 @@ impl Gfx {
         config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
         config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
         config.usage |= crate::ui::recorder::SURFACE_USAGE; // The recorder copies the swap image
-        surface.configure(&device, &config);
+        // The leased gameplay device is shared with loader threads: a submit during this call must be retried, not end the game.
+        if !crate::surface::configure(&surface, &device, &config) {
+            eprintln!("d2r-client presentation: the new window surface is not configured yet; the frame loop asks again");
+        }
         trace::step("Gfx::new surface configured", t0);
         let device_epoch = crate::ui::hud::next_device_epoch(); // Also the UI texture cache's key
         let renderer = d2r_ui::gpu::Renderer::with_epoch(&device, &queue, config.format, device_epoch);
