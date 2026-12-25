@@ -59,6 +59,7 @@ pub fn overhead_recipient(
     }
 }
 
+use d2r_render::world_frame::unit_overlay::table_rows::{held_asset, once_asset};
 pub use d2r_render::world_frame::unit_overlay::{OVERLAY_ASSETS, OverlayAsset, HOLDS};
 mod render_overlays;
 mod warlock_ground;
@@ -106,7 +107,10 @@ impl OverlayAttachment {
 }
 
 fn overlay_asset(cue: &UnitOverlayCue) -> Result<OverlayAsset, OverlayRefusal> {
-    let asset = *OVERLAY_ASSETS.iter().find(|row| row.id == cue.overlay.id).ok_or(OverlayRefusal::UnverifiedRow)?;
+    let Some(asset) = once_asset(cue.overlay.id, &cue.overlay.name).copied() else {
+        let listed = OVERLAY_ASSETS.iter().any(|row| row.id == cue.overlay.id);
+        return Err(if listed { OverlayRefusal::RowMismatch } else { OverlayRefusal::UnverifiedRow });
+    };
     let folder = asset.definition.rsplit_once('/').expect("verified overlay path").0;
     let legacy_path = format!("{folder}/{}.json", asset.name);
     if !cue.overlay.name.eq_ignore_ascii_case(asset.name)
@@ -193,9 +197,6 @@ pub fn state_commands(
         return warlock_ground::command(cue, world, confirmed_ground).into_iter().collect();
     }
     let matches_asset = |a: &OverlayAsset, r: &super::state_overlays::OverlayRef| {
-        if a.id != r.id || !a.name.eq_ignore_ascii_case(&r.name) {
-            return false;
-        }
         if a.definition.eq_ignore_ascii_case(&r.path) {
             return true;
         }
@@ -204,7 +205,7 @@ pub fn state_commands(
         r.path.eq_ignore_ascii_case(&legacy_path)
     };
     let held = |r: &super::state_overlays::OverlayRef| {
-        HOLDS.iter().copied().find(|a| matches_asset(a, r)).or_else(|| {
+        held_asset(r.id, &r.name).copied().filter(|a| matches_asset(a, r)).or_else(|| {
             let bind_ground = match cue {
                 Cue::Set { unit: (1, _), state: 207, .. } => {
                     d2r_render::map_particles::castapi::monfx::warlock_demon::confirmed_bind_ground(207)
@@ -214,11 +215,11 @@ pub fn state_commands(
                 }
                 _ => None,
             };
-            bind_ground.filter(|a| matches_asset(a, r))
+            bind_ground.filter(|a| a.id == r.id && a.name.eq_ignore_ascii_case(&r.name) && matches_asset(a, r))
         })
     };
     let once = |r: &super::state_overlays::OverlayRef| {
-        OVERLAY_ASSETS.iter().copied().find(|a| matches_asset(a, r))
+        once_asset(r.id, &r.name).copied().filter(|a| matches_asset(a, r))
     };
     match cue {
         Cue::Set { unit, state, cast, holds, linked } => {

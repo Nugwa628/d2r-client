@@ -9,7 +9,7 @@ use crate::wire::Wire;
 use crate::world::ClientWorld;
 
 fn cols(aura: bool, cast: Option<&str>, holds: &[&str], removal: Option<&str>) -> OverlayColumns {
-    OverlayColumns { aura, no_overlays: false, cast: cast.map(Into::into), holds: holds.iter().map(|h| h.to_string()).collect(), removal: removal.map(Into::into) }
+    OverlayColumns { aura, no_overlays: false, cast: cast.map(Into::into), holds: holds.iter().map(|h| h.to_string()).collect(), removal: removal.map(Into::into), repurposed: false }
 }
 
 /// AUTHORED rows: 0 none, 1 an aura state (cast + front/back), 2 a second aura (no cast), 3 a curse (cast + hold,
@@ -84,6 +84,24 @@ fn wire_state_overlays_classic_rule_on_authored_rows() {
     q.overlays_off = true;
     assert!(q.apply(&set(1), Known::Alive, Some(&rows), true));
     assert!(q.overlays.is_empty() && q.units[&unit].contains(&1));
+}
+
+/// A mod's row that takes over the number of a state with its own function draws its own columns.
+#[test]
+fn a_repurposed_state_number_follows_its_row() {
+    let row = |name: &str| {
+        let table = d2r_audio::tables::Tsv::parse(&format!("state\t*ID\tcastoverlay\toverlay1\tremoverlay\tnooverlays\n{name}\t14\tflash\tring\tpoof\t1\n").as_bytes());
+        OverlayColumns::read(&table, &table.rows[0])
+    };
+    let unit = (0u8, 1u32);
+    assert!(!row("bonearmor").repurposed);
+    let own = row("modstate");
+    assert!(own.repurposed);
+    assert_eq!(on_set(unit, 14, &own, false), None, "its own nooverlays applies");
+    let shown = OverlayColumns { no_overlays: false, ..own };
+    assert_eq!(on_set_for_rules(unit, 14, &shown, false, None, true),
+        [StateOverlay::Set { unit, state: 14, cast: Some("flash".into()), holds: vec!["ring".into()], linked: false }]);
+    assert_eq!(on_off(unit, 14, &shown), Some(StateOverlay::Off { unit, state: 14, removal: Some("poof".into()), ends: vec!["ring".into()] }));
 }
 
 #[test]
