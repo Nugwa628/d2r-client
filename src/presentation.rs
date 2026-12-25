@@ -993,19 +993,9 @@ impl ItemHover {
     pub fn socket_tooltip_stats(&self) -> Option<SocketTooltipStats<'_>> {
         let (HoverField::Value(lists), HoverField::Value(children)) = (&self.stats, &self.socket_properties) else { return None };
         if !lists.complete { return None; }
-        let own = lists.base.iter().chain(&lists.runeword);
         let poison_sources = poison_sources(lists, children, self.poison_receipt);
-        let mut stats: Vec<_> = own.collect();
-        for child in children {
-            for stat in &child.stats {
-                // A fixed modifier can write the same bonus for one-hand and two-hand. The tooltip only needs
-                // one identical label from this child. The damage header still reads every mode's original stat.
-                let mirror = matches!(stat.id, 23 | 24) && child.stats.iter().any(|other| {
-                    other.id == stat.id - 2 && other.param == stat.param && other.value == stat.value
-                });
-                if !mirror { stats.push(stat); }
-            }
-        }
+        let mut stats = lists.worded_stats();
+        stats.extend(children.iter().flat_map(|child| without_mirror(&child.stats)));
         Some(SocketTooltipStats { stats, poison_sources })
     }
 }
@@ -1034,7 +1024,20 @@ fn poison_triplets(list: &[HoverStat]) -> Option<usize> {
     }
 }
 
+/// A modifier can write the same damage for one-hand and two-hand use. The tooltip needs one label; the damage
+/// header still reads every mode's stat.
+fn without_mirror(list: &[HoverStat]) -> impl Iterator<Item = &HoverStat> {
+    let total = |id: u16| list.iter().filter(|stat| stat.id == id && stat.param == 0).map(|stat| stat.value).sum::<i64>();
+    let mirrored = [total(21), total(22)] == [total(23), total(24)];
+    list.iter().filter(move |stat| !(mirrored && matches!(stat.id, 23 | 24)))
+}
+
 impl HoverStatLists {
+    /// The always active stats as the property lines word them.
+    pub fn worded_stats(&self) -> Vec<&HoverStat> {
+        without_mirror(&self.base).chain(without_mirror(&self.runeword)).collect()
+    }
+
     /// Poison source count for the item's own complete lists, excluding socket children. Use the same rule as
     /// [`ItemHover::socket_tooltip_stats`] (one count per packed wire triplet). `None` when the lists hold no poison,
     /// are incomplete, or a set list carries poison.
@@ -2189,6 +2192,16 @@ mod tests {
         assert_eq!(lists(vec![st(57, 54), st(59, 100)], Vec::new(), true).own_poison_sources(), None);
         assert_eq!(lists(vec![st(45, 5)], Vec::new(), true).own_poison_sources(), None);
         assert_eq!(lists(venom, vec![(0, vec![st(57, 1)])], true).own_poison_sources(), None);
+    }
+
+    #[test]
+    fn the_same_damage_for_two_hands_is_worded_once() {
+        let lists = |base: &[(u16, i64)]| HoverStatLists { base: base.iter().map(|&(id, value)| HoverStat { id, param: 0, value }).collect(), ..Default::default() };
+        let ids = |base: &[(u16, i64)]| lists(base).worded_stats().iter().map(|stat| stat.id).collect::<Vec<_>>();
+        assert_eq!(ids(&[(21, 16), (22, 31), (23, 16), (24, 31), (39, 5)]), [21, 22, 39]);
+        assert_eq!(ids(&[(22, 9), (24, 9)]), [22]);
+        assert_eq!(ids(&[(21, 16), (22, 31), (23, 16), (24, 40)]), [21, 22, 23, 24], "another range keeps its line");
+        assert_eq!(ids(&[(23, 16), (24, 40)]), [23, 24]);
     }
 
     #[test]

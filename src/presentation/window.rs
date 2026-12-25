@@ -18892,7 +18892,7 @@ fn hover_property_lines_inner(
         // item-tooltips 1212: the item's own poison triplets are worded as a socket filler's (`own_poison_sources`);
         // `Socketed` only adds the damage pair wording that `extended` already enables.
         (HoverField::Value(l), None) => {
-            let stats = l.base.iter().chain(&l.runeword).map(|s| StatValue { id: s.id, param: s.param, value: s.value }).collect();
+            let stats = l.worded_stats().into_iter().map(|s| StatValue { id: s.id, param: s.param, value: s.value }).collect();
             match l.own_poison_sources().filter(|_| extended) {
                 Some(n) => StatSource::Socketed { stats, poison_sources: Some(n) },
                 None => StatSource::Lists { stats, complete: l.complete },
