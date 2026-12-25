@@ -1321,11 +1321,13 @@ impl Frontend {
         let tcpip = self.select.tcpip.is_some();
         let class_labels = self.create.class_labels;
         let rotw_enabled = !tcpip && native_realm && crate::ruleset::rotw_available();
+        let classic_enabled = crate::ruleset::classic_creatable();
         let version = if rotw_enabled { 2 } else { 1 };
         self.create = CharacterCreate {
             offline: tcpip,
             class_labels,
             rotw_enabled,
+            classic_enabled,
             version,
             ..CharacterCreate::default()
         };
@@ -1335,6 +1337,7 @@ impl Frontend {
 
     fn sync_create_rotw(&mut self, native_realm: bool, rotw: bool) {
         self.create.rotw_enabled = self.select.tcpip.is_none() && native_realm && rotw;
+        self.create.classic_enabled = crate::ruleset::classic_creatable();
         self.create.clamp_version_and_class();
         if !rotw && self.create.class == Some(7) {
             self.create.class = None;
@@ -1349,6 +1352,12 @@ impl Frontend {
                 self.sync_diag_screen();
             }
             CreateEvent::Create(mut c) => {
+                if !crate::ruleset::classic_creatable() && !c.expansion {
+                    self.create.classic_enabled = false;
+                    self.create.clamp_version_and_class();
+                    self.notice = Some(Modal::message(crate::ruleset::EDITION_NOT_CREATABLE));
+                    return;
+                }
                 if !crate::ruleset::rotw_available() && (c.rotw || c.class == 7) {
                     if c.class == 7 {
                         self.create.class = None;
@@ -5033,6 +5042,40 @@ mod tests {
         assert!(!legacy.create.rotw_enabled);
         assert_eq!(legacy.create.version, 1);
         assert_eq!(legacy.create.version_keys(), &["@Classic", "@Expansion"]);
+        crate::ruleset::override_rotw_for_thread(None);
+    }
+
+    #[test]
+    fn online_create_hides_and_refuses_classic_when_profile_requires_expansion() {
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        crate::ruleset::override_classic_for_thread(Some(false));
+        let mut online = Frontend { busy: false, ..Frontend::default() };
+        online.open_create_screen(true);
+        assert!(!online.create.classic_enabled);
+        assert_eq!(online.create.version, 1);
+        assert_eq!(online.create.version_keys(), &["@Expansion"]);
+
+        online.create.version = 0;
+        online.sync_create_rotw(true, false);
+        assert_eq!(online.create.version, 1);
+
+        online.on_create(CreateEvent::Create(NewCharacter {
+            name: "ClassicTry".into(),
+            class: 1,
+            hardcore: false,
+            ladder: false,
+            expansion: false,
+            rotw: false,
+        }));
+        assert!(online.pending_created_name.is_none());
+        assert!(online.notice.is_some());
+
+        crate::ruleset::override_classic_for_thread(Some(true));
+        let mut vanilla = Frontend { busy: false, ..Frontend::default() };
+        vanilla.open_create_screen(true);
+        assert!(vanilla.create.classic_enabled);
+        assert_eq!(vanilla.create.version_keys(), &["@Classic", "@Expansion"]);
+        crate::ruleset::override_classic_for_thread(None);
         crate::ruleset::override_rotw_for_thread(None);
     }
 
