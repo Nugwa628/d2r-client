@@ -10301,7 +10301,7 @@ impl PlayNetwork {
                                     .map(|(&id, p)| (id, p.generation)),
                                 crate::chronicle::mask,
                             );
-                            #[cfg(all(feature = "world", not(windows)))]
+                            #[cfg(all(feature = "world", not(d2r_world_host)))]
                             let overlay_cues = net.wire.take_state_overlays();
                             #[cfg(feature = "world")]
                             for cue in overlay_cues {
