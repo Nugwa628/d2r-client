@@ -137,9 +137,13 @@ impl QuestDialogue {
         let Ok(layout) = layout.as_ref() else { return self.stop() };
         let Some(p) = self.playing.as_mut() else { return };
         let ms = p.fixed_ms.unwrap_or_else(|| p.started.elapsed().as_millis() as u64);
-        let origin = QuestLogPanel::origin(u, log_layout);
-        let scale = u.scale * log_layout.panel_scale;
+        let (origin, scale) = QuestLogPanel::placement(u, log_layout);
+        let prev_mode = u.mode;
+        if prev_mode.is_classic() {
+            u.mode = d2r_ui::assets::UiMode::Hd;
+        }
         let drawn = quest_speech_panel::draw(u, layout, origin, scale, &mut p.speech, ms);
+        u.mode = prev_mode;
         if drawn.finished && p.fixed_ms.is_none() {
             eprintln!("d2r-client quest dialogue: {} finished after {ms} ms ({})", p.speech.key, layout.finished_message);
             self.playing = None;

@@ -7129,7 +7129,7 @@ impl App {
             }
             covered.extend(ref_window);
             if let Some(l) = quest_layout.filter(|_| quest_log.is_open()) {
-                covered.push(hd_layout(u, |u| QuestLogPanel::bounds(u, l)));
+                covered.push(QuestLogPanel::bounds(u, l));
             }
             if let Some(l) = stash_layout.filter(|_| stash.is_open()) {
                 covered.push(StashPanel::bounds(u, l));
@@ -7574,14 +7574,14 @@ impl App {
             // The character panel's place (module note). No dialogue, fixed icon frames; confirmed progress only.
             if let (Some(l), Some(names)) = (quest_layout, quest_names) {
                 let quest_t0 = std::time::Instant::now(); // ui (ZIP 47d bug D): a slow open is logged
-                quest_event = hd_layout(u, |u| quest_log.draw(u, l, names, &quest_view));
+                quest_event = quest_log.draw(u, l, names, &quest_view);
                 if QUEST_LOG_REPORT.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     quest_log_report(quest_log, l, names, &quest_view);
                 }
                 if quest_log.is_open() && quest_t0.elapsed() > std::time::Duration::from_millis(30) {
                     eprintln!("quest log ui: draw took {:?}", quest_t0.elapsed());
                 }
-                hd_layout(u, |u| quest_dialogue.draw(u, quest_log, l)); // The replay over the description area
+                quest_dialogue.draw(u, quest_log, l); // The replay over the description area
             }
             // The hireling panel and the waypoint list (left place, module note), before the inventory.
             hireling_event = hd_layout(u, |u| hireling.draw(u, hireling_view.as_deref(), &|s| tables.hireling_icon(s)));
@@ -8179,10 +8179,9 @@ impl App {
                     && let Some(l) = quest_layout
                     && let Some(page) = l.pages.get(quest_log.tab())
                 {
-                    let o = QuestLogPanel::origin(u, l);
-                    let scale = u.scale * l.panel_scale;
+                    let (o, scale) = QuestLogPanel::placement(u, l);
                     if let Some(b) = page.buttons.first()
-                        && let Some(sh) = u.sheet(&b.icon)
+                        && let Some(sh) = u.assets.sheet(&b.icon)
                     {
                         ui_targets.push((
                             "r52:4".into(),
