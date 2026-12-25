@@ -246,7 +246,7 @@ mod tests {
         assert!(!stale[0].take());
     }
 
-    fn baseline(id: u32, states: &[u8]) -> StateMessage {
+    fn baseline(id: u32, states: &[u16]) -> StateMessage {
         StateMessage::All {
             unit_type: 0,
             unit_id: id,

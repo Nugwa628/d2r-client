@@ -16,9 +16,9 @@ use crate::play::movement::{LifeState, MovementLane, others::OtherLife};
 use crate::world::ClientWorld;
 
 type Unit = (u8, u32);
-const SIGILS: [(u8, &str); 3] = [(192, "sigillethargy"), (193, "sigilrancor"), (194, "sigildeath")];
+const SIGILS: [(u16, &str); 3] = [(192, "sigillethargy"), (193, "sigilrancor"), (194, "sigildeath")];
 
-fn cue(rows: &StateRows, state: u8) -> Option<&str> {
+fn cue(rows: &StateRows, state: u16) -> Option<&str> {
     let (_, expected) = SIGILS.iter().find(|(id, _)| *id == state)?;
     let row = rows.row(state)?;
     if !row.name.eq_ignore_ascii_case(expected) || row.overlay.cast.as_deref() != Some("curse_hit") {
@@ -140,7 +140,7 @@ impl SigilHits {
         }
         let Some(message) = strict.filter(|_| enabled && self.open(world)) else { return };
         let unit = message.unit();
-        let mask = |state: u8| match state {
+        let mask = |state: u16| match state {
             192..=194 => 1u8 << (state - 192),
             _ => 0,
         };
@@ -198,11 +198,11 @@ mod tests {
         }))
     }
 
-    fn on(state: u8) -> StateMessage {
+    fn on(state: u16) -> StateMessage {
         On { unit_type: 1, unit_id: 2, state }
     }
 
-    fn baseline(ids: &[u8]) -> StateMessage {
+    fn baseline(ids: &[u16]) -> StateMessage {
         All { unit_type: 1, unit_id: 2, states: ids.iter().map(|&id| (id, None)).collect() }
     }
 

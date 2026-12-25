@@ -45,8 +45,8 @@ use d2_gs::unit_states::StateStat;
 
 const BLESSED_AIM: u16 = 108;
 const VIGOR: u16 = 115;
-const BATTLE_COMMAND: u8 = 51;
-const SKILL_SHRINE: u8 = 134;
+const BATTLE_COMMAND: u16 = 51;
+const SKILL_SHRINE: u16 = 134;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HammerSelection {
@@ -54,12 +54,12 @@ struct HammerSelection {
     expansion: Option<bool>,
 }
 
-fn concentration_state(states: &str) -> Option<u8> {
+fn concentration_state(states: &str) -> Option<u16> {
     sent_state(states, "concentration")
 }
 
 /// items: the states.txt `*ID` of the one row named `name`, when the server sends it (`nosend` blank).
-fn sent_state(states: &str, name: &str) -> Option<u8> {
+fn sent_state(states: &str, name: &str) -> Option<u16> {
     let mut lines = states.lines();
     let headers: Vec<_> = lines.next()?.split('\t').map(str::trim).collect();
     let column = |name| headers.iter().position(|key| *key == name);
@@ -204,9 +204,9 @@ pub struct ResistanceFeed {
     tiger_assignment: Option<TigerAssignment>,
     tiger_snapshot_current: bool,
     tiger_unloaded: bool,
-    concentration_state: Option<u8>,
+    concentration_state: Option<u16>,
     /// items: states.txt `staminapot` (the misc.txt `state` of the stamina potion `vps`); None: not read.
-    stamina_potion_state: Option<u8>,
+    stamina_potion_state: Option<u16>,
     hammer_rank_current: bool,
     player_replaced: bool,
     /// The join's 0x03 arrived (step 2 of the module note).
@@ -519,7 +519,7 @@ impl ResistanceFeed {
 
     /// Whether the confirmed local player holds `state`; None before its
     /// 0xAA or after a lost message.
-    pub fn player_state(&self, state: u8) -> Option<bool> {
+    pub fn player_state(&self, state: u16) -> Option<bool> {
         self.states.as_ref().and_then(|s| s.observe_state(state)).map(|o| o.is_some())
     }
 
@@ -599,9 +599,9 @@ impl ResistanceFeed {
 
     /// tcpip-mp 1212 (the duo script's `AwaitPartnerState`): the state ids another player unit holds now; None while its
     /// states are unknown (before its 0xAA, or after a lost message).
-    pub fn unit_states(&self, unit_id: u32) -> Option<Vec<u8>> {
+    pub fn unit_states(&self, unit_id: u32) -> Option<Vec<u16>> {
         let states = self.others_states.get(&unit_id).filter(|s| s.stats().is_some())?;
-        Some((0..=u8::MAX).filter(|&s| states.has(s)).collect())
+        Some((0..d2_gs::unit_states::STATE_LIMIT).filter(|&s| states.has(s)).collect())
     }
 
     /// Counts every change of the other player units' states.
@@ -855,7 +855,7 @@ impl ResistanceFeed {
         let rows = match self.joined_sources(attributes, items, class) {
             Some(j) => {
                 let known = |id: u16| key.1.iter().find(|(s, _)| *s == id).map_or(Instance::Unknown, |&(_, i)| i);
-                let has_state = |state: u16| u8::try_from(state).ok().and_then(|s| self.states.as_ref().map(|t| t.has(s)));
+                let has_state = |state: u16| self.states.as_ref().map(|t| t.has(state));
                 character_stats::local_passive_totals(hidden, class, &known, &j.base, &j.states, &j.held, &self.items, j.ops, j.level, &has_state)
             }
             None => Vec::new(),
@@ -870,7 +870,7 @@ impl ResistanceFeed {
     /// targets one of `stats`, or a replaced player with unstamped worn items: Err (as `local_passive_totals`).
     /// The last result is the number of item entries at the end of the returned values.
     pub(crate) fn skill_bonus_sources(
-        &self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, stats: &[u16], state: Option<u8>,
+        &self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, stats: &[u16], state: Option<u16>,
     ) -> Result<(Vec<StatValue>, Option<bool>, usize), String> {
         let j = self.joined_sources(attributes, items, class).ok_or("join not complete or stat tables not read")?;
         if self.player_replaced && j.unstamped_worn {
@@ -1336,7 +1336,7 @@ impl ResistanceFeed {
         let mut stat_totals = character_stats::totals(&j.base, &j.states, &j.held, &self.items, j.ops, j.level, &j.hidden, requested);
         let vendor_discount = requested.and_then(|id| stat_totals.iter().find(|(s, _)| *s == id).map(|&(_, value)| value));
         stat_totals.retain(|&(_, value)| value != 0);
-        let has = |state: u8| self.states.as_ref().is_some_and(|s| s.has(state));
+        let has = |state: u16| self.states.as_ref().is_some_and(|s| s.has(state));
         let defense = character_defense::defense(&self.defense_rules, &j.base, &j.states, &j.held, &self.items, j.ops, j.level, &j.hidden, has);
         let elemental_skill_damage_percent = HoverElement::ALL.map(|element| {
             self.items.stat_id(element.mastery_stat())
@@ -1720,6 +1720,29 @@ mod tests {
         feed.act_loaded();
         assert!(feed.others_revision() > revision);
         assert!(!feed.unit_states_known(7) && !feed.unit_states_known(8), "an act load forgets the other units");
+    }
+
+    #[test]
+    fn states_above_254_set_count_and_clear_like_the_others() {
+        use d2_tables::DataProfile;
+        use d2_gs::unit_states::{SendWidth, StateMessage, StateStat};
+        let frame = |message: StateMessage| message.encode_for_profile(DataProfile::D2r34Vanilla, |_| Some(SendWidth { bits: 9, param_bits: 0, signed: true })).unwrap();
+        let set = |unit_id, state| {
+            frame(StateMessage::Set { unit_type: PLAYER, unit_id, state, stats: vec![StateStat { stat: 39, param: 0, value: 30 }] })
+        };
+        let mut feed = ResistanceFeed::parse(ISC).unwrap();
+        feed.player_assigned(5);
+        feed.act_loaded();
+        for unit in [5, 7] {
+            feed.on_state_message(&all_states(unit, &[]));
+            feed.on_state_message(&set(unit, 300));
+        }
+        assert_eq!((feed.player_state(300), feed.player_state(44)), (Some(true), Some(false)), "300 is not 44");
+        assert_eq!(feed.unit_state_totals(7), vec![(39, 30)]);
+        feed.on_state_message(&frame(StateMessage::Off { unit_type: PLAYER, unit_id: 7, state: 300 }));
+        assert!(feed.unit_state_totals(7).is_empty() && feed.unit_states_known(7));
+        feed.on_state_message(&all_states(5, &[]));
+        assert_eq!(feed.player_state(300), Some(false), "a full list replaces wide states too");
     }
 
     #[test]
@@ -2245,11 +2268,11 @@ MaxLvl	99	99
         feed.on_state_message(&state_flag(0xa9, 5, 16));
         assert_eq!(left(&feed, &skills), Some([333, 340]));
 
-        feed.on_state_message(&state_flag(0xa7, 5, SKILL_SHRINE));
+        feed.on_state_message(&state_flag(0xa7, 5, SKILL_SHRINE as u8));
         assert_eq!(left(&feed, &skills), None, "the last bonus can predate the rank state");
         refresh(&mut feed, &mut skills, 5, BLESSED_HAMMER, 18, 4);
         assert_eq!(left(&feed, &skills), Some([374, 380]));
-        feed.on_state_message(&state_flag(0xa9, 5, SKILL_SHRINE));
+        feed.on_state_message(&state_flag(0xa9, 5, SKILL_SHRINE as u8));
         assert_eq!(left(&feed, &skills), None, "the buffed rank cannot survive shrine expiry");
 
         feed.player_assigned(6);

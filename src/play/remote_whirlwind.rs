@@ -26,7 +26,7 @@ use crate::item_sounds::ItemSounds;
 
 pub const WHIRLWIND_SKILL: u32 = 151;
 /// states.txt `whirlwind`.
-pub const WHIRLWIND_STATE: u8 = 174;
+pub const WHIRLWIND_STATE: u16 = 174;
 /// Restart before the 3.286 s clip ends while the spin state holds.
 pub const RETRIGGER_MS: u64 = 2_900;
 /// The installed clip length: a spin without a confirmed state is forgotten after it.

@@ -61,7 +61,7 @@ pub(crate) struct Fact {
 pub(crate) struct Facts {
     pub skills: HashMap<u16, Fact>,
     /// states.txt `*ID` of `shrine_skill`.
-    pub shrine_state: u8,
+    pub shrine_state: u16,
     /// experience.txt `MaxLvl` of class 0.
     pub max_level: i64,
 }

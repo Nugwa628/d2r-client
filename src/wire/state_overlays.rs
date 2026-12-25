@@ -92,9 +92,9 @@ impl OverlayColumns {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StateOverlay {
     /// Play `cast` once, then `holds`. The `aura` flag determines `linked`.
-    Set { unit: (u8, u32), state: u8, cast: Option<String>, holds: Vec<String>, linked: bool },
+    Set { unit: (u8, u32), state: u16, cast: Option<String>, holds: Vec<String>, linked: bool },
     /// Play `removal` once and remove `ends` with all their `1ofN` variants.
-    Off { unit: (u8, u32), state: u8, removal: Option<String>, ends: Vec<String> },
+    Off { unit: (u8, u32), state: u16, removal: Option<String>, ends: Vec<String> },
     /// The unit left (0x0A): all its overlays end.
     Clear { unit: (u8, u32) },
     /// Act load: every overlay ends.
@@ -103,7 +103,7 @@ pub enum StateOverlay {
 
 /// Assassin Martial Arts charge-up states (`states.txt` 122..127, `nooverlays = 1`, classic `setfunc 19`):
 /// each state carries its live charge count (1..=3) in `itemstatcost` `progressive_*` stat `318..=323` on `0xA8`/`0xAA`.
-fn progressive_state_spec(state: u8) -> Option<(u16, [&'static str; 3])> {
+fn progressive_state_spec(state: u16) -> Option<(u16, [&'static str; 3])> {
     match state {
         122 => Some((318, ["progressive_damage_1", "progressive_damage_2", "progressive_damage_3"])),
         123 => Some((319, ["progressive_steal_1", "progressive_steal_2", "progressive_steal_3"])),
@@ -122,7 +122,7 @@ const FERAL_RAGE_TIERS: [&str; 5] = ["feralrage1", "feralrage2", "feralrage3", "
 /// Infer Maul (117) or Feral Rage (120) charge tier (1..=5) from confirmed 0xA8/0xAA stats
 /// (`skills.txt` 232 `lifedrainmindam` stat 60 = `4 * charges` / `progressive_steal` stat 319;
 /// `skills.txt` 233 `damagepercent` stat 25 = `30 * charges` / `attackrate` stat 68 = `3 * charges` / `progressive_damage` stat 318).
-pub fn druid_charge_tier(state: u8, stats: Option<&[d2_gs::unit_states::StateStat]>) -> usize {
+pub fn druid_charge_tier(state: u16, stats: Option<&[d2_gs::unit_states::StateStat]>) -> usize {
     let Some(list) = stats else { return 1 };
     let val = |stat_id: u16| list.iter().find(|s| s.stat == stat_id).map(|s| s.value);
     let raw = match state {
@@ -143,7 +143,7 @@ pub fn druid_charge_tier(state: u8, stats: Option<&[d2_gs::unit_states::StateSta
 /// - 151 `cyclonearmor` (`setfunc 8`): `cyclonearmor1back` (only non-empty HD Cyclone Armor entity)
 /// - 117 `maul` (`setfunc 16`): `maul1`..`maul5` (tiered orbiting green orb, handled in `on_set_with_stats`)
 /// - 120 `feralrage` (`setfunc 16`): `feralrage1`..`feralrage5` (tiered orbiting red orb, handled in `on_set_with_stats`)
-fn custom_state_holds(state: u8) -> Option<&'static [&'static str]> {
+fn custom_state_holds(state: u16) -> Option<&'static [&'static str]> {
     match state {
         151 => Some(&["cyclonearmor1back"]),
         117 => Some(&MAUL_TIERS),
@@ -156,12 +156,12 @@ fn custom_state_holds(state: u8) -> Option<&'static [&'static str]> {
 
 /// Bone Armor (14, `setfunc` 6) and [`custom_state_holds`] use state-specific timing.
 /// Whether their loops should wait for the cast remains unknown.
-pub fn own_state_function(state: u8) -> bool {
+pub fn own_state_function(state: u16) -> bool {
     state == 14 || custom_state_holds(state).is_some()
 }
 
 /// The cue of a set state (`None`: the generic rule draws nothing). `others_aura`: the unit holds another `aura` state.
-pub fn on_set(unit: (u8, u32), state: u8, cols: &OverlayColumns, others_aura: bool) -> Option<StateOverlay> {
+pub fn on_set(unit: (u8, u32), state: u16, cols: &OverlayColumns, others_aura: bool) -> Option<StateOverlay> {
     if let Some(custom) = custom_state_holds(state).filter(|_| !cols.repurposed) {
         return Some(StateOverlay::Set {
             unit,
@@ -182,7 +182,7 @@ pub fn on_set(unit: (u8, u32), state: u8, cols: &OverlayColumns, others_aura: bo
 /// and Assassin Venom `31` `venomclaws` cast burst).
 pub fn on_set_with_stats(
     unit: (u8, u32),
-    state: u8,
+    state: u16,
     cols: &OverlayColumns,
     others_aura: bool,
     stats: Option<&[d2_gs::unit_states::StateStat]>,
@@ -192,7 +192,7 @@ pub fn on_set_with_stats(
 
 fn on_set_for_rules(
     unit: (u8, u32),
-    state: u8,
+    state: u16,
     cols: &OverlayColumns,
     others_aura: bool,
     stats: Option<&[d2_gs::unit_states::StateStat]>,
@@ -255,7 +255,7 @@ fn on_set_for_rules(
 }
 
 /// The cue of a removed state.
-pub fn on_off(unit: (u8, u32), state: u8, cols: &OverlayColumns) -> Option<StateOverlay> {
+pub fn on_off(unit: (u8, u32), state: u16, cols: &OverlayColumns) -> Option<StateOverlay> {
     let own = |cols: &OverlayColumns| {
         (cols.removal.is_some() || !cols.holds.is_empty()).then(|| StateOverlay::Off { unit, state, removal: cols.removal.clone(), ends: cols.holds.clone() })
     };
@@ -304,9 +304,9 @@ pub enum StateOverlayCue {
     /// Play `cast` once on the unit, then hold `holds` (at once without a cast). Linked: the holds run only while the
     /// unit has `state`, and a hold already running stays; unlinked: a hold that runs restarts, and it loops until an
     /// `Off` / `Clear` ends it.
-    Set { unit: (u8, u32), state: u8, cast: Option<OverlayRef>, holds: Vec<OverlayRef>, linked: bool },
+    Set { unit: (u8, u32), state: u16, cast: Option<OverlayRef>, holds: Vec<OverlayRef>, linked: bool },
     /// Play `removal` once; end every overlay in `ends` (each `1ofN` row listed).
-    Off { unit: (u8, u32), state: u8, removal: Option<OverlayRef>, ends: Vec<OverlayRef> },
+    Off { unit: (u8, u32), state: u16, removal: Option<OverlayRef>, ends: Vec<OverlayRef> },
     Clear { unit: (u8, u32) },
     ClearAll,
 }

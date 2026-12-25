@@ -6,7 +6,7 @@ use d2_gs::unit_states::{SendWidth, StateMessage, StateStat};
 use crate::wire::state_header::state_header;
 
 const SKILL: u16 = 151;
-const SPIN: u8 = 174;
+const SPIN: u16 = 174;
 
 /// Constructed by Play for the local Barbarian (barb: every game type, difficulty and rank).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

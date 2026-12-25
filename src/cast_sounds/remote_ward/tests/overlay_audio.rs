@@ -14,7 +14,7 @@ use d2r_assets::item_catalog::CatalogFiles;
 use d2r_audio::tables::{Bank, Tsv};
 use std::collections::BTreeSet;
 
-const ROUTES: [(u8, u32, u16); 6] = [
+const ROUTES: [(u16, u32, u16); 6] = [
     (198, 385, 309), (200, 386, 309), (202, 389, 309),
     (206, 387, 297), (208, 381, 306), (221, 384, 325),
 ];
@@ -28,7 +28,7 @@ fn state_frame(s: &mut Session, cues: &mut StateCues, ms: u64, message: StateMes
     assert!(cues.sounds.is_empty(), "{message:?} queued {:?}", cues.sounds);
 }
 
-fn baseline(unit_id: u32, states: &[u8]) -> StateMessage {
+fn baseline(unit_id: u32, states: &[u16]) -> StateMessage {
     All { unit_type: 0, unit_id, states: states.iter().map(|&id| (id, None)).collect() }
 }
 

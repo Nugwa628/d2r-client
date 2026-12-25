@@ -4506,7 +4506,7 @@ mod tests {
 
         // --- 1A. All 20 Paladin Auras: enable, refresh silence, switch, re-enable, rapid switch, 0xA8-before-0x23 ---
         let sk_tsv = Tsv::parse(&skills_raw);
-        let pal_auras: Vec<(u16, String, u8, String)> = sk_tsv
+        let pal_auras: Vec<(u16, String, u16, String)> = sk_tsv
             .rows
             .iter()
             .filter(|r| sk_tsv.get(r, "charclass").trim() == "pal" && sk_tsv.get(r, "aura").trim() == "1")
@@ -4520,8 +4520,8 @@ mod tests {
             })
             .collect();
         assert_eq!(pal_auras.len(), 20, "expected exact 20 Paladin auras, got {}", pal_auras.len());
-        let all_aura_states: Vec<u8> = pal_auras.iter().map(|a| a.2).collect();
-        let make_own = |right_state: Option<u8>| OwnCue {
+        let all_aura_states: Vec<u16> = pal_auras.iter().map(|a| a.2).collect();
+        let make_own = |right_state: Option<u16>| OwnCue {
             own: (0, 1),
             selected: [None, right_state],
             auras: all_aura_states.clone(),
@@ -5379,7 +5379,7 @@ mod tests {
         .expect("StateRows");
         let mut sc = crate::wire::state_cues::StateCues::default();
         for (state_id, expected_sound) in [
-            (1u8, "impact_bluemotize_1"),
+            (1u16, "impact_bluemotize_1"),
             (2, "impact_poison_1"),
             (9, "necromancer_amplifydamage"),
             (19, "necromancer_weaken"),
@@ -5646,7 +5646,7 @@ mod tests {
         // 4. Verify all 6 Assassin Martial Arts charge-up states (122..=127) cycle charge tiers 1..=3 & clear cleanly on Off.
         let cols = OverlayColumns { no_overlays: true, ..OverlayColumns::default() };
         for (state, stat_id, prefix) in [
-            (122u8, 318u16, "progressive_damage_"),
+            (122u16, 318u16, "progressive_damage_"),
             (123, 319, "progressive_steal_"),
             (124, 320, "progressive_other_"),
             (125, 321, "progressive_fire_"),
@@ -6763,7 +6763,7 @@ mod tests {
             let mut cues = crate::wire::state_cues::StateCues::default();
             let facts = crate::wire::Facts { world: &world, now_ms: 100 };
             // Apply Fade (159), Red (91), Revive (96), Poison (2), Cold (11), Amplify Damage (9) to living monster.
-            for st in [91u8, 159, 96, 2, 11, 9] {
+            for st in [91u16, 159, 96, 2, 11, 9] {
                 cues.apply(&StateMessage::On { unit_type: 1, unit_id: mid, state: st }, crate::wire::state_cues::Known::Alive, Some(&state_rows), false);
             }
             let eff = cues.confirmed_monster_color(mid, &facts, Some(&state_rows)).expect("living color effect");
@@ -6824,7 +6824,7 @@ mod tests {
             let mut cp3 = crate::monsters::CorpsePresentation::default();
             cp3.set(173, true);
             assert!(cp3.hidden && !cp3.allows_selection(), "ord34: corpseexp (173) hides corpse");
-            for st in [99u8, 172] {
+            for st in [99u16, 172] {
                 let row = state_rows.row(st).expect("state row");
                 let ovs = crate::wire::state_overlays::on_set_with_stats((1, 5), st, &row.overlay, false, None);
                 assert!(
@@ -7076,7 +7076,7 @@ mod tests {
         }
 
         // --- B. Priority 2: Monster Paladin auras + FE/CE/LE/Scarab/Suicide bursts ---
-        for aura_state in [28u8, 33, 35, 36, 40, 43, 46, 49] {
+        for aura_state in [28u16, 33, 35, 36, 40, 43, 46, 49] {
             assert!(aura_table.skill(aura_state).is_some(), "ord35: monster Paladin aura state {aura_state} missing from AuraStates");
             if let Some(on) = state_rows.row(aura_state).and_then(|r| r.on.as_deref()) {
                 add_cue(format!("p2_aura_{aura_state}"), on);
@@ -7197,7 +7197,7 @@ mod tests {
             }
         }
         // Verify Druid Spirit aura states (147 barbs, 148 wolverine, 149 oaksage) resolve cleanly in overlay.txt.
-        for st in [147u8, 148, 149] {
+        for st in [147u16, 148, 149] {
             let row = state_rows.row(st).expect("druid spirit state row");
             let cue = crate::wire::state_overlays::on_set((0, 1), st, &row.overlay, false)
                 .unwrap_or_else(|| panic!("ord35: druid spirit state {st} produced no overlay cue"));

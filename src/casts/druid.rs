@@ -8,7 +8,7 @@ use d2_gs::unit_states::StateMessage;
 use d2r_render::world_frame::DruidState;
 use std::collections::BTreeMap;
 
-const STATES: [(u8, u32); 2] = [(145, 249), (144, 250)];
+const STATES: [(u16, u32); 2] = [(145, 249), (144, 250)];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Assignment {
@@ -171,7 +171,7 @@ mod tests {
         }))
     }
 
-    fn snapshot(player: u32, states: &[u8]) -> StateMessage {
+    fn snapshot(player: u32, states: &[u16]) -> StateMessage {
         StateMessage::All { unit_type: 0, unit_id: player, states: states.iter().map(|&s| (s, None)).collect() }
     }
 

@@ -248,7 +248,7 @@ pub enum Verb {
     Back(i32),
     MarkXp,
     XpGained,
-    AwaitPartnerState { state: u8, on: bool },
+    AwaitPartnerState { state: u16, on: bool },
     AwaitPartnerRate { kind: RateKind, cmp: Cmp, value: i64 },
     /// `AwaitQuantity SKILL CMP N`: our confirmed item-skill quantity (0x22; none is 0) compares to `N`.
     AwaitQuantity { skill: u16, cmp: Cmp, value: i64 },
@@ -448,7 +448,8 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             "XpGained" => { want(0)?; Verb::XpGained }
             "AwaitPartnerState" => {
                 want(2)?;
-                Verb::AwaitPartnerState { state: u8::try_from(int(0)?).map_err(|_| err("AwaitPartnerState: state id".into()))?, on: on_off(args[1]).map_err(err)? }
+                let state = u16::try_from(int(0)?).ok().filter(|&s| s < d2_gs::unit_states::STATE_LIMIT);
+                Verb::AwaitPartnerState { state: state.ok_or_else(|| err("AwaitPartnerState: state id".into()))?, on: on_off(args[1]).map_err(err)? }
             }
             "AwaitPartnerRate" => {
                 want(3)?;
@@ -507,7 +508,7 @@ pub struct Partner {
     /// tcpip-mp 1212: the partner's published states (None while unknown), its derived rates
     /// (`play::movement::others::ItemSpeed::rates`: FCR, attack rate %), its velocity bonus (stat 67 beyond the
     /// base plus the FRW of its items and states) and its last published cast (skill, serial).
-    pub states: Option<Vec<u8>>,
+    pub states: Option<Vec<u16>>,
     pub rates: Option<(u32, u32)>,
     pub velocity: Option<i32>,
     pub cast: Option<(u32, u32)>,

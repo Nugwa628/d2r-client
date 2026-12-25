@@ -329,7 +329,7 @@ fn act5_imp_mount_and_jump_off_from_cast_messages() {
     let imp_actor = view.actors().find(|a| a.key.id == ServerUnitId(IMP)).expect("imp actor");
     assert_eq!((imp_actor.mode, imp_actor.cast.map(|c| c.0)), (mode::SKILL1, Some(330)));
 
-    let beast_owner = s.set_state(BEAST, STATE_SOURCEUNIT, &[(STAT_SOURCE_TYPE, 1), (STAT_SOURCE_ID, IMP as i32)]);
+    let beast_owner = s.set_state(BEAST, STATE_SOURCEUNIT as u8, &[(STAT_SOURCE_TYPE, 1), (STAT_SOURCE_ID, IMP as i32)]);
     s.frame(&beast_owner);
     let (_, cues) = s.frame(&[0x15, 0x01, 0x40, 0, 0, 0, 0x6a, 0, 0x64, 0, 0x01]);
     assert!(cues.is_empty(), "a relocation makes no sound: {cues:?}");
@@ -340,10 +340,10 @@ fn act5_imp_mount_and_jump_off_from_cast_messages() {
     assert!(imp_actor.path.is_none(), "no path toward the relocation");
     assert_eq!(imp_actor.drawn(s.now + 500), [f32::from(0x6a_u16), f32::from(0x64_u16)]);
 
-    let imp_owner = s.set_state(IMP, STATE_SOURCEUNIT, &[(STAT_SOURCE_TYPE, 1), (STAT_SOURCE_ID, BEAST as i32)]);
+    let imp_owner = s.set_state(IMP, STATE_SOURCEUNIT as u8, &[(STAT_SOURCE_TYPE, 1), (STAT_SOURCE_ID, BEAST as i32)]);
     s.frame(&imp_owner);
     assert_eq!(s.mount(IMP), None, "no seat before 143");
-    s.frame(&[0xa7, 0x01, 0x40, 0, 0, 0, STATE_ATTACHED]);
+    s.frame(&[0xa7, 0x01, 0x40, 0, 0, 0, STATE_ATTACHED as u8]);
     assert_eq!(s.mount(IMP), Some(BEAST), "the imp rides the beast after 143");
     assert_eq!(s.mount(BEAST), None);
     view.sync(&s.world.monsters, s.now);
@@ -359,10 +359,10 @@ fn act5_imp_mount_and_jump_off_from_cast_messages() {
     assert_eq!(monster_cast_overlay_fact(&cast), Some((IMP, 330)));
     assert_eq!(s.projectile(&cast), Some(MonsterProjectileKind::SkillCast { skill: 330, level: 1 }));
     assert!(has(&cues, "imp_attack_1") && has(&cues, "sorceress_teleport"), "jump-off cast sounds: {cues:?}");
-    s.frame(&[0xa9, 0x01, 0x41, 0, 0, 0, STATE_SOURCEUNIT]);
+    s.frame(&[0xa9, 0x01, 0x41, 0, 0, 0, STATE_SOURCEUNIT as u8]);
     s.frame(&[0x15, 0x01, 0x40, 0, 0, 0, 0x69, 0, 0x63, 0, 0x01]);
-    s.frame(&[0xa9, 0x01, 0x40, 0, 0, 0, STATE_SOURCEUNIT]);
-    s.frame(&[0xa9, 0x01, 0x40, 0, 0, 0, STATE_ATTACHED]);
+    s.frame(&[0xa9, 0x01, 0x40, 0, 0, 0, STATE_SOURCEUNIT as u8]);
+    s.frame(&[0xa9, 0x01, 0x40, 0, 0, 0, STATE_ATTACHED as u8]);
     let imp = s.world.monsters.get(ServerUnitId(IMP)).unwrap();
     assert_eq!((imp.mount, imp.rode), (None, true), "unseated, and the cleared link is kept for the view");
     assert_eq!((imp.position, imp.destination), (Position { x: 0x69, y: 0x63 }, None));

@@ -119,7 +119,7 @@ pub fn town_live_pos_on() -> bool {
 
 /// D2 states.txt `skilldelay` (row 121): server sets this state on the player after casting a delayed skill
 /// (Valkyrie, Blizzard, Frozen Orb, Meteor, etc.) and refuses delayed casts until it clears.
-pub const STATE_SKILLDELAY: u8 = 121;
+pub const STATE_SKILLDELAY: u16 = 121;
 
 /// Refuse delayed skills locally while the server holds the skill delay state
 /// (121) on the player so cast sounds and animations do not play for casts the server drops. `D2R_SKILL_DELAY=0`: off.

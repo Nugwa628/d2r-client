@@ -480,7 +480,7 @@ fn view_with_opts(
 }
 
 /// Applies confirmed server `STATE_POISON` (row 2) on the hireling monster unit (`unit_type = 1`).
-pub fn apply_poison(view: &mut Option<HirelingView>, unit_states: &[((u8, u32), Vec<u8>)]) {
+pub fn apply_poison(view: &mut Option<HirelingView>, unit_states: &[((u8, u32), Vec<u16>)]) {
     if let Some(v) = view.as_mut() {
         v.poisoned = crate::ui::pets::unit_poisoned(unit_states, UNIT_MONSTER, v.unit);
     }

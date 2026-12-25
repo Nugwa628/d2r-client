@@ -189,7 +189,7 @@ pub fn inputs(roster: &PartyRoster, local: Option<u32>, life: &AllyLife) -> Vec<
 }
 
 /// Applies confirmed server `STATE_POISON` (`unit_type = 0`) from `unit_states` to each party ally entry.
-pub fn apply_poison_states(allies: &mut [AllyEntry], unit_states: &[((u8, u32), Vec<u8>)]) {
+pub fn apply_poison_states(allies: &mut [AllyEntry], unit_states: &[((u8, u32), Vec<u16>)]) {
     for a in allies {
         a.poisoned = super::pets::unit_poisoned(unit_states, 0, a.player);
     }

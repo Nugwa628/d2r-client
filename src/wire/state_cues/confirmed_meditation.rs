@@ -7,7 +7,7 @@ use d2_gs::monsters::ServerUnitId;
 
 use crate::world::ClientWorld;
 
-pub(super) const STATE: u8 = 48;
+pub(super) const STATE: u16 = 48;
 type Unit = (u8, u32);
 type VisibleOwner = (u8, u32, u32);
 
@@ -23,7 +23,7 @@ impl ConfirmedMeditation {
     }
 
     /// The same projection for another aura state (`super::confirmed_auras`).
-    pub(super) fn observe_state(&mut self, message: &StateMessage, generation: u32, wanted: u8) -> bool {
+    pub(super) fn observe_state(&mut self, message: &StateMessage, generation: u32, wanted: u16) -> bool {
         let unit = message.unit();
         let set = match message {
             StateMessage::On { state, .. } | StateMessage::Set { state, .. } => *state == wanted,

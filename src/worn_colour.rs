@@ -52,13 +52,13 @@ pub struct WornColour {
 
 /// the active states of the local player (`player_state`: the confirmed state store's answer per state; the
 /// states before its first 0xAA count as none).
-pub fn active_states(player_state: impl Fn(u8) -> Option<bool>) -> Vec<u32> {
-    (0..=u8::MAX).filter(|s| player_state(*s) == Some(true)).map(u32::from).collect()
+pub fn active_states(player_state: impl Fn(u16) -> Option<bool>) -> Vec<u32> {
+    (0..d2_gs::unit_states::STATE_LIMIT).filter(|s| player_state(*s) == Some(true)).map(u32::from).collect()
 }
 
 /// Round 5 follow-up: another player's states from clientwire's per-unit state store (`WireView::unit_states`,
 /// read only; the 0xA7 / 0xA8 / 0xA9 / 0xAA facts of every known unit). Unit type 0 is a player.
-pub fn unit_states(unit_states: &[((u8, u32), Vec<u8>)], player: u32) -> Vec<u32> {
+pub fn unit_states(unit_states: &[((u8, u32), Vec<u16>)], player: u32) -> Vec<u32> {
     unit_states.iter().find(|((t, u), _)| *t == 0 && *u == player).map(|(_, s)| s.iter().copied().map(u32::from).collect()).unwrap_or_default()
 }
 
@@ -86,9 +86,9 @@ mod tests {
         let facts = Facts { world: &world, now_ms: 0 };
         let mut wire = Wire::new();
         let items = super::LiveItems::new(None);
-        for state in [1u8, 11, 44, 90] {
+        for state in [1u16, 11, 44, 90] {
             for op in [0xA7, 0xA7, 0xA9] {
-                let _ = wire.on_frame(&[op, 0, 7, 0, 0, 0, state], &facts);
+                let _ = wire.on_frame(&[op, 0, 7, 0, 0, 0, state as u8], &facts);
                 let view = wire.publish();
                 let states = |id| super::unit_states(&view.unit_states, id);
                 let colours = super::worn_colours(&items, &|_| None, &states, [7, 8]);
@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn other_player_states_come_from_the_unit_state_store() {
-        let store = vec![((0u8, 7u32), vec![16u8, 31]), ((1, 7), vec![9]), ((0, 8), vec![])];
+        let store = vec![((0u8, 7u32), vec![16u16, 31]), ((1, 7), vec![9]), ((0, 8), vec![])];
         assert_eq!(super::unit_states(&store, 7), vec![16, 31], "player 7");
         assert_eq!(super::unit_states(&store, 8), Vec::<u32>::new());
         assert_eq!(super::unit_states(&store, 9), Vec::<u32>::new(), "unknown unit");

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 pub const ENV: &str = "D2R_CLIENT_CONFIRMED_AURAS";
-const MEDITATION_STATE: u8 = super::confirmed_meditation::STATE;
+const MEDITATION_STATE: u16 = super::confirmed_meditation::STATE;
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -19,8 +19,8 @@ pub fn on() -> bool {
 /// states.txt row id -> the Paladin aura skill whose `aurastate` names it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuraStates {
-    by_state: BTreeMap<u8, u16>,
-    states: Vec<u8>,
+    by_state: BTreeMap<u16, u16>,
+    states: Vec<u16>,
 }
 
 fn table<'a>(text: &'a str, file: &str) -> Result<(Vec<&'a str>, Vec<Vec<&'a str>>), String> {
@@ -41,7 +41,7 @@ impl AuraStates {
             if cell(sid) != index.to_string() {
                 return Err(format!("states.txt row {index}: *ID {:?} is not the row index", cell(sid)));
             }
-            if let Ok(id) = u8::try_from(index) {
+            if let Ok(id) = u16::try_from(index) {
                 ids.insert(cell(sname).to_string(), id);
             }
         }
@@ -69,17 +69,17 @@ impl AuraStates {
     }
 
     /// The drawn aura states (Meditation excluded: `super::confirmed_meditation`).
-    pub fn states(&self) -> &[u8] {
+    pub fn states(&self) -> &[u16] {
         &self.states
     }
 
     /// The Paladin aura skill whose `aurastate` is `state` (Meditation included).
-    pub fn skill(&self, state: u8) -> Option<u16> {
+    pub fn skill(&self, state: u16) -> Option<u16> {
         self.by_state.get(&state).copied()
     }
 
     /// The `aurastate` of the Paladin aura `skill`.
-    pub fn state_of(&self, skill: u16) -> Option<u8> {
+    pub fn state_of(&self, skill: u16) -> Option<u16> {
         self.by_state.iter().find(|&(_, &s)| s == skill).map(|(&state, _)| state)
     }
 }
@@ -129,9 +129,9 @@ pub struct OwnCue {
     /// (unit type, id) of the local player.
     pub own: (u8, u32),
     /// The `aurastate` of the selected left / right skill.
-    pub selected: [Option<u8>; 2],
+    pub selected: [Option<u16>; 2],
     /// Every Paladin aura state (Meditation included).
-    pub auras: Vec<u8>,
+    pub auras: Vec<u16>,
     /// Aura Enchanted monsters (server ids, sorted), the casters of their aura ([`aura_casters`]).
     pub aura_casters: Vec<u32>,
 }
@@ -139,7 +139,7 @@ pub struct OwnCue {
 impl OwnCue {
     /// Whether the onsound of `state` set on `unit` stays silent: an aura state that is not the local player's own
     /// selected aura and not an Aura Enchanted monster caster's own aura.
-    pub fn silent(&self, unit: (u8, u32), state: u8) -> bool {
+    pub fn silent(&self, unit: (u8, u32), state: u16) -> bool {
         if unit.0 == 1 && self.aura_casters.binary_search(&unit.1).is_ok() {
             return false;
         }
@@ -147,7 +147,7 @@ impl OwnCue {
     }
 
     /// True when `state` is a Paladin aura state currently selected on the local player's left or right hand.
-    pub fn is_own_selected(&self, unit: (u8, u32), state: u8) -> bool {
+    pub fn is_own_selected(&self, unit: (u8, u32), state: u16) -> bool {
         self.auras.contains(&state) && unit == self.own && self.selected.contains(&Some(state))
     }
 }

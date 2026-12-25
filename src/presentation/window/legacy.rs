@@ -766,7 +766,7 @@ mod live {
         }
 
         /// Synchronizes live confirmed `states.txt` state IDs for all known units (`(unit_type, unit_id)`).
-        pub fn sync_unit_states(&mut self, states: &[((u8, u32), Vec<u8>)]) {
+        pub fn sync_unit_states(&mut self, states: &[((u8, u32), Vec<u16>)]) {
             self.unit_states.clear();
             for &((unit_type, unit_id), ref list) in states {
                 if !list.is_empty() {
@@ -2248,7 +2248,7 @@ mod tests {
             let pose = OtherPlayerPose::Cast { skill: 151, serial: 1, target_hd: None, stand, rates: None };
             let p = [OtherPlayer { id: 9, generation: 1, class: 0, ground_hd: [300., 200.], pose, worn: Vec::new(), corpse_of: None }];
             let mut b = LegacyClientBridge::default();
-            let mut peer = |now, states: &[((u8, u32), Vec<u8>)]| {
+            let mut peer = |now, states: &[((u8, u32), Vec<u16>)]| {
                 b.sync_unit_states(states);
                 b.update_peers(now, None, &p);
                 b.step_peers(now, &p, |_, skill, rates| resolve(skill, rates));

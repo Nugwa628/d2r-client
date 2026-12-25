@@ -132,10 +132,10 @@ impl PetTypes {
 }
 
 /// `states.txt` row 2 (`STATE_POISON`): tints the unit's party portrait green while active.
-pub const STATE_POISON: u8 = 2;
+pub const STATE_POISON: u16 = 2;
 
 /// True when the server's unit-state table reports `STATE_POISON` (row 2) on `(unit_type, unit_id)`.
-pub fn unit_poisoned(unit_states: &[((u8, u32), Vec<u8>)], unit_type: u8, unit_id: u32) -> bool {
+pub fn unit_poisoned(unit_states: &[((u8, u32), Vec<u16>)], unit_type: u8, unit_id: u32) -> bool {
     unit_states
         .iter()
         .any(|(unit, states)| *unit == (unit_type, unit_id) && states.contains(&STATE_POISON))
@@ -205,7 +205,7 @@ pub fn apply_poison_states(
     portraits: &mut [PetPortrait],
     pets: &d2_gs::hirelings::PetSession,
     player: Option<u32>,
-    unit_states: &[((u8, u32), Vec<u8>)],
+    unit_states: &[((u8, u32), Vec<u16>)],
 ) {
     let Some(player) = player else { return };
     for p in portraits {

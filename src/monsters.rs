@@ -389,7 +389,7 @@ impl CorpsePresentation {
         !self.hidden && !self.no_select
     }
 
-    pub(crate) fn set(&mut self, state: u8, active: bool) {
+    pub(crate) fn set(&mut self, state: u16, active: bool) {
         match state {
             99 | 172 => {
                 // redeemed (99) / restinpeace (172): corpse consumed, cannot be selected or reused.
@@ -529,7 +529,7 @@ pub struct MonsterUnit {
     /// Native `Event::HirelingSpeeds` base + gear animation speeds (`None` in classic 1.14d and for non-hirelings).
     pub hireling_base_speeds: Option<HirelingBaseSpeeds>,
     /// Temporary `attackrate` (stat 68) deltas per active state from `0xA7`..=`0xAA`.
-    speed_state_deltas: BTreeMap<u8, i32>,
+    speed_state_deltas: BTreeMap<u16, i32>,
     /// Combined attack/cast animation rates (`None` when `hireling_base_speeds` is `None`).
     pub hireling_anim_rates: Option<HirelingAnimRates>,
     /// True once this spawn has received native hireling speeds, so clearing them also notifies the renderer.
@@ -543,9 +543,9 @@ fn mount_trace() -> bool {
 }
 
 /// states.txt `attached`: a rider follows its mount.
-pub const STATE_ATTACHED: u8 = 143;
+pub const STATE_ATTACHED: u16 = 143;
 /// states.txt `sourceunit`: the stored owner, as itemstatcost stats 353 (unit type) and 354 (unit id).
-pub const STATE_SOURCEUNIT: u8 = 98;
+pub const STATE_SOURCEUNIT: u16 = 98;
 const STAT_SOURCE_TYPE: u16 = 353;
 const STAT_SOURCE_ID: u16 = 354;
 /// skills.txt Imp Teleport: cast on a Siege Beast or Barricade Tower, it mounts the imp.
@@ -886,7 +886,7 @@ impl MonsterRegistry {
         use d2_gs::unit_states::StateMessage;
         use crate::native_profile::decode_state_message;
         // Classic state 105 carries itemstatcost stat 172 (alignment).
-        const ALIGNMENT_STATE: u8 = 105;
+        const ALIGNMENT_STATE: u16 = 105;
         const ALIGNMENT_STAT: u16 = 172;
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("D2R_CLIENT_FIRE_BOLT_CONTACT_TRACE").is_ok_and(|v| v == "1")) {
@@ -1419,7 +1419,7 @@ impl MonsterRegistry {
     }
 
     /// Whether a live monster currently tracks temporary speed stat deltas under `state`.
-    pub(crate) fn has_speed_state(&self, id: ServerUnitId, state: u8) -> bool {
+    pub(crate) fn has_speed_state(&self, id: ServerUnitId, state: u16) -> bool {
         self.units.get(&id).is_some_and(|u| u.speed_state_deltas.contains_key(&state))
     }
 
@@ -2447,8 +2447,8 @@ mod tests {
                 StateStat { stat: STAT_SOURCE_ID, param: 0, value: of as i32 },
             ],
         };
-        let on = |unit_id: u32, state: u8| M::On { unit_type: UNIT_MONSTER, unit_id, state };
-        let off = |unit_id: u32, state: u8| M::Off { unit_type: UNIT_MONSTER, unit_id, state };
+        let on = |unit_id: u32, state: u16| M::On { unit_type: UNIT_MONSTER, unit_id, state };
+        let off = |unit_id: u32, state: u16| M::Off { unit_type: UNIT_MONSTER, unit_id, state };
         let mount = |r: &MonsterRegistry, id: u32| r.get(ServerUnitId(id)).unwrap().mount.map(|(m, _)| m.0);
 
         let mut r = MonsterRegistry::new(Some(catalog()));

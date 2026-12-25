@@ -5,7 +5,7 @@ use super::state_overlays::StateOverlay;
 use crate::play::movement::others::{OtherLife, OthersTracker};
 use d2_gs::unit_states::{StateMessage, StateStat, UnitStates};
 
-const QUICKNESS: u8 = 157;
+const QUICKNESS: u16 = 157;
 type Peer = (u32, u32, u32); // Recipient, peer ID, assignment generation at receipt.
 
 struct Observation {

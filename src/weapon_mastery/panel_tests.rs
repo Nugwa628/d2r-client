@@ -72,16 +72,16 @@ fn receive(world: &mut ClientWorld, message: StateMessage) {
     world.apply(&event);
 }
 
-fn all(world: &mut ClientWorld, unit_id: u32, lists: &[(u8, Vec<StateStat>)]) {
+fn all(world: &mut ClientWorld, unit_id: u32, lists: &[(u16, Vec<StateStat>)]) {
     let states = lists.iter().map(|(id, stats)| (*id, Some(stats.clone()))).collect();
     receive(world, StateMessage::All { unit_type: 0, unit_id, states });
 }
 
-fn set(world: &mut ClientWorld, unit_id: u32, state: u8, stats: &[StateStat]) {
+fn set(world: &mut ClientWorld, unit_id: u32, state: u16, stats: &[StateStat]) {
     receive(world, StateMessage::Set { unit_type: 0, unit_id, state, stats: stats.to_vec() });
 }
 
-fn clear(world: &mut ClientWorld, state: u8) {
+fn clear(world: &mut ClientWorld, state: u16) {
     receive(world, StateMessage::Off { unit_type: 0, unit_id: OWNER, state });
 }
 
@@ -356,7 +356,7 @@ fn classic_masteries_reach_only_the_matching_equipped_weapon() {
 
 // Resolve each passive's state and stat names from the installed rows. The
 // values are rank-one inputs to the sheet, never a simulation of skill gain.
-fn passives(reader: &GameReader) -> Vec<(u8, Vec<StateStat>)> {
+fn passives(reader: &GameReader) -> Vec<(u16, Vec<StateStat>)> {
     let skills = text(reader, crate::skill_requirements::SKILLS);
     let states = text(reader, crate::character_stats::STATES);
     let (sh, skills) = rows(&skills);
