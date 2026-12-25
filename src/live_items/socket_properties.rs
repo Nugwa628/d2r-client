@@ -183,7 +183,7 @@ impl Tables {
         let mut out: [Vec<HoverStat>; 3] = Default::default();
         for (stats, effects) in out.iter_mut().zip(sets) {
             let mut push = |id, param, value| if value != 0 { stats.push(HoverStat { id, param, value }); };
-            for &effect in effects.as_ref()? {
+            for &effect in effects.iter().flatten() {
                 match effect {
                     Effect::Stat { id, param, value } => push(id, param, value),
                     Effect::Flat { maximum, value } => push(if maximum { 22 } else { 21 }, 0, value),
@@ -357,7 +357,7 @@ mod tests {
     }
 
     fn check_every_filler(files: &Overlay<'_>) {
-        use d2r_ui::item_stat_lines::{self, StatLine, StatSource, StatValue, Why};
+        use d2r_ui::item_stat_lines::{self, StatLine, StatSource, StatValue};
 
         let read = |rel: &str| CatalogFiles::read(files, rel);
         let texts = crate::presentation::tables::Tables::load(files);
@@ -378,8 +378,7 @@ mod tests {
                 let stats = set.iter().map(|s| StatValue { id: s.id, param: s.param, value: s.value }).collect();
                 let source = StatSource::Socketed { stats, poison_sources: Some(1) };
                 let lines = item_stat_lines::property_lines_with_level(texts.item_stat_text(), texts.item_skill_names(), &source, None);
-                // Reanimate (23) names a monster, which the stat wording does not know yet.
-                let worded = |l: &StatLine| matches!(l, StatLine::Text { .. } | StatLine::Unknown { why: Why::Func(23), .. });
+                let worded = |l: &StatLine| matches!(l, StatLine::Text { .. });
                 assert!(!lines.is_empty() && lines.iter().all(worded), "filler {code}: {lines:?}");
             }
             for parent in &parents {

@@ -18312,6 +18312,8 @@ fn hover_facts_inner<'a>(
         title.name = override_tint;
         title.base = override_tint;
     }
+    let (damage, enhanced) = viewer.level.filter(|_| h.weapon_damage == super::WeaponDamage::default())
+        .and_then(|level| crate::live_items::weapon_damage_at_level(h, level)).unwrap_or((h.weapon_damage, h.one_hand_enhanced));
     use super::HoverField;
     let sockets = match h.sockets {
         HoverField::Value(s) => Some(s.total),
@@ -18331,10 +18333,10 @@ fn hover_facts_inner<'a>(
         identified: h.identified,
         quantity: count(h.quantity),
         durability: count(h.durability),
-        one_hand_damage: h.weapon_damage.one_hand,
-        one_hand_enhanced: h.one_hand_enhanced,
-        two_hand_damage: h.weapon_damage.two_hand,
-        throw_damage: h.weapon_damage.throw,
+        one_hand_damage: damage.one_hand,
+        one_hand_enhanced: enhanced,
+        two_hand_damage: damage.two_hand,
+        throw_damage: damage.throw,
         ethereal: h.ethereal == Some(true) && (h.socketed != Some(true) || sockets.is_some()),
         sockets,
         properties: item_stat_lines::tooltip_lines(tables.item_stat_text(), &hover_property_lines_inner(h, tables, viewer, extended)),
@@ -18792,9 +18794,8 @@ fn filler_desc_lines(h: &super::ItemHover, tables: &Tables, lookup: &dyn Fn(&str
             // One fixed table source: its damage pairs and poison triplet are worded as a socket filler's.
             let source = StatSource::Socketed { stats, poison_sources: Some(1) };
             let lines = item_stat_lines::property_lines_with_level(tables.item_stat_text(), tables.item_skill_names(), &source, None);
-            if lines.iter().any(|l| !matches!(l, item_stat_lines::StatLine::Text { .. })) {
-                return None;
-            }
+            // Leave out a line without wording and keep the others.
+            let lines: Vec<_> = lines.into_iter().filter(|l| matches!(l, item_stat_lines::StatLine::Text { .. })).collect();
             let texts: Vec<_> = item_stat_lines::tooltip_lines(tables.item_stat_text(), &lines).into_iter().map(|l| l.text.into_owned()).collect();
             if !texts.is_empty() {
                 push_filler_block(&mut out, kind, &lookup(label)?, &texts);

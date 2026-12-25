@@ -954,6 +954,8 @@ pub struct ItemHover {
     /// the total is unknown or a filler's socket is not known (a note says which).
     pub socket_items: HoverField<Vec<HoverSocketSlot>>,
     pub socket_properties: HoverField<Vec<HoverSocketProperties>>,
+    /// The server sent an absolute poison value for the item; it can hold the fillers' poison too.
+    pub poison_receipt: bool,
     /// Localized rune letters, in confirmed socket order and enclosed in the installed quote.
     pub rune_letters: Option<String>,
     /// An ear's decoded owner class and level (flag `EAR`); `None` for other items and for an
@@ -992,7 +994,7 @@ impl ItemHover {
         let (HoverField::Value(lists), HoverField::Value(children)) = (&self.stats, &self.socket_properties) else { return None };
         if !lists.complete { return None; }
         let own = lists.base.iter().chain(&lists.runeword);
-        let poison_sources = poison_sources(lists, children);
+        let poison_sources = poison_sources(lists, children, self.poison_receipt);
         let mut stats: Vec<_> = own.collect();
         for child in children {
             for stat in &child.stats {
@@ -1044,7 +1046,7 @@ impl HoverStatLists {
     }
 }
 
-fn poison_sources(lists: &HoverStatLists, children: &[HoverSocketProperties]) -> Option<usize> {
+fn poison_sources(lists: &HoverStatLists, children: &[HoverSocketProperties], receipt: bool) -> Option<usize> {
     if lists.sets.iter().any(|(_, list)| list.iter().any(poison_stat)) {
         return None;
     }
@@ -1053,12 +1055,11 @@ fn poison_sources(lists: &HoverStatLists, children: &[HoverSocketProperties]) ->
     for child in children {
         child_count += source(&child.stats)?;
     }
-    // At least one independently confirmed poison child is needed. If an absolute host
-    // receipt covered poison, the socket projection has already suppressed every child triplet.
-    if child_count == 0 {
+    // If an absolute host receipt covered poison, the socket projection has already suppressed every child triplet.
+    if child_count == 0 && receipt {
         return None;
     }
-    Some(child_count + source(&lists.base)? + source(&lists.runeword)?)
+    Some(child_count + source(&lists.base)? + source(&lists.runeword)?).filter(|&n| n > 0)
 }
 
 
@@ -2188,6 +2189,21 @@ mod tests {
         assert_eq!(lists(vec![st(57, 54), st(59, 100)], Vec::new(), true).own_poison_sources(), None);
         assert_eq!(lists(vec![st(45, 5)], Vec::new(), true).own_poison_sources(), None);
         assert_eq!(lists(venom, vec![(0, vec![st(57, 1)])], true).own_poison_sources(), None);
+    }
+
+    #[test]
+    fn own_poison_is_worded_beside_fillers_without_poison() {
+        let st = |id, value| HoverStat { id, param: 0, value };
+        let child = |stats| HoverSocketProperties { id: 2, source: HoverSocketPropertySource::FixedTable, stats };
+        let sources = |fillers: Vec<HoverSocketProperties>, poison_receipt| ItemHover {
+            stats: HoverField::Value(HoverStatLists { base: vec![st(57, 54), st(58, 54), st(59, 100)], complete: true, ..Default::default() }),
+            socket_properties: HoverField::Value(fillers),
+            poison_receipt,
+            ..Default::default()
+        }.socket_tooltip_stats().unwrap().poison_sources;
+        assert_eq!(sources(vec![child(vec![st(39, 5)])], false), Some(1));
+        assert_eq!(sources(vec![child(vec![st(39, 5)])], true), None, "the received total can hold a filler's poison");
+        assert_eq!(sources(vec![child(vec![st(57, 9), st(58, 9), st(59, 50)])], false), Some(2));
     }
 
     #[test]

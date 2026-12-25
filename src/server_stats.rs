@@ -65,14 +65,14 @@ pub enum ServerColumns {
     /// The native writer. The presentation view carries the same compiled row ids as both decoders.
     D2r {
         items: Arc<StatDefs>,
-        durability_percent_op13: bool,
+        durability_percent: bool,
         state_widths: BTreeMap<u16, SendWidth>,
         itemstatcost: Arc<str>,
     },
     /// A classic server: its own table.
     Classic {
         items: StatDefs,
-        durability_percent_op13: bool,
+        durability_percent: bool,
         state_widths: Result<BTreeMap<u16, SendWidth>, String>,
     },
     /// The selected table could not be found or read: item stats are refused and state payloads stay unknown.
@@ -251,7 +251,7 @@ impl ServerColumns {
         }
         Ok(Self::D2r {
             items,
-            durability_percent_op13: item_catalog::has_durability_percent_rule(text.as_bytes()),
+            durability_percent: item_catalog::has_durability_percent_rule(text.as_bytes()),
             state_widths,
             itemstatcost: text.into(),
         })
@@ -273,8 +273,8 @@ impl ServerColumns {
             let text = String::from_utf8_lossy(&bytes);
             let items = parse_itemstatcost(&text)?;
             let state_widths = parse_send_widths(&text).map_err(|why| format!("{}: {why}", path.display()));
-            let durability_percent_op13 = d2r_assets::item_catalog::has_durability_percent_rule(&bytes);
-            Ok(Self::Classic { items, state_widths, durability_percent_op13 })
+            let durability_percent = d2r_assets::item_catalog::has_durability_percent_rule(&bytes);
+            Ok(Self::Classic { items, state_widths, durability_percent })
         });
         read.unwrap_or_else(|why| Self::Missing(format!("{CLASSIC_ITEMSTATCOST_ENV} {}: {why}", path.display())))
     }

@@ -88,10 +88,15 @@ mod socket_properties;
 mod sunder;
 mod weapon_tooltip;
 
-/// What a loose gem or rune adds in a socket of each apply type (weapon, helm, shield), when every installed mod of
-/// the filler is known.
+/// What a loose gem or rune adds in a socket of each apply type (weapon, helm, shield); an apply type with a mod that
+/// is not known stays empty.
 pub fn loose_filler_stats(code: &str) -> Option<[Vec<HoverStat>; 3]> {
     socket_properties::loose(code)
+}
+
+/// Item-card damage and the enhanced one-hand marks for a wearer of `level`.
+pub fn weapon_damage_at_level(hover: &crate::presentation::ItemHover, level: u32) -> Option<(crate::presentation::WeaponDamage, [bool; 2])> {
+    weapon_tooltip::active()?.for_item(hover.base_code.as_deref()?, hover, Some(level))
 }
 
 use std::collections::{BTreeSet, HashMap};
@@ -612,7 +617,7 @@ struct StatTables {
     /// Use the writer's columns for the fields preceding the stat lists too.
     writer_widths: bool,
     /// Both the installed rule and the selected writer support the same durability operands.
-    durability_percent_op13: bool,
+    durability_percent: bool,
     /// `ItemCatalog::stats_with_op_target` of each [`TotalStat`], in its order.
     ops: [Option<Vec<u16>>; 3],
 }
@@ -626,23 +631,23 @@ impl StatTables {
                 StatDef { name: r.name.clone(), save_bits: r.save_bits, save_add: r.save_add, param_bits: r.param_bits, val_shift: r.val_shift };
             (r.id, def)
         }));
-        let (defs, writer_widths, supports_op13) = match server {
+        let (defs, writer_widths, supports_percent) = match server {
             S::Installed => {
                 // The tables' own ids select the extended width; an extended data profile selects it too.
                 let data = crate::native_profile::data_profile();
                 (Arc::new(if data.is_extended() { installed().with_profile(data) } else { installed() }), false, true)
             }
-            S::D2r { items, durability_percent_op13, .. } => (Arc::clone(items), true, *durability_percent_op13),
-            S::Classic { items, durability_percent_op13, .. } => (Arc::new(installed().with_server_columns(items)), true, *durability_percent_op13),
+            S::D2r { items, durability_percent, .. } => (Arc::clone(items), true, *durability_percent),
+            S::Classic { items, durability_percent, .. } => (Arc::new(installed().with_server_columns(items)), true, *durability_percent),
             S::Missing(_) => return None,
         };
-        let durability_percent_op13 = catalog.durability_percent_op13 && supports_op13;
+        let durability_percent = catalog.durability_percent && supports_percent;
         Some(StatTables {
             defs,
             server: matches!(server, S::Classic { .. }),
             writer_widths,
             ops: TotalStat::ALL.map(|s| catalog.stats_with_op_target(s.id_name().1)),
-            durability_percent_op13,
+            durability_percent,
         })
     }
 }
@@ -2222,8 +2227,9 @@ impl LiveItems {
         }
         hover.socket_items = self.socket_items(item, hover.sockets, notes);
         hover.socket_properties = socket_properties::project(self, item, entry, &hover);
+        hover.poison_receipt = self.absolute_item_stats.get(&id).is_some_and(|keys| keys.iter().any(|&(stat, _)| matches!(stat, 57..=59)));
         if entry.table == d2r_assets::item_catalog::ItemTable::Weapons
-            && let Some((damage, one_hand_enhanced)) = weapon_tooltip::active().and_then(|tables| tables.for_item(entry, &hover))
+            && let Some((damage, one_hand_enhanced)) = weapon_tooltip::active().and_then(|tables| tables.for_item(entry.code.as_str(), &hover, None))
         {
             hover.weapon_damage = damage;
             hover.one_hand_enhanced = one_hand_enhanced;
@@ -2930,6 +2936,7 @@ fn hover_of(
         // Needs the live fillers: set by `LiveItems::resolve_view`.
         socket_items: HoverField::Unknown,
         socket_properties: HoverField::Unknown,
+        poison_receipt: false,
         rune_letters: None,
         ear_owner: item.ear_owner,
         set_membership: None,
@@ -3057,8 +3064,8 @@ fn has_durability_percent(stats: &ItemStats) -> bool {
     stats.lists.iter().any(|list| list.stats.iter().any(|s| s.id == STAT_MAXDURABILITY_PERCENT))
 }
 
-/// Apply itemstatcost op 13 to the separately transmitted base maximum.
-/// A socket child or an absolute stat receipt can break the attribution of the parent list's operands.
+/// The base maximum plus its flat and percent stats. Socket fillers do not change an item's maximum durability.
+/// Only a known server writer keeps the parent's own lists apart from its fillers and its rune word.
 fn hover_max_durability(
     live: &LiveItems, item: &LiveItem, stats: &ItemStats, tail: &ItemTail, sockets_filled: u8, base: i64, current: i64,
 ) -> Result<i64, String> {
@@ -3066,19 +3073,22 @@ fn hover_max_durability(
     if !has_durability_percent(stats) {
         return item_total(stats, tail.stat_lists, tables, TotalStat::MaxDurability, base);
     }
-    let unknown = "stat 75 maximum durability operands are unconfirmed";
-    if !tables.is_some_and(|t| t.durability_percent_op13) || tail.stat_lists != StatLists::Present || !lists_trusted(stats)
-        || !item.flags.is_some_and(|f| f.identified() && !f.socketed() && !f.has(ItemFlags::RUNEWORD))
-        || sockets_filled != 0 || tail.sockets != TailField::Absent || matches!(item.holder, Holder::Parent(_))
-        || !live.socket_children_current(item.id) || live.items.values().any(|child| child.holder == Holder::Parent(item.id))
+    let unknown = || "stat 75 maximum durability operands are unconfirmed".to_owned();
+    let own_lists = tables.is_some_and(|t| t.writer_widths);
+    let plain = || {
+        item.flags.is_some_and(|f| !f.socketed() && !f.has(ItemFlags::RUNEWORD))
+            && sockets_filled == 0 && tail.sockets == TailField::Absent && !matches!(item.holder, Holder::Parent(_))
+            && live.socket_children_current(item.id) && !live.items.values().any(|child| child.holder == Holder::Parent(item.id))
+    };
+    if !tables.is_some_and(|t| t.durability_percent) || tail.stat_lists != StatLists::Present || !lists_trusted(stats)
+        || !item.flags.is_some_and(|f| f.identified()) || !(own_lists || plain())
         || live.absolute_item_stats.get(&item.id).is_some_and(|keys| {
             keys.iter().any(|&(id, _)| matches!(id, STAT_MAXDURABILITY | STAT_MAXDURABILITY_PERCENT | STAT_ITEM_INDESCTRUCTIBLE))
         })
     {
-        return Err(unknown.to_owned());
+        return Err(unknown());
     }
-    let mut flat = None;
-    let mut percent = None;
+    let (mut flat, mut percent) = (0, 0);
     for list in &stats.lists {
         for stat in &list.stats {
             let operand = match stat.id {
@@ -3086,15 +3096,15 @@ fn hover_max_durability(
                 STAT_MAXDURABILITY_PERCENT => &mut percent,
                 _ => continue,
             };
-            if list.kind != StatListKind::Base || stat.param != 0 || stat.val_shift != 0 || operand.replace(stat.value).is_some() {
-                return Err(unknown.to_owned());
+            let own = list.kind == StatListKind::Base || (own_lists && list.kind == StatListKind::Runeword);
+            if !own || stat.param != 0 || stat.val_shift != 0 {
+                return Err(unknown());
             }
+            *operand += stat.value;
         }
     }
-    // Both tables qualify the 8-bit base/flat and 7-bit biased percentage. The three
-    // fields here are wire values, never absolute updates, so the arithmetic fits i64.
-    let max = base + flat.unwrap_or(0) + base * percent.ok_or(unknown)? / 100;
-    if !(0..=max).contains(&current) { return Err(unknown.to_owned()); }
+    let max = base + flat + base * percent / 100;
+    if !(0..=max).contains(&current) { return Err(unknown()); }
     Ok(max)
 }
 
@@ -4686,6 +4696,7 @@ Odd	odd	1	1	x
                 stats: HoverField::Unknown,
                 socket_items: HoverField::Absent,
                 socket_properties: HoverField::Absent,
+                poison_receipt: false,
                 rune_letters: None,
                 ear_owner: None,
                 set_membership: None,
@@ -5042,7 +5053,7 @@ Odd	odd	1	1	x
                             "Stat\tID\tSave Bits\tSave Add\tSave Param Bits\tValShift\ndurability\t72\t9\t0\t0\t0\n",
                         )
                         .unwrap(),
-                        durability_percent_op13: false,
+                        durability_percent: false,
                         state_widths: Ok(Default::default()),
                     }
                 };
@@ -5246,7 +5257,7 @@ Odd	odd	1	1	x
             items: d2_items::item_stats::parse_itemstatcost(
                 "Stat\tID\tSave Bits\tSave Add\tSave Param Bits\tValShift\nfireresist\t39\t8\t50\t0\t0\n",
             ).unwrap(),
-            durability_percent_op13: false,
+            durability_percent: false,
             state_widths: Ok(Default::default()),
         };
         let mut live = LiveItems::with_server_columns(Some(catalog), &classic);
@@ -6141,6 +6152,37 @@ Odd	odd	1	1	x
         assert!(matches!(&tail, InstanceTail::Decoded { tail, .. } if tail.durability == TailField::NotDecoded && tail.quantity == TailField::Value(3)));
         assert!(matches!(stat_update(&mut tail, &stat(STAT_DURABILITY, 5)), StatUpdate::Kept(_)), "not decoded any more");
         assert!(matches!(stat_update(&mut InstanceTail::Compact, &stat(cmd::STAT_QUANTITY, 5)), StatUpdate::Kept(_)));
+    }
+
+    #[test]
+    fn maximum_durability_adds_the_own_and_rune_word_percent_of_the_base() {
+        use StatListKind::{Base, Runeword, Set};
+        let mut l = LiveItems::new(None);
+        l.set_player(ME);
+        l.apply(&owned(ItemAction::PutInContainer, 1, (0, ME), bits(F, ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory)), code(b"cap "))));
+        let max = |l: &mut LiveItems, known_writer: bool, flags: u32, current: i64, lists: &[(StatListKind, u16, i64)]| {
+            l.stat_tables = Some(StatTables {
+                defs: Arc::default(), server: false, writer_widths: known_writer, durability_percent: true, ops: Default::default(),
+            });
+            let mut item = l.get(1).unwrap().clone();
+            item.flags = Some(ItemFlags(F | flags));
+            let socketed = flags & ItemFlags::SOCKETED != 0;
+            let tail = ItemTail { stat_lists: StatLists::Present, sockets: if socketed { TailField::Value(2) } else { TailField::Absent }, ..Default::default() };
+            let stats = ItemStats {
+                lists: lists.iter().map(|&(kind, id, value)| d2_items::item_stats::StatList {
+                    kind, complete: true, stats: vec![d2_items::item_stats::ItemStat { id, param: 0, value, val_shift: 0 }],
+                }).collect(),
+                stop: None, end_bit: Some(64), trailing_bits: Some(0),
+            };
+            hover_max_durability(l, &item, &stats, &tail, u8::from(socketed) * 2, 45, current).ok()
+        };
+        let runeword = ItemFlags::SOCKETED | ItemFlags::RUNEWORD;
+        assert_eq!(max(&mut l, true, 0, 74, &[(Base, 75, 65)]), Some(74), "45 + 45 * 65 / 100");
+        assert_eq!(max(&mut l, true, runeword, 40, &[(Base, 75, 15), (Runeword, 75, 50), (Runeword, 73, 10)]), Some(84));
+        assert_eq!(max(&mut l, true, 0, 5, &[(Base, 75, -90)]), Some(5));
+        assert_eq!(max(&mut l, true, 0, 5, &[(Set(0), 75, 50)]), None, "a set bonus may be inactive");
+        assert_eq!(max(&mut l, false, runeword, 40, &[(Base, 75, 15)]), None, "another writer may merge the fillers");
+        assert_eq!(max(&mut l, false, 0, 40, &[(Base, 75, 15)]), Some(51));
     }
 
     #[test]
