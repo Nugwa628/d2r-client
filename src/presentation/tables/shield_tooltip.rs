@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use d2r_ui::assets::Files;
 use d2r_ui::item_tooltip::ItemFacts;
@@ -16,18 +16,28 @@ const ARMOR_PERCENT_PER_LEVEL: u16 = 215;
 const ARMOR_BY_TIME: u16 = 268;
 const ARMOR_PERCENT_BY_TIME: u16 = 269;
 
+#[derive(Clone, Copy, Debug)]
+struct PerLevel {
+    percent: bool,
+    shift: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct Shields {
     shields: HashMap<String, Shield>,
     class_block: HashMap<String, i64>,
-    /// `op param` of the two per-level defense stats.
-    level_shift: [u32; 2],
+    per_level: HashMap<u16, PerLevel>,
+    unsupported: HashSet<u16>,
 }
 
 #[derive(Debug)]
 struct Shield {
     block: i64,
     smite: Option<(i64, i64)>,
+}
+
+fn number(cell: &str) -> Option<i64> {
+    if cell.is_empty() { Some(0) } else { cell.parse().ok() }
 }
 
 impl Shields {
@@ -43,13 +53,48 @@ impl Shields {
 
     fn set_level_shift(&mut self, stats: &[u8]) {
         let stats = Tsv::parse(stats);
-        let (Some(id), Some(param)) = (stats.col("*ID"), stats.col("op param")) else { return };
-        for (shift, stat) in self.level_shift.iter_mut().zip([ARMOR_PER_LEVEL, ARMOR_PERCENT_PER_LEVEL]) {
-            let row = stats.rows.iter().find(|row| row.get(id).is_some_and(|cell| cell.parse() == Ok(stat)));
-            if let Some(n @ 0..=31) = row.and_then(|row| row.get(param)?.parse().ok()) {
-                *shift = n;
+        let (Some(id_col), Some(stat_col), Some(val_shift_col), Some(op_col), Some(param_col), Some(base_col), Some(stat1), Some(stat2), Some(stat3)) = (
+            stats.col("*ID").or_else(|| stats.col("ID")),
+            stats.col("Stat"),
+            stats.col("ValShift"),
+            stats.col("op"),
+            stats.col("op param"),
+            stats.col("op base"),
+            stats.col("op stat1"),
+            stats.col("op stat2"),
+            stats.col("op stat3"),
+        ) else {
+            return;
+        };
+        fn cell(row: &[String], col: usize) -> &str {
+            row.get(col).map_or("", |s| s.trim())
+        }
+        let (mut per_level, mut unsupported) = (HashMap::new(), HashSet::new());
+        for row in &stats.rows {
+            let name = cell(row, stat_col);
+            let targets: Vec<&str> = [stat1, stat2, stat3].into_iter().map(|c| cell(row, c)).filter(|s| !s.is_empty()).collect();
+            if name != "armorclass" && !targets.contains(&"armorclass") {
+                continue;
+            }
+            let Ok(id) = cell(row, id_col).parse::<u16>() else { return };
+            let (op, op_base, val_shift) = (cell(row, op_col), cell(row, base_col), cell(row, val_shift_col));
+            if matches!(op, "4" | "5")
+                && op_base == "level"
+                && matches!(val_shift, "" | "0")
+                && targets.contains(&"armorclass")
+                && let Some(shift @ 0..=31) = number(cell(row, param_col))
+            {
+                per_level.insert(id, PerLevel { percent: op == "5", shift: shift as u32 });
+                continue;
+            }
+            let supported_base = name == "armorclass" && id == ARMORCLASS && matches!(val_shift, "" | "0");
+            let supported_pct = id == ARMOR_PERCENT && matches!(op, "1" | "13") && matches!(val_shift, "" | "0");
+            if !supported_base && !supported_pct {
+                unsupported.insert(id);
             }
         }
+        self.per_level = per_level;
+        self.unsupported = unsupported;
     }
 
     fn parse(armor: &[u8], classes: &[u8]) -> Option<Self> {
@@ -79,7 +124,8 @@ impl Shields {
             .iter()
             .filter_map(|row| Some((row.get(class)?.to_ascii_lowercase(), row.get(factor)?.parse().ok()?)))
             .collect();
-        Some(Self { shields, class_block, level_shift: [3; 2] })
+        let unsupported = HashSet::from([ARMOR_PER_LEVEL, ARMOR_PERCENT_PER_LEVEL, ARMOR_BY_TIME, ARMOR_PERCENT_BY_TIME]);
+        Some(Self { shields, class_block, per_level: HashMap::new(), unsupported })
     }
 
     pub fn contains(&self, hover: &ItemHover) -> bool {
@@ -118,9 +164,10 @@ impl Shields {
             facts.block_enhanced = added > 0;
         }
         if let (Some(base), Some(flat), Some(percent)) = (hover.armor_base_defense, stat(ARMORCLASS), stat(ARMOR_PERCENT))
-            && [ARMOR_PER_LEVEL, ARMOR_PERCENT_PER_LEVEL, ARMOR_BY_TIME, ARMOR_PERCENT_BY_TIME]
+            && !lists
                 .into_iter()
-                .all(|id| stat(id) == Some(0))
+                .flat_map(|l| l.base.iter().chain(&l.runeword).chain(l.sets.iter().flat_map(|(_, g)| g)))
+                .any(|s| s.value != 0 && (self.per_level.contains_key(&s.id) || self.unsupported.contains(&s.id)))
         {
             facts.defense = base.checked_mul(percent).and_then(|bonus| base.checked_add(bonus / 100)).and_then(|value| value.checked_add(flat));
         }
@@ -146,7 +193,11 @@ impl Shields {
                 if !matches!(hover.sockets, HoverField::Absent | HoverField::Value(crate::presentation::HoverSockets { filled: 0, .. })) {
                     return;
                 }
-                if lists.sets.iter().flat_map(|(_, g)| g).any(|s| matches!(s.id, ARMOR_PERCENT | TOBLOCK | ARMORCLASS | ARMOR_PER_LEVEL | ARMOR_PERCENT_PER_LEVEL)) {
+                if lists.sets.iter().flat_map(|(_, g)| g).any(|s| {
+                    matches!(s.id, ARMOR_PERCENT | TOBLOCK | ARMORCLASS)
+                        || self.per_level.contains_key(&s.id)
+                        || self.unsupported.contains(&s.id)
+                }) {
                     return;
                 }
                 Some(lists.base.iter().chain(&lists.runeword).copied().collect())
@@ -167,28 +218,47 @@ impl Shields {
             facts.block_percent = sh.block.checked_add(*class_block).and_then(|base| base.checked_add(added)).map(|v| v.min(75));
             facts.block_enhanced = added > 0;
         }
-        if let (Some(base), Some(flat), Some(percent), Some(ac_pl), Some(ed_pl)) = (
-            hover.armor_base_defense,
-            stat(ARMORCLASS),
-            stat(ARMOR_PERCENT),
-            stat(ARMOR_PER_LEVEL),
-            stat(ARMOR_PERCENT_PER_LEVEL),
-        ) && [ARMOR_BY_TIME, ARMOR_PERCENT_BY_TIME].into_iter().all(|id| stat(id) == Some(0))
-        {
-            if (ac_pl != 0 || ed_pl != 0) && char_level.is_none() {
+        if let (Some(base), Some(flat), Some(percent)) = (hover.armor_base_defense, stat(ARMORCLASS), stat(ARMOR_PERCENT)) {
+            if stats.iter().any(|s| {
+                s.value != 0 && (self.unsupported.contains(&s.id) || (self.per_level.contains_key(&s.id) && s.param != 0))
+            }) {
+                return;
+            }
+            let mut per_level_sums: BTreeMap<u16, i64> = BTreeMap::new();
+            for s in &stats {
+                if self.per_level.contains_key(&s.id) {
+                    let Some(next) = per_level_sums.get(&s.id).copied().unwrap_or(0).checked_add(s.value) else { return };
+                    per_level_sums.insert(s.id, next);
+                }
+            }
+            per_level_sums.retain(|_, v| *v != 0);
+            if !per_level_sums.is_empty() && char_level.is_none() {
                 return;
             }
             let lvl = i64::from(char_level.unwrap_or(0));
-            let flat_pl = if ac_pl != 0 { (ac_pl.saturating_mul(lvl)) >> self.level_shift[0] } else { 0 };
-            let pct_pl = if ed_pl != 0 { (ed_pl.saturating_mul(lvl)) >> self.level_shift[1] } else { 0 };
-            let total_pct = percent.saturating_add(pct_pl);
-            let total_flat = flat.saturating_add(flat_pl);
+            let (mut flat_pl, mut pct_pl_bonus, mut pct_pl_total) = (0i64, 0i64, 0i64);
+            for (id, value) in per_level_sums {
+                let rule = self.per_level[&id];
+                let Some(part) = value.checked_mul(lvl).map(|v| v >> rule.shift) else { return };
+                if rule.percent {
+                    let Some(bonus) = base.checked_mul(part).map(|v| v / 100) else { return };
+                    let (Some(next_bonus), Some(next_total)) = (pct_pl_bonus.checked_add(bonus), pct_pl_total.checked_add(part)) else {
+                        return;
+                    };
+                    pct_pl_bonus = next_bonus;
+                    pct_pl_total = next_total;
+                } else {
+                    let Some(next_flat) = flat_pl.checked_add(part) else { return };
+                    flat_pl = next_flat;
+                }
+            }
             facts.defense = base
                 .checked_mul(percent)
-                .zip(base.checked_mul(pct_pl))
-                .and_then(|(own, level)| base.checked_add(own / 100 + level / 100))
-                .and_then(|value| value.checked_add(total_flat));
-            facts.defense_enhanced = total_pct > 0 || total_flat > 0;
+                .and_then(|own| base.checked_add(own / 100))
+                .and_then(|value| value.checked_add(pct_pl_bonus))
+                .and_then(|value| value.checked_add(flat))
+                .and_then(|value| value.checked_add(flat_pl));
+            facts.defense_enhanced = percent.saturating_add(pct_pl_total) > 0 || flat.saturating_add(flat_pl) > 0;
         }
     }
 }
@@ -261,14 +331,59 @@ mod tests {
             sockets: HoverField::Absent,
             ..Default::default()
         };
-        let defense = |shields: &Shields| {
+        let defense = |shields: &Shields, hover: &ItemHover| {
             let mut f = ItemFacts::default();
-            shields.fill_armor_and_shield(&hover, None, Some(99), true, &mut f);
+            shields.fill_armor_and_shield(hover, None, Some(99), true, &mut f);
             f.defense
         };
-        assert_eq!(defense(&shields), Some(141 + 70 + 139 + 198), "eighths without the table");
-        shields.set_level_shift(b"Stat\t*ID\top param\nac\t214\t5\nacpct\t215\t5\n");
-        assert_eq!(defense(&shields), Some(141 + 70 + 33 + 49), "24% and 49 at level 99");
+        assert_eq!(defense(&shields, &hover), None, "unknown before itemstatcost confirms the rule");
+
+        let table = b"Stat\t*ID\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
+                      armorclass\t31\t0\t\t\t\t\t\t\n\
+                      item_armor_percent\t16\t0\t13\t\t\tarmorclass\t\t\n\
+                      item_armor_perlevel\t214\t0\t4\t5\tlevel\tarmorclass\t\t\n\
+                      item_armorpercent_perlevel\t215\t0\t5\t5\tlevel\tarmorclass\t\t\n";
+        shields.set_level_shift(table);
+        assert_eq!(defense(&shields, &hover), Some(141 + 70 + 33 + 49), "24% and 49 at level 99");
+
+        // Blank op param means shift 0, and older tables name the column `ID`.
+        let blank_shift = b"Stat\tID\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
+                            armorclass\t31\t0\t\t\t\t\t\t\n\
+                            item_armor_percent\t16\t0\t13\t\t\tarmorclass\t\t\n\
+                            item_armor_perlevel\t214\t\t4\t\tlevel\tarmorclass\t\t\n\
+                            item_armorpercent_perlevel\t215\t0\t5\t3\tlevel\tarmorclass\t\t\n";
+        shields.set_level_shift(blank_shift);
+        assert_eq!(defense(&shields, &hover), Some(141 + 70 + 139 + 16 * 99), "blank op param is shift 0");
+
+        // Unsupported op, non-level op base, or nonzero ValShift leaves defense unknown.
+        let unsupported = b"Stat\t*ID\tValShift\top\top param\top base\top stat1\top stat2\top stat3\n\
+                            armorclass\t31\t0\t\t\t\t\t\t\n\
+                            item_armor_percent\t16\t0\t13\t\t\tarmorclass\t\t\n\
+                            item_armor_perlevel\t214\t0\t4\t3\tstrength\tarmorclass\t\t\n\
+                            item_armorpercent_perlevel\t215\t0\t2\t3\tlevel\tarmorclass\t\t\n\
+                            item_armor_bytime\t268\t0\t6\t\t\tarmorclass\t\t\n";
+        shields.set_level_shift(unsupported);
+        assert_eq!(defense(&shields, &hover), None, "non-level op base and op 2 stay unknown");
+
+        let by_time = ItemHover {
+            stats: HoverField::Value(HoverStatLists {
+                base: vec![HoverStat { id: ARMOR_BY_TIME, param: 0, value: 10 }],
+                complete: true,
+                ..Default::default()
+            }),
+            ..hover.clone()
+        };
+        assert_eq!(defense(&shields, &by_time), None, "op 6 stays unknown");
+
+        let plain = ItemHover {
+            stats: HoverField::Value(HoverStatLists {
+                base: vec![HoverStat { id: ARMOR_PERCENT, param: 0, value: 50 }],
+                complete: true,
+                ..Default::default()
+            }),
+            ..hover
+        };
+        assert_eq!(defense(&shields, &plain), Some(141 + 70), "items without unsupported stats still resolve");
     }
 
     #[test]
