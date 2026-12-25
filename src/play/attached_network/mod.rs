@@ -133,8 +133,8 @@ impl<G, K> Default for AttachedNetwork<G, K> {
 
 impl<G: Copy + Ord> AttachedNetwork<G> {
     /// `quic` is the realm join's QUIC target beside the unchanged `GameTicket`; `None` joins over TCP.
-    pub(crate) fn start(&mut self, id: G, ticket: GameTicket, quic: Option<QuicTarget>, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> io::Result<()> {
-        self.spawn(id, ticket, quic, proxy, witness_fault).map_err(|error| match error {
+    pub(crate) fn start(&mut self, id: G, ticket: GameTicket, quic: Option<QuicTarget>, edition: Option<u8>, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> io::Result<()> {
+        self.spawn(id, ticket, quic, edition, proxy, witness_fault).map_err(|error| match error {
             StartError::Rejected(error) | StartError::NoWorker { error, .. } => error,
         })
     }
@@ -166,9 +166,9 @@ impl<G: Copy + Ord> AttachedNetwork<G> {
 }
 
 impl<G: Copy + Ord, K: Copy + Eq> AttachedNetwork<G, K> {
-    pub(crate) fn start_checked(&mut self, id: G, owner: K, ticket: GameTicket, quic: Option<QuicTarget>, proxy: EventLoopProxy<Wake>, witness_fault: bool)
+    pub(crate) fn start_checked(&mut self, id: G, owner: K, ticket: GameTicket, quic: Option<QuicTarget>, edition: Option<u8>, proxy: EventLoopProxy<Wake>, witness_fault: bool)
         -> Result<(), CheckedNetworkStartError<G, K>> {
-        match self.spawn(id, ticket, quic, proxy, witness_fault) {
+        match self.spawn(id, ticket, quic, edition, proxy, witness_fault) {
             Ok(()) => {
                 self.binding = Some((id, owner));
                 self.startup_seen = false;
@@ -287,7 +287,7 @@ impl<G: Copy + Ord, K: Copy + Eq> AttachedNetwork<G, K> {
 impl<G: Copy + Ord, K> AttachedNetwork<G, K> {
     pub(crate) fn is_active(&self) -> bool { self.slot.is_active() }
 
-    fn spawn(&mut self, id: G, ticket: GameTicket, quic: Option<QuicTarget>, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> Result<(), StartError<G>> {
+    fn spawn(&mut self, id: G, ticket: GameTicket, quic: Option<QuicTarget>, edition: Option<u8>, proxy: EventLoopProxy<Wake>, witness_fault: bool) -> Result<(), StartError<G>> {
         if self.poisoned {
             diag::emit_stderr(
                 Category::Net,
@@ -302,9 +302,9 @@ impl<G: Copy + Ord, K> AttachedNetwork<G, K> {
             }
             return Err(StartError::Rejected(io::Error::other("attached network cleanup was not verified")));
         }
-        self.slot.start(id, (ticket, quic), move || { let _ = proxy.send_event(Wake); }, move |(ticket, quic), control| {
+        self.slot.start(id, (ticket, quic, edition), move || { let _ = proxy.send_event(Wake); }, move |(ticket, quic, edition), control| {
             let mut report = WorkerReport { attempts: 0, startup_sent: false, cleanup: Cleanup::Complete };
-            let outcome = run_attached(ticket, quic, control, witness_fault, &mut report);
+            let outcome = run_attached(ticket, quic, edition, control, witness_fault, &mut report);
             (outcome, report)
         })
     }
@@ -700,7 +700,7 @@ fn session_policy_of(open: Option<&OpenGame>) -> d2_mod::SessionPolicy {
     open.map_or(d2_mod::SessionPolicy::ServerManaged, |game| game.sink.session_policy())
 }
 
-fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Control<'_, (Presenter, Config)>, witness_fault: bool, report: &mut WorkerReport) -> AttachedNetworkOutcome {
+fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, realm_edition: Option<u8>, control: &mut Control<'_, (Presenter, Config)>, witness_fault: bool, report: &mut WorkerReport) -> AttachedNetworkOutcome {
     use AttachedNetworkOutcome::{CancelledBeforeLogon, Ended, Failed};
     use AttachedNetworkPhase::{Logon, Session as Playing};
 
@@ -838,7 +838,8 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, control: &mut Cont
     // The guard's drop resets the policy; only this client's own hosted game is player-owned.
     super::mod_packets_bridge::global_world_bridge().set_session_policy(session_policy_of(open.as_ref()));
     // Scope the inbox to the negotiated socket, including preparation failures and leave drains.
-    let _shared = shared.map(|_| super::shared_session::install(open.as_ref().map(|game| game.sink.clone())));
+    let session_edition = open.as_ref().and_then(|game| game.sink.native_edition()).or(realm_edition);
+    let _shared = shared.map(|_| super::shared_session::install_with_edition(open.as_ref().map(|game| game.sink.clone()), session_edition));
     // Keep the accepted ticket's own sink. Realm logons have no save stream.
     let stop = |mut session: Session, prepare, cleanup: &mut Cleanup| {
         let sink = open.as_ref().map(|game| game.sink.as_ref());
@@ -1367,7 +1368,7 @@ mod tests {
                 move || caller.unpark(),
                 move |ticket, control| {
                     let mut report = WorkerReport { attempts: 0, startup_sent: false, cleanup: Cleanup::Complete };
-                    let outcome = run_attached(ticket, None, control, false, &mut report);
+                    let outcome = run_attached(ticket, None, None, control, false, &mut report);
                     (outcome, report)
                 },
             )

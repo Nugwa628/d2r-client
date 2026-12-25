@@ -17,6 +17,12 @@ thread_local! {
 pub(crate) struct Guard(PhantomData<Rc<()>>);
 
 pub(crate) fn install(sink: Option<Arc<SaveSink>>) -> Guard {
+    let edition = sink.as_ref().and_then(|s| s.native_edition());
+    install_with_edition(sink, edition)
+}
+
+pub(crate) fn install_with_edition(sink: Option<Arc<SaveSink>>, edition: Option<u8>) -> Guard {
+    let advanced_stash = edition.is_none_or(|ed| ed == d2_save::d2r::game_version::WARLOCK);
     ACTIVE.with_borrow_mut(|slot| {
         assert!(slot.is_none(), "nested shared stash session");
         *slot = Some(State {
@@ -28,6 +34,7 @@ pub(crate) fn install(sink: Option<Arc<SaveSink>>) -> Guard {
             retiring: Vec::new(),
             last_nonce: 0,
             closed: false,
+            advanced_stash,
         });
     });
     Guard(PhantomData)
@@ -60,6 +67,7 @@ struct State {
     retiring: Vec<(BagBirth, Instant)>,
     last_nonce: u32,
     closed: bool,
+    advanced_stash: bool,
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -220,6 +228,10 @@ pub(crate) fn current() -> Option<(u64, Arc<[u8]>, bool)> {
         let (generation, stash) = state.published.as_ref()?;
         Some((*generation, stash.clone(), state.pending.is_some()))
     })
+}
+
+pub(crate) fn advanced_enabled() -> bool {
+    ACTIVE.with_borrow(|slot| slot.as_ref().is_some_and(|state| state.advanced_stash))
 }
 
 pub(crate) fn chronicle<T>(f: impl FnOnce(&mut crate::chronicle::Cache) -> T) -> Option<T> {
@@ -998,5 +1010,28 @@ mod tests {
         );
         assert!(current().is_none());
         receive(&[0xb3], 0).unwrap();
+    }
+
+    #[test]
+    fn advanced_stash_follows_native_edition() {
+        use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};
+        assert!(!advanced_enabled());
+        {
+            let _guard = install_with_edition(None, Some(CLASSIC));
+            assert!(!advanced_enabled());
+        }
+        {
+            let _guard = install_with_edition(None, Some(EXPANSION));
+            assert!(!advanced_enabled());
+        }
+        {
+            let _guard = install_with_edition(None, Some(WARLOCK));
+            assert!(advanced_enabled());
+        }
+        {
+            let _guard = install_with_edition(None, None);
+            assert!(advanced_enabled());
+        }
+        assert!(!advanced_enabled());
     }
 }

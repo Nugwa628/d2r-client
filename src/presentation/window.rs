@@ -9203,12 +9203,12 @@ impl App {
             }
             let send_port = crate::mods::stash_send_handle();
             if send_port.available() {
-                let shared_ok = ui.snapshot.shared_negotiated;
+                let shared_advanced = ui.snapshot.shared_negotiated && ui.snapshot.stash_advanced;
                 let tabs_ref = &ui.stash.tabs;
                 let types_of = |code: &str| {
                     ui.tables.item_types(code).map(|chain| chain.iter().map(String::as_str).collect())
                 };
-                let is_material = |code: &str| shared_ok && tabs_ref.layout_has_material_slot(code);
+                let is_material = |code: &str| shared_advanced && tabs_ref.layout_has_material_slot(code);
                 match shared_bank::named::send_all_to_stash(
                     &ui.snapshot,
                     tabs_ref,

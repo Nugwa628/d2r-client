@@ -257,9 +257,12 @@ impl Embedded {
             super::ReturnTo::CharacterSelect => Origin::PrivatePlay,
         };
         // The 0xB4 refusal text of codes 17 and 18 differs for an expansion character (`system_error_key`).
-        let expansion = joined.ticket.character.as_ref()
-            .and_then(|(name, _)| app.front.rows.iter().find(|(row, _)| row.name.eq_ignore_ascii_case(name)))
+        let char_index = joined.ticket.character.as_ref()
+            .and_then(|(name, _)| app.front.rows.iter().position(|(row, _)| row.name.eq_ignore_ascii_case(name)));
+        let expansion = char_index
+            .and_then(|i| app.front.rows.get(i))
             .is_none_or(|(row, _)| row.expansion);
+        let realm_edition = char_index.and_then(|i| app.front.online_editions.get(i).copied().flatten());
         // The QUIC target of a realm join travels beside the unchanged ticket; local games have none.
         let quic = super::worker::take_quic_target(joined.generation);
         let is_quic = quic.is_some();
@@ -299,13 +302,13 @@ impl Embedded {
         });
         // Start D2GS off-thread before making a potentially expensive loading frame.
         let (network_start, absent) = if app.render_lease.is_some() {
-            match self.checked_network.start_checked(start.id, owner, start.ticket, quic, self.proxy.clone(), fault) {
+            match self.checked_network.start_checked(start.id, owner, start.ticket, quic, realm_edition, self.proxy.clone(), fault) {
                 Ok(()) => (Ok(()), None),
                 Err(CheckedNetworkStartError::NoWorker { error, receipt }) => (Err(error), Some(receipt)),
                 Err(CheckedNetworkStartError::Rejected(error)) => (Err(error), None),
             }
         } else {
-            (self.network.start(start.id, start.ticket, quic, self.proxy.clone(), fault), None)
+            (self.network.start(start.id, start.ticket, quic, realm_edition, self.proxy.clone(), fault), None)
         };
         if network_start.is_ok() && app.witness.is_some() {
             self.mark_active(app, "network_started", json!({}));

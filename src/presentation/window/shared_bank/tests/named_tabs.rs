@@ -451,6 +451,12 @@ fn send_to_stash_routes_slotted_codes_to_materials_without_named_tabs() {
     );
     assert_eq!(*port.sent.borrow(), [(10, TAB_MATERIALS), (11, TAB_MATERIALS), (12, TAB_MATERIALS)]);
 
+    snapshot.stash_advanced = false;
+    assert_eq!(
+        send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 10, tab: 0 }, None, &port),
+        Err(SendRefusal::NoNamedTab)
+    );
+    snapshot.stash_advanced = true;
     snapshot.shared_negotiated = false;
     assert_eq!(
         send_to_stash(&snapshot, &panel.tabs, SendToStash { item: 10, tab: 0 }, None, &port),

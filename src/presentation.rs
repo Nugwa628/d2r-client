@@ -163,6 +163,8 @@ pub struct Snapshot {
     pub shared_negotiated: bool,
     /// The server takes stash requests for bag rows past the fourth.
     pub stash_bag_rows: bool,
+    /// True when the active native edition supports advanced stackable material tabs (Reign of the Warlock).
+    pub stash_advanced: bool,
     pub shared_bank: Option<Arc<SharedBank>>,
     /// The local player's items on the `player-pages` extra pages, by page id, at bag cells; None: none known.
     pub extra_pages: Option<Arc<[(u8, Vec<ItemView>)]>>,
@@ -625,7 +627,7 @@ pub struct StoreItemView {
 }
 
 /// Confirmed bank extension for the current stash open. Pages are zero-based.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SharedBank {
     pub generation: u64,
     pub pending: bool,
@@ -633,6 +635,21 @@ pub struct SharedBank {
     /// Installed item code, canonical material index, confirmed quantity.
     pub materials: Vec<(String, u16, u32)>,
     pub cube: bool,
+    /// True only when the active edition supports advanced material tabs (edition 3).
+    pub advanced_enabled: bool,
+}
+
+impl Default for SharedBank {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            pending: false,
+            pages: Vec::new(),
+            materials: Vec::new(),
+            cube: false,
+            advanced_enabled: true,
+        }
+    }
 }
 
 /// The personal stash as the game state owner publishes it (stash page 4 items of the local player).
@@ -2036,6 +2053,7 @@ pub fn offline_snapshot() -> Snapshot {
         item_targeting_cursor: None,
         shared_negotiated: false,
         stash_bag_rows: false,
+        stash_advanced: false,
         shared_bank: None,
         extra_pages: None,
         chronicle: None,

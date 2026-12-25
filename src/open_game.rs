@@ -1119,6 +1119,14 @@ impl SaveSink {
         self.lock().session_policy
     }
 
+    /// Native v105 edition pinned by this sink (`1` Classic, `2` Expansion, `3` Reign of the Warlock).
+    pub(crate) fn native_edition(&self) -> Option<u8> {
+        match &self.lock().target {
+            Target::Native(target) => Some(target.image.identity.edition),
+            _ => None,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, SinkState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }

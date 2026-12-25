@@ -257,7 +257,7 @@ pub fn bank_caps_for(
 ) -> d2r_ui::stash_tabs::StashCaps {
     d2r_ui::stash_tabs::StashCaps {
         shared_pages: u8::try_from(bank.pages.len()).unwrap_or(u8::MAX),
-        advanced: Some(bank_counts_for(bank_slots_for(assets, mode), bank, mode)),
+        advanced: bank.advanced_enabled.then(|| bank_counts_for(bank_slots_for(assets, mode), bank, mode)),
         // draw_confirmed reads the visible page's own gold.
         shared_gold: None,
         cube: bank.cube,
@@ -359,6 +359,17 @@ mod tests {
         assert_eq!(counts[2].count, 99);
         assert_eq!(counts[0].icon.as_deref(), Some("first"));
         assert_eq!(counts[1].icon.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn bank_caps_gates_advanced_tabs_on_advanced_enabled() {
+        let assets = d2r_ui::assets::Assets::synthetic(Default::default(), Vec::new(), HashMap::new());
+        let mut bank = super::super::SharedBank { pages: vec![Default::default(); 5], ..Default::default() };
+        assert!(bank_caps(&bank, &assets).advanced.is_some());
+        bank.advanced_enabled = false;
+        let caps = bank_caps(&bank, &assets);
+        assert_eq!(caps.shared_pages, 5);
+        assert!(caps.advanced.is_none());
     }
 
     #[test]
