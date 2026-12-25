@@ -9006,9 +9006,9 @@ impl App {
             sent.push(Action::PickEquipmentItem { item_id, body_loc });
         }
         if !extended && crate::inventory_actions::fast_stash_drop_on()
-            // With the shop open a bag pick goes to the server cursor too, so a drop on the
-            // shop can sell it (`super::vendor` note)
-            && (ui.stash.is_open() || ui.cube.is_open() || ui.trade.ui_flag || ui.vendor.is_open()
+            // Lift charms to the server cursor even when only the inventory is open so their bonus drops immediately.
+            && (bag_pick_is_charm(ui.bag_pick, ui.snapshot.inventory.as_deref(), &ui.tables)
+                || ui.stash.is_open() || ui.cube.is_open() || ui.trade.ui_flag || ui.vendor.is_open()
                 || (npc_service_safety_on() && ui.item_slot_open())
                 || (merc_equip_parity_on() && ui.hireling.is_open()))
             && held_id.is_none()
@@ -21290,6 +21290,58 @@ mod full_bag_pickup;
 
 #[cfg(test)]
 mod hand_ctrl_tests;
+
+fn bag_pick_is_charm(
+    bag_pick: Option<crate::inventory_actions::BagBirth>,
+    inventory: Option<&super::InventoryView>,
+    tables: &Tables,
+) -> bool {
+    let (Some(birth), Some(inv)) = (bag_pick, inventory) else {
+        return false;
+    };
+    inv.items.iter().any(|item| {
+        item.id == birth.id
+            && item
+                .hover
+                .base_code
+                .as_deref()
+                .and_then(|code| tables.item_types(code))
+                .is_some_and(|chain| chain.iter().any(|t| t.eq_ignore_ascii_case("char")))
+    })
+}
+
+#[cfg(test)]
+mod bag_pick_charm_tests {
+    use super::*;
+    use crate::inventory_actions::BagBirth;
+    use crate::presentation::{InventoryView, ItemHover, ItemView};
+    use d2r_ui::inventory::Location;
+
+    #[test]
+    fn bag_pick_detects_charms_from_item_type_chain() {
+        let mut tables = Tables::default();
+        tables.insert_item_types_for_test("cm1", vec!["scha".into(), "char".into(), "misc".into()]);
+        tables.insert_item_types_for_test("cap", vec!["helm".into(), "armo".into()]);
+        let item = |id: u32, code: &str| ItemView {
+            id,
+            label: code.to_owned(),
+            size: [1, 1],
+            location: Location::Bag { column: 0, row: 0 },
+            art: None,
+            classic_art: None,
+            usable: false,
+            hover: ItemHover { base_code: Some(code.to_owned()), ..Default::default() },
+        };
+        let inv = InventoryView {
+            size: [10, 4],
+            items: vec![item(10, "cm1"), item(11, "cap")],
+        };
+        let birth = |id: u32| BagBirth { id, spawn: 1, player: 1, cell: [0, 0] };
+        assert!(bag_pick_is_charm(Some(birth(10)), Some(&inv), &tables));
+        assert!(!bag_pick_is_charm(Some(birth(11)), Some(&inv), &tables));
+        assert!(!bag_pick_is_charm(None, Some(&inv), &tables));
+    }
+}
 
 #[cfg(test)]
 mod hand_picker_tests {

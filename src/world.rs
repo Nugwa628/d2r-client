@@ -1298,8 +1298,11 @@ impl ClientWorld {
             }
             WorldEvent::Item(packet) => {
                 use d2_items::items::ItemAction::*;
-                if matches!(packet.action, Equip | Unequip | SwapBodyItem | IndirectlySwapBodyItem | AutoUnequip | WeaponSwitch)
-                    && packet.owner.as_ref().is_some_and(|owner| owner.unit_type == 0 && Some(owner.unit_id) == self.player_id)
+                if matches!(
+                    packet.action,
+                    Equip | Unequip | SwapBodyItem | IndirectlySwapBodyItem | AutoUnequip | WeaponSwitch
+                        | RemoveFromContainer | PutInContainer | SwapInContainer
+                ) && packet.owner.as_ref().is_some_and(|owner| owner.unit_type == 0 && Some(owner.unit_id) == self.player_id)
                 {
                     self.skills.mark_bonus_stale();
                 }

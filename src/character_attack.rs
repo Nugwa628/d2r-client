@@ -133,7 +133,7 @@ pub fn skill_to_hit_factor(s: &SkillToHit, level: SkillLevel) -> Result<i32, Str
 /// The player's total of `stat` from base, states and the items layer read for `stat` and its op sources.
 pub(crate) fn total(base: &[StatValue], states: &[StatValue], held: &[Held], items: &ItemRules, ops: &OpRules, level: Option<i32>, stat: u16) -> Result<i32, String> {
     let inputs = ops.inputs(stat);
-    let items = item_layer(held, items, level, &|id| inputs.contains(&id));
+    let items = crate::resistance_items::item_layer_with_unit(base, states, held, items, level, &|id| inputs.contains(&id));
     if let Layer::Unknown(why) = &items {
         return Err(format!("stat {stat}: items: {why}"));
     }
@@ -208,8 +208,11 @@ pub fn attack_rating(
     for (h, _) in groups.iter().filter(|(h, _)| is_arm(h)) {
         match h.types {
             Some(t) if t.weapon => {
+                if h.secondary_weapon {
+                    continue;
+                }
                 if weapon.replace(*h).is_some() {
-                    return Err("two arm weapons: per-hand rating and merging not ported".into());
+                    return Err("two arm weapons: primary hand not selected".into());
                 }
             }
             Some(_) => {}
@@ -305,6 +308,7 @@ mod tests {
             names: WireNames::Magic { prefix: 0, suffix: 0 },
             tail,
             types: Some(Types { weapon, ..Types::default() }),
+            secondary_weapon: false,
         }
     }
 
@@ -411,5 +415,25 @@ mod tests {
         let installed = barbarian_states([12, AXE, BLUN, POLE, THRO, SPEA]);
         let mastery = MasteryInputs { states: Some(&installed), ..mastery };
         assert!(attack_rating(Some(&mastery), &rules, 0, Exact(1), Some(4), &base, &states, &[held(SWORD, 4, true, ID, &blade)], &items, &ops, Some(99), &none, Some((1, 0))).is_err());
+    }
+
+    #[test]
+    fn dual_wield_excludes_secondary_damage_related_stats_and_keeps_attributes() {
+        let isc = "Stat\t*ID\tValShift\tdamagerelated\top\top param\top base\top stat1\top stat2\top stat3\n\
+                   dexterity\t2\t0\t0\t\t\t\t\t\t\n\
+                   level\t12\t0\t0\t\t\t\t\t\t\n\
+                   tohit\t19\t0\t1\t\t\t\t\t\t\n\
+                   item_tohit_percent\t119\t0\t1\t\t\t\t\t\t\n";
+        let rules = AttackRules::parse(CHARSTATS_TXT, SKILLS_TXT).unwrap();
+        let ops = OpRules::parse_for(isc, |_| true).unwrap();
+        let items = ItemRules::parse(isc, |_| None);
+        let base = [s(12, 20), s(2, 25)];
+        let primary = item(vec![(19, 40)]);
+        let secondary = item(vec![(19, 200), (119, 50), (2, 10)]);
+        let mut offhand = held(2, 5, true, ID, &secondary);
+        offhand.secondary_weapon = true;
+        let gear = [held(1, 4, true, ID, &primary), offhand];
+        // Barbarian (4): dex = 25 + 10 = 35 -> 5 * 28 = 140; tohit = 40 (offhand 200 & 50% ignored); +20 factor = 200.
+        assert_eq!(attack_rating(None, &rules, 0, Exact(1), Some(4), &base, &[], &gear, &items, &ops, Some(20), &BTreeSet::new(), Some((1, 0))), Ok(200));
     }
 }

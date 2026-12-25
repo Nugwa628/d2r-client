@@ -162,7 +162,11 @@ pub fn defense(
     }
     let ac_ops: Vec<u16> = ops.stats.iter().filter(|(_, o)| o.targets.contains(&ARMORCLASS)).map(|(&id, _)| id).collect();
     let inputs = [DEXTERITY, ARMORCLASS, ITEM_ARMOR_PERCENT, SKILL_ARMOR_PERCENT, ARMOR_OVERRIDE_PERCENT];
-    if let Some(s) = inputs.iter().chain(&ac_ops).find(|s| hidden.contains(*s)) {
+    let mut all_inputs: BTreeSet<u16> = inputs.into_iter().chain(ac_ops.iter().copied()).collect();
+    for stat in inputs {
+        all_inputs.extend(ops.inputs(stat));
+    }
+    if let Some(s) = all_inputs.iter().find(|s| hidden.contains(*s)) {
         return Err(format!("stat {s} is a hidden passive (nosend state)"));
     }
     for &id in &ac_ops {
@@ -253,6 +257,7 @@ mod tests {
             names: WireNames::Magic { prefix: 0, suffix: 0 },
             tail,
             types: Some(Types::default()),
+            secondary_weapon: false,
         }
     }
 
@@ -345,5 +350,27 @@ mod tests {
         // With no gear, 25 dexterity gives 6 defense. Negative dexterity reads as MinAccr 1 and gives 0.
         assert_eq!(d(NO, &[][..]), Ok(6));
         assert_eq!(d(&[s(2, -30)][..], &[][..]), Ok(0));
+    }
+
+    #[test]
+    fn defense_evaluates_non_level_op4_armor_override_from_item_and_state() {
+        let isc = format!(
+            "{ISC}item_skill_runemaster\t512\t0\t\t\t\t\t\t\t\t\n\
+             item_rune_runemaster\t514\t0\t\t\t4\t5\titem_skill_runemaster\tarmor_override_percent\t\t\n"
+        );
+        let rules = DefenseRules::parse(&isc, STATES);
+        let ops = OpRules::parse_for(&isc, |_| true).unwrap();
+        let items = ItemRules::parse(&isc, |_| None);
+        let none = BTreeSet::new();
+        let off = |_: u8| false;
+        let base = [s(12, 120), s(2, 0)];
+        // One item with base AC 750, op-base 512 = 4, and op-4 source 514 = 32: (4 * 32) >> 5 = 4% override -> 780.
+        let rw = armor(750, vec![(StatListKind::Base, vec![(512, 4), (514, 32)])]);
+        let gear = [held(1, Place::Equipped(3), ID, &rw)];
+        assert_eq!(defense(&rules, &base, NO, &gear, &items, &ops, Some(120), &none, off), Ok(780));
+        // Passive state granting 512 = 8 combines with the item's 4 -> (12 * 32) >> 5 = 12% override -> 840.
+        assert_eq!(defense(&rules, &base, &[s(512, 8)], &gear, &items, &ops, Some(120), &none, off), Ok(840));
+        // Hidden op-base leaves defense unknown.
+        assert!(defense(&rules, &base, NO, &gear, &items, &ops, Some(120), &BTreeSet::from([512]), off).is_err());
     }
 }

@@ -227,6 +227,13 @@ impl StatTotals {
         totals: &[(u16, i32)], world: &crate::world::ClientWorld, session: crate::skill_requirements::SkillSession, expansion: bool,
     ) -> Self {
         let mut out = Self::from_totals(totals);
+        let [strength, dexterity] = world.resistance.requirement_totals(&world.hud.attributes, &world.items, world.hud.class);
+        if out.strength.is_none() {
+            out.strength = strength;
+        }
+        if out.dexterity.is_none() {
+            out.dexterity = dexterity;
+        }
         if expansion && world.hud.class == Some(7) && session.allows_class(Some(7)) && world.items.native_writer()
             && world.player_id.is_some() && world.player_id == world.skills.player_id() && world.player_id == world.items.player_id()
         {

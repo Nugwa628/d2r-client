@@ -256,6 +256,7 @@ struct Derived {
     elemental_skill_damage_percent: [Option<i32>; HoverElement::ALL.len()],
     poison_skill_damage_percent: Option<i32>,
     stat_totals: Vec<(u16, i32)>,
+    requirement_totals: [Option<i32>; 2],
     vendor_discount: Option<i32>,
     defense: Option<i32>,
     vital_maxima: [Option<u32>; 3],
@@ -286,6 +287,32 @@ fn held_items<'i>(items: &'i LiveItems, player: u32, charm_pages: &[ExtraPageLay
         .filter(|i| own(&i.holder) && (matches!(i.place, Place::Equipped(_) | Place::Bag { .. }) || in_charm_area(items, i, charm_pages)))
         .map(|i| i.id)
         .collect();
+    let arms: Vec<(u32, Option<u8>, Option<u64>)> = items
+        .items()
+        .filter(|i| {
+            own(&i.holder)
+                && matches!(i.place, Place::Equipped(4 | 5))
+                && items.entry(i).is_some_and(|e| e.is_type("weap"))
+                && i.flags.is_some_and(|f| {
+                    use d2_items::items::ItemFlags;
+                    f.has(ItemFlags::IDENTIFIED) && !f.has(ItemFlags::BROKEN) && !f.has(ItemFlags::NO_EQUIP)
+                })
+        })
+        .map(|i| (i.id, items.hand_component(i.id), items.hand_arrival(i.id)))
+        .collect();
+    let secondary_id = if arms.len() == 2 {
+        const COMPONENT_DUAL_WIELD: u8 = 6;
+        match (arms[0].1 == Some(COMPONENT_DUAL_WIELD), arms[1].1 == Some(COMPONENT_DUAL_WIELD)) {
+            (true, false) => Some(arms[0].0),
+            (false, true) => Some(arms[1].0),
+            _ => match (arms[0].2, arms[1].2) {
+                (Some(a), Some(b)) if a != b => Some(if a > b { arms[0].0 } else { arms[1].0 }),
+                _ => None,
+            },
+        }
+    } else {
+        None
+    };
     items
         .items()
         .filter(|i| merging.contains(&i.id) || matches!(i.place, Place::Socket { parent } if merging.contains(&parent)))
@@ -299,6 +326,7 @@ fn held_items<'i>(items: &'i LiveItems, player: u32, charm_pages: &[ExtraPageLay
             names: i.names,
             tail: &i.tail,
             types: items.entry(i).map(|e| Types { charm: e.is_type("char"), gem: e.is_type("gem"), rune: e.is_type("rune"), weapon: e.is_type("weap") }),
+            secondary_weapon: secondary_id == Some(i.id),
         })
         .collect()
 }
@@ -551,6 +579,7 @@ impl ResistanceFeed {
                 names: i.names,
                 tail: &i.tail,
                 types: items.entry(i).map(|e| Types { charm: e.is_type("char"), gem: e.is_type("gem"), rune: e.is_type("rune"), weapon: e.is_type("weap") }),
+                secondary_weapon: false,
             })
             .collect();
         if held.is_empty() {
@@ -664,6 +693,7 @@ impl ResistanceFeed {
                     rune: e.is_type("rune"),
                     weapon: e.is_type("weap"),
                 }),
+                secondary_weapon: false,
             })
             .collect();
         let lvl = level.and_then(|l| i32::try_from(l).ok());
@@ -821,6 +851,11 @@ impl ResistanceFeed {
     /// or without the tables. `class` is the player's playerclass.txt id (`PlayerHud::class`).
     pub fn stat_totals(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Vec<(u16, i32)> {
         self.derived(attributes, items, class).stat_totals
+    }
+
+    /// Confirmed Strength and Dexterity totals (including a confirmed zero) for requirement checks.
+    pub fn requirement_totals(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> [Option<i32>; 2] {
+        self.derived(attributes, items, class).requirement_totals
     }
 
     /// [`Self::stat_totals`] plus the hidden stats the local passives complete (`character_stats::local_passive_totals`:
@@ -1311,6 +1346,11 @@ impl ResistanceFeed {
         let mut stat_totals = character_stats::totals(&j.base, &j.states, &j.held, &self.items, j.ops, j.level, &j.hidden, requested);
         let vendor_discount = requested.and_then(|id| stat_totals.iter().find(|(s, _)| *s == id).map(|&(_, value)| value));
         stat_totals.retain(|&(_, value)| value != 0);
+        let requirement_totals = [0u16, 2].map(|stat| {
+            (!j.hidden.contains(&stat) && !j.ops.inputs(stat).iter().any(|s| j.hidden.contains(s)))
+                .then(|| character_attack::total(&j.base, &j.states, &j.held, &self.items, j.ops, j.level, stat).ok())
+                .flatten()
+        });
         let has = |state: u8| self.states.as_ref().is_some_and(|s| s.has(state));
         let defense = character_defense::defense(&self.defense_rules, &j.base, &j.states, &j.held, &self.items, j.ops, j.level, &j.hidden, has);
         let elemental_skill_damage_percent = HoverElement::ALL.map(|element| {
@@ -1328,6 +1368,7 @@ impl ResistanceFeed {
             self.compute_skill_desc_base(attributes, &j, &stat_totals, vital_maxima, vital_max_stamina_q8);
         Derived {
             stat_totals,
+            requirement_totals,
             vendor_discount,
             defense: defense.ok(),
             elemental_skill_damage_percent,
@@ -2942,5 +2983,120 @@ MaxLvl	99	99
         assert_eq!(states_changed.accr.get(&39), Some(&25));
         assert_eq!(feed.derived_computes.load(Ordering::Relaxed), 4);
         assert_eq!(feed.skill_desc_builds.load(Ordering::Relaxed), 6);
+    }
+
+    #[test]
+    fn charm_on_cursor_drops_bonus_and_zero_totals_stay_confirmed() {
+        use crate::live_items::{InstanceTail, LiveItem};
+        use d2_items::item_stats::{ItemStat, ItemStats, StatList, StatListKind};
+        use d2_items::items::{ItemAction, ItemFlags, ItemQuality, ItemTail, StatLists};
+        use d2r_assets::item_catalog::{CatalogFiles, ITEMSTATCOST, ITEMTYPES, ItemCatalog, MISC};
+        use std::sync::Arc;
+
+        struct CharmTables;
+        impl CatalogFiles for CharmTables {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                let data = match path {
+                    MISC => "name\ttype\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\tstackable\tlevelreq\nSmall Charm\tscha\tcm1\tcm1\t1\t1\tinvch1\t0\t0\n",
+                    ITEMTYPES => "Code\tEquiv1\tEquiv2\nscha\tchar\t\nchar\tmisc\t\nmisc\t\t\n",
+                    ITEMSTATCOST => "Stat\t*ID\tSigned\tSend Bits\tSend Param Bits\tSave Bits\tSave Add\tSave Param Bits\tValShift\tfMin\tMinAccr\tKeepZero\top\top param\top base\top stat1\top stat2\top stat3\n\
+                        strength\t0\t0\t10\t\t10\t0\t\t0\t1\t1\t0\t\t\t\t\t\t\n\
+                        dexterity\t2\t0\t10\t\t10\t0\t\t0\t1\t1\t0\t\t\t\t\t\t\n\
+                        level\t12\t0\t7\t\t7\t0\t\t0\t\t\t\t\t\t\t\t\t\n\
+                        fireresist\t39\t1\t9\t\t9\t50\t\t0\t\t\t\t\t\t\t\t\t\n",
+                    _ => return Err(path.to_owned()),
+                };
+                Ok(data.as_bytes().to_vec())
+            }
+            fn contains(&self, _: &str) -> bool { false }
+        }
+
+        let isc = CharmTables.read(ITEMSTATCOST).unwrap();
+        let isc_str = std::str::from_utf8(&isc).unwrap();
+        let mut feed = ResistanceFeed::parse(isc_str).unwrap();
+        feed.items = ItemRules::parse(isc_str, |path| {
+            match path {
+                "data/global/excel/weapons.txt" | "data/global/excel/armor.txt" => {
+                    Some("code\tlevelreq\treqstr\treqdex\n".to_owned())
+                }
+                "data/global/excel/misc.txt" => {
+                    Some("code\tlevelreq\treqstr\treqdex\ncm1\t0\t0\t0\n".to_owned())
+                }
+                "data/global/excel/uniqueitems.txt" => {
+                    Some("lvl req\tcarry1\n0\t0\n".to_owned())
+                }
+                _ => None,
+            }
+        });
+        feed.hidden = Some(
+            HiddenPassives::parse(
+                "state\t*ID\tnosend\n",
+                "skill\t*Id\tcharclass\tskilldesc\tpassivestate\tpassivestat1\tpassivecalc1\tpassiveitype\taurastate\taurastat1\tEType\tParam1\tParam2\n",
+                "Player Class\tCode\nBarbarian\tbar\n",
+                |n| feed.items.stat_id(n),
+            )
+            .unwrap(),
+        );
+        feed.player_assigned(5);
+        feed.act_loaded();
+        feed.on_state_message(&all_states(5, &[]));
+
+        let catalog = Arc::new(ItemCatalog::load(&CharmTables, "enUS"));
+        let mut items = LiveItems::with_server_columns(Some(catalog), &crate::server_stats::ServerColumns::Installed);
+        let charm = |place: Place| LiveItem {
+            id: 77,
+            spawn: 1,
+            code: d2r_assets::item_catalog::ItemCode::from_wire(b"cm1 "),
+            ear_name: None,
+            ear_owner: None,
+            flags: Some(ItemFlags(ItemFlags::IDENTIFIED)),
+            quality: Some(ItemQuality::Unique),
+            inv_gfx: None,
+            quality_row: d2r_assets::item_catalog::WireRow::Row(0),
+            names: d2r_assets::item_catalog::WireNames::Normal,
+            runeword: None,
+            personal_name: None,
+            tail: InstanceTail::Decoded {
+                item_level: 1,
+                sockets_filled: 0,
+                tail: ItemTail { stat_lists: StatLists::Present, ..ItemTail::default() },
+                stats: ItemStats {
+                    lists: vec![StatList {
+                        kind: StatListKind::Base,
+                        stats: vec![
+                            ItemStat { id: 0, param: 0, value: -100, val_shift: 0 },
+                            ItemStat { id: 2, param: 0, value: -100, val_shift: 0 },
+                            ItemStat { id: 39, param: 0, value: 25, val_shift: 0 },
+                        ],
+                        complete: true,
+                    }],
+                    stop: None,
+                    end_bit: Some(32),
+                    trailing_bits: Some(0),
+                },
+            },
+            compact_gold: d2_items::items::TailField::Absent,
+            compact_quest_difficulty: d2_items::items::TailField::Absent,
+            holder: Holder::Unit { unit_type: PLAYER, unit_id: 5 },
+            place,
+            last_action: ItemAction::PutInContainer,
+            last_mode: None,
+        };
+        let attributes = BTreeMap::from([(0, 100), (2, 100), (12, 40)]);
+        let find_stat = |totals: &[(u16, i32)], id: u16| totals.iter().find(|&&(k, _)| k == id).map(|&(_, v)| v);
+
+        // In the backpack the charm applies -100 Str/Dex (confirmed 0 for requirements) and +25 fire resist.
+        items.insert_for_test(charm(Place::Bag { x: 0, y: 0 }));
+        let in_bag = feed.stat_totals(&attributes, &items, Some(4));
+        assert_eq!(find_stat(&in_bag, 39), Some(25));
+        assert_eq!(find_stat(&in_bag, 0), None);
+        assert_eq!(feed.requirement_totals(&attributes, &items, Some(4)), [Some(0), Some(0)]);
+
+        // Lifted onto the cursor the charm gives no bonus and Str/Dex return to 100.
+        items.insert_for_test(charm(Place::Cursor));
+        let on_cursor = feed.stat_totals(&attributes, &items, Some(4));
+        assert_eq!(find_stat(&on_cursor, 39), None);
+        assert_eq!(find_stat(&on_cursor, 0), Some(100));
+        assert_eq!(feed.requirement_totals(&attributes, &items, Some(4)), [Some(100), Some(100)]);
     }
 }
