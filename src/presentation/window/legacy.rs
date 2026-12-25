@@ -238,12 +238,18 @@ pub fn legacy_ui_space(
         vp.dst_size = dst;
         return d2r_ui::legacy_assets::LegacyUiSpace::new(vp);
     }
-    let src = if opts.resolution.trim().eq_ignore_ascii_case("640x480") {
-        (640, 480)
+    let widescreen = resolve_widescreen(opts);
+    let (_, ref_size) = classic_geometry_for_options(opts, [dst.0, dst.1], widescreen);
+    let src = (
+        ref_size[0].round().max(1.0) as u32,
+        ref_size[1].round().max(1.0) as u32,
+    );
+    let aspect = if widescreen {
+        d2r_ui::legacy_assets::LegacyAspectMode::WidescreenFit
     } else {
-        (800, 600)
+        d2r_ui::legacy_assets::LegacyAspectMode::Pillarbox4x3
     };
-    d2r_ui::legacy_assets::LegacyUiSpace::from_sizes(src, dst, legacy_aspect_from_env())
+    d2r_ui::legacy_assets::LegacyUiSpace::from_sizes(src, dst, aspect)
 }
 
 #[cfg(feature = "world")]

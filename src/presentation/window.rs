@@ -21555,9 +21555,14 @@ mod run_bridge_tests {
         assert!(cursor.is_legacy_mode());
 
         // Verify fallback and explicit LegacyViewport coordinate spaces for both aspect modes.
-        let fallback = legacy::legacy_ui_space(None, &opts_legacy, [1920, 1080]);
-        assert_eq!(fallback.src_size(), [800.0, 600.0]);
-        assert_eq!(fallback.dst_size(), [1920.0, 1080.0]);
+        let fallback_wide = legacy::legacy_ui_space(None, &opts_legacy, [1920, 1080]);
+        assert_eq!(fallback_wide.src_size(), [1066.0, 600.0]);
+        assert_eq!(fallback_wide.dst_size(), [1920.0, 1080.0]);
+        let mut opts_4x3 = opts_legacy.clone();
+        opts_4x3.widescreen = false;
+        let fallback_4x3 = legacy::legacy_ui_space(None, &opts_4x3, [1920, 1080]);
+        assert_eq!(fallback_4x3.src_size(), [800.0, 600.0]);
+        assert_eq!(fallback_4x3.dst_size(), [1920.0, 1080.0]);
         for aspect in [LegacyAspectMode::Pillarbox4x3, LegacyAspectMode::WidescreenFit] {
             let vp = LegacyViewport::new((800, 600), (1920, 1080), aspect, (0.0, 0.0));
             let space: LegacyUiSpace = legacy::legacy_ui_space(Some(vp), &opts_legacy, [1920, 1080]);
