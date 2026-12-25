@@ -982,6 +982,11 @@ pub enum PointerHoldKind {
     LeftGeneric { skill: u16, target: Option<crate::monster_view::ActorKey>, stand: bool },
 }
 
+/// Whether the held right button goes on with the skill of `row`: a built-in repeat skill keeps its single press.
+fn right_hold(row: &CostRow, retail: bool) -> bool {
+    !row.passive && !row.aura && !(row.repeat && retail)
+}
+
 impl PointerHoldKind {
     pub fn from_press(cast: &PointerCast) -> Option<Self> {
         Self::from_press_with(cast, all_skills_hold_on())
@@ -1010,12 +1015,9 @@ impl PointerHoldKind {
             (CastHand::Right, Some(CHARGE)) => Some(Self::RightCharge),
             (CastHand::Left, Some(CHARGE)) => Some(Self::LeftCharge),
             (CastHand::Right, Some(skill)) if all_skills_hold => {
-                if let Some(row) = active_skill_costs().and_then(|c| c.row(skill)) {
-                    if row.passive || row.aura || row.repeat {
-                        return None;
-                    }
-                }
-                Some(Self::RightGeneric { skill })
+                let row = active_skill_costs().and_then(|c| c.row(skill));
+                let holds = row.is_none_or(|row| right_hold(row, d2r_assets::skill_identity::retail(u32::from(skill))));
+                holds.then_some(Self::RightGeneric { skill })
             }
             (CastHand::Left, Some(skill)) if all_skills_hold && (cast.stand || cast.target.is_some()) => {
                 if let Some(row) = active_skill_costs().and_then(|c| c.row(skill)) {
@@ -3274,6 +3276,9 @@ mod tests {
         assert_eq!(table.row(32).unwrap().delay_ticks, 150);
         assert_eq!(table.row(59).unwrap().delay_ticks, 45);
         assert_eq!(table.row(48).unwrap().delay_ticks, 0);
+
+        let beam = CostRow { repeat: true, ..*table.row(48).unwrap() };
+        assert_eq!([right_hold(&beam, false), right_hold(&beam, true), right_hold(table.row(48).unwrap(), true)], [true, false, true]);
 
         let origin = Position { x: 5000, y: 5000 };
         let aim_pt = Position { x: 5006, y: 5004 };

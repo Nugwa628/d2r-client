@@ -110,11 +110,13 @@ impl HydraWatch {
     }
 }
 
-/// One server skill event of the local player, at its target in act subtiles.
+/// One server skill event of a player, at its target in act subtiles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkillFact {
     pub skill: u32,
     pub param: u8,
+    /// Another player that caused it, with its place (None: the local player).
+    pub caster: Option<(u32, [f32; 2])>,
     pub target: Option<u32>,
     pub at: Option<[f32; 2]>,
 }
@@ -128,20 +130,27 @@ pub fn armageddon_point(m: &d2_gs::d2gs_messages::s2c::QueueSkillEvent) -> Optio
 
 /// A `0xA3` of the local player (caster type 0, id `player.0`): its target's position (a monster from the registry,
 /// the local player itself), else the event's point when it has one. Native Martial Arts releases
-/// require a valid tier and a resolved monster target. Other casters are ignored.
-pub fn skill_event<'a>(m: &d2_gs::d2gs_messages::s2c::QueueSkillEvent, unit: impl Fn(ServerUnitId) -> Option<UnitFacts<'a>>, player: (Option<u32>, Option<Position>)) -> Option<SkillFact> {
-    skill_event_for_rules(m, unit, player, crate::ruleset::d2r())
+/// require a valid tier and a resolved monster target. Another player is a caster when `other` knows its place.
+pub fn skill_event<'a>(
+    m: &d2_gs::d2gs_messages::s2c::QueueSkillEvent,
+    unit: impl Fn(ServerUnitId) -> Option<UnitFacts<'a>>,
+    player: (Option<u32>, Option<Position>),
+    other: impl Fn(u32) -> Option<Position>,
+) -> Option<SkillFact> {
+    skill_event_for_rules(m, unit, player, other, crate::ruleset::d2r())
 }
 
 fn skill_event_for_rules<'a>(
     m: &d2_gs::d2gs_messages::s2c::QueueSkillEvent,
     unit: impl Fn(ServerUnitId) -> Option<UnitFacts<'a>>,
     player: (Option<u32>, Option<Position>),
+    other: impl Fn(u32) -> Option<Position>,
     native: bool,
 ) -> Option<SkillFact> {
-    if m.skill == 249 || m.unit_type != 0 || player.0 != Some(m.unit_id) {
+    if m.skill == 249 || m.unit_type != 0 {
         return None;
     }
+    let caster = if player.0 == Some(m.unit_id) { None } else { Some((m.unit_id, sub(other(m.unit_id)?))) };
     let target = (m.target_id != u32::MAX).then_some(m.target_id);
     if native && matches!(m.skill, 254 | 259 | 265 | 269 | 274 | 280) {
         // Martial Arts uses the coordinate fields for the release roll.
@@ -150,15 +159,16 @@ fn skill_event_for_rules<'a>(
             return None;
         }
         let at = sub(unit(ServerUnitId(target?))?.position);
-        return Some(SkillFact { skill: u32::from(m.skill), param: m.param, target, at: Some(at) });
+        return Some(SkillFact { skill: u32::from(m.skill), param: m.param, caster, target, at: Some(at) });
     }
     let at = match (m.target_type, target) {
         (UNIT_MONSTER, Some(t)) => unit(ServerUnitId(t)).map(|f| sub(f.position)),
         (0, Some(t)) if player.0 == Some(t) => player.1.map(sub),
+        (0, Some(t)) => other(t).map(sub),
         _ => None,
     }
     .or_else(|| (m.x != 0 || m.y != 0).then_some([m.x as f32, m.y as f32]));
-    Some(SkillFact { skill: u32::from(m.skill), param: m.param, target, at })
+    Some(SkillFact { skill: u32::from(m.skill), param: m.param, caster, target, at })
 }
 
 #[cfg(test)]
@@ -227,7 +237,7 @@ mod tests {
         use d2_gs::d2gs_messages::s2c::QueueSkillEvent;
         let point = QueueSkillEvent { skill: 249, unit_id: 6, target_id: u32::MAX, x: 21, y: 99, ..Default::default() };
         assert_eq!(armageddon_point(&point), Some((6, [21., 99.])));
-        assert_eq!(skill_event(&point, |_| None, (Some(6), None)), None, "no duplicate local event");
+        assert_eq!(skill_event(&point, |_| None, (Some(6), None), |_| None), None, "no duplicate local event");
         for invalid in [
             QueueSkillEvent { unit_type: 1, ..point.clone() },
             QueueSkillEvent { target_id: 5, ..point.clone() },
@@ -243,14 +253,14 @@ mod tests {
         use d2_gs::d2gs_messages::s2c::QueueSkillEvent;
         let mut reg = Reg(HashMap::new());
         reg.0.insert(7, (Some("cow"), at(110, 104), mode::NEUTRAL));
-        let event = |m: &QueueSkillEvent, native| skill_event_for_rules(m, reg.facts(), (Some(5), None), native);
+        let event = |m: &QueueSkillEvent, native| skill_event_for_rules(m, reg.facts(), (Some(5), None), |_| None, native);
         for skill in [254, 259, 265, 269, 274, 280] {
             let mut m = QueueSkillEvent {
                 skill, unit_id: 5, target_type: 1, target_id: 7, x: 12345, ..Default::default()
             };
             for param in [3, 3, 2, 1] {
                 m.param = param;
-                let fact = SkillFact { skill: u32::from(skill), param, target: Some(7), at: Some([110., 104.]) };
+                let fact = SkillFact { skill: u32::from(skill), param, caster: None, target: Some(7), at: Some([110., 104.]) };
                 assert_eq!(event(&m, true), Some(fact));
                 assert_eq!(event(&m, false), Some(fact));
             }
@@ -279,16 +289,19 @@ mod tests {
         reg.0.insert(0x2000, (Some("cow"), at(110, 104), mode::NEUTRAL));
         let me = (Some(5), Some(at(90, 90)));
         let strike = QueueSkillEvent { param: 0, skill: 57, level: 1, unit_type: 0, unit_id: 5, target_type: 1, target_id: 0x2000, x: 0, y: 0 };
-        assert_eq!(skill_event(&strike, reg.facts(), me), Some(SkillFact { skill: 57, param: 0, target: Some(0x2000), at: Some([110.0, 104.0]) }));
+        assert_eq!(skill_event(&strike, reg.facts(), me, |_| None), Some(SkillFact { skill: 57, param: 0, caster: None, target: Some(0x2000), at: Some([110.0, 104.0]) }));
         let phoenix = QueueSkillEvent { param: 2, skill: 280, ..strike.clone() };
-        assert_eq!(skill_event(&phoenix, reg.facts(), me), Some(SkillFact { skill: 280, param: 2, target: Some(0x2000), at: Some([110.0, 104.0]) }));
+        assert_eq!(skill_event(&phoenix, reg.facts(), me, |_| None), Some(SkillFact { skill: 280, param: 2, caster: None, target: Some(0x2000), at: Some([110.0, 104.0]) }));
         // A target the registry does not know: no position (the strike is not drawn).
         let gone = QueueSkillEvent { target_id: 0x3000, ..strike.clone() };
-        assert_eq!(skill_event(&gone, reg.facts(), me), Some(SkillFact { skill: 57, param: 0, target: Some(0x3000), at: None }));
+        assert_eq!(skill_event(&gone, reg.facts(), me, |_| None), Some(SkillFact { skill: 57, param: 0, caster: None, target: Some(0x3000), at: None }));
         // No target (-1) with a point; another player's event; a monster's event.
         let point = QueueSkillEvent { target_id: u32::MAX, x: 120, y: 80, ..strike.clone() };
-        assert_eq!(skill_event(&point, reg.facts(), me), Some(SkillFact { skill: 57, param: 0, target: None, at: Some([120.0, 80.0]) }));
-        assert_eq!(skill_event(&QueueSkillEvent { unit_id: 6, ..strike.clone() }, reg.facts(), me), None);
-        assert_eq!(skill_event(&QueueSkillEvent { unit_type: 1, ..strike }, reg.facts(), me), None);
+        assert_eq!(skill_event(&point, reg.facts(), me, |_| None), Some(SkillFact { skill: 57, param: 0, caster: None, target: None, at: Some([120.0, 80.0]) }));
+        let theirs = QueueSkillEvent { unit_id: 6, ..strike.clone() };
+        assert_eq!(skill_event(&theirs, reg.facts(), me, |_| None), None, "an unseen player");
+        let seen = skill_event(&theirs, reg.facts(), me, |id| (id == 6).then(|| at(100, 80)));
+        assert_eq!(seen, Some(SkillFact { skill: 57, param: 0, caster: Some((6, [100.0, 80.0])), target: Some(0x2000), at: Some([110.0, 104.0]) }));
+        assert_eq!(skill_event(&QueueSkillEvent { unit_type: 1, ..strike }, reg.facts(), me, |_| None), None);
     }
 }

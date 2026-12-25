@@ -72,7 +72,8 @@ impl StateRows {
         Ok(Self(
             t.rows
                 .iter()
-                .map(|r| StateRow {
+                .enumerate()
+                .map(|(state, r)| StateRow {
                     name: t.get(r, "state").trim().to_owned(),
                     on: cell(r, "onsound"),
                     off: cell(r, "offsound"),
@@ -86,7 +87,7 @@ impl StateRows {
                         None
                     },
                     mon_stay_death: if has_monstaydeath { t.get(r, "monstaydeath").trim() == "1" } else { false },
-                    overlay: super::state_overlays::OverlayColumns::read(&t, r),
+                    overlay: super::state_overlays::OverlayColumns::read(&t, state, r),
                 })
                 .collect(),
         ))

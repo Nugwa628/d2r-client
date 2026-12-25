@@ -1568,6 +1568,8 @@ struct Network {
     /// (`server_delay::local_delay_holds`).
     skill_delay_confirm_by: u64,
     left_ground_hold: Option<crate::casts::LeftGroundGesture>,
+    /// A held right button keeps a repeat skill of a mod going.
+    pointer_channel: bool,
     /// The server's hydra units for the host's Hydra heads (`crate::hydra`).
     hydra: crate::hydra::HydraWatch,
     /// The unattended live cast run (`D2R_CLIENT_CAST_SCRIPT`), off unless set.
@@ -4868,9 +4870,33 @@ impl Network {
         }
     }
 
+    /// The held right button over a repeat skill of a mod: one held step per frame, the release when it ends.
+    fn tick_pointer_channel(&mut self, now: u64) -> bool {
+        use crate::casts::{HeldStep, PointerDispatch};
+        let live = self.fire_bolt_hold.as_ref().map(|h| h.gesture)
+            .filter(|g| self.casts.repeat(g.kind.skill()) && self.hold_still_active(*g));
+        let Some(gesture) = live else {
+            if std::mem::take(&mut self.pointer_channel) {
+                self.cast_held(HeldStep::Release { hand: d2_gs::skill_casts::CastHand::Right }, now);
+            }
+            return false;
+        };
+        self.pointer_channel = true;
+        let pick = self.cast_feed.as_ref().and_then(|feed| feed.take_fire_bolt_aim(gesture));
+        let aim = pick.and_then(|p| match p.route_hold_repeat_for_world(gesture, &self.pointer, &self.world, false) {
+            PointerDispatch::Cast(aim) => Some(aim),
+            _ => None,
+        });
+        self.cast_held(HeldStep::Hold { hand: gesture.kind.hand(), aim, stand: pick.is_some_and(|p| p.stand), busy: false }, now);
+        true
+    }
+
     fn tick_fire_bolt(&mut self, now: u64) {
         use crate::casts::{CastAim, FireBoltCadence, PointerDispatch, PointerHoldKind, UNIT_MONSTER};
         use d2_gs::skill_casts::{CastHand, CastRepeat};
+        if self.tick_pointer_channel(now) {
+            return;
+        }
         let Some(mut hold) = self.fire_bolt_hold.take() else { return };
         let Some(feed) = self.cast_feed.as_ref() else { return };
         if feed.fire_bolt_gesture() != Some(hold.gesture) || !self.pointer_hold_context(hold.gesture)
@@ -9264,9 +9290,9 @@ impl Network {
                     );
                 }
             }
-            // The local player's server skill events (0xA3: Thunder Storm strikes).
+            // The players' server skill events (0xA3: Thunder Storm strikes).
             if let WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::QueueSkillEvent(m)) = event {
-                let fact = crate::hydra::skill_event(m, &unit, player);
+                let fact = crate::hydra::skill_event(m, &unit, player, |id| self.movement.players.units.get(&id).map(|p| p.confirmed));
                 if script {
                     eprintln!("cast script: 0xA3 {m:?} (player {:?}) -> {fact:?} at {} ms", player.0, self.now_ms());
                 }
@@ -10026,6 +10052,7 @@ impl PlayNetwork {
                 server_skill_delay_seen: false,
                 skill_delay_confirm_by: 0,
                 left_ground_hold: None,
+                pointer_channel: false,
                 hydra: Default::default(),
                 script: test_drivers.then(crate::cast_script::CastScript::from_env).flatten(),
                 gold: test_drivers.then(crate::gold_script::GoldScript::from_env).flatten(),
@@ -11574,6 +11601,7 @@ mod melee_hold_tests {
     const WHIRLWIND: u16 = 151;
     const TELEPORT: u16 = 54;
     const DRAGON_FLIGHT: u16 = 275;
+    const BEAM: u16 = 41;
     const TEST_MONSTATS: &str = "Id\t*hcIdx\tBaseId\tNameStr\tMonStatsEx\tCode\tenabled\tnpc\tinteract\tinTown\tkillable\n\
         fallen1\t19\tfallen1\tFallen\tfallen1\tFA\t1\t\t\t\t1\n\
         akara\t148\takara\tAkara\takara\tPS\t1\t1\t1\t1\t\n";
@@ -11611,7 +11639,8 @@ mod melee_hold_tests {
         ].into_iter().collect();
         for id in 0..=275u16 {
             let (range, df, intown, aura) = rows.get(&id).copied().unwrap_or(("none", "", 0, 0));
-            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t0\t{intown}\t{range}\t{df}\t{aura}\t0\t0\t0\t0\t0\n"));
+            let repeat = u8::from(id == BEAM);
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t{repeat}\t{intown}\t{range}\t{df}\t{aura}\t0\t0\t0\t0\t0\n"));
         }
         SkillCosts::parse(&tsv).unwrap()
     }
@@ -11667,7 +11696,7 @@ mod melee_hold_tests {
             world.apply(&WorldEvent::Attribute { id: 8, raw: 100 << 8 });
             let list_bytes = SkillPacket::List {
                 unit_id: HERO,
-                entries: [0, 2, FIRE_BALL, TELEPORT, 98, ZEAL, CHARGE, 130, LEAP, LEAP_ATTACK, WHIRLWIND, DRAGON_FLIGHT]
+                entries: [0, 2, BEAM, FIRE_BALL, TELEPORT, 98, ZEAL, CHARGE, 130, LEAP, LEAP_ATTACK, WHIRLWIND, DRAGON_FLIGHT]
                     .into_iter()
                     .map(|skill| SkillEntry { skill, hard: 1 })
                     .collect(),
@@ -11771,6 +11800,7 @@ mod melee_hold_tests {
                 server_skill_delay_seen: false,
                 skill_delay_confirm_by: 0,
                 left_ground_hold: None,
+                pointer_channel: false,
                 hydra: Default::default(),
                 script: None,
                 gold: None,
@@ -11894,6 +11924,30 @@ mod melee_hold_tests {
             cast.run = Some(true);
             cast
         }
+    }
+
+    #[test]
+    fn a_held_repeat_skill_sends_its_hold_until_the_button_is_up() {
+        let mut h = Harness::new(false);
+        h.net.world.hud.right_skill = Some(BEAM);
+        let g = h.gesture(PointerHoldKind::RightGeneric { skill: BEAM }, 1);
+        let p = h.press(CastHand::Right, BEAM, None, Some(Position { x: 5008, y: 5000 }), false, Some(g));
+        let hold = Some(FireBoltHoldInput { gesture: g, aim: Some(p) });
+        h.feed.publish_fire_bolt_hold(hold);
+        assert!(h.net.on_action(Action::PointerCast(p)).unwrap());
+        assert_eq!(h.drain_opcodes(), vec![0x0c]);
+        for _ in 0..3 {
+            h.advance_ms(60);
+            h.feed.publish_fire_bolt_hold(hold);
+            let now = h.net.now_ms();
+            h.net.tick_fire_bolt(now);
+            assert_eq!(h.drain_opcodes(), vec![0x0f]);
+            assert_eq!(h.feed.held().map(|c| c.skill), Some(u32::from(BEAM)));
+        }
+        h.feed.publish_fire_bolt_hold(None);
+        let now = h.net.now_ms();
+        h.net.tick_fire_bolt(now);
+        assert!(h.drain_opcodes().is_empty() && h.feed.held().is_none() && !h.net.pointer_channel);
     }
 
     #[test]

@@ -829,7 +829,7 @@ fn state_loops_follow_the_cast_and_linked_loops_stay_on_refresh() {
         cues.apply(&StateMessage::Set { unit_type: 1, unit_id: 50, state, stats: Vec::new() }, Known::Alive, Some(&states), false);
         let cue_list = resolved(&mut cues);
         let Some(Cue::Set { cast: Some(cast), .. }) = cue_list.first() else { continue };
-        if crate::wire::state_overlays::own_state_function(state) {
+        if crate::wire::state_overlays::own_state_function(state, None) {
             // Bone Armor (`setfunc 6`): not the generic order, so no delay (UNRESOLVED).
             assert_eq!(super::state_holds::cue_cast_ms(&cue_list[0]), None, "state {state}");
             continue;
@@ -929,7 +929,7 @@ fn installed_local_bone_armor_admits_once_and_cuts_the_same_hold() {
 
     d2r_assets::gamefiles::require();
     assert!(state_holds::on(), "exercise the default ordered path");
-    assert!(crate::wire::state_overlays::own_state_function(14));
+    assert!(crate::wire::state_overlays::own_state_function(14, None));
     let mut world = ClientWorld::new("Owner");
     world.apply(&WorldEvent::PlayerAssigned {
         id: 8,

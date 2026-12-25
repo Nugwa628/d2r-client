@@ -74,7 +74,8 @@ fn function_name(state: u16) -> Option<&'static str> {
 }
 
 impl OverlayColumns {
-    pub fn read(t: &d2r_audio::tables::Tsv, r: &[String]) -> Self {
+    /// `state`: the row's place, which is the number the server sends.
+    pub fn read(t: &d2r_audio::tables::Tsv, state: usize, r: &[String]) -> Self {
         let cell = |c: &str| Some(t.get(r, c).trim().to_owned()).filter(|s| !s.is_empty());
         Self {
             aura: t.get(r, "aura").trim() == "1",
@@ -82,7 +83,7 @@ impl OverlayColumns {
             cast: cell("castoverlay"),
             holds: ["overlay1", "overlay2"].into_iter().filter_map(cell).collect(),
             removal: cell("removerlay"),
-            repurposed: cell("*ID").and_then(|id| function_name(id.parse().ok()?))
+            repurposed: u16::try_from(state).ok().and_then(function_name)
                 .zip(cell("state")).is_some_and(|(own, name)| !name.eq_ignore_ascii_case(own)),
         }
     }
@@ -155,9 +156,9 @@ fn custom_state_holds(state: u16) -> Option<&'static [&'static str]> {
 }
 
 /// Bone Armor (14, `setfunc` 6) and [`custom_state_holds`] use state-specific timing.
-/// Whether their loops should wait for the cast remains unknown.
-pub fn own_state_function(state: u16) -> bool {
-    state == 14 || custom_state_holds(state).is_some()
+/// Whether their loops should wait for the cast remains unknown. A row that repurposes the number follows the generic timing.
+pub fn own_state_function(state: u16, cols: Option<&OverlayColumns>) -> bool {
+    !cols.is_some_and(|cols| cols.repurposed) && (state == 14 || custom_state_holds(state).is_some())
 }
 
 /// The cue of a set state (`None`: the generic rule draws nothing). `others_aura`: the unit holds another `aura` state.
