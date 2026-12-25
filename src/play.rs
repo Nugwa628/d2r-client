@@ -1682,6 +1682,20 @@ impl Network {
         }, now);
     }
 
+    /// Where the server has the players, for the monsters' missiles in the air.
+    #[cfg(feature = "world")]
+    fn place_missile_targets(&self, now: u64) {
+        use d2r_render::map_particles::defenders::{self, PlayerAt};
+        if !defenders::missiles_flying() {
+            return;
+        }
+        let Some(tiles) = d2r_render::world_host::generated::with_plan(|plan| plan.origin_tiles) else { return };
+        let place = |id, at, alive| PlayerAt { id, ground_hd: d2r_render::object_pick::actors::act_to_plan_hd(crate::world_feed::ground_hd(at), tiles), alive };
+        let hero = self.world.player_id.zip(self.movement.server_point(now)).map(|(id, at)| place(id, at, self.movement.life == movement::LifeState::Alive));
+        let others = self.movement.players.units.values().filter(|u| u.corpse_of.is_none()).map(|u| place(u.id, u.path.unblended(now), u.life == movement::others::OtherLife::Alive));
+        defenders::set_players(hero.into_iter().chain(others).collect());
+    }
+
     /// state-overlays 1211: hand the state loops whose cast has ended to the draw slots.
     #[cfg(feature = "world")]
     fn queue_due_state_holds(&mut self, now_ms: u64) {
@@ -4268,6 +4282,9 @@ impl Network {
         if matches!(cast.skill, 0 | 2 | 12 | 26 | 140) {
             let [right, left] = crate::casts::hand_weapon_codes(&self.world.items);
             d2r_render::classfx::double_throw::set_arms(right.as_deref(), left.as_deref());
+        }
+        #[cfg(feature = "world")]
+        {
             let [any, thrown] = self.world.resistance.pierce(&self.world.hud.attributes, &self.world.items, self.world.hud.class);
             d2r_render::classfx::double_throw::set_pierce(None, any, thrown);
         }
@@ -8998,6 +9015,10 @@ impl Network {
                 self.pointer.queue_unit_overlay(crate::wire::unit_overlay_visual::OverlayCommand::Once(attachment));
             }
         }
+        #[cfg(feature = "world")]
+        if let Some((player, id)) = impact_sounds::struck_unit(event) {
+            d2r_render::map_particles::defenders::struck(player, id);
+        }
         let levelup_vfx = self.hero_combat.observe(&mut self.sounds, self.world.player_id, self.world.hud.class, was_alive, now, event);
         // Fallback for life transitions not already voiced by `hero_combat`
         // (e.g. `0x8E` corpse link without `0x0D`/`0x95`), deduplicated via `death_played` so death audio never plays twice.
@@ -9238,6 +9259,7 @@ impl Network {
                             aim_delta_xz: m.aim_delta.map(hd),
                             foes,
                             origin_xz,
+                            allied: is_allied(d2_gs::monsters::ServerUnitId(m.monster)),
                         },
                     );
                 }
@@ -9684,6 +9706,8 @@ impl Network {
         self.finish_revive_observe(now);
         // Keepalive ping and resync (`movement`).
         self.movement_context();
+        #[cfg(feature = "world")]
+        self.place_missile_targets(now);
         let moves = self.movement.tick(self.world.player_id, now);
         self.send_moves(moves);
         self.tick_bash_approach(now);

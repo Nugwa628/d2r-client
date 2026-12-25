@@ -522,6 +522,20 @@ pub struct RemoteCombatDecision {
     pub levelup_vfx: bool,
 }
 
+/// The player (true) or monster the server reports as hit or as blocking.
+pub fn struck_unit(event: &d2_gs::d2gs::WorldEvent) -> Option<(bool, u32)> {
+    use d2_gs::d2gs::WorldEvent;
+    use d2_gs::monsters::{MonsterPacket, UNIT_MONSTER};
+    use d2_gs::skill_casts::CastPacket;
+    match event {
+        WorldEvent::Cast(CastPacket::PlayerHit { unit_type: 0, unit_id, hit_class: MSG_GET_HIT | MSG_NON_INT_HIT | MSG_BLOCK | MSG_DEATH, .. }) => Some((true, *unit_id)),
+        WorldEvent::Movement { unit_type: 0, id, mode: MSG_KNOCKBACK, .. } => Some((true, *id)),
+        WorldEvent::Cast(CastPacket::UnitHit { unit_type, unit_id, .. }) if matches!(*unit_type, 0 | UNIT_MONSTER) => Some((*unit_type == 0, *unit_id)),
+        WorldEvent::Monster(MonsterPacket::Action { id, action: 6 | 8, .. }) => Some((false, id.0)),
+        _ => None,
+    }
+}
+
 /// Tracks local & remote hero GetHit pain voice, Shield Block sound, Death voice, and post-join Level-Up
 /// fanfare + golden pillar VFX (deduplicated between `0x2C` event `2` and `stat::LEVEL` `12` updates).
 #[derive(Default)]
@@ -1402,5 +1416,23 @@ mod tests {
         assert!(voices_ceded(true, true), "move on: impact_sounds leaves the voices to it");
         assert!(!voices_ceded(true, false), "move off: impact_sounds still plays them");
         assert!(!voices_ceded(false, true), "rollback switch restores the old dispatch");
+    }
+}
+
+#[cfg(test)]
+mod struck_tests {
+    use super::*;
+    use d2_gs::d2gs::WorldEvent;
+    use d2_gs::skill_casts::CastPacket;
+
+    #[test]
+    fn hits_and_blocks_name_the_struck_unit() {
+        let player = |hit_class| WorldEvent::Cast(CastPacket::PlayerHit { unit_type: 0, unit_id: 5, hit_class, x: 1, y: 1, hit_type: 0, life: 64 });
+        for class in [MSG_GET_HIT, MSG_NON_INT_HIT, MSG_BLOCK, MSG_DEATH] {
+            assert_eq!(struck_unit(&player(class)), Some((true, 5)), "{class:#x}");
+        }
+        assert_eq!(struck_unit(&player(MSG_NEUTRAL)), None);
+        let minion = WorldEvent::Cast(CastPacket::UnitHit { unit_type: 1, unit_id: 9, message: 0, hit_class: 0, life: 64 });
+        assert_eq!(struck_unit(&minion), Some((false, 9)));
     }
 }
