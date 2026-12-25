@@ -1628,7 +1628,7 @@ mod tests {
             widths.get_mut(&id).unwrap().param_bits = 8;
         }
         let classic = ServerColumns::Classic {
-            items: Default::default(), durability_percent_op13: false, state_widths: Ok(widths),
+            items: Default::default(), durability_percent: false, state_widths: Ok(widths),
         };
         assert_eq!(feed.select_state_columns(&classic), Some(Numbering::Classic));
         assert!(layout(&feed, Numbering::Classic));

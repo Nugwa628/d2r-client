@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use d2r_ui::assets::Files;
 use d2r_ui::item_tooltip::ItemFacts;
 
-use super::{ARMOR, Tsv};
+use super::{ARMOR, ITEMSTATCOST, Tsv};
 use crate::presentation::{HoverField, ItemHover};
 
 const CHARSTATS: &str = "data/global/excel/charstats.txt";
@@ -20,6 +20,8 @@ const ARMOR_PERCENT_BY_TIME: u16 = 269;
 pub struct Shields {
     shields: HashMap<String, Shield>,
     class_block: HashMap<String, i64>,
+    /// `op param` of the two per-level defense stats.
+    level_shift: [u32; 2],
 }
 
 #[derive(Debug)]
@@ -32,7 +34,22 @@ impl Shields {
     pub(super) fn load(files: &dyn Files) -> Result<Self, String> {
         let armor = files.read(ARMOR)?;
         let classes = files.read(CHARSTATS)?;
-        Self::parse(&armor, &classes).ok_or_else(|| "missing columns in armor.txt or charstats.txt".into())
+        let mut shields = Self::parse(&armor, &classes).ok_or("missing columns in armor.txt or charstats.txt")?;
+        if let Ok(stats) = files.read(ITEMSTATCOST) {
+            shields.set_level_shift(&stats);
+        }
+        Ok(shields)
+    }
+
+    fn set_level_shift(&mut self, stats: &[u8]) {
+        let stats = Tsv::parse(stats);
+        let (Some(id), Some(param)) = (stats.col("*ID"), stats.col("op param")) else { return };
+        for (shift, stat) in self.level_shift.iter_mut().zip([ARMOR_PER_LEVEL, ARMOR_PERCENT_PER_LEVEL]) {
+            let row = stats.rows.iter().find(|row| row.get(id).is_some_and(|cell| cell.parse() == Ok(stat)));
+            if let Some(n @ 0..=31) = row.and_then(|row| row.get(param)?.parse().ok()) {
+                *shift = n;
+            }
+        }
     }
 
     fn parse(armor: &[u8], classes: &[u8]) -> Option<Self> {
@@ -62,7 +79,7 @@ impl Shields {
             .iter()
             .filter_map(|row| Some((row.get(class)?.to_ascii_lowercase(), row.get(factor)?.parse().ok()?)))
             .collect();
-        Some(Self { shields, class_block })
+        Some(Self { shields, class_block, level_shift: [3; 2] })
     }
 
     pub fn contains(&self, hover: &ItemHover) -> bool {
@@ -162,13 +179,14 @@ impl Shields {
                 return;
             }
             let lvl = i64::from(char_level.unwrap_or(0));
-            let flat_pl = if ac_pl != 0 { (ac_pl.saturating_mul(lvl)) >> 3 } else { 0 };
-            let pct_pl = if ed_pl != 0 { (ed_pl.saturating_mul(lvl)) >> 3 } else { 0 };
+            let flat_pl = if ac_pl != 0 { (ac_pl.saturating_mul(lvl)) >> self.level_shift[0] } else { 0 };
+            let pct_pl = if ed_pl != 0 { (ed_pl.saturating_mul(lvl)) >> self.level_shift[1] } else { 0 };
             let total_pct = percent.saturating_add(pct_pl);
             let total_flat = flat.saturating_add(flat_pl);
             facts.defense = base
-                .checked_mul(total_pct)
-                .and_then(|bonus| base.checked_add(bonus / 100))
+                .checked_mul(percent)
+                .zip(base.checked_mul(pct_pl))
+                .and_then(|(own, level)| base.checked_add(own / 100 + level / 100))
                 .and_then(|value| value.checked_add(total_flat));
             facts.defense_enhanced = total_pct > 0 || total_flat > 0;
         }
@@ -223,6 +241,34 @@ mod tests {
         assert_eq!(render(&hover, Some("Paladin")), (Some(5), Some(30), false, Some((1, 3))));
         hover.armor_base_code = Some("cap".into());
         assert_eq!(render(&hover, Some("Paladin")), (None, None, false, None));
+    }
+
+    #[test]
+    fn defense_per_level_uses_the_installed_scale() {
+        let mut shields = Shields::parse(
+            b"code\tgemapplytype\tblock\tmindam\tmaxdam\nuap\t1\t0\t0\t0\n",
+            b"class\tBlockFactor\nPaladin\t30\n",
+        )
+        .unwrap();
+        let hover = ItemHover {
+            armor_base_code: Some("uap".into()),
+            armor_base_defense: Some(141),
+            stats: HoverField::Value(HoverStatLists {
+                base: [(ARMOR_PER_LEVEL, 16), (ARMOR_PERCENT_PER_LEVEL, 8), (ARMOR_PERCENT, 50)].map(|(id, value)| HoverStat { id, param: 0, value }).into(),
+                complete: true,
+                ..Default::default()
+            }),
+            sockets: HoverField::Absent,
+            ..Default::default()
+        };
+        let defense = |shields: &Shields| {
+            let mut f = ItemFacts::default();
+            shields.fill_armor_and_shield(&hover, None, Some(99), true, &mut f);
+            f.defense
+        };
+        assert_eq!(defense(&shields), Some(141 + 70 + 139 + 198), "eighths without the table");
+        shields.set_level_shift(b"Stat\t*ID\top param\nac\t214\t5\nacpct\t215\t5\n");
+        assert_eq!(defense(&shields), Some(141 + 70 + 33 + 49), "24% and 49 at level 99");
     }
 
     #[test]

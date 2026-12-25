@@ -1,11 +1,12 @@
 //! Item-card physical damage. The installed base, confirmed flags and item-local lists supply the inputs.
-//! Account for inferior and ethereal quality, stat ops 1 and 13 and property functions 5 and 6.
+//! Account for inferior and ethereal quality, stat ops 1 and 13, the per-level ops 4 and 5 for a known level
+//! and property functions 5 and 6.
 //! D2R rendering parity needs separate verification.
 
 use crate::presentation::{HoverField, HoverQuality, HoverSocketPropertySource, ItemHover, WeaponDamage};
-use d2r_assets::item_catalog::{CatalogFiles, ItemEntry, WEAPONS};
+use d2r_assets::item_catalog::{CatalogFiles, WEAPONS};
 use d2r_game::skills::Tsv;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
 const MODES: [(&str, &str, u16, u16); 3] = [
@@ -13,6 +14,7 @@ const MODES: [(&str, &str, u16, u16); 3] = [
     ("2handmindam", "2handmaxdam", 23, 24),
     ("minmisdam", "maxmisdam", 159, 160),
 ];
+const MAXIMUMS: [&str; 3] = ["maxdamage", "secondary_maxdamage", "item_throw_maxdamage"];
 const ENHANCED: [u16; 2] = [18, 17];
 const STAT_COST: &str = "data/global/excel/itemstatcost.txt";
 
@@ -21,8 +23,17 @@ struct Weapon {
     base: [Option<(i64, i64)>; 3],
 }
 
+/// A maximum damage bonus per wearer level: ops 4 (flat) and 5 (percent of the base).
+#[derive(Clone, Copy)]
+struct PerLevel {
+    percent: bool,
+    shift: u32,
+    modes: [bool; 3],
+}
+
 pub(super) struct Tables {
     weapons: HashMap<String, Weapon>,
+    per_level: HashMap<u16, PerLevel>,
     unsupported: HashSet<u16>,
 }
 
@@ -43,13 +54,22 @@ impl Tables {
             return None;
         }
         let ids = ["mindamage", "maxdamage", "secondary_mindamage", "secondary_maxdamage", "item_throw_mindamage", "item_throw_maxdamage"];
-        let mut unsupported = HashSet::new();
+        let (mut unsupported, mut per_level) = (HashSet::new(), HashMap::new());
         for row in &stats.rows {
             let name = stats.get(row, "Stat");
             if !ids.contains(&name) && !ops.iter().any(|key| ids.contains(&stats.get(row, key))) {
                 continue;
             }
             let id: u16 = stats.get(row, "*ID").parse().ok()?;
+            let targets: Vec<_> = ops.iter().map(|key| stats.get(row, key)).filter(|target| !target.is_empty()).collect();
+            if matches!(stats.get(row, "op"), "4" | "5") && stats.get(row, "op base") == "level" && matches!(stats.get(row, "ValShift"), "" | "0")
+                && targets.iter().all(|target| MAXIMUMS.contains(target))
+                && let Some(shift @ 0..=31) = number(stats.get(row, "op param"))
+            {
+                let modes = MAXIMUMS.map(|name| targets.contains(&name));
+                per_level.insert(id, PerLevel { percent: stats.get(row, "op") == "5", shift: shift as u32, modes });
+                continue;
+            }
             if !matches!(stats.get(row, "ValShift"), "" | "0")
                 || (!ids.contains(&name) && !(ENHANCED.contains(&id) && matches!(stats.get(row, "op"), "1" | "13")))
             {
@@ -75,11 +95,12 @@ impl Tables {
                 (code.to_ascii_lowercase(), Weapon { base })
             })
         });
-        Some(Self { weapons: rows.collect(), unsupported })
+        Some(Self { weapons: rows.collect(), per_level, unsupported })
     }
 
-    pub(super) fn for_item(&self, entry: &ItemEntry, hover: &ItemHover) -> Option<(WeaponDamage, [bool; 2])> {
-        let weapon = self.weapons.get(entry.code.as_str())?;
+    /// `None` without a `level` for an item with a bonus per level.
+    pub(super) fn for_item(&self, code: &str, hover: &ItemHover, level: Option<u32>) -> Option<(WeaponDamage, [bool; 2])> {
+        let weapon = self.weapons.get(code)?;
         let ethereal = hover.ethereal?;
         let lists = match &hover.stats {
             HoverField::Value(lists) if lists.complete && lists.sets.iter().all(|(_, list)| !list.iter().any(|s| self.relevant(s.id))) => Some(lists),
@@ -110,19 +131,25 @@ impl Tables {
             }
             for stat in &child.stats { mods.add(self, stat.id, stat.param, stat.value)?; }
         }
-        let ranges = WeaponDamage {
-            one_hand: damage(weapon.base[0], quality, ethereal, mods.percent, mods.flat[0]),
-            two_hand: damage(weapon.base[1], quality, ethereal, mods.percent, mods.flat[1]),
-            throw: damage(weapon.base[2], quality, ethereal, mods.percent, mods.flat[2]),
-        };
+        let mut by_level = [LevelBonus::default(); 3];
+        for (id, value) in mods.per_level {
+            let rule = self.per_level.get(&id)?;
+            let part = value.checked_mul(i64::from(level?))? >> rule.shift;
+            for bonus in by_level.iter_mut().zip(rule.modes).filter_map(|(bonus, applies)| applies.then_some(bonus)) {
+                *(if rule.percent { &mut bonus.percent } else { &mut bonus.flat }) += part;
+            }
+        }
+        let mode = |i: usize| damage(weapon.base[i], quality, ethereal, mods.percent, mods.flat[i], by_level[i]);
+        let ranges = WeaponDamage { one_hand: mode(0), two_hand: mode(1), throw: mode(2) };
         // Use the same validated totals as the physical range. Quality, ethereal scaling
         // and bonuses to other damage modes do not establish an enhanced one-hand value.
-        let one_hand_enhanced = [0, 1].map(|i| ranges.one_hand.is_some() && (mods.percent[i] > 0 || mods.flat[0][i] > 0));
+        let level_bonus = by_level[0].percent > 0 || by_level[0].flat > 0;
+        let one_hand_enhanced = [0, 1].map(|i| ranges.one_hand.is_some() && (mods.percent[i] > 0 || mods.flat[0][i] > 0 || (i == 1 && level_bonus)));
         Some((ranges, one_hand_enhanced))
     }
 
     fn relevant(&self, id: u16) -> bool {
-        ENHANCED.contains(&id) || MODES.iter().any(|&(_, _, min, max)| id == min || id == max) || self.unsupported.contains(&id)
+        ENHANCED.contains(&id) || MODES.iter().any(|&(_, _, min, max)| id == min || id == max) || self.unsupported.contains(&id) || self.per_level.contains_key(&id)
     }
 
     pub(super) fn flat_stat_ids(&self, code: &str, maximum: bool) -> Option<impl Iterator<Item = u16> + '_> {
@@ -137,12 +164,23 @@ impl Tables {
 struct Modifiers {
     percent: [i64; 2],
     flat: [[i64; 2]; 3],
+    per_level: BTreeMap<u16, i64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LevelBonus {
+    percent: i64,
+    flat: i64,
 }
 
 impl Modifiers {
     fn add(&mut self, rules: &Tables, id: u16, param: u32, value: i64) -> Option<()> {
         if rules.unsupported.contains(&id) || (rules.relevant(id) && param != 0) {
             return None;
+        }
+        if rules.per_level.contains_key(&id) {
+            let total = self.per_level.entry(id).or_default();
+            *total = total.checked_add(value)?;
         }
         if let Some(bound) = ENHANCED.iter().position(|&stat| stat == id) {
             self.percent[bound] = self.percent[bound].checked_add(value)?;
@@ -161,19 +199,20 @@ fn number(cell: &str) -> Option<i64> {
     if cell.is_empty() { Some(0) } else { cell.parse().ok() }
 }
 
-fn damage(base: Option<(i64, i64)>, quality: HoverQuality, ethereal: bool, percent: [i64; 2], flat: [i64; 2]) -> Option<(i64, i64)> {
+fn damage(base: Option<(i64, i64)>, quality: HoverQuality, ethereal: bool, percent: [i64; 2], flat: [i64; 2], level: LevelBonus) -> Option<(i64, i64)> {
     let (min, max) = base?;
-    let bound = |mut base: i64, percent: i64, flat: i64, floor: i64| {
+    let bound = |mut base: i64, percent: i64, flat: i64, floor: i64, level: LevelBonus| {
         if quality == HoverQuality::Inferior {
             base = (base.checked_mul(3)? / 4).max(floor);
         }
         if ethereal {
             base = base.checked_mul(3)? / 2;
         }
-        base.checked_add(base.checked_mul(percent)? / 100)?.checked_add(flat)
+        let by_level = (base.checked_mul(level.percent)? / 100).checked_add(level.flat)?;
+        base.checked_add(base.checked_mul(percent)? / 100)?.checked_add(flat)?.checked_add(by_level)
     };
-    let min = bound(min, percent[0], flat[0], 1)?;
-    let max = bound(max, percent[1], flat[1], 2)?;
+    let min = bound(min, percent[0], flat[0], 1, LevelBonus::default())?;
+    let max = bound(max, percent[1], flat[1], 2, level)?;
     // The server never rolls a maximum at or below the minimum.
     (min > 0).then_some((min, max.max(min + 1)))
 }
@@ -195,11 +234,12 @@ mod tests {
             if rel == ItemTable::Armor.path() || rel == ItemTable::Misc.path() { return Ok(BASE.into()); }
             if rel != STAT_COST { return Err(format!("{rel}: not found")); }
             let op = self.0;
-            Ok(format!("Stat\t*ID\tValShift\top\top stat1\top stat2\top stat3\n\
+            Ok(format!("Stat\t*ID\tValShift\top\top stat1\top stat2\top stat3\top base\top param\n\
                 maxpct\t17\t\t{op}\tmaxdamage\tsecondary_maxdamage\titem_throw_maxdamage\n\
                 minpct\t18\t\t{op}\tmindamage\tsecondary_mindamage\titem_throw_mindamage\n\
                 mindamage\t21\t\t\t\t\t\nmaxdamage\t22\t\t\t\t\t\nsecondary_mindamage\t23\t\t\t\t\t\nsecondary_maxdamage\t24\t\t\t\t\t\n\
-                item_throw_mindamage\t159\t\t\t\t\t\nitem_throw_maxdamage\t160\t\t\t\t\t\nperlevel\t218\t\t4\tmaxdamage\t\t\n").into_bytes())
+                item_throw_mindamage\t159\t\t\t\t\t\nitem_throw_maxdamage\t160\t\t\t\t\t\nperlevel\t218\t\t4\tmaxdamage\tsecondary_maxdamage\t\tlevel\t5\n\
+                pctperlevel\t219\t\t5\tmaxdamage\tsecondary_maxdamage\t\tlevel\t3\n").into_bytes())
         }
         fn contains(&self, _: &str) -> bool { false }
     }
@@ -211,7 +251,7 @@ mod tests {
     #[test]
     fn enhanced_damage_sums_every_source_as_the_server_does() {
         use HoverSocketPropertySource::{FixedTable, JewelBase};
-        let shown = |op: &'static str, code: &str, own: &[(u16, i64)], fillers: &[(HoverSocketPropertySource, &[(u16, i64)])]| {
+        let shown_at = |level: Option<u32>, op: &'static str, code: &str, own: &[(u16, i64)], fillers: &[(HoverSocketPropertySource, &[(u16, i64)])]| {
             let files = Files(op);
             let catalog = ItemCatalog::load(&files, "enUS");
             let children = fillers.iter().enumerate().map(|(i, &(source, list))| HoverSocketProperties { id: i as u32, source, stats: stats(list) }).collect::<Vec<_>>();
@@ -221,8 +261,10 @@ mod tests {
                 socket_properties: if children.is_empty() { HoverField::Absent } else { HoverField::Value(children) },
                 ..Default::default()
             };
-            Tables::load(&files).unwrap().for_item(catalog.resolve(&ItemCode::new(code).unwrap()).unwrap(), &hover).map(|(d, _)| (d.one_hand, d.two_hand))
+            let entry = catalog.resolve(&ItemCode::new(code).unwrap()).unwrap();
+            Tables::load(&files).unwrap().for_item(entry.code.as_str(), &hover, level).map(|(d, _)| (d.one_hand, d.two_hand))
         };
+        let shown = |op, code: &str, own: &[_], fillers: &[_]| shown_at(None, op, code, own, fillers);
         let rune: (_, &[_]) = (FixedTable, &[(17, 15), (18, 15)]);
         for op in ["1", "13"] {
             assert_eq!(shown(op, "7@A", &[], &[rune]), Some((Some((27, 33)), None)));
@@ -234,6 +276,9 @@ mod tests {
         assert_eq!(shown("1", "pol", &[], &[(JewelBase, &jewel[..2])]), None, "the two-hand part was not sent");
         assert_eq!(shown("1", "7@A", &[(21, 40)], &[]), Some((Some((64, 65)), None)), "the maximum stays above the minimum");
         assert_eq!(shown("1", "7@A", &[(218, 8)], &[]), None, "depends on the wearer's level");
+        assert_eq!(shown_at(Some(99), "1", "7@A", &[(218, 8)], &[]), Some((Some((24, 53)), None)), "8 * 99 / 32");
+        assert_eq!(shown_at(Some(99), "1", "7@A", &[(218, 4), (17, 80), (21, 40)], &[(JewelBase, &[(218, 4)])]), Some((Some((64, 76)), None)), "the sum is scaled");
+        assert_eq!(shown_at(Some(99), "1", "pol", &[(219, 8), (17, 50)], &[]), Some((None, Some((10, 49)))), "99% of the base");
         assert_eq!(shown("4", "7@A", &[], &[rune]), None, "another formula");
     }
 }
