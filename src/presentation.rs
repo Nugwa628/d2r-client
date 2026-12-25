@@ -994,8 +994,9 @@ impl ItemHover {
         let (HoverField::Value(lists), HoverField::Value(children)) = (&self.stats, &self.socket_properties) else { return None };
         if !lists.complete { return None; }
         let poison_sources = poison_sources(lists, children, self.poison_receipt);
-        let secondary = lists.prefers_secondary_damage();
-        let mut stats = lists.worded_stats();
+        let secondary = lists.prefers_secondary_damage()
+            || children.iter().any(|child| has_only_secondary_damage(&child.stats));
+        let mut stats = lists.worded_stats_preferring(secondary);
         stats.extend(children.iter().flat_map(|child| without_mirror(&child.stats, secondary)));
         Some(SocketTooltipStats { stats, poison_sources })
     }
@@ -1044,10 +1045,13 @@ impl HoverStatLists {
         has_only_secondary_damage(&self.base) || has_only_secondary_damage(&self.runeword)
     }
 
+    fn worded_stats_preferring(&self, secondary: bool) -> Vec<&HoverStat> {
+        without_mirror(&self.base, secondary).chain(without_mirror(&self.runeword, secondary)).collect()
+    }
+
     /// The always active stats as the property lines word them.
     pub fn worded_stats(&self) -> Vec<&HoverStat> {
-        let secondary = self.prefers_secondary_damage();
-        without_mirror(&self.base, secondary).chain(without_mirror(&self.runeword, secondary)).collect()
+        self.worded_stats_preferring(self.prefers_secondary_damage())
     }
 
     /// Poison source count for the item's own complete lists, excluding socket children. Use the same rule as
@@ -2342,6 +2346,22 @@ mod tests {
         };
         let combined: Vec<(u16, i64)> = hover.socket_tooltip_stats().unwrap().stats.iter().map(|s| (s.id, s.value)).collect();
         assert_eq!(combined, [(24, 9), (24, 9)]);
+
+        // A secondary-only filler (e.g. FixedTable on a two-hand-only weapon) also aligns mirrored runeword and jewel lists.
+        let gemword = ItemHover {
+            stats: HoverField::Value(HoverStatLists {
+                runeword: vec![stat(22, 2), stat(24, 2)],
+                complete: true,
+                ..Default::default()
+            }),
+            socket_properties: HoverField::Value(vec![
+                HoverSocketProperties { id: 1, source: HoverSocketPropertySource::FixedTable, stats: vec![stat(24, 2)] },
+                HoverSocketProperties { id: 2, source: HoverSocketPropertySource::JewelBase, stats: vec![stat(22, 9), stat(24, 9)] },
+            ]),
+            ..Default::default()
+        };
+        let combined: Vec<(u16, i64)> = gemword.socket_tooltip_stats().unwrap().stats.iter().map(|s| (s.id, s.value)).collect();
+        assert_eq!(combined, [(24, 2), (24, 2), (24, 9)]);
     }
 
     #[test]
