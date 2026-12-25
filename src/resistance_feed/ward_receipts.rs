@@ -9,7 +9,7 @@ use d2r_render::world_frame::warcry_recipients::{Recipient, WarlockAction};
 
 const ME: u32 = 8;
 const PEER: u32 = 9;
-const WARD: u8 = 206;
+const WARD: u16 = 206;
 const POS: Position = Position { x: 120, y: 130 };
 
 fn baseline(unit_id: u32) -> StateMessage {

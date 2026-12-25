@@ -16,7 +16,7 @@ use crate::resistance_items::Held;
 
 pub(crate) const ITEM_TYPES_BIN: &str = "data/global/excel/itemtypes.bin";
 pub(crate) const THROW: u16 = 2;
-const CLAW_STATE: u8 = 152;
+const CLAW_STATE: u16 = 152;
 
 /// Installed item types that the server's item-type numbering does not count.
 const UNNUMBERED_TYPES: [&str; 6] = ["warl", "blde", "sppl", "grim", "cjwl", "csch"];
@@ -66,7 +66,7 @@ enum Mode {
     Throw,
 }
 
-const MASTERY_SKILLS: [(u16, u8, &str, Mode); 6] = [
+const MASTERY_SKILLS: [(u16, u16, &str, Mode); 6] = [
     (127, 74, "blde", Mode::Melee),
     (128, 75, "axe", Mode::Melee),
     (129, 76, "blun", Mode::Melee),
@@ -76,7 +76,7 @@ const MASTERY_SKILLS: [(u16, u8, &str, Mode); 6] = [
 ];
 
 struct Passive {
-    state: u8,
+    state: u16,
     kind: &'static str,
     mode: Mode,
 }

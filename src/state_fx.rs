@@ -33,9 +33,9 @@ pub fn on() -> bool {
 /// states.txt row id -> the skills.txt rows whose `aurastate` names it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateSkills {
-    by_state: BTreeMap<u8, Vec<u16>>,
-    names: BTreeMap<u8, String>,
-    recipient_warcries: BTreeSet<(u8, u16)>,
+    by_state: BTreeMap<u16, Vec<u16>>,
+    names: BTreeMap<u16, String>,
+    recipient_warcries: BTreeSet<(u16, u16)>,
 }
 
 fn table(text: &str, file: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
@@ -57,7 +57,7 @@ impl StateSkills {
             if cell(sid) != index.to_string() {
                 return Err(format!("states.txt row {index}: *ID {:?} is not the row index", cell(sid)));
             }
-            if let Ok(id) = u8::try_from(index) {
+            if let Ok(id) = u16::try_from(index) {
                 ids.insert(cell(sname).to_string(), id);
             }
         }
@@ -95,15 +95,15 @@ impl StateSkills {
         Self::parse(&String::from_utf8_lossy(&read(SKILLS)?), &String::from_utf8_lossy(&read(crate::character_stats::STATES)?))
     }
 
-    pub fn skills(&self, state: u8) -> &[u16] {
+    pub fn skills(&self, state: u16) -> &[u16] {
         self.by_state.get(&state).map_or(&[], Vec::as_slice)
     }
 
-    pub fn name(&self, state: u8) -> &str {
+    pub fn name(&self, state: u16) -> &str {
         self.names.get(&state).map_or("?", String::as_str)
     }
 
-    fn states(&self) -> impl Iterator<Item = u8> + '_ {
+    fn states(&self) -> impl Iterator<Item = u16> + '_ {
         self.by_state.keys().copied()
     }
 }
@@ -111,7 +111,7 @@ impl StateSkills {
 /// One console line and the skills whose overlay ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateEnd {
-    pub state: u8,
+    pub state: u16,
     pub skills: Vec<u16>,
     pub line: String,
 }
@@ -121,9 +121,9 @@ pub struct StateEnd {
 pub struct StateWatch {
     skills: StateSkills,
     /// Watched states the server holds up (after the last observation).
-    up: BTreeSet<u8>,
+    up: BTreeSet<u16>,
     /// Watched states that went off at this time (ms) and were not set again yet.
-    off_since: BTreeMap<u8, u64>,
+    off_since: BTreeMap<u16, u64>,
 }
 
 impl StateWatch {
@@ -133,9 +133,9 @@ impl StateWatch {
 
     /// After a player state message: `has(state)` is the player's confirmed presence, None while unknown (before its
     /// 0xAA or after a lost message: nothing changes). Returns the console lines of the changes.
-    pub fn observe(&mut self, now_ms: u64, has: impl Fn(u8) -> Option<bool>) -> Vec<String> {
+    pub fn observe(&mut self, now_ms: u64, has: impl Fn(u16) -> Option<bool>) -> Vec<String> {
         let mut lines = Vec::new();
-        let watched: Vec<u8> = self.skills.states().collect();
+        let watched: Vec<u16> = self.skills.states().collect();
         for state in watched {
             let Some(now_up) = has(state) else { continue };
             let was_up = self.up.contains(&state);
@@ -159,7 +159,7 @@ impl StateWatch {
 
     /// States that stayed off for [`SETTLE_MS`] and any remaining skill-wide ends.
     pub fn settle(&mut self, now_ms: u64) -> Vec<StateEnd> {
-        let due: Vec<u8> = self.off_since.iter().filter(|&(_, &t)| now_ms.saturating_sub(t) >= SETTLE_MS).map(|(&s, _)| s).collect();
+        let due: Vec<u16> = self.off_since.iter().filter(|&(_, &t)| now_ms.saturating_sub(t) >= SETTLE_MS).map(|(&s, _)| s).collect();
         due.into_iter()
             .map(|state| {
                 self.off_since.remove(&state);
@@ -235,7 +235,7 @@ mod tests {
     fn an_off_ends_the_overlay_only_once_it_settles() {
         let (k, s) = tables();
         let mut w = StateWatch::new(StateSkills::parse(&k, &s).unwrap());
-        let up = |set: &'static [u8]| move |st: u8| Some(set.contains(&st));
+        let up = |set: &'static [u16]| move |st: u16| Some(set.contains(&st));
         assert_eq!(w.observe(0, up(&[10])).len(), 1, "frozen armor on");
         assert!(w.observe(10, |_| None).is_empty(), "unknown: no change");
         assert_eq!(w.observe(1000, up(&[])).len(), 1, "off");
@@ -455,7 +455,7 @@ mod tests {
     fn held_skills_follow_the_server_state_until_the_off_settles() {
         let (k, s) = tables();
         let mut w = StateWatch::new(StateSkills::parse(&k, &s).unwrap());
-        let up = |set: &'static [u8]| move |st: u8| Some(set.contains(&st));
+        let up = |set: &'static [u16]| move |st: u16| Some(set.contains(&st));
         assert!(w.held_skills().is_empty());
         w.observe(0, up(&[38]));
         assert_eq!(w.held_skills(), vec![57]);

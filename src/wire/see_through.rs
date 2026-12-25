@@ -24,7 +24,7 @@ pub const OFF_ENV: &str = "D2R_CLIENT_SEE_THROUGH";
 /// states.txt row name of Assassin Fade (also cast by Treachery).
 pub const FADE_STATE: &str = "fade";
 /// The installed row id of `fade` (used when states.txt is not installed).
-pub const FADE_STATE_ID: u8 = 159;
+pub const FADE_STATE_ID: u16 = 159;
 const UNIT_MONSTER: u8 = 1;
 
 pub fn enabled() -> bool {
@@ -38,20 +38,20 @@ pub enum SeeThrough {
     /// Ghostly champion with 0xAC bit 0x40 set.
     Ghostly,
     /// A state that makes the unit see-through (HYPOTHESIS for D2R: `fade`).
-    State(u8),
+    State(u16),
 }
 
 /// The state ids that draw see-through: `fade` by the installed row name, else row 159.
-pub fn see_through_states(rows: Option<&StateRows>) -> BTreeSet<u8> {
+pub fn see_through_states(rows: Option<&StateRows>) -> BTreeSet<u16> {
     let fade = rows
         .and_then(|r| r.0.iter().position(|row| row.name.eq_ignore_ascii_case(FADE_STATE)))
-        .and_then(|i| u8::try_from(i).ok())
+        .and_then(|i| u16::try_from(i).ok())
         .unwrap_or(FADE_STATE_ID);
     BTreeSet::from([fade])
 }
 
 /// One unit. `states`: its state set; `ghostly`: the 0xAC bit of a monster.
-pub fn of_unit(unit_type: u8, states: Option<&BTreeSet<u8>>, ghostly: bool, see_through: &BTreeSet<u8>) -> Option<SeeThrough> {
+pub fn of_unit(unit_type: u8, states: Option<&BTreeSet<u16>>, ghostly: bool, see_through: &BTreeSet<u16>) -> Option<SeeThrough> {
     if unit_type == UNIT_MONSTER && ghostly {
         return Some(SeeThrough::Ghostly);
     }
@@ -59,7 +59,7 @@ pub fn of_unit(unit_type: u8, states: Option<&BTreeSet<u8>>, ghostly: bool, see_
 }
 
 /// Every unit of the state store plus the ghostly monsters.
-pub fn all(units: &BTreeMap<(u8, u32), BTreeSet<u8>>, ghostly: impl IntoIterator<Item = u32>, see_through: &BTreeSet<u8>) -> Vec<((u8, u32), SeeThrough)> {
+pub fn all(units: &BTreeMap<(u8, u32), BTreeSet<u16>>, ghostly: impl IntoIterator<Item = u32>, see_through: &BTreeSet<u16>) -> Vec<((u8, u32), SeeThrough)> {
     let mut out: BTreeMap<(u8, u32), SeeThrough> = BTreeMap::new();
     for id in ghostly {
         out.insert((UNIT_MONSTER, id), SeeThrough::Ghostly);
@@ -84,7 +84,7 @@ mod tests {
         assert_eq!(see_through_states(Some(&rows)), BTreeSet::from([2]));
         let st = see_through_states(None);
         assert_eq!(st, BTreeSet::from([FADE_STATE_ID]));
-        let set = |s: &[u8]| s.iter().copied().collect::<BTreeSet<u8>>();
+        let set = |s: &[u16]| s.iter().copied().collect::<BTreeSet<u16>>();
         assert_eq!(of_unit(0, Some(&set(&[11, 159])), false, &st), Some(SeeThrough::State(159)));
         assert_eq!(of_unit(0, Some(&set(&[11])), false, &st), None);
         assert_eq!(of_unit(1, None, true, &st), Some(SeeThrough::Ghostly));

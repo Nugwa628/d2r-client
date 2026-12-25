@@ -71,7 +71,7 @@ fn seat(world: &mut ClientWorld, rider: ServerUnitId, host: Option<ServerUnitId>
     }
     let mut bytes = vec![if host.is_some() { 0xa7 } else { 0xa9 }, 1];
     bytes.extend(rider.0.to_le_bytes());
-    bytes.push(crate::monsters::STATE_ATTACHED);
+    bytes.push(crate::monsters::STATE_ATTACHED as u8);
     let event = WorldEvent::UnitState(bytes.clone());
     world.apply(&event);
     assert!(Wire::default().session_step(world, &event, &bytes, 0).is_none());

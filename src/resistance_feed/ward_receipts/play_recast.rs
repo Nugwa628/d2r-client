@@ -149,7 +149,7 @@ fn play_recast_and_break_revoke_undrawn_ward() {
         assert_eq!(next, queued);
         assert!(next[0].pending());
     }
-    play.frame(&[0xa9, PLAYER, ME as u8, 0, 0, 0, WARD]);
+    play.frame(&[0xa9, PLAYER, ME as u8, 0, 0, 0, WARD as u8]);
     play.commands(None, 91);
     assert!(!queued[0].take());
     play.state(set(ME, full, full));

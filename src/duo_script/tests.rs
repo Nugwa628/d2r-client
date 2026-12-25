@@ -288,7 +288,7 @@ fn waypoint_passes_at_once_in_the_level_and_ignores_other_objects() {
 #[test]
 fn parses_the_tcpip_mp_verbs() {
     let text = "case rates\n3000 Select right 122\n100 Cast right monster 6 700\n100 Cast left point 5 -2\n100 Cast right partner\n\
-        100 Cast right self 2\n30000 Hunt 8\n100 MarkXp\n9000 XpGained\n3000 AwaitPartnerState 49 on\n3000 AwaitPartnerState 157 off\n\
+        100 Cast right self 2\n30000 Hunt 8\n100 MarkXp\n9000 XpGained\n3000 AwaitPartnerState 49 on\n3000 AwaitPartnerState 300 off\n\
         3000 AwaitPartnerRate fcr = 105\n3000 AwaitPartnerRate attack >= 130\n3000 AwaitPartnerRate velocity < 0\n\
         5000 AwaitPartnerCast 36\n100 Record on\n100 Record off\n";
     let steps = parse(text).unwrap();
@@ -306,7 +306,7 @@ fn parses_the_tcpip_mp_verbs() {
     assert_eq!(steps[13].verb, Verb::AwaitPartnerCast(36));
     assert_eq!(steps[15].verb, Verb::Record(false));
     for bad in ["100 Select up 1", "100 Select right", "100 Cast right", "100 Cast right there", "100 Cast right point 1",
-        "100 Cast right monster 1 2 3", "100 Hunt", "100 AwaitPartnerState 300 on", "100 AwaitPartnerRate speed = 1",
+        "100 Cast right monster 1 2 3", "100 Hunt", "100 AwaitPartnerState 512 on", "100 AwaitPartnerRate speed = 1",
         "100 AwaitPartnerRate fcr ~ 1", "100 Record maybe", "100 XpGained now"] {
         assert!(parse(bad).is_err(), "{bad:?} must not parse");
     }

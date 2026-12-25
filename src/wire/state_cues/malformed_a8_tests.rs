@@ -133,7 +133,7 @@ fn wire_malformed_a8_retains_exact_typed_recipients_refresh_reenable_and_stream_
     let facts = Facts { world: &world, now_ms: 0 };
     assert_eq!(offset, stream.len());
     assert_eq!(cues.unreadable, 1);
-    assert_eq!(cues.units[&(0, HERO)].iter().copied().collect::<Vec<_>>(), [MEDITATION]);
+    assert_eq!(cues.units[&(0, HERO)].iter().copied().collect::<Vec<_>>(), [u16::from(MEDITATION)]);
     assert_eq!(cues.units[&(0, OTHER)].iter().copied().collect::<Vec<_>>(), [65]);
     assert_eq!(cues.sounds, [MEDITATION_ROW, "state_65_on", MEDITATION_ROW]);
     assert_eq!(cues.overlays.len(), 5); // first, refresh, other, off, re-enable
@@ -144,7 +144,7 @@ fn wire_malformed_a8_retains_exact_typed_recipients_refresh_reenable_and_stream_
     assert_eq!(cues.sounds.len(), 3);
     assert_eq!(cues.overlays.len(), 5);
     assert_eq!(decode_state_message(&valid, |s| world.resistance.send_width(s)), Ok((
-        StateMessage::Set { unit_type: 0, unit_id: HERO, state: MEDITATION, stats: vec![
+        StateMessage::Set { unit_type: 0, unit_id: HERO, state: MEDITATION.into(), stats: vec![
             StateStat { stat: 43, param: 7, value: -124 }, StateStat { stat: 44, param: 0, value: 32_123 },
         ] }, 17,
     )));

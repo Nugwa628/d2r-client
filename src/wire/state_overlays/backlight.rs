@@ -6,7 +6,7 @@ use crate::wire::Wire;
 use crate::wire::unit_overlay_visual::OverlayRecipient;
 use crate::world::ClientWorld;
 
-const STATE: u8 = 218;
+const STATE: u16 = 218;
 const OVERLAY: &str = "chronicle_backlight";
 
 #[derive(Default)]

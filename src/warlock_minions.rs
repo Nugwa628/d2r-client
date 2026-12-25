@@ -18,7 +18,7 @@ pub fn inputs(world: &ClientWorld, native: &NativeView) -> Vec<PetPortrait> {
 pub fn inputs_with_states(
     world: &ClientWorld,
     native: &NativeView,
-    unit_states: &[((u8, u32), Vec<u8>)],
+    unit_states: &[((u8, u32), Vec<u16>)],
 ) -> Vec<PetPortrait> {
     let Some(player) = world.player_id.filter(|_| pets::enabled()) else {
         return Vec::new();
@@ -46,7 +46,7 @@ fn portraits_with_states(
     native: &NativeView,
     session: &PetSession,
     monsters: &MonsterRegistry,
-    unit_states: &[((u8, u32), Vec<u8>)],
+    unit_states: &[((u8, u32), Vec<u16>)],
 ) -> Vec<PetPortrait> {
     let mut out = pets::portraits_with_poison(
         types,
@@ -108,7 +108,7 @@ fn portrait(
     minion: &WarlockMinion,
     session: &PetSession,
     monsters: &MonsterRegistry,
-    unit_states: &[((u8, u32), Vec<u8>)],
+    unit_states: &[((u8, u32), Vec<u16>)],
 ) -> Option<PetPortrait> {
     let id = minion.unit_id;
     let unit = monsters.get(ServerUnitId(id));

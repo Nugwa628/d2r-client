@@ -96,7 +96,7 @@ struct Host {
     fail_start: bool,
     serial: u32,
     /// aura-turn 1212: (row, aura state) of every start, in start order.
-    auras: Vec<(u16, Option<u8>)>,
+    auras: Vec<(u16, Option<u16>)>,
 }
 
 impl OverlayHost for Host {
@@ -116,7 +116,7 @@ impl OverlayHost for Host {
         self.owners.insert(self.serial, (owner, asset.id, *anchor));
         Some(self.serial)
     }
-    fn start_aura_overlay(&mut self, owner: OverlayRecipient, asset: OverlayAsset, anchor: &i32, aura: Option<u8>) -> Option<u32> {
+    fn start_aura_overlay(&mut self, owner: OverlayRecipient, asset: OverlayAsset, anchor: &i32, aura: Option<u16>) -> Option<u32> {
         self.auras.push((asset.id, aura));
         self.start_overlay(owner, asset, anchor)
     }
@@ -567,7 +567,7 @@ fn monster_cc_curse_stun_convert_and_warcry_dedupe() {
     // innersight (48), Amplify Damage (128 + cast 69), Lower Resist (137), burning (224), bloodlust (203),
     // psychic_hammer_curse (191), fetish_aura (83), fingermagecurse (127).
     let must_hold = [
-        (21u8, oref(148, "stun", "data/hd/overlays/common/stun.json")),
+        (21u16, oref(148, "stun", "data/hd/overlays/common/stun.json")),
         (53, oref(124, "conversionaura", "data/hd/overlays/monster/conversionaura.json")),
         (156, oref(213, "cloaked", "data/hd/overlays/common/cloaked.json")),
         (17, oref(48, "innersight", "data/hd/overlays/amazon/innersight.json")),
@@ -617,7 +617,7 @@ fn monster_cc_curse_stun_convert_and_warcry_dedupe() {
     assert!(asset_attachment(mon, 26).is_some());
     // Remaining states.txt 1..185 monster/summon holds: monfrenzy (103 -> 183), pregnant (110 -> 256), fenris_rage (138 -> 273).
     for (state, ovl) in [
-        (103u8, oref(183, "monfrenzy", "data/hd/overlays/monster/monfrenzy.json")),
+        (103u16, oref(183, "monfrenzy", "data/hd/overlays/monster/monfrenzy.json")),
         (110, oref(256, "impregnated", "data/hd/overlays/common/impregnated.json")),
         (138, oref(273, "direwolfcharged", "data/hd/overlays/common/direwolfcharged.json")),
     ] {
@@ -819,7 +819,7 @@ fn state_loops_follow_the_cast_and_linked_loops_stay_on_refresh() {
     // Sweep: every 1.14d state (0..=182) whose cue has a cast and a loop drawn on a monster: no loop at the onset,
     // each loop exactly at its cast's classic length.
     let mut swept = Vec::new();
-    for state in 0..=182u8 {
+    for state in 0..=182u16 {
         let Some(r) = states.row(state) else { continue };
         if r.overlay.cast.is_none() || r.overlay.holds.is_empty() {
             continue;
@@ -872,7 +872,7 @@ fn linked_holds_carry_their_aura_state_and_every_aura_state_is_fed() {
     }
 
     // The fed pairs: players and monsters only, linked states only.
-    let unit_states = vec![((0u8, 9u32), vec![9u8, 33, 149]), ((1, 50), vec![2, 26]), ((2, 4), vec![33])];
+    let unit_states = vec![((0u8, 9u32), vec![9u16, 33, 149]), ((1, 50), vec![2, 26]), ((2, 4), vec![33])];
     assert_eq!(turn_pairs(&unit_states, &turn), [((0, 9), 33), ((0, 9), 149), ((1, 50), 26)]);
 
     // Another player (9) under Might, the three Druid spirits, Quickness and Conviction: each drawn hold names its
@@ -890,7 +890,7 @@ fn linked_holds_carry_their_aura_state_and_every_aura_state_is_fed() {
     let mut drawn = Vec::new();
     let mut slots = OverlaySlots::default();
     let mut host = Host { anchors: vec![(other, 10)], ..Host::default() };
-    for (state, linked) in [(33u8, true), (147, true), (148, true), (149, true), (157, true), (28, true), (9, false)] {
+    for (state, linked) in [(33u16, true), (147, true), (148, true), (149, true), (157, true), (28, true), (9, false)] {
         let mut cues = StateCues::default();
         cues.apply(&StateMessage::Set { unit_type: 0, unit_id: 9, state, stats: Vec::new() }, Known::Alive, Some(states), false);
         let cue_list: Vec<_> = std::mem::take(&mut cues.overlays).iter().map(|c| overlays.resolve(c, &mut std::collections::BTreeSet::new())).collect();

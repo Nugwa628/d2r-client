@@ -2608,7 +2608,7 @@ impl Gfx {
     }
     /// Live confirmed `states.txt` state IDs for all known units (`WireView::unit_states`),
     /// forwarded to classic 2D Legacy mode for auras, curses, shrines, and body/weapon tints.
-    pub(super) fn set_legacy_unit_states(&mut self, states: &[((u8, u32), Vec<u8>)]) {
+    pub(super) fn set_legacy_unit_states(&mut self, states: &[((u8, u32), Vec<u16>)]) {
         if let WorldSlot::Open(world) = &mut self.world {
             world.legacy.sync_unit_states(states);
         }

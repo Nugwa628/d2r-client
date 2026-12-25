@@ -41,7 +41,7 @@ pub struct DefenseRules {
     /// Whether `states.txt` was parsed with its `state` and `*ID` columns.
     pub states_loaded: bool,
     /// states.txt `*ID` of `holyshield`; `None` when the table defines no such state.
-    pub holy_shield: Option<u8>,
+    pub holy_shield: Option<u16>,
     /// Dexterity's (`MinAccr`, `ValShift`) when `fMin` is set.
     pub dex_min: Option<(i32, u8)>,
 }
@@ -70,7 +70,7 @@ impl DefenseRules {
         let c = |n: &str| h.iter().position(|x| x.eq_ignore_ascii_case(n));
         let (state, sid) = (c("state"), c("*ID"));
         let states_loaded = state.is_some() && sid.is_some();
-        let holy_shield = r.iter().find(|row| cell(row, state) == "holyshield").and_then(|row| cell(row, sid).parse::<u8>().ok());
+        let holy_shield = r.iter().find(|row| cell(row, state) == "holyshield").and_then(|row| cell(row, sid).parse::<u16>().ok());
         DefenseRules { states_loaded, holy_shield, dex_min }
     }
 }
@@ -152,7 +152,7 @@ pub fn defense(
     ops: &OpRules,
     level: Option<i32>,
     hidden: &BTreeSet<u16>,
-    holy_shield_on: impl Fn(u8) -> bool,
+    holy_shield_on: impl Fn(u16) -> bool,
 ) -> Result<i32, String> {
     if !rules.states_loaded {
         return Err("states.txt not read".into());
@@ -303,7 +303,7 @@ mod tests {
         let ops = OpRules::parse_for(ISC, |_| true).unwrap();
         let items = ItemRules::default();
         let none = BTreeSet::new();
-        let off = |_: u8| false;
+        let off = |_: u16| false;
         // level 20, dexterity 25 (+5 from a ring list), body armor base 100 with +50 % ED, +15 flat and
         // item_armor_perlevel 8 (20 * 8 >> 3 = 20): 100 + 15 + 50 + 20 = 185
         let base = [s(12, 20), s(2, 25)];

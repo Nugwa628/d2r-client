@@ -300,7 +300,7 @@ fn skill_slot<'a>(id: Option<u16>, owner: Option<u32>, snapshot: &Snapshot, tabl
 
 /// states.txt row 2: server-confirmed poison state switches the lower HUD life globe to poison green
 /// (`UI.orb-play-path.poison-input`).
-pub const STATE_POISON: u8 = 2;
+pub const STATE_POISON: u16 = 2;
 
 /// Tint the Life Orb green when the confirmed
 /// server unit state table reports `STATE_POISON` (`2`) on the local player (`unit_type = 0`).

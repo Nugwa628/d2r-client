@@ -21,7 +21,7 @@ const SKILL_STAT: u16 = 350;
 const LEVEL_STAT: u16 = 351;
 
 struct Mastery {
-    state: u8,
+    state: u16,
     skill: i32,
     /// The item type the mastery applies to (the stats' parameter).
     item_type: u32,

@@ -6,12 +6,12 @@ use super::{
 };
 use crate::wire::state_overlays::StateOverlayCue as Cue;
 
-pub(super) const STATE: u8 = 214;
+pub(super) const STATE: u16 = 214;
 
 pub(super) fn command(
     cue: &Cue,
     world: &ClientWorld,
-    confirm: impl FnOnce(u8, &str) -> Option<OverlayAsset>,
+    confirm: impl FnOnce(u16, &str) -> Option<OverlayAsset>,
 ) -> Option<OverlayCommand> {
     let (id, rows, start) = match cue {
         Cue::Set {
@@ -78,7 +78,7 @@ mod tests {
     };
 
     // Exercise the state path without setting the engine's process-wide native registration.
-    fn confirmed(state: u8, monster: &str) -> Option<OverlayAsset> {
+    fn confirmed(state: u16, monster: &str) -> Option<OverlayAsset> {
         (state == STATE && matches!(monster, "wargoatman" | "warbighead" | "warputriddefiler")).then_some(GROUND)
     }
 
@@ -287,7 +287,7 @@ mod tests {
         assign(&mut world, 19, mode::NEUTRAL);
         let owner = OverlayRecipient::Monster { id: ID, spawn: 1 };
         for (state, overlay_id, overlay_name) in [
-            (199u8, 299u16, "hexbanedebuff"),
+            (199u16, 299u16, "hexbanedebuff"),
             (201, 300, "hexsyphondebuff"),
             (207, 305, "warlockdemontorso"),
             (210, 311, "healthlink"),

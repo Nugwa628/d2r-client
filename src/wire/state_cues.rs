@@ -108,7 +108,7 @@ impl StateRows {
         .as_ref()
     }
 
-    pub fn row(&self, state: u8) -> Option<&StateRow> {
+    pub fn row(&self, state: u16) -> Option<&StateRow> {
         self.0.get(usize::from(state))
     }
 }
@@ -125,7 +125,7 @@ pub enum Known {
 /// The state sets and the queued cues.
 #[derive(Debug, Default)]
 pub struct StateCues {
-    pub units: BTreeMap<(u8, u32), BTreeSet<u8>>,
+    pub units: BTreeMap<(u8, u32), BTreeSet<u16>>,
     /// sounds.txt rows to start, oldest first (`Wire::take_sounds`).
     pub sounds: Vec<String>,
     /// Messages for units the client does not know, and messages that could not be read.
@@ -139,14 +139,14 @@ pub struct StateCues {
     pub overlays_off: bool,
     meditation: confirmed_meditation::ConfirmedMeditation,
     /// The other Paladin aura states, one projection per state (`confirmed_auras`).
-    auras: BTreeMap<u8, confirmed_meditation::ConfirmedMeditation>,
+    auras: BTreeMap<u16, confirmed_meditation::ConfirmedMeditation>,
     /// `confirmed_auras::own_cue` supplies the local player and the aura states of the left and right skills
     /// selected this frame. With `None`, every aura state cue plays (the classic rule).
     pub(crate) own_auras: Option<confirmed_auras::OwnCue>,
     /// Paladin aura states whose activation cue has already played for the local player's current unbroken
     /// hand selection. Switching away clears the left state so re-enabling replays cleanly even before the server's
     /// 2-second aura linger sends 0xA9, and receiving 0x23 after 0xA8 triggers the cue once without dropping it.
-    own_aura_played: BTreeSet<u8>,
+    own_aura_played: BTreeSet<u16>,
 }
 
 impl StateCues {
@@ -213,14 +213,14 @@ impl StateCues {
     pub(crate) fn confirmed_monster_color(&self, id: u32, facts: &Facts<'_>, rows: Option<&StateRows>) -> Option<Effect> {
         let unit = facts.world.monsters.get(ServerUnitId(id))?;
         let active = self.units.get(&(UNIT_MONSTER, id));
-        let has = |s: u8| active.is_some_and(|set| set.contains(&s));
+        let has = |s: u16| active.is_some_and(|set| set.contains(&s));
         let alive = unit.alive();
         let frozen = has(1);
         let shattered = has(107);
         let faded = alive && (has(159) || has(119));
         let table_has_colors = rows.is_some_and(|r| r.0.iter().any(|row| row.colorshift.is_some()));
         let shift = if let (Some(set), Some(rows)) = (active, rows.filter(|_| table_has_colors)) {
-            let mut best: Option<(i32, u8, u32)> = None;
+            let mut best: Option<(i32, u16, u32)> = None;
             for &s in set {
                 let Some(r) = rows.row(s) else { continue };
                 let Some(sh) = r.colorshift else { continue };
@@ -264,7 +264,7 @@ impl StateCues {
     ) -> (bool, Option<Effect>) {
         let key = (UNIT_MONSTER, unit_id);
         let table_has_stay = rows.is_some_and(|r| r.0.iter().any(|row| row.mon_stay_death));
-        let stay_on_death = |state: u8| -> bool {
+        let stay_on_death = |state: u16| -> bool {
             if let Some(r) = rows.filter(|_| table_has_stay).and_then(|rs| rs.row(state)) {
                 r.mon_stay_death
             } else {
@@ -273,7 +273,7 @@ impl StateCues {
         };
         let mut removed = Vec::new();
         if let Some(set) = self.units.get_mut(&key) {
-            let to_drop: Vec<u8> = set.iter().copied().filter(|&s| !stay_on_death(s)).collect();
+            let to_drop: Vec<u16> = set.iter().copied().filter(|&s| !stay_on_death(s)).collect();
             for s in to_drop {
                 set.remove(&s);
                 removed.push(s);
@@ -370,12 +370,12 @@ impl StateCues {
         if let Some(own) = self.own_auras.as_ref() {
             self.own_aura_played.retain(|s| own.selected.contains(&Some(*s)));
         }
-        let row = |state: u8| rows.and_then(|r| r.row(state));
+        let row = |state: u16| rows.and_then(|r| r.row(state));
         // Without states.txt the facts are kept (no row check, no sound).
-        let in_table = |state: u8| rows.is_none() || row(state).is_some();
+        let in_table = |state: u16| rows.is_none() || row(state).is_some();
         let key = message.unit();
         let mut changed = false;
-        let mut on = |cues: &mut Self, state: u8, stats: Option<&[d2_gs::unit_states::StateStat]>| {
+        let mut on = |cues: &mut Self, state: u16, stats: Option<&[d2_gs::unit_states::StateStat]>| {
             if !in_table(state) {
                 return;
             }
@@ -486,7 +486,7 @@ impl StateCues {
     }
 
     /// (owner, aura skill, aura state, activation) of the visible confirmed aura states.
-    pub(super) fn confirmed_auras(&self, world: &crate::world::ClientWorld) -> Vec<((u8, u32, u32), u16, u8, u64)> {
+    pub(super) fn confirmed_auras(&self, world: &crate::world::ClientWorld) -> Vec<((u8, u32, u32), u16, u16, u64)> {
         let Some(table) = confirmed_auras::installed() else { return Vec::new() };
         self.auras.iter()
             .filter_map(|(&state, projection)| table.skill(state).map(|skill| (skill, state, projection)))

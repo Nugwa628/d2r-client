@@ -33,7 +33,7 @@ fn wire_state_overlays_classic_rule_on_authored_rows() {
     let unit = (1u8, 5u32);
     let set = |state| StateMessage::Set { unit_type: 1, unit_id: 5, state, stats: Vec::new() };
     let off = |state| StateMessage::Off { unit_type: 1, unit_id: 5, state };
-    let s = |state: u8, cast: Option<&str>, holds: &[&str], linked| StateOverlay::Set {
+    let s = |state: u16, cast: Option<&str>, holds: &[&str], linked| StateOverlay::Set {
         unit,
         state,
         cast: cast.map(Into::into),
@@ -193,7 +193,7 @@ fn wire_state_overlays_installed_tables_and_the_session_path() {
     // and check EVERY OVERLAY_ASSETS and HOLDS entry against installed overlay.txt!
     let mut cues_ma = StateCues::default();
     for (state, stat_id, ids) in [
-        (122u8, 318u16, [230u16, 231, 232]),
+        (122u16, 318u16, [230u16, 231, 232]),
         (123, 319, [233, 234, 235]),
         (124, 320, [236, 237, 238]),
         (125, 321, [239, 240, 241]),
@@ -277,8 +277,8 @@ fn wire_state_overlays_installed_tables_and_the_session_path() {
         };
         let mut druid_cues = StateCues::default();
         for (state, stat_id, ids) in [
-            (117u8, 318u16, tier_ids(["maul1", "maul2", "maul3", "maul4", "maul5"])),
-            (120u8, 319u16, tier_ids(["feralrage1", "feralrage2", "feralrage3", "feralrage4", "feralrage5"])),
+            (117u16, 318u16, tier_ids(["maul1", "maul2", "maul3", "maul4", "maul5"])),
+            (120u16, 319u16, tier_ids(["feralrage1", "feralrage2", "feralrage3", "feralrage4", "feralrage5"])),
         ] {
             for tier in 1..=5i32 {
                 let msg = StateMessage::Set {
@@ -303,7 +303,7 @@ fn wire_state_overlays_installed_tables_and_the_session_path() {
         }
 
         // Druid Werewolf (139) -> wolf_into (198) / wolf_undo (199); Werebear (140) -> bear_into (200) / bear_undo (201).
-        for (state, into_id, undo_id) in [(139u8, 198u16, 199u16), (140u8, 200u16, 201u16)] {
+        for (state, into_id, undo_id) in [(139u16, 198u16, 199u16), (140u16, 200u16, 201u16)] {
             let mut m = StateCues::default();
             m.apply(&StateMessage::Set { unit_type: 0, unit_id: 9, state, stats: Vec::new() }, Known::Alive, Some(states), false);
             let set_res: Vec<_> = std::mem::take(&mut m.overlays).iter().map(|c| overlays.resolve(c, &mut BTreeSet::new())).collect();
@@ -320,7 +320,7 @@ fn wire_state_overlays_installed_tables_and_the_session_path() {
         }
 
         // Druid Spirit auras (147 barbs -> 254, 148 wolverine -> 255, 149 oaksage -> 205), Stun (21 -> 148), Poison (2 -> 274).
-        for (state, hold_id) in [(147u8, 254u16), (148, 255), (149, 205), (21, 148)] {
+        for (state, hold_id) in [(147u16, 254u16), (148, 255), (149, 205), (21, 148)] {
             let mut s = StateCues::default();
             s.apply(&StateMessage::Set { unit_type: 0, unit_id: 11, state, stats: Vec::new() }, Known::Alive, Some(states), false);
             let res: Vec<_> = std::mem::take(&mut s.overlays).iter().map(|c| overlays.resolve(c, &mut BTreeSet::new())).collect();
@@ -385,7 +385,7 @@ fn mosaic_confirmed_refresh_spend_switch_and_expiry() {
     let unit = (0, 8);
     let mut now_ms = 0;
     for (state, stat, skill, prefix) in [
-        (122u8, 318, 254, "progressive_damage"), (123, 319, 265, "progressive_steal"),
+        (122u16, 318, 254, "progressive_damage"), (123, 319, 265, "progressive_steal"),
         (124, 320, 280, "progressive_other"), (125, 321, 259, "progressive_fire"),
         (126, 322, 274, "progressive_cold"), (127, 323, 269, "progressive_lightning"),
     ] {

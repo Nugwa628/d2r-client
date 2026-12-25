@@ -76,12 +76,12 @@ fn wire_state_cues_installed_states_and_the_session_path() {
     assert_eq!(rows.row(0).map(|r| r.name.as_str()), Some("none"), "row 0 is the state id 0");
 
     // The session path: the own player enters and leaves the first cued state with an onsound; a stranger is dropped.
-    let (state, row) = cued.iter().find(|(_, r)| r.on.is_some()).map(|(i, r)| (*i as u8, r)).unwrap();
+    let (state, row) = cued.iter().find(|(_, r)| r.on.is_some()).map(|(i, r)| (*i as u16, r)).unwrap();
     let mut world = ClientWorld::new("CapDuo");
     world.player_id = Some(1);
     let facts = crate::wire::Facts { world: &world, now_ms: 0 };
     let mut wire = Wire::new();
-    let frame = |op: u8, id: u32| [&[op, 0][..], &id.to_le_bytes(), &[state]].concat();
+    let frame = |op: u8, id: u32| [&[op, 0][..], &id.to_le_bytes(), &[state as u8]].concat();
     let before = wire.publish().revision;
     assert!(wire.on_frame(&frame(0xA7, 1), &facts).is_empty());
     wire.on_frame(&frame(0xA7, 1), &facts);
@@ -175,8 +175,8 @@ fn paladin_aura_rapid_switch_back_and_delayed_off_does_not_double_play() {
     list[41] = row("stamina", Some("paladin_aura_stamina"), None, false);
     list[46] = row("holyshock", Some("paladin_aura_holylight"), None, false);
     let rows = StateRows(list);
-    let auras = vec![40u8, 41, 46];
-    let own = |sel: Option<u8>| confirmed_auras::OwnCue {
+    let auras = vec![40u16, 41, 46];
+    let own = |sel: Option<u16>| confirmed_auras::OwnCue {
         own: (0, 1),
         selected: [None, sel],
         auras: auras.clone(),
@@ -186,9 +186,9 @@ fn paladin_aura_rapid_switch_back_and_delayed_off_does_not_double_play() {
     let off = |state| StateMessage::Off { unit_type: 0, unit_id: 1, state };
     let mut c = StateCues::default();
     for (state, expected, other) in [
-        (40u8, "paladin_aura_blessedaim", 41u8),
-        (41u8, "paladin_aura_stamina", 46u8),
-        (46u8, "paladin_aura_holylight", 40u8),
+        (40u16, "paladin_aura_blessedaim", 41u16),
+        (41u16, "paladin_aura_stamina", 46u16),
+        (46u16, "paladin_aura_holylight", 40u16),
     ] {
         // Initial enable -> plays once.
         c.sync_selected_aura(Some(own(Some(state))), Some(&rows), true);

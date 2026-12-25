@@ -85,7 +85,7 @@ pub struct OverlayAttachment {
     asset: OverlayAsset,
     /// aura-turn 1212: the states.txt `aura` state of a linked hold (its classic type 8 overlay takes the owner's aura
     /// turn, `d2r_render::map_particles::aura_turn`); None for every other overlay.
-    aura: Option<u8>,
+    aura: Option<u16>,
 }
 
 type Key = (u8, u32, u16);
@@ -361,7 +361,7 @@ pub trait OverlayHost {
     fn start_overlay(&mut self, owner: OverlayRecipient, asset: OverlayAsset, anchor: &Self::Anchor) -> Option<Self::Instance>;
     /// aura-turn 1212: start a hold of a linked state (`aura`), which takes the owner's classic aura turn. Default: an
     /// ordinary start.
-    fn start_aura_overlay(&mut self, owner: OverlayRecipient, asset: OverlayAsset, anchor: &Self::Anchor, aura: Option<u8>) -> Option<Self::Instance> {
+    fn start_aura_overlay(&mut self, owner: OverlayRecipient, asset: OverlayAsset, anchor: &Self::Anchor, aura: Option<u16>) -> Option<Self::Instance> {
         let _ = aura;
         self.start_overlay(owner, asset, anchor)
     }

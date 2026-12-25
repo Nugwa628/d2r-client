@@ -151,7 +151,7 @@ pub struct Wire {
     pub sigil_hits: warlock_missile_sounds::SigilHits,
     meditation_visible: Vec<((u8, u32, u32), u64)>,
     /// The visible confirmed Paladin aura states (owner, aura skill, activation).
-    auras_visible: Vec<((u8, u32, u32), u16, u8, u64)>,
+    auras_visible: Vec<((u8, u32, u32), u16, u16, u64)>,
     /// S2C 0x11, the overlays the server plays once on a unit (`unit_overlays`).
     pub unit_overlays: unit_overlays::UnitOverlays,
     /// The Scroll of Inifuss window and the last 0x50 stone order (`quest_scroll`, 0x3E).
@@ -242,11 +242,11 @@ pub struct WireView {
     pub remote_players: Vec<(u32, unit_facts::RemoteStats)>,
     /// The states of every known unit by (unit type, unit id), read-only (`state_cues`; the overlays belong to
     /// clientsorc).
-    pub unit_states: Vec<((u8, u32), Vec<u8>)>,
+    pub unit_states: Vec<((u8, u32), Vec<u16>)>,
     /// Strictly decoded state 48 keyed by (unit type, GUID, generation) and activation.
     pub confirmed_meditation: Vec<((u8, u32, u32), u64)>,
     /// The other confirmed Paladin aura states: (unit type, GUID, generation), aura skill, activation.
-    pub confirmed_auras: Vec<((u8, u32, u32), u16, u8, u64)>,
+    pub confirmed_auras: Vec<((u8, u32, u32), u16, u16, u64)>,
     /// Warm-up hints for the asset loader (`unit_facts`): the monstats ids 0xA4 asked to precache this session, and
     /// how many 0x7E act COF loads arrived. Read-only; nothing here loads assets.
     pub precache_monsters: Vec<u16>,
@@ -1296,12 +1296,12 @@ pub(crate) fn invis_state_on() -> bool {
 }
 
 /// The `invis` state (states.txt row 146).
-pub(crate) const STATE_INVIS: u8 = 146;
+pub(crate) const STATE_INVIS: u16 = 146;
 
 /// The monster state-flag bit of a server state: `STATE_FREEZE` 1 -> bit 0, `STATE_COLD` 11 -> bit 1, `STATE_POISON` 2
 /// -> bit 2, and pf `STATE_INVIS` 146 -> bit 3 when `invis` is on (d2r-render
 /// `map_external_units::EXT_STATE_INVIS`, read by the slice-1 unit caster admission). None for other states.
-pub(crate) fn state_flag_bit(state: u8, invis: bool) -> Option<u8> {
+pub(crate) fn state_flag_bit(state: u16, invis: bool) -> Option<u8> {
     match state {
         1 => Some(1 << 0),
         11 => Some(1 << 1),
@@ -1314,7 +1314,7 @@ pub(crate) fn state_flag_bit(state: u8, invis: bool) -> Option<u8> {
 /// The monster state flags after one confirmed state message (0xA7 on, 0xA8 set, 0xA9 off, 0xAA all).
 pub(crate) fn fold_state_flags(prev: u8, msg: &d2_gs::unit_states::StateMessage, invis: bool) -> u8 {
     use d2_gs::unit_states::StateMessage;
-    let set = |flags: u8, state: u8, active: bool| match state_flag_bit(state, invis) {
+    let set = |flags: u8, state: u16, active: bool| match state_flag_bit(state, invis) {
         Some(bit) if active => flags | bit,
         Some(bit) => flags & !bit,
         None => flags,

@@ -46,7 +46,7 @@ impl OverlayHost for Frame<'_> {
     fn start_overlay(&mut self, _owner: OverlayRecipient, asset: OverlayAsset, anchor: &OverlayPose) -> Option<u64> {
         self.draw.start_overlay(asset.id, *anchor)
     }
-    fn start_aura_overlay(&mut self, owner: OverlayRecipient, asset: OverlayAsset, anchor: &OverlayPose, aura: Option<u8>) -> Option<u64> {
+    fn start_aura_overlay(&mut self, owner: OverlayRecipient, asset: OverlayAsset, anchor: &OverlayPose, aura: Option<u16>) -> Option<u64> {
         // aura-turn 1212: a linked hold names its owner and state, so the engine draws it only in its aura turn.
         let staged = match owner {
             OverlayRecipient::Local { id, .. } => Some(StagedOverlayOwner::Local(id)),

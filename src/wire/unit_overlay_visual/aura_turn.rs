@@ -25,18 +25,18 @@ pub fn on() -> bool {
 
 /// The states that take the classic aura turn: states.txt `aura`, an `overlay1` or `overlay2` (a `null` row counts:
 /// the classic list holds its overlay), not `nooverlays`.
-pub fn turn_states(rows: &StateRows) -> BTreeSet<u8> {
+pub fn turn_states(rows: &StateRows) -> BTreeSet<u16> {
     rows.0
         .iter()
         .enumerate()
         .filter(|(_, row)| row.overlay.aura && !row.overlay.no_overlays && !row.overlay.holds.is_empty())
-        .filter_map(|(id, _)| u8::try_from(id).ok())
+        .filter_map(|(id, _)| u16::try_from(id).ok())
         .collect()
 }
 
 /// [`turn_states`] of the installed states.txt, read once (None without installed files).
-pub fn installed() -> Option<&'static BTreeSet<u8>> {
-    static STATES: OnceLock<BTreeSet<u8>> = OnceLock::new();
+pub fn installed() -> Option<&'static BTreeSet<u16>> {
+    static STATES: OnceLock<BTreeSet<u16>> = OnceLock::new();
     let rows = StateRows::installed()?;
     Some(STATES.get_or_init(|| {
         let states = turn_states(rows);
@@ -46,7 +46,7 @@ pub fn installed() -> Option<&'static BTreeSet<u8>> {
 }
 
 /// The (unit, aura state) pairs of the confirmed state sets (`WireView::unit_states`) that take the turn.
-pub fn turn_pairs(unit_states: &[((u8, u32), Vec<u8>)], turn: &BTreeSet<u8>) -> Vec<((u8, u32), u8)> {
+pub fn turn_pairs(unit_states: &[((u8, u32), Vec<u16>)], turn: &BTreeSet<u16>) -> Vec<((u8, u32), u16)> {
     unit_states
         .iter()
         .filter(|((kind, _), _)| *kind <= 1)
@@ -55,7 +55,7 @@ pub fn turn_pairs(unit_states: &[((u8, u32), Vec<u8>)], turn: &BTreeSet<u8>) -> 
 }
 
 /// Once per presented frame: the complete set for the engine turn (nothing under the off switch).
-pub fn feed(unit_states: &[((u8, u32), Vec<u8>)]) {
+pub fn feed(unit_states: &[((u8, u32), Vec<u16>)]) {
     let pairs = installed().filter(|_| on()).map(|turn| turn_pairs(unit_states, turn)).unwrap_or_default();
     d2r_render::map_particles::aura_turn::set_aura_states(pairs);
 }
