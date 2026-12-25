@@ -90,13 +90,15 @@ fn wire_state_overlays_classic_rule_on_authored_rows() {
 #[test]
 fn a_repurposed_state_number_follows_its_row() {
     let row = |name: &str| {
-        let table = d2r_audio::tables::Tsv::parse(&format!("state\t*ID\tcastoverlay\toverlay1\tremoverlay\tnooverlays\n{name}\t14\tflash\tring\tpoof\t1\n").as_bytes());
-        OverlayColumns::read(&table, &table.rows[0])
+        let table = d2r_audio::tables::Tsv::parse(format!("state\tcastoverlay\toverlay1\tremoverlay\tnooverlays\n{name}\tflash\tring\tpoof\t1\n").as_bytes());
+        OverlayColumns::read(&table, 14, &table.rows[0])
     };
     let unit = (0u8, 1u32);
     assert!(!row("bonearmor").repurposed);
     let own = row("modstate");
     assert!(own.repurposed);
+    assert!(own_state_function(14, Some(&row("bonearmor"))) && own_state_function(14, None));
+    assert!(!own_state_function(14, Some(&own)), "its loop waits for its cast like any other state");
     assert_eq!(on_set(unit, 14, &own, false), None, "its own nooverlays applies");
     let shown = OverlayColumns { no_overlays: false, ..own };
     assert_eq!(on_set_for_rules(unit, 14, &shown, false, None, true),

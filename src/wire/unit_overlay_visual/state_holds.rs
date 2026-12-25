@@ -139,11 +139,15 @@ pub fn cast_duration_ms(cast: &OverlayRef) -> Option<u64> {
     ms
 }
 
+fn installed_columns(state: u8) -> Option<&'static crate::wire::state_overlays::OverlayColumns> {
+    Some(&crate::wire::state_cues::StateRows::installed()?.row(state)?.overlay)
+}
+
 /// The cast length of a `Set` cue under [`on`] (`None` for every other cue).
 pub fn cue_cast_ms(cue: &StateOverlayCue) -> Option<u64> {
     match cue {
         StateOverlayCue::Set { cast: Some(cast), state, .. }
-            if on() && !crate::wire::state_overlays::own_state_function(*state) =>
+            if on() && !crate::wire::state_overlays::own_state_function(*state, installed_columns(*state)) =>
         {
             cast_duration_ms(cast)
         }
