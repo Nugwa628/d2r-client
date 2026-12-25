@@ -107,6 +107,8 @@ pub fn apply_alt_enter_toggle(
         .and_then(|s| s.get(disp_opts::ids::FULLSCREEN_STYLE).as_str().map(str::to_owned))
         .unwrap_or_else(|| "borderless".into());
     let next = current.toggled(&preferred_style);
+    #[cfg(d2r_world_host)]
+    d2r_render::world_host::frame_end::wait();
     window.set_fullscreen(winit_fullscreen(next, Some(window)));
     if let Ok(mut s) = settings.write()
         && let Err(e) = disp_opts::save_window_mode(&mut s, next)

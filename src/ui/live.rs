@@ -397,6 +397,8 @@ impl Live {
         if self.window != Some(mode) {
             let style_changed = self.window.is_some_and(|prev| prev.is_fullscreen() && want_fs && prev != mode);
             if live_ok && (shown != want_fs || style_changed) {
+                #[cfg(d2r_world_host)]
+                d2r_render::world_host::frame_end::wait();
                 window.set_fullscreen(crate::display::winit_fullscreen(mode, Some(window)));
                 println!("d2r-client options: Display Mode {:?} (live)", mode);
             } else if shown != want_fs {
