@@ -231,6 +231,8 @@ pub(super) use d2r_client_core::presentation::window::window_core::{configured_o
 use d2r_client_core::presentation::window::window_core::{new_ui_instance, open_ui_backend, take_prewarmed_ui_instance};
 pub(crate) mod hand; // The unattended mouse hand of the connected movement test (`hand` note)
 pub(crate) use move_input::{GroundLeg, GroundRouteOffer, GroundWriteResult};
+#[cfg(d2r_world_host)]
+pub(crate) mod late_end;
 mod trace; // Redraw split for the present trace, measurement exit (timing only)
 #[cfg(d2r_world_host)]
 pub(super) mod attached;
@@ -912,6 +914,8 @@ impl Gfx {
     /// The exit's teardown, timed (`crate::exit`): the world (host, scene, producers) first, then the
     /// UI renderer, the surface, the queue and device, and the window last.
     fn release(self) {
+        #[cfg(d2r_world_host)]
+        d2r_render::world_host::frame_end::wait();
         let Gfx { window, window_state: _, surface, device, queue, config, renderer, device_epoch: _, #[cfg(feature = "world")] world } = self;
         #[cfg(feature = "world")]
         {
@@ -4946,6 +4950,8 @@ impl App {
             self.surface_occluded = false;
             trace::mark(trace::Mark::Acquired);
         }
+        #[cfg(d2r_world_host)]
+        let t_input = Instant::now();
         ui.begin_input_frame(&self.config);
         let (w, h) = (g.config.width, g.config.height);
         let frame_ui_mode = ui.effective_ui_mode([w, h]);
@@ -5091,6 +5097,8 @@ impl App {
                 super::world_view::frame_cursor(ui.cursor, [win_sz.width, win_sz.height], [w, h])
             });
             let t_perf_world0 = perf_on.then(Instant::now);
+            #[cfg(d2r_world_host)]
+            g.allow_late_end(late_end::on() && !legacy_opts.active && ui.overlay.screen != Screen::Bestiary && !ui.ui.rec.busy());
             let world = g.world_frame(
                 ui.snapshot.world_identity,
                 &ui.snapshot.object_input,
@@ -5271,6 +5279,10 @@ impl App {
         // its status with the view's reply before either UI pass uses the list.
         #[cfg(feature = "world")]
         {
+            #[cfg(d2r_world_host)]
+            if ui.overlay.screen == Screen::Bestiary || ui.ui.rec.busy() {
+                g.settle_end();
+            }
             let status = d2r_bestiary_view::ui::PreviewStatus::from_page(&ui.overlay);
             g.bestiary_frame(&mut ui.overlay);
             if status != d2r_bestiary_view::ui::PreviewStatus::from_page(&ui.overlay)
@@ -5360,15 +5372,38 @@ impl App {
         #[cfg(feature = "world")]
         world_host::record_ui(&g.device, &mut encoder, &frame.texture); // `-ui` script frames
         ui.ui.hud.timing.end(Instant::now()); // The HUD's CPU time up to the submit
-        let _ui_submit = g.queue.submit([encoder.finish()]);
+        #[cfg(d2r_world_host)]
+        let late = g.end_open();
+        #[cfg(not(d2r_world_host))]
+        let late = false;
+        let mut encoder = Some(encoder);
+        let _ui_submit = (!late).then(|| g.queue.submit(encoder.take().map(|e| e.finish())));
         #[cfg(feature = "world")]
-        world_host::finish_ui();
+        if !late {
+            world_host::finish_ui();
+        }
         trace::mark(trace::Mark::Submitted);
         let t_ui_gpu = ui_frame_trace_now();
         let t_perf_ui_end = perf_on.then(Instant::now);
         let peer_extent_matches = [frame.texture.width(), frame.texture.height()] == [w, h];
         crate::display::pre_present_notify(&g.window, focus::window_focused(&g.window));
-        g.queue.present(frame);
+        if let Some(encoder) = encoder {
+            #[cfg(d2r_world_host)]
+            {
+                g.hand_over(encoder, move |queue| {
+                    queue.present(frame);
+                    late_end::presented(t_input);
+                });
+                if world_host::dump_pending() {
+                    g.settle_end();
+                    world_host::finish_ui();
+                }
+            }
+        } else {
+            g.queue.present(frame);
+            #[cfg(d2r_world_host)]
+            late_end::presented(t_input);
+        }
         let t_present = ui_frame_trace_now();
         if perf_on && d2r_client_core::diag::perf_log::is_enabled() {
             let now = Instant::now();
@@ -5389,6 +5424,8 @@ impl App {
                 world_ms,
                 ui_ms,
                 pres_ms,
+                #[cfg(d2r_world_host)]
+                input_ms: late_end::latency_ms(),
                 world_drawn,
                 monsters: perf_mon_count,
                 missiles: None,
@@ -12400,6 +12437,8 @@ impl App {
                     AuditAction::ToggleFullscreen => {
                         if let Some(g) = self.gfx.as_ref() {
                             let next_fs = g.window.fullscreen().is_none();
+                            #[cfg(d2r_world_host)]
+                            d2r_render::world_host::frame_end::wait();
                             g.window.set_fullscreen(next_fs.then_some(winit::window::Fullscreen::Borderless(None)));
                             let monitor = g.window.current_monitor().map(|m| m.size());
                             eprintln!(
@@ -15157,6 +15196,8 @@ impl App {
     }
 
     fn release_ui_gpu(&mut self) {
+        #[cfg(d2r_world_host)]
+        d2r_render::world_host::frame_end::wait();
         #[cfg(feature = "world")]
         if let Some(gfx) = &mut self.gfx { gfx.clear_ground_sample(); }
         if let Some(ui) = self.ui.as_mut() {
@@ -15200,6 +15241,10 @@ impl ApplicationHandler<Wake> for App {
         #[cfg(feature = "world")]
         if self.gfx.as_ref().is_none_or(|g| g.window.id() != _id) && let Some(ui) = &mut self.ui {
             ui.fury_display = None;
+        }
+        #[cfg(d2r_world_host)]
+        if !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) {
+            d2r_render::world_host::frame_end::wait();
         }
         self.dispatch_window_event(event);
         if self.stop_intent.is_some() {
@@ -15700,6 +15745,8 @@ struct PerfFrameSample {
     world_ms: f32,
     ui_ms: f32,
     pres_ms: f32,
+    /// Input to present of the frame presented last.
+    input_ms: f32,
     world_drawn: bool,
     has_world_telemetry: bool,
     t_stream_us: u32,
@@ -15745,6 +15792,7 @@ struct PerfWindow {
     world_drawn_frames: u64,
     ui_ms_sum: f64,
     pres_ms_sum: f64,
+    input_ms_sum: f64,
     telemetry_frames: u64,
     t_stream_us_sum: u64,
     t_stage_us_sum: u64,
@@ -15800,6 +15848,7 @@ impl PerfWindow {
             world_drawn_frames: 0,
             ui_ms_sum: 0.0,
             pres_ms_sum: 0.0,
+            input_ms_sum: 0.0,
             telemetry_frames: 0,
             t_stream_us_sum: 0,
             t_stage_us_sum: 0,
@@ -15861,6 +15910,7 @@ impl PerfWindow {
         self.world_drawn_frames = 0;
         self.ui_ms_sum = 0.0;
         self.pres_ms_sum = 0.0;
+        self.input_ms_sum = 0.0;
         self.telemetry_frames = 0;
         self.t_stream_us_sum = 0;
         self.t_stage_us_sum = 0;
@@ -15940,6 +15990,7 @@ impl PerfWindow {
         }
         self.ui_ms_sum += f64::from(sample.ui_ms);
         self.pres_ms_sum += f64::from(sample.pres_ms);
+        self.input_ms_sum += f64::from(sample.input_ms);
         if sample.has_world_telemetry {
             self.telemetry_frames += 1;
             self.t_stream_us_sum += u64::from(sample.t_stream_us);
@@ -16036,7 +16087,7 @@ impl PerfWindow {
         } else {
             line.push_str(" (st=- sg=- en=- sb=-)");
         }
-        let _ = write!(line, " ui={:.2} pres={:.2}", s.ui_ms, s.pres_ms);
+        let _ = write!(line, " ui={:.2} pres={:.2} input={:.2}", s.ui_ms, s.pres_ms, s.input_ms);
         match s.gpu_us {
             Some(us) => {
                 let _ = write!(line, " gpu={:.2}", f64::from(us) / 1000.0);
@@ -16101,6 +16152,7 @@ impl PerfWindow {
         } else {
             line.push_str(" gpu=-");
         }
+        let _ = write!(line, " input={:.2}", self.input_ms_sum / n);
         let _ = write!(line, " mon={}", self.monsters_last);
         match self.missiles_last {
             Some(m) => {
@@ -22504,6 +22556,7 @@ mod controls_keybinds_tests {
                 world_ms: 2.5,
                 ui_ms: 0.75,
                 pres_ms: 0.10,
+                input_ms: 9.0,
                 world_drawn: true,
                 has_world_telemetry: true,
                 t_stream_us: 200,

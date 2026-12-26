@@ -99,7 +99,7 @@ mod frame_dump;
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/presentation/window/world_host/_hook_world_host.rs"));
 /// The first reveal of an opened world on a complete frame.
 mod reveal;
-pub(super) use frame_dump::{ask as ask_frame_dump, finish_ui, record_ui}; // Hover frames with the UI
+pub(super) use frame_dump::{ask as ask_frame_dump, dump_pending, finish_ui, record_ui}; // Hover frames with the UI
 /// The Bestiary render view on this world's scene.
 pub(super) mod bestiary;
 #[cfg(test)]
@@ -2013,6 +2013,7 @@ impl App {
         let Some(Gfx { window, surface, device, queue, renderer, world, device_epoch: _surface_epoch, .. }) = self.gfx.take() else {
             return Ok(false);
         };
+        d2r_render::world_host::frame_end::wait();
         // The window's swap chain, UI renderer and device handles go before the host releases its device.
         if let Some(ui) = self.ui.as_mut() {
             ui.ui.hud.release_device_pass(); // The HUD pass holds objects of the world's device
@@ -2365,6 +2366,32 @@ impl Gfx {
 
     pub(super) fn player_busy(&self) -> bool {
         matches!(&self.world, WorldSlot::Open(world) if world.host.player_busy())
+    }
+
+    /// Lets the next world frame end on the submit thread.
+    pub(super) fn allow_late_end(&mut self, allowed: bool) {
+        if let WorldSlot::Open(world) = &mut self.world {
+            world.host.allow_late_end(allowed);
+        }
+    }
+    pub(super) fn end_open(&self) -> bool {
+        matches!(&self.world, WorldSlot::Open(world) if world.host.end_open())
+    }
+    /// Submits the open world frame, then `ui`, then runs `after` on the submit thread; a failure shows in the next world frame.
+    pub(super) fn hand_over(&mut self, ui: wgpu::CommandEncoder, after: impl FnOnce(&wgpu::Queue) + Send + 'static) {
+        if let WorldSlot::Open(world) = &mut self.world
+            && let Err(e) = world.host.hand_over(ui, Box::new(after))
+        {
+            eprintln!("d2r-client world: {e}");
+        }
+    }
+    /// Waits until the last world frame is submitted and presented; a failure shows in the next world frame.
+    pub(super) fn settle_end(&mut self) {
+        if let WorldSlot::Open(world) = &mut self.world
+            && let Err(e) = world.host.settle_end()
+        {
+            eprintln!("d2r-client world: {e}");
+        }
     }
 
     pub(super) fn has_open_world(&self) -> bool {
@@ -3127,7 +3154,9 @@ impl Gfx {
             frame_dump::record(device, encoder, texture); // Cast script frames
         }, overlays_active.then_some(&mut update), warcry, overlays_active.then_some(&mut travel));
         drop(world_frame_span);
-        frame_dump::finish();
+        if !world.host.end_open() {
+            frame_dump::finish();
+        }
         let frame = match result {
             Ok(frame) => frame,
             Err(e) => {

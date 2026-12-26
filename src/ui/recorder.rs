@@ -245,6 +245,10 @@ impl Rec {
         true
     }
 
+    /// Whether a recording runs or starts with the next frame.
+    pub fn busy(&self) -> bool {
+        self.pending || self.recording()
+    }
     /// Whether a recording runs.
     pub fn recording(&self) -> bool {
         #[cfg(feature = "map-record")]

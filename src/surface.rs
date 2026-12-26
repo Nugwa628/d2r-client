@@ -20,6 +20,8 @@ pub fn extent_valid(width: u32, height: u32) -> bool {
 /// Configures `surface`; true when the configuration is in place. A failure for any other reason reaches the
 /// device's error handler as before. Skips configuration safely when the extent is `0x0` (minimized).
 pub fn configure(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> bool {
+    #[cfg(d2r_world_host)]
+    d2r_render::world_host::frame_end::wait();
     if !extent_valid(config.width, config.height) {
         return false;
     }
@@ -162,6 +164,8 @@ pub fn acquire_fast(
     device: &wgpu::Device,
     scoped: bool,
 ) -> (wgpu::CurrentSurfaceTexture, Option<String>) {
+    #[cfg(d2r_world_host)]
+    d2r_render::world_host::frame_end::wait();
     if !scoped || !recover_on() {
         return (surface.get_current_texture(), None);
     }
@@ -222,6 +226,8 @@ pub(crate) fn frame_latency_for(env: Option<&str>, default: u32) -> u32 {
 /// One scoped configuration (no retry budget: the recovery loop below paces the tries, so a sleeping
 /// display never holds the event loop). `Err` carries the wgpu error text.
 pub fn configure_once(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Result<(), String> {
+    #[cfg(d2r_world_host)]
+    d2r_render::world_host::frame_end::wait();
     if !extent_valid(config.width, config.height) {
         return Err("surface extent is zero (minimized)".into());
     }
