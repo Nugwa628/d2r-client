@@ -247,7 +247,11 @@ impl Rec {
 
     /// Whether a recording runs or starts with the next frame.
     pub fn busy(&self) -> bool {
-        self.pending || self.recording()
+        self.recording() || available() && (self.pending || SCRIPT_TOGGLE.load(std::sync::atomic::Ordering::Relaxed) || self.start_due())
+    }
+    /// [`AT_START_ENV`] asks for a recording that has not started yet.
+    fn start_due(&self) -> bool {
+        !self.started_at_start && std::env::var(AT_START_ENV).is_ok_and(|v| v.trim() == "1")
     }
     /// Whether a recording runs.
     pub fn recording(&self) -> bool {
@@ -285,7 +289,7 @@ impl Rec {
         if !available() {
             return;
         }
-        if !self.started_at_start && std::env::var(AT_START_ENV).is_ok_and(|v| v.trim() == "1") {
+        if self.start_due() {
             self.started_at_start = true;
             toggle = !self.recording();
         }
