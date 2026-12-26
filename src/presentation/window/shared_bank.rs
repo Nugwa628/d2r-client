@@ -185,6 +185,9 @@ impl Target {
     }
 
     pub(super) fn deposit_all(self, snapshot: &Snapshot) -> Option<Action> {
+        if !snapshot.shared_bank.as_deref().is_some_and(|b| b.advanced_enabled) {
+            return None;
+        }
         self.wrap(snapshot, Request::DepositAll)
     }
 
@@ -259,13 +262,18 @@ impl Target {
             };
             let from = bag_slot(snapshot, x, y)?;
             let personal_grid = ctrl && shift && self.view == (PERSONAL, 0);
-            let is_cube = item
-                .hover
-                .base_code
-                .as_deref()
-                .is_some_and(|code| code.trim().eq_ignore_ascii_case("box"));
-            let material = item.hover.base_code.as_deref().is_some_and(|code| tabs.has_material_slot(code));
-            if ((!ctrl && shift) || (material && !personal_grid)) && !is_cube {
+            let advanced_enabled = snapshot.shared_bank.as_deref().is_some_and(|b| b.advanced_enabled);
+            let code = item.hover.base_code.as_deref();
+            let is_cube = code.is_some_and(|code| code.trim().eq_ignore_ascii_case("box"));
+            let material = advanced_enabled && code.is_some_and(|code| tabs.has_material_slot(code));
+            let slot_full = code.is_some_and(|code| tabs.slot_count(code) >= u32::from(d2_save::stash::MATERIAL_LIMIT));
+            if !ctrl && shift && !advanced_enabled {
+                return None;
+            }
+            if ((!ctrl && shift)
+                || (material && !personal_grid && !(slot_full && self.grid(snapshot).is_some())))
+                && !is_cube
+            {
                 return self.wrap(
                     snapshot,
                     Request::Deposit { from },
@@ -289,7 +297,7 @@ impl Target {
             if column >= 10 || row >= 10 {
                 return None;
             }
-            if shift && self.tab()? == Tab::Personal {
+            if shift && self.tab()? == Tab::Personal && snapshot.shared_bank.as_deref().is_some_and(|b| b.advanced_enabled) {
                 return self.wrap(
                     snapshot,
                     Request::Deposit {
@@ -405,6 +413,7 @@ mod tests {
         let snapshot = Snapshot {
             stash: Some(grid.into()),
             shared_negotiated: true,
+            stash_advanced: true,
             shared_bank: Some(bank.into()),
             inventory: Some(
                 InventoryView {
@@ -992,5 +1001,88 @@ mod tests {
             let target = Target::current(&snapshot, &panel).unwrap();
             assert_eq!(target.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), expected(Request::Deposit { from }));
         }
+    }
+
+    #[test]
+    fn without_advanced_tabs_ctrl_moves_materials_to_visible_grid_and_blocks_deposit() {
+        let (mut snapshot, mut panel) = seven_tab_fixture();
+        snapshot.stash_bag_rows = true;
+        snapshot.stash_advanced = false;
+        Arc::make_mut(snapshot.shared_bank.as_mut().unwrap()).advanced_enabled = false;
+        panel.tabs.set_caps(StashCaps { shared_pages: 2, advanced: None, shared_gold: None, cube: false });
+        assert!(panel.tabs.select(SHARED));
+        panel.tabs.set_page(1);
+        Arc::make_mut(snapshot.inventory.as_mut().unwrap()).size = [10, 6];
+        let bag = &mut Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0];
+        bag.location = Location::Bag { column: 1, row: 5 };
+        let from = Slot { tab: Tab::Backpack, x: 1, y: 5 };
+        let to_shared = Slot { tab: Tab::Shared(1), x: 0, y: 0 };
+        let to_personal = Slot { tab: Tab::Personal, x: 0, y: 0 };
+
+        for code in ["r01", "gcv", "rvs", "!@b", "a0+", "m01"] {
+            Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0].hover.base_code = Some(code.into());
+            assert!(panel.tabs.select(SHARED));
+            panel.tabs.set_page(1);
+            let shared = Target::current(&snapshot, &panel).unwrap();
+            assert_eq!(
+                shared.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false),
+                expected(Request::Move { from, to: to_shared, count: 0 }),
+                "code {code} on shared page without advanced tabs"
+            );
+            assert_eq!(shared.shortcut(&snapshot, &panel.tabs, Some(3), None, false, true), None);
+            assert_eq!(shared.deposit_all(&snapshot), None);
+
+            assert!(panel.tabs.select(PERSONAL));
+            let personal = Target::current(&snapshot, &panel).unwrap();
+            assert_eq!(
+                personal.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false),
+                expected(Request::Move { from, to: to_personal, count: 0 }),
+                "code {code} on personal page without advanced tabs"
+            );
+            assert_eq!(
+                personal.shortcut(&snapshot, &panel.tabs, None, Some(1), false, true),
+                expected(Request::Move {
+                    from: Slot { tab: Tab::Personal, x: 9, y: 9 },
+                    to: Slot { tab: Tab::Backpack, x: 0, y: 0 },
+                    count: 0,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn full_material_slot_falls_back_to_visible_grid_on_ctrl_and_keeps_deposit_on_advanced_tab() {
+        use d2r_ui::stash_tabs::AdvancedCount;
+        let (mut snapshot, mut panel) = seven_tab_fixture();
+        panel.tabs.set_caps(StashCaps {
+            shared_pages: 2,
+            advanced: Some(vec![
+                AdvancedCount { code: "r01".into(), icon: None, count: 99 },
+                AdvancedCount { code: "gcv".into(), icon: None, count: 98 },
+            ]),
+            shared_gold: None,
+            cube: false,
+        });
+        let from = Slot { tab: Tab::Backpack, x: 0, y: 0 };
+
+        // Slot at 98 still deposits directly into the material slot.
+        Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0].hover.base_code = Some("gcv".into());
+        assert!(panel.tabs.select(SHARED));
+        panel.tabs.set_page(1);
+        let shared = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(shared.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), expected(Request::Deposit { from }));
+
+        // Slot at 99 falls back to the active grid on Ctrl+click, while Shift+click still sends Deposit.
+        Arc::make_mut(snapshot.inventory.as_mut().unwrap()).items[0].hover.base_code = Some("r01".into());
+        assert_eq!(
+            shared.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false),
+            expected(Request::Move { from, to: Slot { tab: Tab::Shared(1), x: 0, y: 0 }, count: 0 })
+        );
+        assert_eq!(shared.shortcut(&snapshot, &panel.tabs, Some(3), None, false, true), expected(Request::Deposit { from }));
+
+        // On an advanced tab there is no grid to fall back to, so Deposit is still sent (server refuses at 99).
+        assert!(panel.tabs.select(4));
+        let runes = Target::current(&snapshot, &panel).unwrap();
+        assert_eq!(runes.shortcut(&snapshot, &panel.tabs, Some(3), None, true, false), expected(Request::Deposit { from }));
     }
 }

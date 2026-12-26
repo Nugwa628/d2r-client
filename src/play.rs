@@ -10577,8 +10577,16 @@ impl PlayNetwork {
                 #[cfg(not(d2r_world_host))]
                 let chronicle = None;
                 #[cfg(d2r_world_host)]
+                let shared_advanced = shared_negotiated && shared_session::advanced_enabled();
+                #[cfg(not(d2r_world_host))]
+                let shared_advanced = false;
+                #[cfg(d2r_world_host)]
                 let shared_bank = if stash.is_some() && shared_negotiated {
-                    net.stash_views.publish_shared(shared_session::current(), &mut net.world.items, shared_projection::project)
+                    net.stash_views.publish_shared(shared_session::current(), &mut net.world.items, |generation, bytes, pending, limits, items| {
+                        let mut bank = shared_projection::project(generation, bytes, pending, limits, items)?;
+                        bank.advanced_enabled = shared_advanced;
+                        Ok(bank)
+                    })
                 } else {
                     None
                 };
@@ -10838,6 +10846,7 @@ impl PlayNetwork {
                         stash,
                         shared_negotiated,
                         stash_bag_rows: net.session.mod_manifest().is_some_and(d2_gs::d2r::ModManifest::offers_bag_rows),
+                        stash_advanced: shared_advanced,
                         shared_bank,
                         extra_pages,
                         chronicle,

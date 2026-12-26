@@ -153,6 +153,7 @@ fn project_with(
     Ok(SharedBank {
         generation,
         pending,
+        advanced_enabled: true,
         pages,
         materials,
         cube,

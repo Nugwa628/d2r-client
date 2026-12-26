@@ -330,6 +330,7 @@ pub(in crate::presentation::window) fn send_to_stash(
             .find(|item| item.id == request.item && matches!(item.location, Location::Bag { .. }))
     });
     if snapshot.shared_negotiated
+        && snapshot.stash_advanced
         && tabs.selected_named().is_none()
         && let Some(item) = bag_item
         && item.hover.base_code.as_deref().is_some_and(|code| tabs.layout_has_material_slot(code))

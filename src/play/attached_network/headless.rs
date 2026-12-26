@@ -18,7 +18,7 @@ impl HeadlessGame {
         let mut slot = Slot::default();
         slot.start(ID, ticket, || {}, |ticket, control| {
             let mut report = WorkerReport { attempts: 0, startup_sent: false, cleanup: Cleanup::Complete };
-            let outcome = run_attached(ticket, None, control, false, &mut report);
+            let outcome = run_attached(ticket, None, None, control, false, &mut report);
             (outcome, report)
         })
         .expect("start the network worker");
