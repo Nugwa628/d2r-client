@@ -906,6 +906,10 @@ pub(super) struct DeferredAcquire {
     pub(super) deferred_ran: bool,
 }
 
+fn frame_end_failed(e: String) -> super::PresentationError {
+    super::PresentationError(format!("The game world stopped drawing: {e}. The crash report names the cause."))
+}
+
 impl DeferredAcquire {
     pub(super) fn new(scoped: bool) -> Self {
         Self { scoped, frame: None, failed: None, t_pre_acq: None, t_acq: None, acq_duration: None, deferred_ran: false }
@@ -925,6 +929,11 @@ impl DeferredAcquire {
         if self.frame.is_none() && self.failed.is_none() {
             let t0 = d2r_client_core::diag::perf_log::is_enabled().then(std::time::Instant::now);
             self.t_pre_acq = super::ui_frame_trace_now();
+            #[cfg(feature = "frame-end-faults")]
+            if let Some(failure) = super::late_end::faults::acquire() {
+                self.failed = Some((failure, None));
+                return None;
+            }
             let (acquired, err) = crate::surface::acquire_fast(surface, device, self.scoped);
             self.t_acq = super::ui_frame_trace_now();
             if let Some(t0) = t0 {
@@ -2377,21 +2386,15 @@ impl Gfx {
     pub(super) fn end_open(&self) -> bool {
         matches!(&self.world, WorldSlot::Open(world) if world.host.end_open())
     }
-    /// Submits the open world frame, then `ui`, then runs `after` on the submit thread; a failure shows in the next world frame.
-    pub(super) fn hand_over(&mut self, ui: wgpu::CommandEncoder, after: impl FnOnce(&wgpu::Queue) + Send + 'static) {
-        if let WorldSlot::Open(world) = &mut self.world
-            && let Err(e) = world.host.hand_over(ui, Box::new(after))
-        {
-            eprintln!("d2r-client world: {e}");
-        }
+    /// Submits the open world frame, then `ui`, then runs `after` on the submit thread.
+    pub(super) fn hand_over(&mut self, ui: wgpu::CommandEncoder, after: impl FnOnce(&wgpu::Queue) + Send + 'static) -> Result<(), super::PresentationError> {
+        let WorldSlot::Open(world) = &mut self.world else { return Ok(()) };
+        world.host.hand_over(ui, Box::new(after)).map_err(frame_end_failed)
     }
-    /// Waits until the last world frame is submitted and presented; a failure shows in the next world frame.
-    pub(super) fn settle_end(&mut self) {
-        if let WorldSlot::Open(world) = &mut self.world
-            && let Err(e) = world.host.settle_end()
-        {
-            eprintln!("d2r-client world: {e}");
-        }
+    /// Waits until the last world frame is submitted and presented. An error is final: this world draws no more frames.
+    pub(super) fn settle_end(&mut self) -> Result<(), super::PresentationError> {
+        let WorldSlot::Open(world) = &mut self.world else { return Ok(()) };
+        world.host.settle_end().map_err(frame_end_failed)
     }
 
     pub(super) fn has_open_world(&self) -> bool {

@@ -334,6 +334,9 @@ fn compiled_features() -> String {
     if cfg!(feature = "wire-raw-send") {
         list.push("wire-raw-send");
     }
+    if cfg!(feature = "frame-end-faults") {
+        list.push("frame-end-faults");
+    }
     if list.is_empty() {
         "none".to_owned()
     } else {

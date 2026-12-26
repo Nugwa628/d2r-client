@@ -5141,6 +5141,11 @@ impl App {
             if deferred_acquire.frame.is_none() && deferred_acquire.failed.is_none() {
                 let _ = deferred_acquire.acquire(&g.surface, &g.device);
             }
+            // From here a world frame is open and gets handed over below, or nothing of an earlier one is left.
+            #[cfg(d2r_world_host)]
+            if deferred_acquire.failed.is_some() || !g.end_open() {
+                g.settle_end()?;
+            }
             if let Some((failed, acquire_error)) = deferred_acquire.failed.take() {
                 return handle_acquire_failure(
                     failed, acquire_error, input_ready, g, ui, &self.config,
@@ -5281,7 +5286,7 @@ impl App {
         {
             #[cfg(d2r_world_host)]
             if ui.overlay.screen == Screen::Bestiary || ui.ui.rec.busy() {
-                g.settle_end();
+                g.settle_end()?;
             }
             let status = d2r_bestiary_view::ui::PreviewStatus::from_page(&ui.overlay);
             g.bestiary_frame(&mut ui.overlay);
@@ -5391,11 +5396,13 @@ impl App {
             #[cfg(d2r_world_host)]
             {
                 g.hand_over(encoder, move |queue| {
+                    #[cfg(feature = "frame-end-faults")]
+                    late_end::faults::submit();
                     queue.present(frame);
                     late_end::presented(t_input);
-                });
+                })?;
                 if world_host::dump_pending() {
-                    g.settle_end();
+                    g.settle_end()?;
                     world_host::finish_ui();
                 }
             }
@@ -14043,6 +14050,10 @@ impl App {
     }
 
     fn dispatch_window_event(&mut self, event: WindowEvent) {
+        #[cfg(d2r_world_host)]
+        if !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) {
+            d2r_render::world_host::frame_end::wait();
+        }
         #[cfg(feature = "world")]
         if let Some(ui) = &mut self.ui && ui.fury_display.is_some()
             && (self.shared.ended() || self.occluded || self.surface_occluded || self.stop_intent.is_some()
@@ -15241,10 +15252,6 @@ impl ApplicationHandler<Wake> for App {
         #[cfg(feature = "world")]
         if self.gfx.as_ref().is_none_or(|g| g.window.id() != _id) && let Some(ui) = &mut self.ui {
             ui.fury_display = None;
-        }
-        #[cfg(d2r_world_host)]
-        if !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) {
-            d2r_render::world_host::frame_end::wait();
         }
         self.dispatch_window_event(event);
         if self.stop_intent.is_some() {
