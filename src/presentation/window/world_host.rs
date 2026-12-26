@@ -1954,6 +1954,12 @@ impl App {
             Ok(host) => host,
             Err(e) => {
                 eprintln!("d2r-client world: not opened: {e}");
+                if !d2r_assets::stop::requested() {
+                    d2r_client_core::diag::write_crash_report(Some("world"), &format!("the game world did not open: {e}"), None, false);
+                    if self.loading_actions.is_none() {
+                        crate::loadscreen::world_failed(&e);
+                    }
+                }
                 g.world = WorldSlot::Failed(identity, object_input);
                 if self.loading_actions.is_some() {
                     return Err(PresentationError(e));

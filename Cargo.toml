@@ -117,7 +117,7 @@ world = ["dep:serde", "dep:d2r-render", "dep:png", "dep:d2r-bestiary-view", "d2r
 # decoder, the server direction. Never in a release build (release_gate.py / the VPS gate do not enable it).
 wire-raw-send = ["d2-gs/server"]
 # Failures of the frame end on request (`presentation/window/late_end.rs`). Never in a release build.
-frame-end-faults = ["world"]
+frame-end-faults = ["world", "d2r-render/compute-setup-faults"]
 # client UI: the viewer's recorder (`ui::recorder`, K), part of the world host build; it needs d2r-render's capture.
 map-record = ["dep:d2r-render", "dep:bytemuck", "d2r-render/map-record"]
 
