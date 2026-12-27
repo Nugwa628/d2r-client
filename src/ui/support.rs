@@ -23,7 +23,12 @@ pub const CLIENT: Host = Host {
     option,
     command,
     // the client's own Controls document and defaults (`skill_keys` module note)
-    keys: Some(d2r_ui::options::HostKeys { doc: super::skill_keys::DOC, defaults: super::skill_keys::client_defaults }),
+    keys: Some(d2r_ui::options::HostKeys {
+        doc: super::skill_keys::DOC,
+        defaults: super::skill_keys::client_defaults,
+        revision: super::skill_keys::DEFAULTS_REVISION,
+        previous: super::skill_keys::previous_defaults,
+    }),
 };
 
 /// Every option row id the viewer's options window lists (store ids and the window's `valueOf` rows).
@@ -201,13 +206,31 @@ pub fn option(id: &str) -> Support {
 
 /// What the client does with the viewer's Controls command `id` (`d2r_ui::bindings::COMMANDS`).
 pub fn command(id: &str) -> Support {
+    command_with(id, super::switch_on(super::skill_keys::ENV))
+}
+
+/// [`command`] with the key file switch (`D2R_CLIENT_SKILL_KEYS`) given, so a test needs no environment.
+pub(super) fn command_with(id: &str, skill_keys_on: bool) -> Support {
     match id {
         "hud" if !super::switch_on(super::HUD_ENV) => NotYet("switched off (D2R_CLIENT_HUD=0)"),
         "hud" => Applies,
         "loot_filter" | "show_items_unfiltered" => Applies,
+        // zoom and automap also read their row directly (menu.rs), so they keep working under the switch
+        id if id != "zoom" && id != "automap" && super::skill_keys::target_id_of(id).is_some() && !skill_keys_on => {
+            NotApplicable("the client binds it through the game key file (D2R_CLIENT_SKILL_KEYS=0)")
+        }
+        "character" | "inventory" | "quest_log" | "skill_tree" | "skill_pick" | "clear_screen" | "chat" | "run" | "run_lock"
+        | "stand_still" | "force_move" | "show_items" => Applies,
+        id if id.starts_with("say") => Applies,
+        "message_log" if std::env::var_os("D2R_MESSAGE_LOG_TOGGLE").is_some_and(|v| v == "0") => NotYet("switched off (D2R_MESSAGE_LOG_TOGGLE=0)"),
+        "message_log" => Applies,
+        "fly_forward" | "fly_back" | "fly_left" | "fly_right" => Applies, // Move Up / Down / Left / Right (key file ids 63-66)
+        "minimap" if !super::automap::minimap_v_on() => NotYet("switched off (D2R_AUTOMAP_MINIMAP_V=0)"),
+        "minimap" => automap_row(),
+        "toggle_renderer" => live_row(true),
         "skill_prev" | "skill_next" if !super::switch_on(super::skill_cycle::ENV) => NotYet("switched off (D2R_CLIENT_SKILL_CYCLE=0)"),
         "skill_prev" | "skill_next" => Applies,
-        id if (id.starts_with("skill") || id == "weapons") && !super::switch_on(super::skill_keys::ENV) => {
+        id if (id.starts_with("skill") || id == "weapons") && !skill_keys_on => {
             NotApplicable("the client binds it through the game key file (D2R_CLIENT_SKILL_KEYS=0)")
         }
         id if id.starts_with("skill") || id == "weapons" => Applies,
@@ -220,7 +243,6 @@ pub fn command(id: &str) -> Support {
         "nr" | "nr_preset" | "nr_preset_prev" | "nr_style" | "nr_style_prev" => NotYet("the client world host runs no DLSS NR pass"),
         "zoom" => live_row(true),
         "zoom_in" | "zoom_out" | "view" => NotYet("the client camera keeps the game framing (no free zoom)"),
-        "fly_forward" | "fly_back" | "fly_left" | "fly_right" => NotApplicable("the client walks by the mouse; it has no free fly camera"),
         id if id.starts_with("fly") || id == "camera_reset" => NotApplicable("the client has no free fly camera"),
         "spawn_mode" | "spawn_density" => NotApplicable("the server spawns the monsters"),
         "reset" => NotApplicable("a viewer test key"),

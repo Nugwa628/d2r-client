@@ -65,8 +65,8 @@ pub enum MapKey {
     Layout,
 }
 
-/// Standard `V` (`0x56`, retail `CfgToggleminimap`) cycles Corner Minimap layout
-/// (`Full Screen -> Mini Map Left -> Mini Map Right -> Full Screen`) when unclaimed by game bindings.
+/// The client's `minimap` Controls row (default `V`, retail `CfgToggleminimap`) cycles Corner Minimap layout
+/// (`Full Screen -> Mini Map Left -> Mini Map Right -> Full Screen`).
 /// `D2R_AUTOMAP_MINIMAP_V=0` disables.
 pub fn minimap_v_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -74,13 +74,13 @@ pub fn minimap_v_on() -> bool {
 }
 
 /// The automap key of `input`: the Controls rows, else the game key AutoMap (`auto_map` = its inputs),
-/// else unclaimed plain `V` (`0x56`) for Corner Minimap layout toggle (`D2R_AUTOMAP_MINIMAP_V`).
+/// else the `minimap` row for Corner Minimap layout toggle (`D2R_AUTOMAP_MINIMAP_V`).
 pub fn map_key(b: &d2r_ui::bindings::Bindings, auto_map: [Option<Input>; 2], input: Input) -> Option<MapKey> {
     if super::menu::command_key(b, "automap_layout", input) {
         Some(MapKey::Layout)
     } else if super::menu::command_key(b, "automap", input) || auto_map.contains(&Some(input)) {
         Some(MapKey::Toggle)
-    } else if minimap_v_on() && input == Input::Key(0x56) {
+    } else if minimap_v_on() && super::menu::command_key(b, "minimap", input) {
         Some(MapKey::Layout)
     } else {
         None
@@ -842,9 +842,20 @@ mod fast_hud_tests {
 #[cfg(test)]
 mod automap_tests {
     use super::*;
-    use d2r_ui::bindings::Bindings;
     use d2r_ui::options::store::{gameplay::ids::AUTOMAP_SIZE, MemBackend, Store};
     use std::sync::{Arc, RwLock};
+
+    #[test]
+    fn minimap_key_follows_the_minimap_row() {
+        let tab = [Some(Input::Key(0x09)), None];
+        let ci = d2r_ui::bindings::COMMANDS.iter().position(|c| c.id == "minimap").expect("minimap row");
+        let mut b = crate::ui::skill_keys::client_defaults();
+        b.slots[ci] = [None, None];
+        assert_eq!(map_key(&b, tab, Input::Key(0x56)), None, "an unbound minimap row leaves V free");
+        b.slots[ci] = [Some(Input::Key(0x4A)), None];
+        assert_eq!(map_key(&b, tab, Input::Key(0x4A)), Some(MapKey::Layout));
+        assert_eq!(map_key(&b, tab, Input::Key(0x56)), None);
+    }
 
     #[test]
     fn automap_tab_toggle_shift_m_layout_cycle_and_pan_gates() {
@@ -852,7 +863,7 @@ mod automap_tests {
         assert_eq!(next_size("left"), "right");
         assert_eq!(next_size("right"), "center");
 
-        let b = Bindings::default();
+        let b = crate::ui::skill_keys::client_defaults();
         let tab = [Some(Input::Key(0x09)), None];
         assert_eq!(map_key(&b, tab, Input::Key(0x09)), Some(MapKey::Toggle));
         assert_eq!(map_key(&b, tab, Input::ShiftKey(0x4D)), Some(MapKey::Layout));

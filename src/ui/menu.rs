@@ -9,7 +9,7 @@
 //!   Bestiary search, a Controls key capture). Esc steps back: Bestiary or Options -> menu -> game.
 //! - **Viewer commands** ([`viewer_key`]): a key the game key file leaves free acts as the shared bindings table says
 //!   (HOST POLICY). The client carries out the HUD command and the game's Zoom command (`zoom`, world host builds);
-//!   the window's game keys come first.
+//!   the window's game keys come first. The `minimap` row sets the Corner Minimap layout key (`automap::map_key`).
 //! - **Save and Exit** ([`exit_requested`]): the window closes; the session then sends the game exit.
 use std::sync::OnceLock;
 
@@ -239,7 +239,7 @@ pub fn exit_requested(o: &Overlay) -> bool {
     o.quit_requested()
 }
 
-pub(crate) fn viewer_input_with_mods(vk: usize, shift: bool, ctrl: bool) -> Input {
+pub fn viewer_input_with_mods(vk: usize, shift: bool, ctrl: bool) -> Input {
     let vk = vk as u16;
     if ctrl && !shift && !d2r_ui::bindings::VK_CTRLS.contains(&vk) {
         Input::CtrlKey(vk)

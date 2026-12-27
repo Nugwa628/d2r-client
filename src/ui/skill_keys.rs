@@ -1,18 +1,23 @@
 //! The client's skill keys and the Display Active Skill Bindings row.
 //!
-//! **Keys**. [`client_keys`] applies the client defaults after `window::load_keys` loads the game's bindings.
-//! Skills 1–8 default to F1–F8, Belt 1–4 default to 1–4, and Show Belt defaults to `` ` ``.
+//! **Keys**. The client's Controls page lists one row for every keyboard command the client carries out, with the keys it
+//! dispatches by default; [`client_keys`] applies those rows to the game's bindings after `window::load_keys`.
 //! 1. The client's Controls page has its own document `keybindings-client.json` (settings folder, beside the viewer's
-//!    `keybindings.json`) with the client's defaults ([`client_defaults`], `options::HostKeys`): the viewer keeps its
-//!    digit skill keys, the client uses F1–F8 for skills and 1–4 / `` ` `` for belt; both stay editable on their own Controls page.
-//! 2. The client defaults assign F1–F8 ([`SKILL_KEYS`]) to Skills 1–8, 1–4 ([`BELT_KEYS`]) to Belt 1–4, `` ` `` ([`BELT_SHOW_KEY`])
-//!    to Show Belt, F ([`ZOOM_KEY`]) to Zoom, W ([`SWAP_KEY`]) to Swap Weapons, and P / O ([`HOST_SCREEN_KEYS`]) to Party / Mercenary,
-//!    clearing any colliding viewer-only defaults so no key appears twice.
-//! 3. A Controls row the user changed against the client's defaults replaces the game command's keys directly
-//!    ([`apply_client_overrides`]), including when rebinding to a key that happened to be the viewer's default.
-//! 4. Untouched Skill 1–8 rows use F1–F8 as Key 1 and keep any distinct `.key` file binding as Key 2 unless claimed by an
-//!    explicit Controls override. Skill 9–16 keep the key file's keys.
-//! 5. Untouched Belt 1–4 rows yield any key claimed by a skill override; explicit Controls belt overrides are never stripped.
+//!    `keybindings.json`) with the client's defaults ([`client_defaults`], `options::HostKeys`). The document holds only the
+//!    rows the user changed (an explicit unbind is `[null, null]`) and is stamped with [`DEFAULTS_REVISION`]; an older full
+//!    dump is upgraded against [`previous_defaults`], where a row still at its old default counts as untouched.
+//! 2. [`CLIENT_KEYS`] is the table of the defaults: F1–F8 ([`SKILL_KEYS`]) for Skills 1–8, 1–4 ([`BELT_KEYS`]) for Belt 1–4,
+//!    `` ` `` ([`BELT_SHOW_KEY`]) for Show Belt, F ([`ZOOM_KEY`]) for Zoom, W ([`SWAP_KEY`]) for Swap Weapons, P / O
+//!    ([`HOST_SCREEN_KEYS`]) for Party / Mercenary, and the screens, movement, phrase, Show Items and automap rows the
+//!    client dispatches. Every other row keeps its viewer default minus the table's inputs, so no input appears twice.
+//! 3. An explicit row (a Controls row that differs from [`client_defaults`], an unbind included) replaces the keys of the
+//!    game command it targets ([`target_id`]) exactly, also when it was rebound to a key that is the viewer's default.
+//! 4. Every other input holder gives up the inputs of every explicit row: an untouched Controls default, a command of the
+//!    installed `.key` file and the hidden aliases (`GameKeys::yield_inputs`), so an explicit key is never stolen by a
+//!    default that the dispatch looks at first. Rows the client reads itself ([`target_id`] is None: HUD, Chat, Mini Map,
+//!    Legacy Toggle, Loot Filter, Show Items (Unfiltered)) claim their inputs the same way.
+//! 5. Untouched Skill 1–8 rows use F1–F8 as Key 1 and keep a distinct `.key` file binding as Key 2 unless an explicit row
+//!    claims it. Skill 9–16 keep the key file's keys. Untouched Belt 1–4 rows yield any key a skill holds.
 //!
 //! `D2R_CLIENT_SKILL_KEYS=0` keeps the game key file alone (F1-F8, belt 1-4, show belt `` ` ``).
 //!
@@ -25,7 +30,7 @@
 //! `SkillBindTemplate`: rect (690, 80) scale 0.9 in the HUD panel, `skillsOnRow` 13; at 3840x2160 the first icon
 //! starts at (1156, 1828), 117 px, and the ref's first icon at (1157, 1826) of the same size confirms it). Skills the
 //! use check forbids draw red ([`super::skill_use`]). `D2R_CLIENT_SKILL_BINDS=0` hides it.
-use d2r_ui::bindings::game_keys::{GameCommand, GameKeys};
+use d2r_ui::bindings::game_keys::{self, GameCommand, GameKeys};
 use d2r_ui::bindings::{Bindings, Input, COMMANDS};
 use d2r_ui::playtest_hud::{Icon, SkillSlot};
 
@@ -69,24 +74,100 @@ pub fn loot_action(keys: &GameKeys, bindings: &Bindings, input: Input) -> Option
         LootAction::OpenFilter
     } else if assigned(show) {
         LootAction::ShowUnfiltered
-    } else if input == Input::Key(0xdc) && bindings.unbound(show)
-        && !bindings.slots.iter().any(|pair| pair.contains(&Some(input)))
-    {
-        // Backslash is only a fallback when Show Items (Unfiltered) is unbound.
-        LootAction::ShowUnfiltered
     } else {
         return None;
     };
     (!keys.uses_input(input)).then_some(action)
 }
 
-/// The client's Controls defaults (module note, step 2).
-/// Default screen bindings and key file ids for [`d2r_ui::bindings::HOST_ROWS`].
-/// Party uses P (id 2) and Mercenary uses O (id 54).
+/// Default screen bindings and key file ids for Party (id 2 = P) and Mercenary (id 54 = O).
 pub const HOST_SCREEN_KEYS: [(&str, u16); 2] = [("party", 0x50), ("hireling", 0x4F)];
-const HOST_SCREEN_IDS: [(&str, u32); 2] = [("party", 2), ("hireling", 54)];
 
+const fn k(vk: u16) -> Option<Input> {
+    Some(Input::Key(vk))
+}
+
+/// The client's Controls defaults (module note, step 2): row id -> [Key 1, Key 2], what the client dispatches.
+pub const CLIENT_KEYS: &[(&str, [Option<Input>; 2])] = &[
+    ("skill1", [k(SKILL_KEYS[0]), None]),
+    ("skill2", [k(SKILL_KEYS[1]), None]),
+    ("skill3", [k(SKILL_KEYS[2]), None]),
+    ("skill4", [k(SKILL_KEYS[3]), None]),
+    ("skill5", [k(SKILL_KEYS[4]), None]),
+    ("skill6", [k(SKILL_KEYS[5]), None]),
+    ("skill7", [k(SKILL_KEYS[6]), None]),
+    ("skill8", [k(SKILL_KEYS[7]), None]),
+    ("skill_prev", [Some(Input::WheelUp), None]),
+    ("skill_next", [Some(Input::WheelDown), None]),
+    ("belt_show", [k(BELT_SHOW_KEY), None]),
+    ("belt1", [k(BELT_KEYS[0]), None]),
+    ("belt2", [k(BELT_KEYS[1]), None]),
+    ("belt3", [k(BELT_KEYS[2]), None]),
+    ("belt4", [k(BELT_KEYS[3]), None]),
+    ("zoom", [k(ZOOM_KEY), None]),
+    ("weapons", [k(SWAP_KEY), None]),
+    ("party", [k(HOST_SCREEN_KEYS[0].1), None]),
+    ("hireling", [k(HOST_SCREEN_KEYS[1].1), None]),
+    ("character", [k(0x41), k(0x43)]),
+    ("inventory", [k(0x49), k(0x42)]),
+    ("message_log", [k(0x4D), None]),
+    ("quest_log", [k(0x51), None]),
+    ("skill_tree", [k(0x54), None]),
+    ("skill_pick", [k(0x53), None]),
+    ("automap", [k(0x09), Some(Input::Mouse(3))]),
+    ("minimap", [k(0x56), None]),
+    ("chat", [k(0x0D), None]),
+    ("clear_screen", [k(0x20), None]),
+    ("toggle_renderer", [k(0x47), None]),
+    ("run", [k(0x11), None]),
+    ("run_lock", [k(0x52), None]),
+    ("stand_still", [k(0x10), None]),
+    ("force_move", [k(0x45), None]),
+    ("fly_forward", [None, None]),
+    ("fly_right", [None, None]),
+    ("fly_back", [None, None]),
+    ("fly_left", [None, None]),
+    ("show_items", [k(0x12), Some(Input::Mouse(4))]),
+    ("show_items_unfiltered", [k(0xDC), None]),
+    ("say0", [k(0x60), None]),
+    ("say1", [k(0x61), None]),
+    ("say2", [k(0x62), None]),
+    ("say3", [k(0x63), None]),
+    ("say4", [k(0x64), None]),
+    ("say5", [k(0x65), None]),
+    ("say6", [k(0x66), None]),
+    ("say7", [k(0x67), None]),
+];
+
+/// The client's Controls defaults: [`CLIENT_KEYS`] over the viewer's rows, which lose every input the table holds.
 pub fn client_defaults() -> Bindings {
+    let mut b = Bindings::default();
+    let mut taken = Vec::new();
+    for (id, slots) in CLIENT_KEYS {
+        if let Some(ci) = row(id) {
+            b.slots[ci] = *slots;
+            taken.push(ci);
+        }
+    }
+    let used: Vec<Input> = taken.iter().flat_map(|&ci| b.slots[ci].into_iter().flatten()).collect();
+    for (ci, slots) in b.slots.iter_mut().enumerate() {
+        if taken.contains(&ci) {
+            continue;
+        }
+        for x in slots.iter_mut() {
+            if x.is_some_and(|i| used.contains(&i)) {
+                *x = None;
+            }
+        }
+    }
+    b
+}
+
+/// Revision of [`client_defaults`] (the document's `defaults_revision`). 1: every client game command has a row.
+pub const DEFAULTS_REVISION: u32 = 1;
+
+/// The client defaults before revision 1 (F1-F8, ` / 1-4, F, W, P, O over the viewer rows). Frozen: never edit.
+fn client_defaults_r0() -> Bindings {
     let mut b = Bindings::default();
     let mut taken = Vec::new();
     for (n, vk) in SKILL_KEYS.iter().enumerate() {
@@ -134,61 +215,60 @@ pub fn client_defaults() -> Bindings {
     b
 }
 
-struct ClientOverrides {
-    skills: Vec<u8>,
-    belts: Vec<u8>,
+/// The client defaults of an older [`DEFAULTS_REVISION`], to tell the rows an old full-dump document left untouched.
+pub fn previous_defaults(revision: u32) -> Option<Bindings> {
+    (revision == 0).then(client_defaults_r0)
 }
 
-fn apply_client_overrides_detailed(keys: &mut GameKeys, bindings: &Bindings) -> ClientOverrides {
+/// The key file command id a Controls row sets (`None`: the client reads the row itself).
+pub fn target_id(ci: usize) -> Option<u32> {
+    COMMANDS.get(ci)?.game_name.and_then(game_keys::key_file_id)
+}
+
+/// [`target_id`] of the row `id`.
+pub fn target_id_of(id: &str) -> Option<u32> {
+    row(id).and_then(target_id)
+}
+
+/// The explicit rows (module note, step 3) and the key file ids they set.
+struct Explicit {
+    rows: Vec<usize>,
+    kept: Vec<u32>,
+}
+
+/// Module note, step 3: every row that differs from [`client_defaults`] replaces the keys of its target exactly.
+fn apply_explicit_rows(keys: &mut GameKeys, bindings: &Bindings) -> Explicit {
     let d = client_defaults();
-    let mut out = ClientOverrides {
-        skills: Vec::new(),
-        belts: Vec::new(),
-    };
-    for (ci, slots) in bindings.slots.iter().enumerate() {
-        if d.slots.get(ci) == Some(slots) {
-            continue;
-        }
-        let id = COMMANDS[ci].id;
-        let skill = id.strip_prefix("skill").and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=16).contains(n));
-        if let Some(n) = skill {
-            keys.set_inputs(GameCommand::Skill(n), *slots);
-            keys.notes.push(format!("override: Skill {n} from the client's Controls tab"));
-            out.skills.push(n);
-        } else if let Some((_, key_id)) = HOST_SCREEN_IDS.iter().find(|(row_id, _)| *row_id == id) {
-            keys.set_by_id(*key_id, *slots);
-            keys.notes.push(format!("override: {id} from the client's Controls tab"));
-        } else if let Some(game_name) = COMMANDS[ci].game_name {
-            if let Some(cmd) = GameCommand::all().into_iter().find(|c| c.game_name() == game_name) {
-                keys.set_inputs(cmd, *slots);
-                keys.notes.push(format!("override: {game_name} from the client's Controls tab"));
-                if let GameCommand::Belt(c) = cmd {
-                    out.belts.push(c);
-                }
-            }
+    let rows: Vec<usize> = bindings.slots.iter().enumerate().filter(|(ci, s)| d.slots.get(*ci) != Some(*s)).map(|(ci, _)| ci).collect();
+    let mut kept = Vec::new();
+    for &ci in &rows {
+        if let Some(id) = target_id(ci) {
+            keys.set_by_id(id, bindings.slots[ci]);
+            kept.push(id);
+            keys.notes.push(format!("override: {} from the client's Controls tab", COMMANDS[ci].id));
         }
     }
-    out
+    Explicit { rows, kept }
 }
 
-/// Step 3 (module note): any Controls row that differs from the client's defaults replaces that game command's
-/// keys directly — including when a user rebinds a client row to what happened to be the viewer's default (for
-/// example Skill 1 on digit `1`, Swap Weapons on `G`, or Zoom on `J`). Returns the changed skill numbers.
+/// Module note, step 3 only: returns the Skill numbers an explicit row set.
 pub fn apply_client_overrides(keys: &mut GameKeys, bindings: &Bindings) -> Vec<u8> {
-    apply_client_overrides_detailed(keys, bindings).skills
+    let explicit = apply_explicit_rows(keys, bindings);
+    (1..=16u8).filter(|n| GameCommand::Skill(*n).id().is_some_and(|id| explicit.kept.contains(&id))).collect()
 }
 
-/// The game's keys with the client's skill and belt key rules (module note). Notes go to `keys.notes`.
+/// The game's keys with the client's Controls rows (module note). Notes go to `keys.notes`.
 pub fn client_keys(mut keys: GameKeys, bindings: &Bindings) -> GameKeys {
     if !super::switch_on(ENV) {
         keys.notes.push(format!("skill keys: the key file alone ({ENV}=0)"));
         return keys;
     }
     let file: Vec<_> = (1..=8u8).map(|n| keys.inputs(GameCommand::Skill(n))).collect();
-    let overrides = apply_client_overrides_detailed(&mut keys, bindings);
+    let explicit = apply_explicit_rows(&mut keys, bindings);
+    let set_by_row = |c: GameCommand| c.id().is_some_and(|id| explicit.kept.contains(&id));
     let assigned_inputs: Vec<Input> = bindings.slots.iter().flatten().flatten().copied().collect();
     for n in 1..=8u8 {
-        if overrides.skills.contains(&n) {
+        if set_by_row(GameCommand::Skill(n)) {
             continue;
         }
         let primary = Some(Input::Key(SKILL_KEYS[usize::from(n - 1)]));
@@ -201,7 +281,7 @@ pub fn client_keys(mut keys: GameKeys, bindings: &Bindings) -> GameKeys {
     }
     let skill: Vec<_> = (1..=16u8).flat_map(|n| keys.inputs(GameCommand::Skill(n))).flatten().collect();
     for c in 1..=4u8 {
-        if overrides.belts.contains(&c) {
+        if set_by_row(GameCommand::Belt(c)) {
             continue;
         }
         let belt = keys.inputs(GameCommand::Belt(c));
@@ -211,7 +291,11 @@ pub fn client_keys(mut keys: GameKeys, bindings: &Bindings) -> GameKeys {
             keys.notes.push(format!("skill keys: Belt {c} gave {:?} to a skill key", belt.iter().flatten().filter(|i| skill.contains(i)).collect::<Vec<_>>()));
         }
     }
-    keys.notes.push("skill keys: Skill 1-8 on the client's Controls rows (F1-F8 by default), Belt 1-4 (1-4) and Show Belt (`)".into());
+    let claimed: Vec<Input> = explicit.rows.iter().flat_map(|&ci| bindings.slots[ci].into_iter().flatten()).collect();
+    for (id, input) in keys.yield_inputs(&claimed, &explicit.kept) {
+        keys.notes.push(format!("skill keys: command {id} gave {input:?} to a Controls row"));
+    }
+    keys.notes.push("skill keys: the client's Controls rows over the key file (Skill 1-8 F1-F8, Belt 1-4 1-4, Show Belt `)".into());
     keys
 }
 
@@ -291,7 +375,7 @@ mod loot_tests {
         let saved = options.bindings();
         assert!(saved.unbound(show));
         assert_eq!(loot_action(&keys, saved, Input::Mouse(5)), Some(LootAction::OpenFilter));
-        assert_eq!(loot_action(&keys, saved, Input::Key(0xdc)), Some(LootAction::ShowUnfiltered));
+        assert_eq!(loot_action(&keys, saved, Input::Key(0xdc)), None, "an explicit unbind has no Backslash fallback");
         let applied = saved.clone();
         options.begin_edit();
         options.defaults(d2r_ui::options::Page::KeyBindings);
@@ -342,12 +426,13 @@ mod loot_tests {
     }
 
     #[test]
-    fn loot_rows_do_not_claim_older_documents_backslash() {
+    fn an_older_document_row_on_backslash_keeps_it_and_the_loot_row_yields() {
         let base = client_defaults();
-        let b = Bindings::from_text_over(r#"{"bindings":{"record":["key:0xdc",null]}}"#, base);
+        let text = r#"{"bindings":{"record":["key:0xdc",null]}}"#;
+        let b = Bindings::from_text_host(text, &base, DEFAULTS_REVISION, previous_defaults);
         assert_eq!(b.get(row("record").unwrap(), 0), Some(Input::Key(0xdc)));
         assert!(b.unbound(row("loot_filter").unwrap()));
-        assert!(b.unbound(row("show_items_unfiltered").unwrap()));
+        assert!(b.unbound(row("show_items_unfiltered").unwrap()), "the explicit record row holds Backslash");
         assert_eq!(loot_action(&GameKeys::defaults(), &b, Input::Key(0xdc)), None);
     }
 
@@ -399,6 +484,9 @@ mod loot_tests {
             assert_eq!(b.slots[row(&format!("belt{c}")).unwrap()], [Some(expected), None], "belt{c}");
         }
         assert_eq!(b.slots[row("belt_show").unwrap()], [Some(Input::Key(BELT_SHOW_KEY)), None]);
+        for (id, slots) in [("character", [k(0x41), k(0x43)]), ("automap", [k(0x09), Some(Input::Mouse(3))]), ("show_items", [k(0x12), Some(Input::Mouse(4))]), ("say7", [k(0x67), None]), ("fly_left", [None, None])] {
+            assert_eq!(b.slots[row(id).unwrap()], slots, "{id}");
+        }
         let mut seen = Vec::new();
         for (ci, slots) in b.slots.iter().enumerate() {
             for input in slots.iter().flatten() {
@@ -448,7 +536,8 @@ mod loot_tests {
         let bindings = client_defaults();
         let mut from_file = GameKeys::defaults();
         from_file.set_inputs(GameCommand::Skill(1), [Some(Input::Key(0x31)), Some(Input::Key(0x71))]); // 1 and F2
-        from_file.set_inputs(GameCommand::Skill(3), [Some(Input::Key(0x47)), None]); // G (free)
+        from_file.set_inputs(GameCommand::Skill(3), [Some(Input::Key(0x59)), None]); // Y (free)
+        from_file.set_inputs(GameCommand::Skill(4), [Some(Input::Key(0x47)), None]); // G (Legacy Toggle's default)
         let keys = client_keys(from_file, &bindings);
 
         // Skill 1 must not adopt digit 1 (Belt 1 default) or F2 (Skill 2 default) as a hidden alias.
@@ -457,8 +546,9 @@ mod loot_tests {
         assert_eq!(keys.inputs(GameCommand::Belt(1)), [Some(Input::Key(0x31)), None]);
         assert_eq!(keys.command_of(Input::Key(0x31), &[GameCommand::Belt(1), GameCommand::Skill(1)]), Some(GameCommand::Belt(1)));
         assert_eq!(keys.command_of(Input::Key(0x71), &[GameCommand::Skill(1), GameCommand::Skill(2)]), Some(GameCommand::Skill(2)));
-        // A genuinely free .key file binding (G) can still serve as Skill 3's hidden alias.
-        assert_eq!(keys.inputs(GameCommand::Skill(3)), [Some(Input::Key(0x72)), Some(Input::Key(0x47))]);
+        // A genuinely free .key file binding (Y) can still serve as Skill 3's hidden alias; G is a Controls default.
+        assert_eq!(keys.inputs(GameCommand::Skill(3)), [Some(Input::Key(0x72)), Some(Input::Key(0x59))]);
+        assert_eq!(keys.inputs(GameCommand::Skill(4)), [Some(Input::Key(0x73)), None]);
     }
 
     #[test]
@@ -491,6 +581,408 @@ mod loot_tests {
                 assert!(!seen.contains(input), "duplicate after reset: {input:?}");
                 seen.push(*input);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+    use d2r_ui::options::store::{MemBackend, Shared, Store};
+    use d2r_ui::options::Options;
+    use serde_json::{json, Value};
+
+    fn id_row(id: &str) -> usize {
+        row(id).unwrap_or_else(|| panic!("no Controls row {id}"))
+    }
+
+    /// The default keys of every command the client dispatches, written out apart from [`CLIENT_KEYS`].
+    const EXPECTED: &[(&str, [Option<Input>; 2])] = &[
+        ("skill1", [k(0x70), None]),
+        ("skill2", [k(0x71), None]),
+        ("skill3", [k(0x72), None]),
+        ("skill4", [k(0x73), None]),
+        ("skill5", [k(0x74), None]),
+        ("skill6", [k(0x75), None]),
+        ("skill7", [k(0x76), None]),
+        ("skill8", [k(0x77), None]),
+        ("skill_prev", [Some(Input::WheelUp), None]),
+        ("skill_next", [Some(Input::WheelDown), None]),
+        ("belt_show", [k(0xC0), None]),
+        ("belt1", [k(0x31), None]),
+        ("belt2", [k(0x32), None]),
+        ("belt3", [k(0x33), None]),
+        ("belt4", [k(0x34), None]),
+        ("zoom", [k(0x46), None]),
+        ("weapons", [k(0x57), None]),
+        ("party", [k(0x50), None]),
+        ("hireling", [k(0x4F), None]),
+        ("character", [k(0x41), k(0x43)]),
+        ("inventory", [k(0x49), k(0x42)]),
+        ("message_log", [k(0x4D), None]),
+        ("quest_log", [k(0x51), None]),
+        ("skill_tree", [k(0x54), None]),
+        ("skill_pick", [k(0x53), None]),
+        ("automap", [k(0x09), Some(Input::Mouse(3))]),
+        ("minimap", [k(0x56), None]),
+        ("chat", [k(0x0D), None]),
+        ("clear_screen", [k(0x20), None]),
+        ("toggle_renderer", [k(0x47), None]),
+        ("run", [k(0x11), None]),
+        ("run_lock", [k(0x52), None]),
+        ("stand_still", [k(0x10), None]),
+        ("force_move", [k(0x45), None]),
+        ("fly_forward", [None, None]),
+        ("fly_right", [None, None]),
+        ("fly_back", [None, None]),
+        ("fly_left", [None, None]),
+        ("show_items", [k(0x12), Some(Input::Mouse(4))]),
+        ("show_items_unfiltered", [k(0xDC), None]),
+        ("say0", [k(0x60), None]),
+        ("say1", [k(0x61), None]),
+        ("say2", [k(0x62), None]),
+        ("say3", [k(0x63), None]),
+        ("say4", [k(0x64), None]),
+        ("say5", [k(0x65), None]),
+        ("say6", [k(0x66), None]),
+        ("say7", [k(0x67), None]),
+    ];
+
+    /// Every row that existed before the client listed each game command it carries out, at the released defaults.
+    const R0: &[(&str, [Option<Input>; 2])] = &[
+        ("skill1", [k(0x70), None]),
+        ("skill2", [k(0x71), None]),
+        ("skill3", [k(0x72), None]),
+        ("skill4", [k(0x73), None]),
+        ("skill5", [k(0x74), None]),
+        ("skill6", [k(0x75), None]),
+        ("skill7", [k(0x76), None]),
+        ("skill8", [k(0x77), None]),
+        ("skill9", [None, None]),
+        ("skill10", [None, None]),
+        ("skill11", [None, None]),
+        ("skill12", [None, None]),
+        ("skill13", [None, None]),
+        ("skill14", [None, None]),
+        ("skill15", [None, None]),
+        ("skill16", [None, None]),
+        ("skill_prev", [k(0x26), Some(Input::WheelUp)]),
+        ("skill_next", [k(0x28), Some(Input::WheelDown)]),
+        ("avatar", [k(0x56), None]),
+        ("weapons", [k(0x57), None]),
+        ("automap", [k(0x4D), None]),
+        ("automap_layout", [Some(Input::ShiftKey(0x4D)), None]),
+        ("hud", [k(0x48), None]),
+        ("terror", [k(0x54), None]),
+        ("record", [k(0x4B), None]),
+        ("nr", [k(0x4E), None]),
+        ("nr_preset", [None, None]),
+        ("nr_preset_prev", [Some(Input::ShiftKey(0x50)), None]),
+        ("nr_style", [k(0x4C), None]),
+        ("nr_style_prev", [Some(Input::ShiftKey(0x4C)), None]),
+        ("zoom_in", [k(0x21), k(0x5A)]),
+        ("zoom_out", [k(0x22), k(0x58)]),
+        ("view", [k(0x24), None]),
+        ("zoom", [k(0x46), None]),
+        ("fly", [k(0x09), None]),
+        ("fly_toggle", [None, None]),
+        ("fly_forward", [None, None]),
+        ("fly_back", [k(0x53), None]),
+        ("fly_left", [k(0x41), None]),
+        ("fly_right", [k(0x44), None]),
+        ("fly_up", [k(0x20), k(0x45)]),
+        ("fly_down", [k(0x11), k(0x51)]),
+        ("fly_fast", [k(0x10), None]),
+        ("fly_faster", [k(0xBB), k(0x6B)]),
+        ("fly_slower", [k(0xBD), k(0x6D)]),
+        ("camera_reset", [k(0x52), None]),
+        ("spawn_mode", [k(0x43), None]),
+        ("spawn_density", [k(0x42), None]),
+        ("reset", [k(0x08), None]),
+        ("party", [k(0x50), None]),
+        ("hireling", [k(0x4F), None]),
+        ("loot_filter", [None, None]),
+        ("show_items_unfiltered", [None, None]),
+        ("belt_show", [k(0xC0), None]),
+        ("belt1", [k(0x31), None]),
+        ("belt2", [k(0x32), None]),
+        ("belt3", [k(0x33), None]),
+        ("belt4", [k(0x34), None]),
+    ];
+
+    /// The game commands whose rows the client's Controls list now owns (rebound and unbound in `keybindings-client.json`).
+    const NEW_ROWS: &[&str] = &[
+        "character", "inventory", "quest_log", "skill_tree", "skill_pick", "clear_screen", "message_log", "show_items", "force_move",
+        "run", "run_lock", "stand_still", "toggle_renderer", "automap", "chat", "minimap", "say0", "say1", "say2", "say3", "say4",
+        "say5", "say6", "say7",
+    ];
+
+    /// Move Up / Right / Down / Left: unbound by default, the client reads them (key file ids 63-66).
+    const MOVE_ROWS: &[&str] = &["fly_forward", "fly_right", "fly_back", "fly_left"];
+
+    fn with(id: &str, slots: [Option<Input>; 2]) -> Bindings {
+        let mut b = client_defaults();
+        b.slots[id_row(id)] = slots;
+        b
+    }
+
+    fn client_options(doc: Option<&str>) -> (Options, Shared) {
+        let mut backend = MemBackend::default();
+        if let Some(text) = doc {
+            backend.docs.insert(DOC.into(), text.into());
+        }
+        let shared: Shared = std::sync::Arc::new(std::sync::RwLock::new(Store::load(Box::new(backend), |_| None)));
+        let mut options = Options::new(shared.clone());
+        options.set_host(super::super::support::CLIENT);
+        (options, shared)
+    }
+
+    fn written(shared: &Shared) -> Value {
+        let text = shared.write().unwrap().held_doc(DOC).unwrap().expect("the Controls document");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn written_rows(shared: &Shared) -> Vec<String> {
+        let mut rows: Vec<String> = written(shared)["bindings"].as_object().unwrap().keys().cloned().collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn client_defaults_cover_every_dispatched_command_without_duplicates() {
+        let b = client_defaults();
+        assert_eq!(CLIENT_KEYS, EXPECTED);
+        for (id, slots) in EXPECTED {
+            assert_eq!(b.slots[id_row(id)], *slots, "{id}");
+        }
+        for c in COMMANDS.iter().filter(|c| c.game_name.is_some()) {
+            let listed = EXPECTED.iter().any(|(id, _)| *id == c.id);
+            let skill_9_16 = c.id.strip_prefix("skill").and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| n >= 9);
+            assert!(listed || skill_9_16 || c.id == "loot_filter", "{} has a game name and no client default", c.id);
+        }
+        for id in ["loot_filter", "skill9", "skill16"] {
+            assert_eq!(b.slots[id_row(id)], [None, None], "{id}");
+        }
+        let mut seen: Vec<(Input, &str)> = Vec::new();
+        for (ci, slots) in b.slots.iter().enumerate() {
+            for input in slots.iter().flatten() {
+                if let Some((_, other)) = seen.iter().find(|(i, _)| i == input) {
+                    panic!("{input:?} is on {} and on {other}", COMMANDS[ci].id);
+                }
+                seen.push((*input, COMMANDS[ci].id));
+            }
+        }
+        // viewer-only rows that collided with a client command give the key up (Move rows stay unbound on purpose)
+        for id in ["fly_toggle", "avatar", "terror", "fly", "fly_up", "fly_down", "fly_fast", "camera_reset", "spawn_mode", "spawn_density", "nr_preset"] {
+            assert_eq!(b.slots[id_row(id)], [None, None], "{id}");
+        }
+        // viewer-only rows without a collision keep their keys
+        for (id, slots) in [
+            ("nr", [k(0x4E), None]),
+            ("nr_preset_prev", [Some(Input::ShiftKey(0x50)), None]),
+            ("nr_style", [k(0x4C), None]),
+            ("nr_style_prev", [Some(Input::ShiftKey(0x4C)), None]),
+            ("zoom_in", [k(0x21), k(0x5A)]),
+            ("zoom_out", [k(0x22), k(0x58)]),
+            ("view", [k(0x24), None]),
+            ("fly_faster", [k(0xBB), k(0x6B)]),
+            ("fly_slower", [k(0xBD), k(0x6D)]),
+            ("reset", [k(0x08), None]),
+            ("hud", [k(0x48), None]),
+            ("record", [k(0x4B), None]),
+            ("automap_layout", [Some(Input::ShiftKey(0x4D)), None]),
+        ] {
+            assert_eq!(b.slots[id_row(id)], slots, "{id}");
+        }
+        for (a, c) in CLIENT_KEYS.iter().enumerate() {
+            assert!(CLIENT_KEYS[a + 1..].iter().all(|(id, _)| *id != c.0), "{} twice in CLIENT_KEYS", c.0);
+        }
+    }
+
+    #[test]
+    fn client_defaults_r0_is_frozen() {
+        let r0 = client_defaults_r0();
+        assert_eq!(R0.len(), id_row("character"), "R0 lists every row before the game commands were added");
+        assert_eq!(r0.slots.len(), COMMANDS.len());
+        for (id, slots) in R0 {
+            assert_eq!(r0.slots[id_row(id)], *slots, "{id}");
+        }
+        for ci in R0.len()..COMMANDS.len() {
+            assert_eq!(r0.slots[ci], [None, None], "{}", COMMANDS[ci].id);
+        }
+        assert_eq!(previous_defaults(0), Some(r0));
+        assert_eq!(previous_defaults(DEFAULTS_REVISION), None);
+        assert_eq!(DEFAULTS_REVISION, 1);
+    }
+
+    #[test]
+    fn untouched_rows_dispatch_what_the_list_shows() {
+        let defaults = client_defaults();
+        let keys = client_keys(GameKeys::defaults(), &defaults);
+        let mut targeted = 0;
+        for (ci, c) in COMMANDS.iter().enumerate() {
+            match target_id(ci) {
+                Some(id) => {
+                    targeted += 1;
+                    assert_eq!(keys.by_id(id), defaults.slots[ci], "{} (key file id {id})", c.id);
+                }
+                None => assert!(c.game_name.is_none() || ["loot_filter", "show_items_unfiltered", "chat", "minimap", "toggle_renderer"].contains(&c.id), "{}", c.id),
+            }
+        }
+        assert_eq!(targeted, 52);
+        for (id, target) in [("character", 0), ("inventory", 1), ("message_log", 3), ("automap", 7), ("fly_left", 66), ("say7", 55), ("show_items", 37), ("zoom", 57)] {
+            assert_eq!(target_id_of(id), Some(target), "{id}");
+        }
+        for id in ["hud", "chat", "minimap", "toggle_renderer", "loot_filter", "show_items_unfiltered", "no_such_row"] {
+            assert_eq!(target_id_of(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn explicit_rows_win_over_untouched_defaults_and_key_file_aliases() {
+        let b = with("hud", [k(0x49), None]);
+        let keys = client_keys(GameKeys::defaults(), &b);
+        assert_eq!(keys.by_id(1), [None, k(0x42)], "HUD on I: Inventory keeps B only");
+        assert!(!keys.uses_input(Input::Key(0x49)));
+        assert!(super::super::hud::is_hud_key(&b, Input::Key(0x49)), "I reaches the HUD row");
+
+        let mut moved = client_defaults();
+        moved.assign(id_row("hud"), 0, Input::Key(0x49));
+        assert_eq!(client_keys(GameKeys::defaults(), &moved).by_id(1), [None, k(0x42)]);
+
+        for id in ["minimap", "chat", "toggle_renderer", "loot_filter"] {
+            let keys = client_keys(GameKeys::defaults(), &with(id, [k(0x49), None]));
+            assert_eq!(keys.by_id(1), [None, k(0x42)], "{id} on I");
+        }
+
+        let keys = client_keys(GameKeys::defaults(), &with("skill1", [k(0x11), None]));
+        assert_eq!(keys.inputs(GameCommand::Skill(1)), [k(0x11), None]);
+        assert_eq!(keys.by_id(34), [None, None], "Skill 1 on Ctrl: Run yields it");
+        assert_eq!(keys.by_id(35), [k(0x52), None], "the other movement commands keep theirs");
+
+        for (id, key_id) in [("run", 34), ("run_lock", 35), ("stand_still", 36), ("force_move", 59), ("message_log", 3), ("say3", 30), ("show_items", 37), ("character", 0)] {
+            let keys = client_keys(GameKeys::defaults(), &with(id, [None, None]));
+            assert_eq!(keys.by_id(key_id), [None, None], "{id} unbound stays unbound");
+        }
+
+        let keys = client_keys(GameKeys::defaults(), &with("show_items", [k(0x51), Some(Input::Mouse(4))]));
+        assert_eq!(keys.by_id(37), [k(0x51), Some(Input::Mouse(4))]);
+        assert_eq!(keys.by_id(4), [None, None], "Show Items on Q: Quest Log loses Q");
+
+        let mut file = GameKeys::defaults();
+        file.set_by_id(0, [k(0x48), k(0x43)]);
+        let keys = client_keys(file, &with("hud", [None, k(0x48)]));
+        assert_eq!(keys.by_id(0), [None, k(0x43)], "a key file alias yields to an explicit HUD key");
+        assert!(keys.notes.iter().any(|n| n.contains("gave")), "{:?}", keys.notes);
+
+        let keys = client_keys(GameKeys::defaults(), &with("skill1", [Some(Input::CtrlKey(0x31)), None]));
+        assert_eq!(keys.inputs(GameCommand::Skill(1)), [Some(Input::CtrlKey(0x31)), None]);
+        assert_eq!(keys.inputs(GameCommand::Belt(1)), [k(0x31), None], "a chord leaves the plain key on Belt 1");
+
+        let b = with("show_items_unfiltered", [None, None]);
+        assert_eq!(loot_action(&client_keys(GameKeys::defaults(), &b), &b, Input::Key(0xdc)), None);
+    }
+
+    #[test]
+    fn upgrade_from_1_0_16_document() {
+        let mut rows = serde_json::Map::new();
+        for (id, slots) in R0 {
+            rows.insert((*id).into(), json!([slots[0].map(|i| i.token()), slots[1].map(|i| i.token())]));
+        }
+        rows.insert("skill1".into(), json!(["key:0x51", null]));
+        rows.insert("fly_down".into(), json!(["key:0x11", null])); // auto-displaced when the user bound Q in rev 0
+        rows.insert("weapons".into(), json!([null, null]));
+        let doc = json!({ "ui": "key bindings (Key 1, Key 2) of the d2rvs viewer", "version": 1, "bindings": rows }).to_string();
+
+        let (mut options, shared) = client_options(Some(&doc));
+        let b = options.bindings().clone();
+        let defaults = client_defaults();
+        let changed = [id_row("skill1"), id_row("weapons"), id_row("quest_log")];
+        for (ci, slots) in b.slots.iter().enumerate() {
+            if !changed.contains(&ci) {
+                assert_eq!(slots, &defaults.slots[ci], "{}", COMMANDS[ci].id);
+            }
+        }
+        assert_eq!(b.slots[id_row("skill1")], [k(0x51), None]);
+        assert_eq!(b.slots[id_row("weapons")], [None, None]);
+        assert_eq!(b.slots[id_row("quest_log")], [None, None], "Q went to the user's Skill 1");
+        assert_eq!(b.slots[id_row("skill9")], [None, None]);
+        for id in ["fly_left", "fly_back", "fly_right", "fly_forward"] {
+            assert_eq!(b.slots[id_row(id)], [None, None], "{id}");
+        }
+
+        let keys = client_keys(GameKeys::defaults(), &b);
+        assert_eq!(keys.by_id(0), [k(0x41), k(0x43)], "Character keeps A and C");
+        assert_eq!(keys.by_id(13), [k(0x53), None], "Skill Pick keeps S");
+        assert_eq!(keys.by_id(3), [k(0x4D), None], "Message Log keeps M");
+        assert_eq!(keys.by_id(7), [k(0x09), Some(Input::Mouse(3))], "AutoMap keeps Tab and Mouse 3");
+        assert_eq!(keys.by_id(4), [None, None]);
+        assert_eq!(keys.by_id(44), [None, None], "Swap Weapons stays unbound");
+        assert_eq!(keys.inputs(GameCommand::Skill(1)), [k(0x51), None]);
+        assert_eq!(keys.inputs(GameCommand::Skill(2)), [k(0x71), None]);
+        assert_eq!(keys.by_id(39), [Some(Input::WheelUp), None]);
+
+        options.apply();
+        let v = written(&shared);
+        assert_eq!(v["defaults_revision"], json!(DEFAULTS_REVISION));
+        assert_eq!(written_rows(&shared), ["quest_log", "skill1", "weapons"], "the document is sparse now");
+        assert_eq!(v["bindings"]["weapons"], json!([null, null]));
+        options.reload();
+        assert_eq!(options.bindings(), &b);
+        let mut restart = Options::new(shared.clone());
+        restart.set_host(super::super::support::CLIENT);
+        assert_eq!(restart.bindings(), &b);
+    }
+
+    #[test]
+    fn rebinding_and_unbinding_the_game_commands_persist_in_the_client_document() {
+        let f9 = Input::Key(0x78);
+        let defaults = client_defaults();
+        for &id in NEW_ROWS.iter().chain(MOVE_ROWS) {
+            let ci = id_row(id);
+            let (mut options, shared) = client_options(None);
+            options.begin_edit();
+            options.start_capture(ci, 0);
+            options.capture_key(f9);
+            options.apply();
+            options.reload();
+            let saved = options.bindings().clone();
+            assert_eq!(saved.get(ci, 0), Some(f9), "{id}");
+            assert_eq!(saved.get(ci, 1), defaults.slots[ci][1], "{id}: Key 2 stays");
+            assert_eq!(written_rows(&shared), [id], "{id}: only the changed row is written");
+            let keys = client_keys(GameKeys::defaults(), &saved);
+            if let Some(key_id) = target_id(ci) {
+                assert_eq!(keys.by_id(key_id), saved.slots[ci], "{id}");
+            }
+            for old in defaults.slots[ci][..1].iter().flatten() {
+                assert!(!super::super::menu::command_key(&saved, id, *old), "{id}: the old key no longer fires it");
+            }
+            let mut restart = Options::new(shared.clone());
+            restart.set_host(super::super::support::CLIENT);
+            assert_eq!(restart.bindings(), &saved, "{id}: a restart reads the same bindings");
+        }
+        for &id in NEW_ROWS {
+            let ci = id_row(id);
+            let (mut options, shared) = client_options(None);
+            options.begin_edit();
+            options.edit.clear(ci, 0);
+            options.edit.clear(ci, 1);
+            options.apply();
+            options.reload();
+            let saved = options.bindings().clone();
+            assert!(saved.unbound(ci), "{id}");
+            assert_eq!(written_rows(&shared), [id], "{id}");
+            assert_eq!(written(&shared)["bindings"][id], json!([null, null]), "{id}: an unbind is stored as null");
+            let keys = client_keys(GameKeys::defaults(), &saved);
+            if let Some(key_id) = target_id(ci) {
+                assert_eq!(keys.by_id(key_id), [None, None], "{id}: no fallback to the default key");
+            }
+            for old in defaults.slots[ci].iter().flatten() {
+                assert!(!super::super::menu::command_key(&saved, id, *old), "{id}");
+            }
+            let mut restart = Options::new(shared.clone());
+            restart.set_host(super::super::support::CLIENT);
+            assert_eq!(restart.bindings(), &saved, "{id}: a restart keeps the unbind");
         }
     }
 }

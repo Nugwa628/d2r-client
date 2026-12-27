@@ -76,6 +76,47 @@ fn every_controls_command_has_a_client_verdict() {
     for id in ["belt_show", "belt1", "belt2", "belt3", "belt4"] {
         assert_eq!(support::command(id), Support::Applies, "{id}");
     }
+    // the game commands the client carries out have a row and apply (Move Up / Down / Left / Right included)
+    let rows = [
+        "character", "inventory", "quest_log", "skill_tree", "skill_pick", "clear_screen", "chat", "run", "run_lock", "stand_still",
+        "force_move", "show_items", "say0", "say1", "say2", "say3", "say4", "say5", "say6", "say7", "fly_forward", "fly_back",
+        "fly_left", "fly_right",
+    ];
+    for id in rows {
+        assert_eq!(support::command(id), Support::Applies, "{id}");
+    }
+    let log_off = std::env::var_os("D2R_MESSAGE_LOG_TOGGLE").is_some_and(|v| v == "0");
+    let log = if log_off { Support::NotYet("switched off (D2R_MESSAGE_LOG_TOGGLE=0)") } else { Support::Applies };
+    assert_eq!(support::command("message_log"), log);
+    // Mini Map follows the automap rows (the world host), Legacy Toggle the live rows (same verdict as Zoom)
+    let minimap = if automap::minimap_v_on() { support::command("automap") } else { Support::NotYet("switched off (D2R_AUTOMAP_MINIMAP_V=0)") };
+    assert_eq!(support::command("minimap"), minimap);
+    assert_eq!(support::command("toggle_renderer"), support::command("zoom"));
+}
+
+/// Under `D2R_CLIENT_SKILL_KEYS=0` the client keeps the key file alone: every Controls row that sets a key file command
+/// says so, except Zoom and Automap, which the client also reads from their rows (`menu`). The rest is unaffected.
+#[test]
+fn controls_rows_with_a_key_file_target_are_not_applicable_without_the_skill_key_rule() {
+    let mut targeted = 0;
+    for (ci, c) in COMMANDS.iter().enumerate() {
+        let off = support::command_with(c.id, false);
+        let on = support::command_with(c.id, true);
+        if skill_keys::target_id(ci).is_some() && !matches!(c.id, "zoom" | "automap") {
+            targeted += 1;
+            assert!(matches!(off, Support::NotApplicable(_)), "{}: {off:?}", c.id);
+            assert!(!support::reason(off).is_empty(), "{}: a reason", c.id);
+        } else {
+            assert_eq!(off, on, "{} does not depend on the switch", c.id);
+        }
+    }
+    assert_eq!(targeted, 50, "rows that set a key file command, Zoom and Automap apart");
+    for id in ["chat", "minimap", "toggle_renderer", "hud", "loot_filter", "show_items_unfiltered"] {
+        assert_eq!(skill_keys::target_id_of(id), None, "{id} is read from its own row");
+        assert_eq!(support::command_with(id, false), support::command_with(id, true), "{id}");
+    }
+    assert_eq!(support::command_with("character", true), Support::Applies);
+    assert_eq!(support::command("zoom"), support::command_with("zoom", false));
 }
 
 /// L11perf (M4): the viewer's monster density change (key B, `viewer.monster_density`) has no client path;

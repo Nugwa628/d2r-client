@@ -130,12 +130,7 @@ impl Held {
 }
 
 pub(super) fn force_slots(keys: &d2r_ui::bindings::game_keys::GameKeys) -> [Option<d2r_ui::bindings::Input>; 2] {
-    let slots = keys.by_id(super::move_input::FORCE_MOVE);
-    if slots == [None, None] {
-        [Some(d2r_ui::bindings::Input::Key(0x45)), None]
-    } else {
-        slots
-    }
+    keys.by_id(super::move_input::FORCE_MOVE)
 }
 
 pub(super) fn force_binding(keys: &d2r_ui::bindings::game_keys::GameKeys, key: u16) -> bool {
@@ -147,6 +142,17 @@ pub(super) fn force_binding(keys: &d2r_ui::bindings::game_keys::GameKeys, key: u
 #[cfg(test)]
 mod transition_tests {
     use super::*;
+
+    #[test]
+    fn force_slots_have_no_fallback_after_an_explicit_unbind() {
+        use d2r_ui::bindings::{game_keys::GameKeys, Input};
+        let mut keys = GameKeys::defaults();
+        assert_eq!(force_slots(&keys), [Some(Input::Key(0x45)), None]);
+        assert!(force_binding(&keys, 0x45));
+        keys.set_by_id(super::super::move_input::FORCE_MOVE, [None, None]);
+        assert_eq!(force_slots(&keys), [None, None]);
+        assert!(!force_binding(&keys, 0x45));
+    }
 
     #[test]
     fn left_gate_follows_the_existing_left_down_conditions() {

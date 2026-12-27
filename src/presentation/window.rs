@@ -3327,6 +3327,9 @@ fn match_exact_input(
     if steps != 0 {
         return KeyboardDispatch::SkillCycle(steps);
     }
+    if let Some(sound) = crate::wire::phrase_keys::phrase_for_input(keys, input) {
+        return KeyboardDispatch::Phrase(sound);
+    }
     if keys.by_id(HIRELING_COMMAND).contains(&Some(input)) {
         return KeyboardDispatch::Hireling;
     }
@@ -3367,7 +3370,7 @@ fn resolve_keyboard_dispatch(
         if exact != KeyboardDispatch::None {
             return exact;
         }
-        if ctrl {
+        if ctrl || keys.uses_input(chord) {
             return KeyboardDispatch::None;
         }
         // Shift-only fallback for commands where Shift is an intentional gameplay modifier.
@@ -3388,7 +3391,7 @@ fn resolve_keyboard_dispatch(
     if steps != 0 {
         return KeyboardDispatch::SkillCycle(steps);
     }
-    if let Some(sound) = crate::wire::phrase_keys::phrase_for(keys, vk) {
+    if let Some(sound) = crate::wire::phrase_keys::phrase_for_input(keys, plain) {
         return KeyboardDispatch::Phrase(sound);
     }
     if keys.by_id(HIRELING_COMMAND).contains(&Some(plain)) {
@@ -3397,17 +3400,234 @@ fn resolve_keyboard_dispatch(
     if keys.by_id(PARTY_COMMAND).contains(&Some(plain)) {
         return KeyboardDispatch::Party;
     }
-    let msg_log_bound = keys.by_id(MESSAGE_LOG_COMMAND);
-    if msg_log_on
-        && (msg_log_bound.contains(&Some(plain))
-            || (!shift && !ctrl && msg_log_bound == [None, None] && vk == u16::from(b'M')))
-    {
+    if msg_log_on && keys.by_id(MESSAGE_LOG_COMMAND).contains(&Some(plain)) {
         return KeyboardDispatch::MessageLog;
     }
     if crate::ui::menu::has_viewer_key(bindings, keys.inputs(G::AutoMap), plain) {
         return KeyboardDispatch::Viewer(plain);
     }
     KeyboardDispatch::None
+}
+
+/// Whether an exact `ShiftKey`/`CtrlKey` chord for `(vk, shift, ctrl)` is claimed by any active
+/// client-dispatched command (`GameKeys` or Bindings-only).
+fn active_chord_owner(
+    keys: &GameKeys,
+    bindings: &d2r_ui::bindings::Bindings,
+    vk: u16,
+    shift: bool,
+    ctrl: bool,
+) -> Option<KeyInput> {
+    let chord = exact_chord_input(vk, shift, ctrl)?;
+    let claimed = keys.uses_input(chord)
+        || crate::ui::menu::has_viewer_key(bindings, keys.inputs(G::AutoMap), chord)
+        || crate::ui::menu::command_key(bindings, "chat", chord)
+        || crate::ui::menu::command_key(bindings, "toggle_renderer", chord)
+        || crate::ui::menu::command_key(bindings, "record", chord)
+        || crate::ui::skill_keys::loot_action(keys, bindings, chord).is_some();
+    claimed.then_some(chord)
+}
+
+/// Whether a key event should be forwarded to `ShowItemsKeys` (releases always forward; exact chords
+/// owned by another active command do not leak into plain Show Items).
+fn forward_to_show_items(
+    keys: &GameKeys,
+    bindings: &d2r_ui::bindings::Bindings,
+    vk: u16,
+    pressed: bool,
+    shift: bool,
+    ctrl: bool,
+) -> bool {
+    if !pressed {
+        return true;
+    }
+    match active_chord_owner(keys, bindings, vk, shift, ctrl) {
+        Some(chord) => d2r_ui::ground_labels::show_items_keys(keys).contains(&Some(chord)),
+        None => true,
+    }
+}
+
+/// Whether a key event should be forwarded to `MoveInput` (releases always forward; exact chords
+/// owned by another active command, including Bindings-only rows like Chat, do not trigger movement).
+fn forward_to_movement(
+    keys: &GameKeys,
+    bindings: &d2r_ui::bindings::Bindings,
+    vk: u16,
+    pressed: bool,
+    shift: bool,
+    ctrl: bool,
+) -> bool {
+    if !pressed {
+        return true;
+    }
+    match active_chord_owner(keys, bindings, vk, shift, ctrl) {
+        Some(chord) => move_input::uses_input(keys, chord),
+        None => true,
+    }
+}
+
+/// Whether this press is bound to the Toggle Renderer row (Alt never counts, so Alt+Enter keeps its own toggle).
+fn renderer_key(bindings: &d2r_ui::bindings::Bindings, vk: u16, shift: bool, ctrl: bool, alt: bool) -> bool {
+    !alt && crate::ui::menu::command_key(bindings, "toggle_renderer", crate::ui::menu::viewer_input_with_mods(usize::from(vk), shift, ctrl))
+}
+
+/// Whether this press is bound to the Chat row, which opens the chat box while it is closed.
+fn chat_opens(bindings: &d2r_ui::bindings::Bindings, vk: u16, shift: bool, ctrl: bool, alt: bool) -> bool {
+    !alt && crate::ui::menu::command_key(bindings, "chat", crate::ui::menu::viewer_input_with_mods(usize::from(vk), shift, ctrl))
+}
+
+/// Toggles Legacy 2D / 3D HD under the focus, chat and modal guards; returns whether the mode changed.
+fn toggle_renderer_live(ui: &mut UiState) -> bool {
+    let text_focused = (chat_key_repeat_on() && text_input_owns_keys(ui)) || ui.chat_box.is_open() || ui.chat_window.wants_keys();
+    let modal_open = ui.gold.is_open()
+        || ui.trade.gold_open()
+        || ui.assign_all.is_open()
+        || ui.vendor.notice_modal(ui.snapshot.vendor.as_deref())
+        || ui.npc_menu.is_open();
+    let allowed = crate::display::legacy_toggle_allowed(
+        ui.overlay.screen != Screen::Closed,
+        text_focused,
+        ui.overlay.options.capturing(),
+        modal_open,
+    );
+    let Some(active) = legacy::toggle_legacy_mode_live(&ui.overlay.options.store, allowed) else { return false };
+    ui.sync_legacy_ui_mode(active);
+    true
+}
+
+/// Opens the closed chat box (the Chat row pressed on a mouse button or the wheel).
+fn open_chat_box(ui: &mut UiState) {
+    use super::chat_box::{roster_names, ChatKey};
+    let roster = roster_names(ui.snapshot.party.as_deref());
+    let _ = ui.chat_box.key_with_reply(ChatKey::Enter, &roster, None);
+    if ui.trade_holds_panels() {
+        ui.clear_trade_chat_pointer();
+    }
+}
+
+/// Runs one game command of a keyboard, mouse or wheel press; the caller sends the returned action.
+fn run_key_command(ui: &mut UiState, actions: &ActionSender, command: G, on_merc: bool, quick_vk: u16) -> Option<Action> {
+    let mut action = None;
+    match command {
+        G::Belt(_) | G::BeltShow => {
+            if let Some(key) = belt_input::belt_key_from_command(command) {
+                match ui.belt_key(key, on_merc) {
+                    Some(BeltIntent::ToggleBelt) => ui.toggle_belt(),
+                    Some(intent) => action = belt_action(intent),
+                    None => {}
+                }
+            }
+        }
+        G::Inventory => ui.toggle_inventory(),
+        G::Character => ui.toggle_character(),
+        G::QuestLog => ui.toggle_quest_log(),
+        // Clear Screen (HYPOTHESIS, module note): the hand picker and every panel close.
+        G::ClearScreen => {
+            if !ui.skip_quest_speech_by_key() {
+                if ui.picker.esc() && picker_close_clean_on() {
+                    ui.sorc.picker_hover = None;
+                }
+                ui.close_panels();
+            }
+        }
+        G::SkillTree => ui.toggle_skill_tree(),
+        // Skill Pick opens the right-hand picker (the original's default S; the HUD's right skill button).
+        G::SkillPick => {
+            if ui.snapshot.weapon_set.is_some() && ui.snapshot.skills.is_some() {
+                ui.picker.toggle(Side::Right);
+                if picker_close_clean_on() && ui.picker.open.is_none() {
+                    ui.sorc.picker_hover = None;
+                }
+            }
+        }
+        // The server's hotkey slot, through the product's guarded skill select (module note).
+        G::Skill(_) => action = ui.dispatch_skill_hotkey(command, quick_vk),
+        // The other weapon set, as the inventory's swap tabs ask (the product's swap guard refuses it outside Expansion).
+        G::SwapWeapons => {
+            ui.ui.quick.release_all();
+            if crate::inventory_actions::equip_pickup_cursor_on()
+                && ui.snapshot.cursor_item.is_none()
+                && let Some(birth) = ui.bag_pick
+            {
+                let _ = actions.send(Action::PickBagItem(birth));
+            }
+            action = swap_weapons(ui.snapshot.weapon_set);
+        }
+        _ => {}
+    }
+    action
+}
+
+/// Runs a mouse-button or wheel press through the keyboard's command tables plus the Toggle Renderer and Chat rows.
+/// Shared gameplay guard for mouse-button and wheel pointer command dispatch.
+fn pointer_dispatch_blocked(
+    screen: Screen,
+    gameplay_blocked: bool,
+    chat_open: bool,
+    gold_open: bool,
+    trade_gold_open: bool,
+    assign_all_open: bool,
+    dead_blocked: bool,
+) -> bool {
+    screen != Screen::Closed
+        || gameplay_blocked
+        || chat_open
+        || gold_open
+        || trade_gold_open
+        || assign_all_open
+        || dead_blocked
+}
+
+fn ui_pointer_gameplay_blocked(ui: &UiState) -> bool {
+    let text_focused = chat_key_repeat_on() && text_input_owns_keys(ui);
+    pointer_dispatch_blocked(
+        ui.overlay.screen,
+        ui.gameplay_key_blocked(true, text_focused),
+        ui.chat_box.is_open(),
+        ui.gold.is_open(),
+        ui.trade.gold_open(),
+        ui.assign_all.is_open(),
+        death_recovery_on() && dead_blocks_gameplay_key(ui.snapshot.movement),
+    )
+}
+
+fn run_pointer_input(ui: &mut UiState, actions: &ActionSender, input: KeyInput, quick_vk: u16) {
+    let dispatch = match_exact_input(&ui.keys, ui.overlay.options.bindings(), input, message_log_toggle_on());
+    match dispatch {
+        KeyboardDispatch::Command { command, .. } => {
+            let on_merc = ui.shift;
+            if let Some(a) = run_key_command(ui, actions, command, on_merc, quick_vk) {
+                if ui.trace {
+                    eprintln!("d2r-client ui: action {a:?}");
+                }
+                let _ = actions.send(a);
+            }
+        }
+        KeyboardDispatch::SkillCycle(steps) => {
+            if let Some(a) = ui.ui.cycle.select(&ui.snapshot, ui.picker.open.is_some(), steps) {
+                let _ = actions.send(a);
+            }
+        }
+        KeyboardDispatch::Phrase(sound) => {
+            let _ = actions.send(Action::Wire(crate::wire::commands::WireCommand::Phrase(sound)));
+        }
+        KeyboardDispatch::Hireling => ui.toggle_hireling(),
+        KeyboardDispatch::Party => ui.toggle_party(),
+        KeyboardDispatch::MessageLog => ui.message_log.toggle(),
+        KeyboardDispatch::Viewer(input) => {
+            let _ = crate::ui::menu::viewer_key_input(&mut ui.ui, &ui.overlay, input, ui.keys.inputs(G::AutoMap));
+        }
+        KeyboardDispatch::None => {
+            let bindings = ui.overlay.options.bindings();
+            let renderer = crate::ui::menu::command_key(bindings, "toggle_renderer", input);
+            let chat = crate::ui::menu::command_key(bindings, "chat", input);
+            if renderer {
+                toggle_renderer_live(ui);
+            } else if chat {
+                open_chat_box(ui);
+            }
+        }
+    }
 }
 
 fn overlay_mouse_target(cursor: [f32; 2], frame_map: ([u32; 2], [u32; 2]), gfx_size: Option<[u32; 2]>) -> Option<([f32; 2], u32, u32)> {
@@ -14146,16 +14366,23 @@ impl App {
                 }
                 #[cfg(d2r_world_host)]
                 if pressed && ui.overlay.screen == Screen::Closed {
-                    loot_key = loot_keys::keyboard(&ui.keys, ui.overlay.options.bindings(), vk, ui.shift, ui.ctrl || ui.alt);
+                    loot_key = loot_keys::keyboard(&ui.keys, ui.overlay.options.bindings(), vk, ui.shift, ui.ctrl, ui.alt);
                 }
                 let text_focused = chat_key_repeat_on() && pressed && text_input_owns_keys(ui);
                 let blocked = ui.gameplay_key_blocked(pressed, text_focused);
                 #[cfg(d2r_world_host)]
                 let blocked = blocked || loot_key.is_some();
                 if !blocked {
-                    ui.show_items_keys.key(vk, pressed);
+                    let bindings = ui.overlay.options.bindings();
+                    let to_show_items = forward_to_show_items(&ui.keys, bindings, vk, pressed, ui.shift, ui.ctrl);
+                    let to_movement = forward_to_movement(&ui.keys, bindings, vk, pressed, ui.shift, ui.ctrl);
+                    if to_show_items {
+                        ui.show_items_keys.key(vk, pressed);
+                    }
                     ui.ui.quick.key(vk, pressed); // The Quick Cast key's release
-                    ui.movement_key(vk, key.state, key.repeat, *is_synthetic);
+                    if to_movement {
+                        ui.movement_key(vk, key.state, key.repeat, *is_synthetic);
+                    }
                 }
                 let bestiary_zoom_ok = !pressed
                     || (ui.overlay.screen == Screen::Bestiary && !ui.overlay.bestiary.search_owns_keys());
@@ -14389,8 +14616,16 @@ impl App {
                             return;
                         }
                         let steps = crate::ui::skill_cycle::wheel_steps(&ui.keys, notches);
-                        if let Some(a) = ui.ui.cycle.select(&ui.snapshot, ui.picker.open.is_some(), steps) {
-                            let _ = self.actions.send(a);
+                        if steps != 0 {
+                            if let Some(a) = ui.ui.cycle.select(&ui.snapshot, ui.picker.open.is_some(), steps) {
+                                let _ = self.actions.send(a);
+                            }
+                        } else if notches != 0 && !ui_pointer_gameplay_blocked(ui) {
+                            // One command per wheel event, however many notches it carries.
+                            let (input, quick_vk) = if notches > 0 { (KeyInput::WheelUp, 0x103u16) } else { (KeyInput::WheelDown, 0x104u16) };
+                            ui.moves.wheel_event(input, &ui.keys);
+                            run_pointer_input(ui, &self.actions, input, quick_vk);
+                            ui.ui.quick.key(quick_vk, false);
                         }
                     }
                     ui.wheel += notches;
@@ -14569,84 +14804,12 @@ impl App {
                     self.redraw();
                     return;
                 }
-                let text_focused = chat_key_repeat_on() && text_input_owns_keys(ui);
-                let modal_blocked = ui.overlay.screen != Screen::Closed
-                    || ui.gameplay_key_blocked(true, text_focused)
-                    || ui.chat_box.is_open()
-                    || ui.gold.is_open()
-                    || ui.trade.gold_open()
-                    || ui.assign_all.is_open()
-                    || (death_recovery_on() && dead_blocks_gameplay_key(ui.snapshot.movement));
-                if modal_blocked {
+                if ui_pointer_gameplay_blocked(ui) {
                     return;
                 }
                 ui.show_items_keys.mouse(code, true);
                 ui.moves.mouse_event(code, true, &ui.keys, ui.ctrl, ui.shift);
-                let input = KeyInput::Mouse(code);
-                if let Some(command) = ui.keys.command_of(input, &KEY_COMMANDS) {
-                    let mut action = None;
-                    match command {
-                        G::Belt(_) | G::BeltShow => {
-                            if let Some(key) = belt_input::belt_key_from_command(command) {
-                                match ui.belt_key(key, ui.shift) {
-                                    Some(BeltIntent::ToggleBelt) => ui.toggle_belt(),
-                                    Some(intent) => action = belt_action(intent),
-                                    None => {}
-                                }
-                            }
-                        }
-                        G::Inventory => ui.toggle_inventory(),
-                        G::Character => ui.toggle_character(),
-                        G::QuestLog => ui.toggle_quest_log(),
-                        G::ClearScreen => {
-                            if !ui.skip_quest_speech_by_key() {
-                                if ui.picker.esc() && picker_close_clean_on() {
-                                    ui.sorc.picker_hover = None;
-                                }
-                                ui.close_panels();
-                            }
-                        }
-                        G::SkillTree => ui.toggle_skill_tree(),
-                        G::SkillPick => {
-                            if ui.snapshot.weapon_set.is_some() && ui.snapshot.skills.is_some() {
-                                ui.picker.toggle(Side::Right);
-                                if picker_close_clean_on() && ui.picker.open.is_none() {
-                                    ui.sorc.picker_hover = None;
-                                }
-                            }
-                        }
-                        G::Skill(_) => action = ui.dispatch_skill_hotkey(command, quick_vk),
-                        G::SwapWeapons => {
-                            ui.ui.quick.release_all();
-                            if crate::inventory_actions::equip_pickup_cursor_on()
-                                && ui.snapshot.cursor_item.is_none()
-                                && let Some(birth) = ui.bag_pick
-                            {
-                                let _ = self.actions.send(Action::PickBagItem(birth));
-                            }
-                            action = swap_weapons(ui.snapshot.weapon_set);
-                        }
-                        _ => {}
-                    }
-                    if let Some(a) = action {
-                        let _ = self.actions.send(a);
-                    }
-                } else {
-                    let steps = crate::ui::skill_cycle::key_steps(&ui.keys, input);
-                    if steps != 0 {
-                        if let Some(a) = ui.ui.cycle.select(&ui.snapshot, ui.picker.open.is_some(), steps) {
-                            let _ = self.actions.send(a);
-                        }
-                    } else if ui.keys.by_id(HIRELING_COMMAND).contains(&Some(input)) {
-                        ui.toggle_hireling();
-                    } else if ui.keys.by_id(PARTY_COMMAND).contains(&Some(input)) {
-                        ui.toggle_party();
-                    } else if message_log_toggle_on() && ui.keys.by_id(MESSAGE_LOG_COMMAND).contains(&Some(input)) {
-                        ui.message_log.toggle();
-                    } else {
-                        let _ = crate::ui::menu::viewer_key_input(&mut ui.ui, &ui.overlay, input, ui.keys.inputs(G::AutoMap));
-                    }
-                }
+                run_pointer_input(ui, &self.actions, KeyInput::Mouse(code), quick_vk);
                 self.redraw();
             }
             WindowEvent::KeyboardInput { event, is_synthetic: _synthetic_key, .. } if event.state == ElementState::Pressed => {
@@ -14847,13 +15010,20 @@ impl App {
                     if ui.chat_box.is_open() && matches!(event.logical_key.as_ref(), Key::Named(NamedKey::Tab)) {
                         return;
                     }
-                    let chat_key = match event.logical_key.as_ref() {
-                        Key::Named(NamedKey::Enter) => Some(ChatKey::Enter),
-                        Key::Named(NamedKey::Escape) => Some(ChatKey::Escape),
-                        Key::Named(NamedKey::Backspace) => Some(ChatKey::Backspace),
-                        Key::Named(NamedKey::ArrowUp) => Some(ChatKey::Up),
-                        Key::Named(NamedKey::ArrowDown) => Some(ChatKey::Down),
-                        _ => event.text.as_ref().map(|t| ChatKey::Text(t.to_string())),
+                    // Closed: only the Chat row's press opens the box; open: Enter sends, Esc closes, editing keys fixed.
+                    let chat_key = if !ui.chat_box.is_open() {
+                        key_vk(&event)
+                            .filter(|&vk| chat_opens(ui.overlay.options.bindings(), vk, ui.shift, ui.ctrl, ui.alt))
+                            .map(|_| ChatKey::Enter)
+                    } else {
+                        match event.logical_key.as_ref() {
+                            Key::Named(NamedKey::Enter) => Some(ChatKey::Enter),
+                            Key::Named(NamedKey::Escape) => Some(ChatKey::Escape),
+                            Key::Named(NamedKey::Backspace) => Some(ChatKey::Backspace),
+                            Key::Named(NamedKey::ArrowUp) => Some(ChatKey::Up),
+                            Key::Named(NamedKey::ArrowDown) => Some(ChatKey::Down),
+                            _ => event.text.as_ref().map(|t| ChatKey::Text(t.to_string())),
+                        }
                     };
                     let roster = roster_names(ui.snapshot.party.as_deref());
                     let last_whisper = ui
@@ -15012,27 +15182,10 @@ impl App {
                 }
                 // Unified layout-aware VK resolution (logical -> unmodified -> physical W3C code).
                 let Some(vk) = key_vk(&event) else { return };
-                // Classic `G` key instant 3D HD <-> Legacy 2D graphics toggle (guarded by focus/chat/modal checks).
-                if !event.repeat && !ui.shift && !ui.ctrl && !ui.alt && vk == u16::from(b'G') {
-                    let text_focused = (chat_key_repeat_on() && text_input_owns_keys(ui))
-                        || ui.chat_box.is_open()
-                        || ui.chat_window.wants_keys();
-                    let modal_open = ui.gold.is_open()
-                        || ui.trade.gold_open()
-                        || ui.assign_all.is_open()
-                        || ui.vendor.notice_modal(ui.snapshot.vendor.as_deref())
-                        || ui.npc_menu.is_open();
-                    let allowed = crate::display::legacy_toggle_allowed(
-                        ui.overlay.screen != Screen::Closed,
-                        text_focused,
-                        ui.overlay.options.capturing(),
-                        modal_open,
-                    );
-                    if let Some(active) = legacy::toggle_legacy_mode_live(&ui.overlay.options.store, allowed) {
-                        ui.sync_legacy_ui_mode(active);
-                        self.redraw();
-                        return;
-                    }
+                // The Toggle Renderer row (default `G`): 3D HD <-> Legacy 2D, guarded by focus, chat and modals.
+                if !event.repeat && renderer_key(ui.overlay.options.bindings(), vk, ui.shift, ui.ctrl, ui.alt) && toggle_renderer_live(ui) {
+                    self.redraw();
+                    return;
                 }
                 #[cfg(d2r_world_host)]
                 if let Some(action) = loot_key {
@@ -15093,55 +15246,7 @@ impl App {
                         return;
                     }
                 };
-                let mut action = None;
-                match command {
-                    G::Belt(_) | G::BeltShow => {
-                        if let Some(key) = belt_input::belt_key_from_command(command) {
-                            match ui.belt_key(key, belt_on_merc) {
-                                Some(BeltIntent::ToggleBelt) => ui.toggle_belt(),
-                                Some(intent) => action = belt_action(intent),
-                                None => {}
-                            }
-                        }
-                    }
-                    G::Inventory => ui.toggle_inventory(),
-                    G::Character => ui.toggle_character(),
-                    G::QuestLog => ui.toggle_quest_log(),
-                    // Clear Screen (HYPOTHESIS, module note): the hand picker and every panel close.
-                    G::ClearScreen => {
-                        if !ui.skip_quest_speech_by_key() {
-                            if ui.picker.esc() && picker_close_clean_on() {
-                                ui.sorc.picker_hover = None;
-                            }
-                            ui.close_panels();
-                        }
-                    }
-                    G::SkillTree => ui.toggle_skill_tree(),
-                    // Skill Pick opens the right-hand picker (the original's default S; the HUD's right skill button).
-                    G::SkillPick => {
-                        if ui.snapshot.weapon_set.is_some() && ui.snapshot.skills.is_some() {
-                            ui.picker.toggle(Side::Right);
-                            if picker_close_clean_on() && ui.picker.open.is_none() {
-                                ui.sorc.picker_hover = None;
-                            }
-                        }
-                    }
-                    // The server's hotkey slot, through the product's guarded skill select (module note).
-                    G::Skill(_) => action = ui.dispatch_skill_hotkey(command, vk),
-                    // The other weapon set, as the inventory's swap tabs ask; only with a known active set. The
-                    // product's swap guard refuses it outside Expansion or while another request waits.
-                    G::SwapWeapons => {
-                        ui.ui.quick.release_all();
-                        if crate::inventory_actions::equip_pickup_cursor_on()
-                            && ui.snapshot.cursor_item.is_none()
-                            && let Some(birth) = ui.bag_pick
-                        {
-                            let _ = self.actions.send(Action::PickBagItem(birth));
-                        }
-                        action = swap_weapons(ui.snapshot.weapon_set);
-                    }
-                    _ => return,
-                }
+                let action = run_key_command(ui, &self.actions, command, belt_on_merc, vk);
                 if let Some(a) = action {
                     if ui.trace {
                         eprintln!("d2r-client ui: action {a:?}");
@@ -22243,6 +22348,210 @@ mod controls_keybinds_tests {
         // Bare modifier VKs (e.g. bound via finish_bare_modifier) match plain Key(vk) instead of invalid CtrlKey(0x11).
         keys.set_by_id(MESSAGE_LOG_COMMAND, [Some(KeyInput::Key(0x11)), None]);
         assert_eq!(resolve_keyboard_dispatch(&keys, &bindings, 0x11, false, true, true), KeyboardDispatch::MessageLog);
+    }
+
+    fn row_of(id: &str) -> usize {
+        COMMANDS.iter().position(|c| c.id == id).unwrap_or_else(|| panic!("row {id}"))
+    }
+
+    fn plain_vk(input: KeyInput) -> u16 {
+        match input {
+            KeyInput::Key(vk) => vk,
+            other => panic!("not a plain key: {other:?}"),
+        }
+    }
+
+    fn dispatch_plain(bindings: &d2r_ui::bindings::Bindings, vk: u16) -> KeyboardDispatch {
+        let keys = crate::ui::skill_keys::client_keys(GameKeys::defaults(), bindings);
+        resolve_keyboard_dispatch(&keys, bindings, vk, false, false, true)
+    }
+
+    fn command(command: G) -> KeyboardDispatch {
+        KeyboardDispatch::Command { command, on_merc: false }
+    }
+
+    #[test]
+    fn message_log_follows_its_row_only() {
+        let message_log = row_of("message_log");
+        let b = crate::ui::skill_keys::client_defaults();
+        assert_eq!(dispatch_plain(&b, 0x4D), KeyboardDispatch::MessageLog);
+
+        let mut unbound = crate::ui::skill_keys::client_defaults();
+        unbound.slots[message_log] = [None, None];
+        assert_eq!(dispatch_plain(&unbound, 0x4D), KeyboardDispatch::None);
+
+        let mut moved = crate::ui::skill_keys::client_defaults();
+        moved.assign(message_log, 0, KeyInput::Key(0x4B));
+        assert_eq!(dispatch_plain(&moved, 0x4B), KeyboardDispatch::MessageLog);
+        assert_eq!(dispatch_plain(&moved, 0x4D), KeyboardDispatch::None);
+
+        // Another command taking M never leaves the log on it.
+        let mut taken = crate::ui::skill_keys::client_defaults();
+        taken.assign(row_of("skill1"), 0, KeyInput::Key(0x4D));
+        assert_eq!(dispatch_plain(&taken, 0x4D), command(G::Skill(1)));
+    }
+
+    #[test]
+    fn renderer_toggle_and_chat_follow_their_rows() {
+        let b = crate::ui::skill_keys::client_defaults();
+        assert!(renderer_key(&b, 0x47, false, false, false));
+        assert!(!renderer_key(&b, 0x47, false, false, true), "Alt never toggles");
+        assert!(chat_opens(&b, 0x0D, false, false, false));
+        assert!(!chat_opens(&b, 0x0D, false, false, true), "Alt+Enter is the display mode toggle");
+
+        // Skill 1 on G: the renderer row is cleared, so G runs the skill.
+        let mut skill = crate::ui::skill_keys::client_defaults();
+        skill.assign(row_of("skill1"), 0, KeyInput::Key(0x47));
+        assert!(!renderer_key(&skill, 0x47, false, false, false));
+        assert_eq!(dispatch_plain(&skill, 0x47), command(G::Skill(1)));
+
+        // A chord binding toggles only with its modifier.
+        let mut chord = crate::ui::skill_keys::client_defaults();
+        chord.assign(row_of("toggle_renderer"), 0, KeyInput::CtrlKey(0x47));
+        assert!(renderer_key(&chord, 0x47, false, true, false));
+        assert!(!renderer_key(&chord, 0x47, false, false, false));
+        assert!(!renderer_key(&chord, 0x47, true, true, false));
+
+        // Chat on Y: Y opens, Enter does not and reaches the normal dispatch.
+        let mut chat = crate::ui::skill_keys::client_defaults();
+        chat.assign(row_of("chat"), 0, KeyInput::Key(0x59));
+        assert!(chat_opens(&chat, 0x59, false, false, false));
+        assert!(!chat_opens(&chat, 0x0D, false, false, false));
+        assert_eq!(dispatch_plain(&chat, 0x0D), KeyboardDispatch::None);
+
+        // Chat explicitly unbound: no key opens it.
+        let mut unbound = crate::ui::skill_keys::client_defaults();
+        unbound.slots[row_of("chat")] = [None, None];
+        assert!(!chat_opens(&unbound, 0x0D, false, false, false));
+    }
+
+    #[test]
+    fn wheel_and_mouse_bound_commands_run() {
+        let mut b = crate::ui::skill_keys::client_defaults();
+        b.assign(row_of("character"), 0, KeyInput::WheelUp);
+        b.assign(row_of("say0"), 0, KeyInput::Mouse(4));
+        let keys = crate::ui::skill_keys::client_keys(GameKeys::defaults(), &b);
+        assert_eq!(match_exact_input(&keys, &b, KeyInput::WheelUp, true), command(G::Character));
+        assert_eq!(match_exact_input(&keys, &b, KeyInput::Mouse(4), true), KeyboardDispatch::Phrase(0x19));
+        // The wheel direction Character gave up no longer cycles skills, the other still does.
+        assert_eq!(crate::ui::skill_cycle::wheel_steps(&keys, 1), 0);
+        assert_ne!(crate::ui::skill_cycle::wheel_steps(&keys, -1), 0);
+    }
+
+    #[test]
+    fn rebinding_skills_to_basic_game_keys_dispatches_skills() {
+        let skill_row = |n: u8| row_of(&format!("skill{n}"));
+        let one_by_one: [&[u16]; 2] = [
+            &[0x51, 0x41, 0x53, 0x54],       // Q A S T
+            &[0x43, 0x49, 0x42, 0x20, 0x4D], // C I B Space M
+        ];
+        for keys_of_pass in one_by_one {
+            for &vk in keys_of_pass {
+                for n in 1..=4u8 {
+                    let mut b = crate::ui::skill_keys::client_defaults();
+                    b.assign(skill_row(n), 0, KeyInput::Key(vk));
+                    assert_eq!(dispatch_plain(&b, vk), command(G::Skill(n)), "skill{n} on {vk:#x}");
+                }
+            }
+        }
+        // All four skills at once, on each set of four basic keys.
+        for set in [[0x51u16, 0x41, 0x53, 0x54], [0x43, 0x49, 0x42, 0x20], [0x4D, 0x51, 0x41, 0x53]] {
+            let mut b = crate::ui::skill_keys::client_defaults();
+            for (i, vk) in set.into_iter().enumerate() {
+                b.assign(skill_row(i as u8 + 1), 0, KeyInput::Key(vk));
+            }
+            for (i, vk) in set.into_iter().enumerate() {
+                assert_eq!(dispatch_plain(&b, vk), command(G::Skill(i as u8 + 1)), "{set:x?} key {vk:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn rebinding_and_unbinding_panel_rows_follows_the_row() {
+        let rows = [
+            ("character", command(G::Character)),
+            ("inventory", command(G::Inventory)),
+            ("quest_log", command(G::QuestLog)),
+            ("skill_tree", command(G::SkillTree)),
+            ("skill_pick", command(G::SkillPick)),
+            ("clear_screen", command(G::ClearScreen)),
+            ("message_log", KeyboardDispatch::MessageLog),
+        ];
+        let defaults = crate::ui::skill_keys::client_defaults();
+        for (id, expected) in rows {
+            let ci = row_of(id);
+            let old: Vec<u16> = defaults.slots[ci].iter().flatten().copied().map(plain_vk).collect();
+            assert!(!old.is_empty(), "{id} has a default key");
+            for &vk in &old {
+                assert_eq!(dispatch_plain(&defaults, vk), expected, "{id} default {vk:#x}");
+            }
+
+            let mut moved = crate::ui::skill_keys::client_defaults();
+            moved.assign(ci, 0, KeyInput::Key(0x59));
+            assert_eq!(dispatch_plain(&moved, 0x59), expected, "{id} on Y");
+            if let Some(&first) = old.first() && !moved.slots[ci].contains(&Some(KeyInput::Key(first))) {
+                assert_eq!(dispatch_plain(&moved, first), KeyboardDispatch::None, "{id} gave up {first:#x}");
+            }
+
+            let mut unbound = crate::ui::skill_keys::client_defaults();
+            unbound.slots[ci] = [None, None];
+            for &vk in &old {
+                assert_eq!(dispatch_plain(&unbound, vk), KeyboardDispatch::None, "{id} unbound still on {vk:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn shift_chord_on_movement_key_does_not_fall_through_to_plain_skill_and_pointer_guard_blocks_death_and_assign_all() {
+        let mut b = crate::ui::skill_keys::client_defaults();
+        b.assign(row_of("skill1"), 0, KeyInput::Key(0x51));
+        b.assign(row_of("force_move"), 0, KeyInput::ShiftKey(0x51));
+        let keys = crate::ui::skill_keys::client_keys(GameKeys::defaults(), &b);
+        assert_eq!(resolve_keyboard_dispatch(&keys, &b, 0x51, false, false, true), command(G::Skill(1)));
+        assert_eq!(
+            resolve_keyboard_dispatch(&keys, &b, 0x51, true, false, true),
+            KeyboardDispatch::None,
+            "Shift+Q belongs to Force Move and must not fall through to Skill 1",
+        );
+
+        assert!(!pointer_dispatch_blocked(Screen::Closed, false, false, false, false, false, false));
+        assert!(pointer_dispatch_blocked(Screen::Closed, false, false, false, false, true, false), "Assign All blocks pointer commands");
+        assert!(pointer_dispatch_blocked(Screen::Closed, false, false, false, false, false, true), "Death blocks pointer commands");
+        assert!(pointer_dispatch_blocked(Screen::Options, false, false, false, false, false, false), "Open screen blocks pointer commands");
+    }
+
+    #[test]
+    fn exact_chord_ownership_blocks_plain_movement_and_show_items_including_bindings_only_rows() {
+        // Run Lock on Q, Chat (Bindings-only) on Shift+Q -> Shift+Q must NOT reach movement; plain Q must.
+        let mut b = crate::ui::skill_keys::client_defaults();
+        b.assign(row_of("run_lock"), 0, KeyInput::Key(0x51));
+        b.assign(row_of("chat"), 0, KeyInput::ShiftKey(0x51));
+        let keys = crate::ui::skill_keys::client_keys(GameKeys::defaults(), &b);
+        assert!(forward_to_movement(&keys, &b, 0x51, true, false, false), "plain Q reaches Run Lock");
+        assert!(!forward_to_movement(&keys, &b, 0x51, true, true, false), "Shift+Q owned by Chat does not reach Run Lock");
+        assert!(forward_to_movement(&keys, &b, 0x51, false, true, false), "releases always forward");
+        assert!(chat_opens(&b, 0x51, true, false, false));
+
+        // Show Items on Q, Skill 1 on Shift+Q -> Shift+Q must NOT reach ShowItemsKeys; plain Q must.
+        let mut b2 = crate::ui::skill_keys::client_defaults();
+        b2.assign(row_of("show_items"), 0, KeyInput::Key(0x51));
+        b2.assign(row_of("skill1"), 0, KeyInput::ShiftKey(0x51));
+        let keys2 = crate::ui::skill_keys::client_keys(GameKeys::defaults(), &b2);
+        assert!(forward_to_show_items(&keys2, &b2, 0x51, true, false, false), "plain Q reaches Show Items");
+        assert!(!forward_to_show_items(&keys2, &b2, 0x51, true, true, false), "Shift+Q owned by Skill 1 does not reach Show Items");
+        assert_eq!(resolve_keyboard_dispatch(&keys2, &b2, 0x51, true, false, true), command(G::Skill(1)));
+
+        // Show Items on Shift+Q -> Shift+Q DOES reach ShowItemsKeys (its own chord) and does not leak to movement.
+        let mut b3 = crate::ui::skill_keys::client_defaults();
+        b3.assign(row_of("show_items"), 0, KeyInput::ShiftKey(0x51));
+        let keys3 = crate::ui::skill_keys::client_keys(GameKeys::defaults(), &b3);
+        assert!(forward_to_show_items(&keys3, &b3, 0x51, true, true, false), "Shift+Q owned by Show Items reaches ShowItemsKeys");
+        assert!(!forward_to_movement(&keys3, &b3, 0x51, true, true, false));
+
+        // Unbound chord (Shift+Alt on defaults) still allows plain Show Items (Alt) while Stand Still (Shift) is held.
+        let d = crate::ui::skill_keys::client_defaults();
+        let dk = crate::ui::skill_keys::client_keys(GameKeys::defaults(), &d);
+        assert!(forward_to_show_items(&dk, &d, 0x12, true, true, false), "Shift+Alt not bound elsewhere still shows items");
     }
 
     #[test]

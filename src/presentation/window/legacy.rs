@@ -139,7 +139,7 @@ pub fn toggle_legacy_mode_live(settings: &store::Shared, allowed: bool) -> Optio
     match disp_opts::toggle_legacy_mode(&mut s, true) {
         Ok(active) => {
             println!(
-                "d2r-client: Legacy 2D graphics mode {} (G toggle)",
+                "d2r-client: Legacy 2D graphics mode {} (Legacy Toggle key)",
                 if active { "ON" } else { "OFF (3D HD)" }
             );
             Some(active)

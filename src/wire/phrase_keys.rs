@@ -1,10 +1,10 @@
 //! clientwire W5.2: the phrase keys, which send client 0x3F (`WireCommand::Phrase`) with sound 0x19..=0x20.
 //!
 //! Commands 27 through 33 send sounds 0x19 through 0x1F on VK_NUMPAD0 through VK_NUMPAD6
-//! (0x60..=0x66). Command 55 sends 0x20 on VK_NUMPAD7 (0x67). Default key records use slot 1
-//! with the second slot unbound (`d2r_ui::bindings::game_keys`).
+//! (0x60..=0x66). Command 55 sends 0x20 on VK_NUMPAD7 (0x67). The engine's `GameKeys` defaults carry these records
+//! (slot 1 with the second slot unbound, `d2r_ui::bindings::game_keys`); an explicit unbind stays unbound.
 //!
-//! A key file record for one of these ids replaces the default ([`GameKeys::bound_id`]). A phrase key sends one
+//! A key file record or a Controls row for one of these ids replaces the default. A phrase key sends one
 //! 0x3F per press, with or without Shift (HYPOTHESIS: the classic table lookup ignores the modifier keys, which are
 //! commands of their own). The server validates the phrase and plays it to the players in range.
 //!
@@ -28,13 +28,14 @@ pub const PHRASE_KEYS: [(u32, u16, u16); 8] = [
     (55, 0x67, 0x20),
 ];
 
-/// The 0x3F sound of a key press, if it is a phrase key (module notes).
+/// The 0x3F sound of an input (key, chord or mouse button), if it is bound to a phrase command (module notes).
+pub fn phrase_for_input(keys: &GameKeys, input: Input) -> Option<u16> {
+    PHRASE_KEYS.iter().find_map(|&(id, _, sound)| keys.by_id(id).contains(&Some(input)).then_some(sound))
+}
+
+/// The 0x3F sound of a plain key press, if it is a phrase key (module notes).
 pub fn phrase_for(keys: &GameKeys, vk: u16) -> Option<u16> {
-    let input = Some(Input::Key(vk));
-    PHRASE_KEYS.iter().find_map(|&(id, default, sound)| {
-        let bound = keys.bound_id(id).unwrap_or([Some(Input::Key(default)), None]);
-        bound.contains(&input).then_some(sound)
-    })
+    phrase_for_input(keys, Input::Key(vk))
 }
 
 #[cfg(test)]
@@ -56,5 +57,17 @@ mod tests {
         let mut wire = super::super::Wire::new();
         let first = wire.command(&super::super::commands::WireCommand::Phrase(0x19), &world).unwrap();
         assert_eq!(first.encode(), [0x3F, 0x19, 0x00]);
+    }
+
+    #[test]
+    fn phrase_for_input_follows_the_records_only() {
+        let mut keys = GameKeys::defaults();
+        assert_eq!(phrase_for_input(&keys, Input::Key(0x60)), Some(0x19));
+        keys.set_by_id(27, [None, None]);
+        assert_eq!(phrase_for_input(&keys, Input::Key(0x60)), None);
+        keys.set_by_id(28, [Some(Input::Mouse(4)), Some(Input::ShiftKey(0x51))]);
+        assert_eq!(phrase_for_input(&keys, Input::Mouse(4)), Some(0x1A));
+        assert_eq!(phrase_for_input(&keys, Input::ShiftKey(0x51)), Some(0x1A));
+        assert_eq!(phrase_for(&keys, 0x61), None);
     }
 }

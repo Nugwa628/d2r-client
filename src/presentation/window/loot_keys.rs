@@ -40,9 +40,16 @@ pub(super) fn wheel(notches: i32) -> Option<KeyInput> {
     }
 }
 
-pub(super) fn keyboard(keys: &GameKeys, bindings: &Bindings, vk: u16, shift: bool, modified: bool) -> Option<LootAction> {
-    if modified { return None; }
-    let input = if shift && !d2r_ui::bindings::VK_SHIFTS.contains(&vk) {
+pub(super) fn keyboard(keys: &GameKeys, bindings: &Bindings, vk: u16, shift: bool, ctrl: bool, alt: bool) -> Option<LootAction> {
+    if alt { return None; }
+    let is_shift = d2r_ui::bindings::VK_SHIFTS.contains(&vk);
+    let is_ctrl = d2r_ui::bindings::VK_CTRLS.contains(&vk);
+    if shift && ctrl && !is_shift && !is_ctrl {
+        return None;
+    }
+    let input = if ctrl && !shift && !is_ctrl {
+        KeyInput::CtrlKey(vk)
+    } else if shift && !ctrl && !is_shift {
         KeyInput::ShiftKey(vk)
     } else {
         KeyInput::Key(vk)
@@ -206,10 +213,10 @@ mod tests {
         let keys = GameKeys::defaults();
         assert!(recorder::is_record_key(&b, vk));
         let mut rec = recorder::Rec::default();
-        let chord = keyboard(&keys, &b, vk, true, false);
+        let chord = keyboard(&keys, &b, vk, true, false, false);
         assert_eq!(chord, Some(LootAction::ShowUnfiltered));
         assert!(!rec.key(&b, vk, chord.is_some()));
-        let plain = keyboard(&keys, &b, vk, false, false);
+        let plain = keyboard(&keys, &b, vk, false, false, false);
         assert_eq!(plain, None);
         assert_eq!(rec.key(&b, vk, plain.is_some()), recorder::available());
     }
@@ -238,13 +245,17 @@ mod tests {
         let mut b = client_defaults();
         let keys = GameKeys::defaults();
         b.assign(row("loot_filter"), 1, KeyInput::ShiftKey(0xdb));
-        assert_eq!(keyboard(&keys, &b, 0xdb, true, false), Some(LootAction::OpenFilter));
-        assert_eq!(keyboard(&keys, &b, 0xdb, false, false), None);
-        assert_eq!(keyboard(&keys, &b, 0xdb, true, true), None);
-        assert_eq!(keyboard(&keys, &b, 0xdc, false, false), Some(LootAction::ShowUnfiltered));
-        assert_eq!(keyboard(&keys, &b, 0xdc, true, false), None);
+        assert_eq!(keyboard(&keys, &b, 0xdb, true, false, false), Some(LootAction::OpenFilter));
+        assert_eq!(keyboard(&keys, &b, 0xdb, false, false, false), None);
+        assert_eq!(keyboard(&keys, &b, 0xdb, true, true, false), None);
+        assert_eq!(keyboard(&keys, &b, 0xdb, true, false, true), None);
+        assert_eq!(keyboard(&keys, &b, 0xdc, false, false, false), Some(LootAction::ShowUnfiltered));
+        assert_eq!(keyboard(&keys, &b, 0xdc, true, false, false), None);
+        b.assign(row("loot_filter"), 0, KeyInput::CtrlKey(0xdb));
+        assert_eq!(keyboard(&keys, &b, 0xdb, false, true, false), Some(LootAction::OpenFilter));
         b.assign(row("show_items_unfiltered"), 0, KeyInput::Key(0x10));
-        assert_eq!(keyboard(&keys, &b, 0x10, true, false), Some(LootAction::ShowUnfiltered));
+        let keys = crate::ui::skill_keys::client_keys(GameKeys::defaults(), &b);
+        assert_eq!(keyboard(&keys, &b, 0x10, true, false, false), Some(LootAction::ShowUnfiltered));
         for screen in [Screen::Options, Screen::Pause, Screen::Bestiary] {
             assert!(!allowed(screen, false, false, false));
         }
@@ -261,7 +272,7 @@ mod tests {
         let show = row("show_items_unfiltered");
         b.assign(show, 0, KeyInput::ShiftKey(0xdb));
         b.assign(show, 1, KeyInput::Mouse(5));
-        assert_eq!(keyboard(&keys, &b, 0xdb, true, false), Some(LootAction::ShowUnfiltered));
+        assert_eq!(keyboard(&keys, &b, 0xdb, true, false, false), Some(LootAction::ShowUnfiltered));
         assert_eq!(button(MouseButton::Left), None);
         assert_eq!(button(MouseButton::Right), None);
         for (btn, code) in [(MouseButton::Middle, 3), (MouseButton::Back, 4), (MouseButton::Forward, 5)] {
@@ -275,7 +286,7 @@ mod tests {
         assert!(state.frame(LabelMode::Hold, 0., 1.));
         b.clear(show, 0);
         b.clear(show, 1);
-        assert_eq!(keyboard(&keys, &b, 0xdb, true, false), None);
+        assert_eq!(keyboard(&keys, &b, 0xdb, true, false, false), None);
         assert!(state.release(KEY));
         assert!(state.frame(LabelMode::Hold, 0., 1.));
         let up = WindowEvent::MouseInput {

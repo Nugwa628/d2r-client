@@ -13,9 +13,8 @@
 //!   The distance here is Euclidean. The original distance rule and D2R cadence are unconfirmed.
 //! - Key file commands include 34 Run (hold Ctrl), 35 Run Lock (toggle R), 36 Stand Still (hold Shift) and 59 Force Move
 //!   (hold; default E: walk to the cursor), 63..=66 Move Up / Right / Down / Left (unbound by default: a point
-//!   [`KEY_STEP`] subtiles from the player in that screen direction). The engine's `GameKeys` defaults carry no
-//!   record for them, so a command with both slots unbound uses these measured defaults (HOST POLICY: an explicit
-//!   unbind in a key file cannot be told apart).
+//!   [`KEY_STEP`] subtiles from the player in that screen direction). The engine's `GameKeys` defaults carry the
+//!   records of Run, Run Lock, Stand Still and Force Move, so an explicit unbind in a key file stays unbound.
 //! - Holding Run or enabling Run Lock requests running. D2R parity is unconfirmed. Initialise Always Run from
 //!   [`always_run`] (`~/.d2r-client/settings1300.json`), then the D2R `Settings.json` "Always Run" value,
 //!   defaulting to walking. `D2R_MOVE_RUN=0` / `1` overrides the initial state. The HUD button and Run Lock
@@ -105,29 +104,26 @@ pub const MIN_RUN: f32 = 5.;
 /// Subtiles from the player of a Move key target (HOST POLICY).
 pub const KEY_STEP: f32 = 10.;
 
-/// The measured key file default of a command (module note).
-fn measured_default(id: u32) -> Option<Input> {
-    match id {
-        RUN => Some(Input::Key(0x11)),
-        RUN_LOCK => Some(Input::Key(0x52)),
-        STAND_STILL => Some(Input::Key(0x10)),
-        FORCE_MOVE => Some(Input::Key(0x45)),
-        _ => None,
-    }
+/// Whether any movement command (`Run`, `Run Lock`, `Stand Still`, `Force Move`, `Move Up..Left`) holds `input`.
+pub fn uses_input(keys: &GameKeys, input: Input) -> bool {
+    [RUN, RUN_LOCK, STAND_STILL, FORCE_MOVE, MOVE_UP, MOVE_RIGHT, MOVE_DOWN, MOVE_LEFT]
+        .into_iter()
+        .any(|id| keys.by_id(id).contains(&Some(input)))
 }
 
-/// The keyboard keys bound to `id` (mouse inputs are handled by [`bound_mouse_buttons`]).
-fn bound_keys(keys: &GameKeys, id: u32) -> Vec<u16> {
-    let slots = keys.by_id(id);
-    let slots = if slots == [None, None] { [measured_default(id), None] } else { slots };
-    slots
-        .into_iter()
-        .flatten()
-        .filter_map(|i| match i {
-            Input::Key(vk) | Input::ShiftKey(vk) => Some(vk),
-            _ => None,
-        })
-        .collect()
+/// Whether `input` matches a key-down press of `vk` under `(ctrl, shift)`.
+/// Plain `Input::Key(vk)` yields to an active exact `ShiftKey`/`CtrlKey` chord in `keys`.
+fn input_matches_press(keys: &GameKeys, input: Input, vk: u16, ctrl: bool, shift: bool) -> bool {
+    match input {
+        Input::ShiftKey(k) => k == vk && shift && !ctrl,
+        Input::CtrlKey(k) => k == vk && ctrl && !shift,
+        Input::Key(k) => {
+            k == vk
+                && !(shift && !ctrl && keys.uses_input(Input::ShiftKey(vk)))
+                && !(ctrl && !shift && keys.uses_input(Input::CtrlKey(vk)))
+        }
+        _ => false,
+    }
 }
 
 /// The mouse buttons (3..=5) bound to `id` in the active key bindings.
@@ -535,7 +531,9 @@ impl MoveInput {
         let track = self.force_refusal != ForceRefusal::None;
         let was_force = track && self.force_moving(keys, ctrl, shift);
         if pressed {
-            if self.held.insert(vk) && bound_keys(keys, RUN_LOCK).contains(&vk) {
+            if self.held.insert(vk)
+                && keys.by_id(RUN_LOCK).into_iter().flatten().any(|i| input_matches_press(keys, i, vk, ctrl, shift))
+            {
                 self.toggle_always_run();
             }
         } else {
@@ -771,9 +769,25 @@ impl MoveInput {
         }
     }
 
+    /// Wheel pulse (`WheelUp` / `WheelDown`): toggles Run Lock when bound to that wheel direction.
+    pub fn wheel_event(&mut self, input: Input, keys: &GameKeys) {
+        if matches!(input, Input::WheelUp | Input::WheelDown) && keys.by_id(RUN_LOCK).contains(&Some(input)) {
+            self.toggle_always_run();
+        }
+    }
+
     fn holding(&self, keys: &GameKeys, id: u32, f: &MoveFrame) -> bool {
-        bound_keys(keys, id).iter().any(|vk| self.held.contains(vk) || (*vk == 0x11 && f.ctrl) || (*vk == 0x10 && f.shift))
-            || bound_mouse_buttons(keys, id).iter().any(|b| self.mouse_held.contains(b))
+        keys.by_id(id).into_iter().flatten().any(|input| match input {
+            Input::Key(vk) => {
+                (self.held.contains(&vk) || (vk == 0x11 && f.ctrl) || (vk == 0x10 && f.shift))
+                    && !(f.shift && !f.ctrl && keys.uses_input(Input::ShiftKey(vk)))
+                    && !(f.ctrl && !f.shift && keys.uses_input(Input::CtrlKey(vk)))
+            }
+            Input::ShiftKey(vk) => f.shift && !f.ctrl && self.held.contains(&vk),
+            Input::CtrlKey(vk) => f.ctrl && !f.shift && self.held.contains(&vk),
+            Input::Mouse(b @ 3..=5) => self.mouse_held.contains(&b),
+            _ => false,
+        })
     }
 
     /// Force Move is held; a left press then never attacks
@@ -1845,6 +1859,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_unbind_of_run_force_and_stand_still_stays_unbound() {
+        let mut keys = GameKeys::defaults();
+        for id in [RUN, RUN_LOCK, FORCE_MOVE, STAND_STILL] {
+            keys.set_by_id(id, [None, None]);
+        }
+        let mut m = MoveInput::new(false);
+        let ctrl = MoveFrame { ctrl: true, ..free([5010., 5000.]) };
+        assert!(!m.running(&keys, &ctrl), "Ctrl held does not run once Run is unbound");
+        assert!(!m.press_runs(&keys, true, false, false));
+        m.key(0x11, true, &keys);
+        assert_eq!(m.run_key_edge(&keys, &ctrl), None);
+        m.key(0x52, true, &keys);
+        assert!(!m.running(&keys, &free([5010., 5000.])), "R no longer toggles Run Lock");
+        m.key(0x45, true, &keys);
+        assert!(!m.force_moving(&keys, false, false), "E no longer force moves");
+        let shift = MoveFrame { shift: true, ..free([5010., 5000.]) };
+        assert!(!m.holding(&keys, STAND_STILL, &shift), "Shift no longer stands still");
+    }
+
+    #[test]
     fn focus_loss_clears_held_keys_side_mouse_timers_and_emits_run_key_up() {
         let mut keys = GameKeys::defaults();
         keys.set_by_id(FORCE_MOVE, [Some(Input::Key(0x45)), Some(Input::Mouse(4))]);
@@ -1919,5 +1953,38 @@ mod tests {
         // Lost Mouse 4 release is recovered via release_watch after LOST_RELEASE_MS.
         assert_eq!(m.release_watch.lost(0x104, true, Some(false), 1000), None);
         assert_eq!(m.release_watch.lost(0x104, true, Some(false), 1000 + LOST_RELEASE_MS), Some(LOST_RELEASE_MS));
+    }
+
+    #[test]
+    fn modifier_chords_and_wheel_bindings_keep_modifier_identity() {
+        let mut keys = GameKeys::defaults();
+        keys.set_by_id(FORCE_MOVE, [Some(Input::ShiftKey(0x51)), Some(Input::CtrlKey(0x57))]);
+        keys.set_by_id(RUN_LOCK, [Some(Input::CtrlKey(0x52)), Some(Input::WheelUp)]);
+        let mut m = MoveInput::new(false);
+
+        // Plain Q must NOT trigger Shift+Q Force Move; Shift+Q must.
+        m.key_event(0x51, true, false, &keys, false, false);
+        assert!(!m.force_moving(&keys, false, false), "plain Q does not match Shift+Q Force Move");
+        assert!(m.force_moving(&keys, false, true), "Shift+Q triggers Force Move");
+        assert!(!m.force_moving(&keys, true, true), "Ctrl+Shift+Q does not match Shift+Q Force Move");
+        m.key_event(0x51, false, false, &keys, false, false);
+
+        // Plain W must NOT trigger Ctrl+W Force Move; Ctrl+W must.
+        m.key_event(0x57, true, false, &keys, false, false);
+        assert!(!m.force_moving(&keys, false, false), "plain W does not match Ctrl+W Force Move");
+        assert!(m.force_moving(&keys, true, false), "Ctrl+W triggers Force Move");
+        m.key_event(0x57, false, false, &keys, false, false);
+
+        // Plain R must NOT toggle Ctrl+R Run Lock; Ctrl+R and WheelUp both must.
+        m.key_event(0x52, true, false, &keys, false, false);
+        assert!(!m.run_lock, "plain R does not match Ctrl+R Run Lock");
+        m.key_event(0x52, false, false, &keys, false, false);
+        m.key_event(0x52, true, false, &keys, true, false);
+        assert!(m.run_lock, "Ctrl+R toggles Run Lock");
+        m.key_event(0x52, false, false, &keys, true, false);
+        m.wheel_event(Input::WheelDown, &keys);
+        assert!(m.run_lock, "unbound wheel direction does not toggle Run Lock");
+        m.wheel_event(Input::WheelUp, &keys);
+        assert!(!m.run_lock, "wheel-bound Run Lock toggles always_run");
     }
 }
