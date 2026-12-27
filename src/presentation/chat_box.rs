@@ -345,62 +345,77 @@ impl ChatBox {
                     self.selection = None;
                 }
             }
-            ChatKey::Enter => {
-                self.open = false;
-                self.browsing = None;
-                self.draft.clear();
-                self.caret = 0;
-                self.selection = None;
-                let line = std::mem::take(&mut self.text);
-                if !line.trim_start_matches(' ').is_empty() && self.history.last() != Some(&line) {
-                    self.history.push(line.clone());
-                    if self.history.len() > HISTORY {
-                        self.history.remove(0);
-                    }
+            ChatKey::Enter => return self.submit(roster, last_whisper, crate::ruleset::native_realm()),
+        }
+        ChatOutcome::Taken
+    }
+
+    fn submit(&mut self, roster: &[String], last_whisper: Option<&str>, native_realm: bool) -> ChatOutcome {
+        let in_roster = |name: &str| roster.iter().any(|r| r.eq_ignore_ascii_case(name));
+        let parsed = parse_line(&self.text, in_roster);
+        // Classic parsing can turn an incomplete @ line into public chat. Check the
+        // actual outgoing command before closing the editor or changing its history.
+        if native_realm && self.text.trim_start().starts_with('@') {
+            use crate::wire::commands::WireCommand;
+            let valid = matches!(&parsed, Ok(ChatLine::Send(WireCommand::Whisper { to, text }))
+                if !to.as_bytes().iter().any(|&b| char::from(b).is_whitespace())
+                    && text.as_bytes().iter().any(|&b| !char::from(b).is_whitespace()));
+            if !valid {
+                return ChatOutcome::Notice("Whisper not sent. Use @name message.".into());
+            }
+        }
+        self.open = false;
+        self.browsing = None;
+        self.draft.clear();
+        self.caret = 0;
+        self.selection = None;
+        let line = std::mem::take(&mut self.text);
+        if !line.trim_start_matches(' ').is_empty() && self.history.last() != Some(&line) {
+            self.history.push(line.clone());
+            if self.history.len() > HISTORY {
+                self.history.remove(0);
+            }
+        }
+        if chat_commands_on()
+            && let Some(cmd) = parse_client_command(&line)
+        {
+            match cmd {
+                ClientCommand::ToggleFps
+                | ClientCommand::ToggleNoPickup
+                | ClientCommand::Help
+                | ClientCommand::SetPlayers(_) => {
+                    return ChatOutcome::Client(cmd);
                 }
-                let in_roster = |name: &str| roster.iter().any(|r| r.eq_ignore_ascii_case(name));
-                if chat_commands_on()
-                    && let Some(cmd) = parse_client_command(&line)
-                {
-                    match cmd {
-                        ClientCommand::ToggleFps
-                        | ClientCommand::ToggleNoPickup
-                        | ClientCommand::Help
-                        | ClientCommand::SetPlayers(_) => {
-                            return ChatOutcome::Client(cmd);
-                        }
-                        ClientCommand::PlayersUsage => {
-                            return ChatOutcome::Notice(crate::wire::chat_input::PLAYERS_USAGE.into());
-                        }
-                        ClientCommand::PlayersInvalid => {
-                            return ChatOutcome::Notice(crate::wire::chat_input::PLAYERS_INVALID.into());
-                        }
-                        ClientCommand::ReplyUsage => {
-                            return ChatOutcome::Notice("Correct usage: /r (message)".into());
-                        }
-                        ClientCommand::Reply { text } => {
-                            let Some(target) = last_whisper.filter(|n| !n.is_empty()) else {
-                                return ChatOutcome::Notice("No one has whispered you yet.".into());
-                            };
-                            let rewritten = format!("/w {target} {text}");
-                            match parse_line(&rewritten, in_roster) {
-                                Ok(ChatLine::Send(command)) => return ChatOutcome::Send(super::Action::Wire(command)),
-                                Ok(ChatLine::Realm(r)) => return ChatOutcome::Realm(r),
-                                Ok(ChatLine::Usage(u)) => return ChatOutcome::Notice(u),
-                                _ => return ChatOutcome::Taken,
-                            }
-                        }
-                    }
+                ClientCommand::PlayersUsage => {
+                    return ChatOutcome::Notice(crate::wire::chat_input::PLAYERS_USAGE.into());
                 }
-                match parse_line(&line, in_roster) {
-                    Ok(ChatLine::Send(command)) => return ChatOutcome::Send(super::Action::Wire(command)),
-                    Ok(ChatLine::Nothing) => {}
-                    Ok(ChatLine::Realm(line)) => return ChatOutcome::Realm(line),
-                    Ok(ChatLine::Usage(msg)) if chat_commands_on() => return ChatOutcome::Notice(msg),
-                    Ok(other) => eprintln!("d2r-client chat: not run here (UNRESOLVED): {other:?}"),
-                    Err(why) => eprintln!("d2r-client chat: line not sent: {why:?}"),
+                ClientCommand::PlayersInvalid => {
+                    return ChatOutcome::Notice(crate::wire::chat_input::PLAYERS_INVALID.into());
+                }
+                ClientCommand::ReplyUsage => {
+                    return ChatOutcome::Notice("Correct usage: /r (message)".into());
+                }
+                ClientCommand::Reply { text } => {
+                    let Some(target) = last_whisper.filter(|n| !n.is_empty()) else {
+                        return ChatOutcome::Notice("No one has whispered you yet.".into());
+                    };
+                    let rewritten = format!("/w {target} {text}");
+                    match parse_line(&rewritten, in_roster) {
+                        Ok(ChatLine::Send(command)) => return ChatOutcome::Send(super::Action::Wire(command)),
+                        Ok(ChatLine::Realm(r)) => return ChatOutcome::Realm(r),
+                        Ok(ChatLine::Usage(u)) => return ChatOutcome::Notice(u),
+                        _ => return ChatOutcome::Taken,
+                    }
                 }
             }
+        }
+        match parsed {
+            Ok(ChatLine::Send(command)) => return ChatOutcome::Send(super::Action::Wire(command)),
+            Ok(ChatLine::Nothing) => {}
+            Ok(ChatLine::Realm(line)) => return ChatOutcome::Realm(line),
+            Ok(ChatLine::Usage(msg)) if chat_commands_on() => return ChatOutcome::Notice(msg),
+            Ok(other) => eprintln!("d2r-client chat: not run here (UNRESOLVED): {other:?}"),
+            Err(why) => eprintln!("d2r-client chat: line not sent: {why:?}"),
         }
         ChatOutcome::Taken
     }
@@ -466,6 +481,33 @@ pub fn roster_names(party: Option<&crate::party_feed::PartyView>) -> Vec<String>
 mod tests {
     use super::*;
     use crate::wire::commands::WireCommand;
+
+    #[test]
+    fn native_directed_lines_do_not_fall_back_to_say() {
+        let mut b = closed_box();
+        b.open = true;
+        for line in ["@", "@Hero", "@ Hero", "@Hero   ", "  @Hero", "\t@Hero hello", "@Hero\tthere",
+                     "@Hero\tthere hello", "@RecipientNameTooLong hi"] {
+            b.text = line.into();
+            b.caret = line.chars().count();
+            assert!(matches!(b.submit(&[], None, true), ChatOutcome::Notice(_)), "{line:?}");
+            assert!(b.open && b.history.is_empty());
+            assert_eq!(b.text, line);
+            assert_eq!(b.caret, line.chars().count());
+        }
+        b.text = "  @Hero hello".into();
+        assert!(matches!(b.submit(&[], None, true),
+            ChatOutcome::Send(super::super::Action::Wire(WireCommand::Whisper { to, text }))
+                if to.text() == "Hero" && text.text() == "hello"));
+        assert!(!b.open);
+        assert_eq!(b.history, ["  @Hero hello"]);
+        for (line, native) in [("hi", true), ("@Hero", false)] {
+            b.open = true;
+            b.text = line.into();
+            assert!(matches!(b.submit(&[], None, native),
+                ChatOutcome::Send(super::super::Action::Wire(WireCommand::Say { .. }))));
+        }
+    }
 
     fn closed_box() -> ChatBox {
         ChatBox {
