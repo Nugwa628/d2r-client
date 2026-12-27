@@ -162,6 +162,10 @@ fn same_character(selected: &LocalCharacter, listed: &LocalCharacter) -> bool {
         && selected.row.name == listed.row.name
         && selected.row.class == listed.row.class
         && selected.native_edition == listed.native_edition
+        // A new local hero may reuse the previous path, name and class.
+        // Only carry the old appearance across a confirmed native identity.
+        && (selected.native_edition.is_none()
+            || (selected.native_birth.is_some() && selected.native_birth == listed.native_birth))
         && selected.row.expansion == listed.row.expansion
         && selected.row.hardcore == listed.row.hardcore
         && selected.row.ladder == listed.row.ladder
@@ -1254,6 +1258,22 @@ mod tests {
         ] {
             assert!(!final_save(true, &report));
         }
+    }
+
+    #[test]
+    fn native_return_appearance_requires_matching_birth() {
+        let mut chosen = character("Hero", "one/Hero.d2s".into(), 0);
+        chosen.native_edition = Some(3);
+        assert!(!same_character(&chosen, &chosen));
+        chosen.native_birth = Some(45);
+        let mut current = chosen.clone();
+        current.row.level += 1;
+        current.progression += 1;
+        assert!(same_character(&chosen, &current));
+        current.native_birth = Some(77);
+        assert!(!same_character(&chosen, &current));
+        current.native_birth = None;
+        assert!(!same_character(&chosen, &current));
     }
 
     #[test]
