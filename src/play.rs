@@ -1687,10 +1687,15 @@ impl Network {
     /// Where the server has the players, for the monsters' missiles in the air.
     #[cfg(feature = "world")]
     fn place_missile_targets(&self, now: u64) {
-        use d2r_render::map_particles::defenders::{self, PlayerAt};
-        if !defenders::missiles_flying() {
+        if !d2r_render::map_particles::defenders::missiles_flying() {
             return;
         }
+        self.sync_defender_players(now);
+    }
+
+    #[cfg(feature = "world")]
+    fn sync_defender_players(&self, now: u64) {
+        use d2r_render::map_particles::defenders::{self, PlayerAt};
         let Some(tiles) = d2r_render::world_host::generated::with_plan(|plan| plan.origin_tiles) else { return };
         let place = |id, at, alive| PlayerAt { id, ground_hd: d2r_render::object_pick::actors::act_to_plan_hd(crate::world_feed::ground_hd(at), tiles), alive };
         let hero = self.world.player_id.zip(self.movement.server_point(now)).map(|(id, at)| place(id, at, self.movement.life == movement::LifeState::Alive));
@@ -9266,16 +9271,20 @@ impl Network {
                             d2r_render::map_particles::castapi::trap::MonsterProjectileKind::RangedAttack { monmode }
                         }
                     };
-                    let foes = if is_allied(d2_gs::monsters::ServerUnitId(m.monster)) {
-                        monsters.units().filter(|u| u.alive() && !is_allied(u.id)).map(|u| u.id.0).collect()
-                    } else {
-                        Vec::new()
-                    };
+                    let allied = is_allied(d2_gs::monsters::ServerUnitId(m.monster));
+                    let foes = crate::trap::monster_projectile_foes(
+                        allied,
+                        monsters.units().map(|u| (u.id, u.alive())),
+                        is_allied,
+                    );
                     let origin_xz = monsters.get(d2_gs::monsters::ServerUnitId(m.monster)).and_then(|u| {
                         let tiles = d2r_render::world_host::generated::with_plan(|plan| plan.origin_tiles)?;
                         let act = crate::world_feed::ground_hd([f32::from(u.position.x), f32::from(u.position.y)]);
                         Some(d2r_render::object_pick::actors::act_to_plan_hd(act, tiles))
                     });
+                    if !allied {
+                        self.sync_defender_players(now);
+                    }
                     d2r_render::map_particles::castapi::trap::push_monster_projectile(
                         d2r_render::map_particles::castapi::trap::MonsterProjectile {
                             monster: m.monster,
@@ -9285,7 +9294,7 @@ impl Network {
                             aim_delta_xz: m.aim_delta.map(hd),
                             foes,
                             origin_xz,
-                            allied: is_allied(d2_gs::monsters::ServerUnitId(m.monster)),
+                            allied,
                         },
                     );
                 }
