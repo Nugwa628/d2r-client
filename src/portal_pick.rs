@@ -786,6 +786,7 @@ pub struct Region {
     pub any_generation: bool,
     /// A warp's `lvlwarp.txt` `Name` ([`Tables::warp_name`]): its HD room-tile light follows the hover.
     pub roomtile: Option<String>,
+    pub dest_level: Option<u16>,
 }
 
 /// What the window and the pick read for one snapshot.
@@ -1721,24 +1722,28 @@ impl PortalBinding {
             let Some(def) = t.objects.get(&o.record) else { continue };
             let area = def.collision_box.map(|b| b.map(|v| v as f32));
             let label = self.object_label(t, o, def).map(|s| ([0.0, def.name_offset as f32], s));
-            regions.push(Region { key: o.key, subtile: o.subtile, area, label, warp: false, lit: None, any_generation: false, roomtile: None });
+            let dest_level = (def.kind == ObjectKind::Portal)
+                .then(|| self.portals.get(&o.key.guid).and_then(|p| p.area))
+                .flatten();
+            regions.push(Region { key: o.key, subtile: o.subtile, area, label, warp: false, lit: None, any_generation: false, roomtile: None, dest_level });
         }
         for w in self.warps.values().filter(|w| self.warp_offered(w)) {
             let Some(row) = t.warp_row_for_dir(w.class, w.dir) else { continue };
             let [sx, sy, dx, dy] = row.select;
             let [ox, oy] = self.label_offset;
             let anchor = [(sx + dx / 2) as f32 + ox, (sy + dy / 2) as f32 + oy];
-            let label = self.warp_destination(t, w).and_then(|to| t.warp_label_for_dest(to, self.den_available)).map(|s| (anchor, s));
+            let dest_level = self.warp_destination(t, w);
+            let label = dest_level.and_then(|to| t.warp_label_for_dest(to, self.den_available)).map(|s| (anchor, s));
             let area = Some([sx as f32, sy as f32, dx as f32, dy as f32]);
             let roomtile = t.warp_name(w.class, w.dir).map(str::to_owned);
-            regions.push(Region { key: w.key, subtile: w.subtile, area, label, warp: true, lit: row.lit_tiles, any_generation: false, roomtile });
+            regions.push(Region { key: w.key, subtile: w.subtile, area, label, warp: true, lit: row.lit_tiles, any_generation: false, roomtile, dest_level });
         }
         // the doors' labels by their shown mode (`door_state`); the key is `door_pick`'s.
         for (guid, at) in self.doors.live() {
             let Some((key, offset)) = self.doors.label(guid) else { continue };
             let Some(text) = t.key_text(key) else { continue };
             let subtile = [f32::from(at[0]), f32::from(at[1])];
-            regions.push(Region { key: ObjectKey { guid, generation: 0 }, subtile, area: None, label: Some(([0.0, offset as f32], text)), warp: false, lit: None, any_generation: true, roomtile: None });
+            regions.push(Region { key: ObjectKey { guid, generation: 0 }, subtile, area: None, label: Some(([0.0, offset as f32], text)), warp: false, lit: None, any_generation: true, roomtile: None, dest_level: None });
         }
         PortalFrame { regions }
     }
@@ -2098,5 +2103,91 @@ mod namespaced_tests {
         tables.load_namespaced_strings(&files, "enUS");
         assert_eq!(tables.level_name(2, None).as_deref(), Some("Overridden Base"));
         assert_eq!(tables.warp_label_for_dest(2, None).as_deref(), Some("To Hidden Sanctum"));
+    }
+
+    #[test]
+    fn region_exposes_dest_level_for_warps_and_portals() {
+        use super::{LiveObject, LiveWarp, ObjectDef, ObjectKey, ObjectKind, PortalBinding, PortalInfo, WarpRow};
+        use std::sync::Arc;
+
+        let mut tables = Tables::default();
+        tables.warps.insert(0, WarpRow { id: 0, select: [-10, -10, 20, 20], lit_tiles: None, no_interact: false });
+        tables.objects.insert(
+            59,
+            ObjectDef {
+                record: 59,
+                kind: ObjectKind::Portal,
+                path: None,
+                name_key: "Portal".into(),
+                name_offset: 0,
+                selectable: [false, false, true, false, false, false, false, false],
+                collision_box: None,
+                operate_ms: None,
+                open_warp: false,
+                mode_audio: Default::default(),
+                automap: 0,
+            },
+        );
+        tables.objects.insert(
+            1,
+            ObjectDef {
+                record: 1,
+                kind: ObjectKind::Well,
+                path: None,
+                name_key: "Well".into(),
+                name_offset: 0,
+                selectable: [true, false, false, false, false, false, false, false],
+                collision_box: None,
+                operate_ms: None,
+                open_warp: false,
+                mode_audio: Default::default(),
+                automap: 0,
+            },
+        );
+        let mut binding = PortalBinding::default();
+        binding.tables = Some(Arc::new(tables));
+        binding.warps.insert(
+            10,
+            LiveWarp {
+                key: ObjectKey { guid: 10, generation: 1 },
+                class: 0,
+                subtile: [100.0, 200.0],
+                room: None,
+                plan_level: Some(2),
+                dir: None,
+                dest: Some(8),
+            },
+        );
+        binding.objects.insert(
+            20,
+            LiveObject {
+                key: ObjectKey { guid: 20, generation: 1 },
+                record: 59,
+                subtile: [110.0, 210.0],
+                mode: 2,
+                interact_type: 0,
+                opens_at: None,
+                level: Some(2),
+            },
+        );
+        binding.portals.insert(20, PortalInfo { area: Some(1), owner: None });
+        binding.objects.insert(
+            30,
+            LiveObject {
+                key: ObjectKey { guid: 30, generation: 1 },
+                record: 1,
+                subtile: [120.0, 220.0],
+                mode: 0,
+                interact_type: 0,
+                opens_at: None,
+                level: Some(2),
+            },
+        );
+
+        let frame = binding.frame();
+        let by_guid = |guid: u32| frame.regions.iter().find(|r| r.key.guid == guid).expect("region");
+        assert_eq!((by_guid(10).warp, by_guid(10).dest_level), (true, Some(8)));
+        assert_eq!((by_guid(20).warp, by_guid(20).dest_level), (false, Some(1)));
+        assert_eq!((by_guid(30).warp, by_guid(30).dest_level), (false, None));
     }
 }

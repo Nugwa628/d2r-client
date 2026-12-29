@@ -38,6 +38,7 @@ pub(super) fn lines(head: &str, of: &str, act: u32, area: u32, dt_ms: f32, d: &W
     ] {
         let _ = write!(line, " {name}={:.2}", ms(us));
     }
+    let _ = write!(line, " ptc_wait={:.2}ms", d.particle_wait_us as f64 / 1000.0);
     for (name, us) in [
         ("gpu_shadow", d.gpu_shadow_us),
         ("gpu_standard", d.gpu_standard_us),
@@ -61,4 +62,25 @@ pub(super) fn lines(head: &str, of: &str, act: u32, area: u32, dt_ms: f32, d: &W
         None => line.push_str(" tile_lights_max=-"),
     }
     [phases, line]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detail_line_formats_particle_wait_ms() {
+        let detail = WorldFrameDetail {
+            particle_select_us: 320,
+            particle_update_us: 480,
+            particle_encode_us: 150,
+            particle_wait_us: 1_250,
+            ..Default::default()
+        };
+        let [_phases, line] = lines("2026-01-01T00:00:00Z +100ms", "worst", 1, 1, 16.67, &detail);
+        assert!(line.contains(" ptc_select=0.32 ptc_update=0.48 ptc_encode=0.15 ptc_wait=1.25ms "), "{line}");
+
+        let [_phases, zero_line] = lines("2026-01-01T00:00:00Z +100ms", "spike", 1, 1, 55.0, &WorldFrameDetail::default());
+        assert!(zero_line.contains(" ptc_wait=0.00ms "), "{zero_line}");
+    }
 }

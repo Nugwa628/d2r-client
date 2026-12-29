@@ -97,6 +97,7 @@ use d2r_render::display_hdr;
 mod frame_dump;
 #[cfg(d2r_private_overlay)]
 include!(concat!(env!("CARGO_MANIFEST_DIR"), "/.workspace/private/src/presentation/window/world_host/_hook_world_host.rs"));
+mod next_map_hint;
 /// The first reveal of an opened world on a complete frame.
 mod reveal;
 pub(super) use frame_dump::{ask as ask_frame_dump, dump_pending, finish_ui, record_ui}; // Hover frames with the UI
@@ -1363,6 +1364,234 @@ pub(super) struct WorldView {
     portal_anomalies_logged: std::collections::HashSet<u64>,
     area_missing_logged: bool,
     area_withheld_logged: bool,
+    next_map_hint: NextMapHintState,
+}
+
+#[derive(Default)]
+struct WaypointHoverCache {
+    variant: Option<d2r_ui::waypoints_panel::Variant>,
+    large_font: Option<bool>,
+    layout: Option<d2r_ui::waypoints_panel::WaypointsLayout>,
+    destinations: Option<d2r_ui::waypoints_panel::Destinations>,
+    dest_loaded: bool,
+    last_menu: Option<(u32, u32, u32, Option<u16>)>,
+    states: Vec<d2r_ui::waypoints_panel::WaypointState>,
+}
+
+fn waypoint_panel_open(ui: &super::UiState) -> bool {
+    ui.waypoint.is_open()
+        && !ui.waypoint_modal()
+        && ui.overlay.screen == d2r_ui::overlay::Screen::Closed
+        && ui.snapshot.waypoint.is_some()
+}
+
+impl WaypointHoverCache {
+    fn hovered_unlocked_dest(
+        &mut self,
+        ui: &super::UiState,
+        variant: d2r_ui::waypoints_panel::Variant,
+        frame_size: [u32; 2],
+        win_size: winit::dpi::PhysicalSize<u32>,
+    ) -> Option<u16> {
+        if !waypoint_panel_open(ui) || ui.cursor[0] < 0.0 || ui.cursor[1] < 0.0 {
+            return None;
+        }
+        let menu = ui.snapshot.waypoint.as_deref()?;
+        if !self.dest_loaded {
+            self.dest_loaded = true;
+            let files = ui.overlay.assets.files();
+            self.destinations = d2r_ui::waypoints_panel::Destinations::load(|p| files.read(p)).ok();
+        }
+        let large_font = ui
+            .overlay
+            .options
+            .store
+            .read()
+            .ok()
+            .is_some_and(|s| s.get_bool(d2r_ui::options::store::gameplay::ids::LARGE_FONT));
+        if self.variant != Some(variant) || self.large_font != Some(large_font) {
+            self.variant = Some(variant);
+            self.large_font = Some(large_font);
+            self.layout = d2r_ui::waypoints_panel::WaypointsLayout::load(&ui.overlay.assets, variant).ok();
+        }
+        let (Some(layout), Some(destinations)) = (self.layout.as_ref(), self.destinations.as_ref()) else {
+            return None;
+        };
+        let tab = ui.waypoint.tab();
+        if tab >= layout.tabs.count() {
+            return None;
+        }
+        let menu_key = (menu.object, menu.opened, menu.revision, menu.current_level);
+        if self.last_menu != Some(menu_key) {
+            self.last_menu = Some(menu_key);
+            let msg = d2r_ui::waypoints_panel::WaypointMenuMessage { unit_id: menu.object, history: menu.history };
+            self.states = d2r_ui::waypoints_panel::states_from_menu(destinations, &msg, menu.current_level);
+        }
+        let cursor = super::super::world_view::frame_cursor(ui.cursor, [win_size.width, win_size.height], frame_size);
+        let mode = ui.effective_ui_mode(frame_size);
+        let (ox, oy, vw, vh, output_scale) = match mode {
+            d2r_ui::assets::UiMode::Hd => (
+                0.0,
+                0.0,
+                frame_size[0] as f32,
+                frame_size[1] as f32,
+                frame_size[1] as f32 / d2r_ui::ui::LAYOUT_HEIGHT,
+            ),
+            d2r_ui::assets::UiMode::Classic { viewport, .. } => (viewport.x, viewport.y, viewport.w, viewport.h, mode.scale()),
+        };
+        let o = [
+            ox + layout.anchor[0] * vw + layout.rect.x * output_scale,
+            oy + layout.anchor[1] * vh + layout.rect.y * output_scale,
+        ];
+        let s = output_scale * layout.panel_scale;
+        for (i, d) in destinations.act(tab).iter().enumerate() {
+            if self.states.get(usize::from(d.waypoint)) != Some(&d2r_ui::waypoints_panel::WaypointState::Unlocked) {
+                continue;
+            }
+            let look = layout.look(d2r_ui::waypoints_panel::WaypointState::Unlocked, false);
+            let Some(sh) = ui.overlay.assets.sheet_for(mode, look.file) else { continue };
+            let bp = layout.button_pos(i);
+            let r = d2r_ui::draw::Rect::new(o[0] + bp[0] * s, o[1] + bp[1] * s, sh.frame_w as f32 * s, sh.h as f32 * s);
+            if r.contains(cursor) {
+                return Some(d.level_id);
+            }
+        }
+        None
+    }
+}
+
+struct NextMapHintState {
+    selector: next_map_hint::NextMapSelector,
+    cache_level: String,
+    reopen_cache: std::collections::HashMap<u16, bool>,
+    wp_hover: WaypointHoverCache,
+    last_onscreen_missing: u32,
+    last_uploads_pending: u32,
+    last_memory_pressed: bool,
+}
+
+impl Default for NextMapHintState {
+    fn default() -> Self {
+        Self {
+            selector: next_map_hint::NextMapSelector::default(),
+            cache_level: String::new(),
+            reopen_cache: std::collections::HashMap::new(),
+            wp_hover: WaypointHoverCache::default(),
+            last_onscreen_missing: u32::MAX,
+            last_uploads_pending: u32::MAX,
+            last_memory_pressed: false,
+        }
+    }
+}
+
+fn candidate_open(open: &WorldOpenOptions, dest_level: u16) -> WorldOpenOptions {
+    WorldOpenOptions {
+        level: dest_level.to_string(),
+        ..open.clone()
+    }
+}
+
+fn tick_next_map_hint(
+    v: &mut WorldView,
+    ui: &super::UiState,
+    variant: d2r_ui::waypoints_panel::Variant,
+    frame_size: [u32; 2],
+    win_size: winit::dpi::PhysicalSize<u32>,
+) {
+    if !d2r_render::world_host::next_map_warm::enabled() {
+        return;
+    }
+    let prev_pressed = v.next_map_hint.last_memory_pressed;
+    let memory_pressed = v.host.memory_pressed(prev_pressed);
+    v.next_map_hint.last_memory_pressed = memory_pressed;
+
+    let now = std::time::Instant::now();
+    let waypoint_open = waypoint_panel_open(ui);
+    let hovered_waypoint_dest = v.next_map_hint.wp_hover.hovered_unlocked_dest(ui, variant, frame_size, win_size);
+    let player_subtile = ui
+        .snapshot
+        .movement
+        .and_then(|m| m.focus(now))
+        .or_else(|| ui.snapshot.world_pointer.as_ref().and_then(|p| p.player).map(|p| [f32::from(p.x), f32::from(p.y)]));
+
+    let mut proximity = Vec::new();
+    if let Some(player) = player_subtile {
+        let portal_frame = ui.snapshot.object_input.frame();
+        for r in &portal_frame.regions {
+            if let Some(dest_level) = r.dest_level {
+                let dist = (r.subtile[0] - player[0]).hypot(r.subtile[1] - player[1]);
+                proximity.push(next_map_hint::ProximityCandidate { dest_level, distance_subtiles: dist });
+            }
+        }
+        if let Some(wire) = ui.snapshot.wire.as_deref() {
+            let inv_subtile = 1.0 / d2r_game::units::HD_UNITS_PER_SUBTILE;
+            for p in &wire.portals {
+                let Some(area) = p.area else { continue };
+                let subtile = portal_frame
+                    .regions
+                    .iter()
+                    .find(|r| !r.warp && r.key.guid == p.unit_id)
+                    .map(|r| r.subtile)
+                    .or_else(|| {
+                        v.object_positions.iter().find_map(|(&k, &pos)| {
+                            crate::stash_pick::ObjectKey::from_supplier_key(k)
+                                .is_some_and(|ok| ok.guid == p.unit_id)
+                                .then_some([pos[0] * inv_subtile, pos[1] * inv_subtile])
+                        })
+                    });
+                if let Some(subtile) = subtile {
+                    let dist = (subtile[0] - player[0]).hypot(subtile[1] - player[1]);
+                    proximity.push(next_map_hint::ProximityCandidate {
+                        dest_level: u16::from(area),
+                        distance_subtiles: dist,
+                    });
+                }
+            }
+        }
+    }
+
+    if v.next_map_hint.cache_level != v.open.level {
+        v.next_map_hint.cache_level.clone_from(&v.open.level);
+        v.next_map_hint.reopen_cache.clear();
+    }
+    let open = &v.open;
+    let hint = &mut v.next_map_hint;
+    let input = next_map_hint::SelectorInput {
+        ready: v.ready,
+        onscreen_missing: hint.last_onscreen_missing,
+        uploads_pending: hint.last_uploads_pending,
+        travelling: d2r_render::map_particles::castspawn::travelling(),
+        memory_pressed,
+        waypoint_open,
+        hovered_waypoint_dest,
+        proximity: &proximity,
+    };
+    let reopen_cache = &mut hint.reopen_cache;
+    let action = hint.selector.tick(&input, now, |dest| {
+        if open.level.parse::<u16>().ok() == Some(dest) {
+            return false;
+        }
+        if let Some(&cached) = reopen_cache.get(&dest) {
+            return cached;
+        }
+        let cand = candidate_open(open, dest);
+        let is_reopen = level_change(open, &cand) == LevelChange::Reopen;
+        if reopen_cache.len() >= 256 {
+            reopen_cache.clear();
+        }
+        reopen_cache.insert(dest, is_reopen);
+        is_reopen
+    });
+    match action {
+        next_map_hint::HintAction::None => {}
+        next_map_hint::HintAction::Speculative(dest) => {
+            let cand = candidate_open(&v.open, dest);
+            d2r_render::world_host::next_map_warm::hint_speculative(&cand);
+        }
+        next_map_hint::HintAction::ClearSpeculative => {
+            d2r_render::world_host::next_map_warm::clear_if_speculative();
+        }
+    }
 }
 
 /// How long after an item first appears a trailing drop source can still make it
@@ -1453,6 +1682,7 @@ impl WorldSlot {
     /// The exit's world teardown, timed (`crate::exit`): the host alone (scene, producers, finishers,
     /// world device), then the view's present plan. An open still running on its thread is left to the process end.
     pub(super) fn release(self) {
+        d2r_render::world_host::next_map_warm::clear();
         match self {
             WorldSlot::Open(view) => {
                 let WorldView { host, frame_presentation, legacy_target, objects, .. } = view;
@@ -1715,6 +1945,9 @@ impl App {
         let (Some(g), Some(ui)) = (self.gfx.as_mut(), self.ui.as_ref()) else {
             return Ok(false);
         };
+        if self.shared.ended() {
+            d2r_render::world_host::next_map_warm::clear();
+        }
         // A running open is polled each frame; a server change meanwhile is handled once it is open.
         if let WorldSlot::Opening(o) = &g.world {
             if !o.job.is_finished() {
@@ -1733,6 +1966,9 @@ impl App {
             if object_input != ui.snapshot.object_input || !object_input.live()
                 || open_target(&ui.snapshot).is_none_or(|(wanted, _, _)| wanted != identity)
             {
+                if !ui.snapshot.object_input.live() || open_target(&ui.snapshot).is_none() {
+                    d2r_render::world_host::next_map_warm::clear();
+                }
                 host.and_then(|host| host.close_world()).map_err(PresentationError)?;
                 self.redraw();
                 return Ok(false);
@@ -1740,7 +1976,10 @@ impl App {
             return self.adopt_host(identity, open, host, object_input, started);
         }
         startup_inputs(&ui.snapshot);
-        if !ui.snapshot.object_input.live() { return Ok(false); }
+        if !ui.snapshot.object_input.live() {
+            d2r_render::world_host::next_map_warm::clear();
+            return Ok(false);
+        }
         let wanted = open_target(&ui.snapshot);
         // A stage records a fixed sequence. A desktop resize must not change its packet mid-take.
         if self.extent_resize.is_some() && crate::offline_stage::fixed_dt().is_some() {
@@ -1763,9 +2002,10 @@ impl App {
                 "d2r-client world: the window extent changed {open:?} -> {extent:?}; reopening {identity:?} at it (fullscreen B, opt-in {EXTENT_REOPEN_ENV}=1)",
             );
             self.extent_reopen = Some(extent);
-            return self.reopen_world(identity);
+            return self.reopen_world(identity, None);
         }
-        let mut reopen = None;
+        let mut reopen: Option<(WorldIdentity, Option<WorldOpenOptions>)> = None;
+        let mut tick_hint = false;
         match &mut g.world {
             WorldSlot::Open(v) => {
                 // monster HOOK (level lifecycle, module note "Level changes").
@@ -1775,39 +2015,34 @@ impl App {
                 let inputs_changed = v.object_input != ui.snapshot.object_input;
                 let next = open_request(&identity, level, difficulty, v.extent);
                 if !inputs_changed && !changes_scene_target(v.identity, &v.open, identity, &next) {
-                    return Ok(false);
-                }
-                // Do NOT suppress reopen when `world_level` is None and an old-plan room
-                // remains in `world_rooms`. On every same-act dungeon warp (e.g. Lut Gholein 40 -> Harem Level 1 50,
-                // Blood Moor 2 -> Den of Evil 8), the server keeps the `Vis`-linked room on the old side of the stairs
-                // revealed, so `world_rooms` holds both levels while `mixed_level` has already placed the hero in
-                // the destination level's DRLG rectangle. `level_change` already returns `Same` for open-border
-                // walks inside the active group plan and `Reopen` only on a true separate-plan transition.
-                match level_change(&v.open, &next) {
-                    LevelChange::Same if inputs_changed => reopen = Some(identity),
-                    LevelChange::Same => {
-                        if v.open.level != next.level {
-                            eprintln!("d2r-client world: confirmed level {} in active plan {}", next.level, next.plan_level());
+                    tick_hint = true;
+                } else {
+                    match level_change(&v.open, &next) {
+                        LevelChange::Same if inputs_changed => reopen = Some((identity, Some(next))),
+                        LevelChange::Same => {
+                            if v.open.level != next.level {
+                                eprintln!("d2r-client world: confirmed level {} in active plan {}", next.level, next.plan_level());
+                            }
+                            v.identity = identity;
+                            v.open = next;
+                            tick_hint = true;
                         }
-                        v.identity = identity;
-                        v.open = next;
-                        return Ok(false);
+                        LevelChange::Refused(e) => {
+                            if !v.level_logged {
+                                eprintln!("d2r-client world: the server loaded {identity:?}; the open world {:?} stays: {e}", v.identity);
+                                let msg = format!("level_change refused: {e}");
+                                d2r_client_core::diag::record(d2r_client_core::diag::Category::Portal, d2r_client_core::diag::Level::Warn, &msg);
+                                emit_perf_event("portal_refused", &msg);
+                                v.level_logged = true;
+                            }
+                            // The named world has no eligible host. Drop only its commands; a newer reset stays queued.
+                            if let Some(inbox) = &units {
+                                let _ = inbox.drain_scoped(&ui.snapshot.object_input, identity);
+                            }
+                            return Ok(false);
+                        }
+                        LevelChange::Reopen => reopen = Some((identity, Some(next))),
                     }
-                    LevelChange::Refused(e) => {
-                        if !v.level_logged {
-                            eprintln!("d2r-client world: the server loaded {identity:?}; the open world {:?} stays: {e}", v.identity);
-                            let msg = format!("level_change refused: {e}");
-                            d2r_client_core::diag::record(d2r_client_core::diag::Category::Portal, d2r_client_core::diag::Level::Warn, &msg);
-                            emit_perf_event("portal_refused", &msg);
-                            v.level_logged = true;
-                        }
-                        // The named world has no eligible host. Drop only its commands; a newer reset stays queued.
-                        if let Some(inbox) = &units {
-                            let _ = inbox.drain_scoped(&ui.snapshot.object_input, identity);
-                        }
-                        return Ok(false);
-                    }
-                    LevelChange::Reopen => reopen = Some(identity),
                 }
             }
             WorldSlot::Failed(f, source) if source.identity() == ui.snapshot.object_input.identity() && wanted.is_none_or(|(identity, _, _)| identity == *f) => {
@@ -1819,8 +2054,20 @@ impl App {
             }
             WorldSlot::None | WorldSlot::Due(_) | WorldSlot::Failed(..) | WorldSlot::Opening(_) => {}
         }
-        if let Some(identity) = reopen {
-            return self.reopen_world(identity);
+        if tick_hint {
+            if let WorldSlot::Open(v) = &mut g.world {
+                tick_next_map_hint(
+                    v,
+                    ui,
+                    self.config.mode.waypoints_variant(),
+                    [g.config.width, g.config.height],
+                    g.window_state.inner_size(),
+                );
+            }
+            return Ok(false);
+        }
+        if let Some((identity, next)) = reopen {
+            return self.reopen_world(identity, next.as_ref());
         }
         // The reopen's extent becomes the process extent before the open reads it.
         if let Some(extent) = self.extent_reopen.take() {
@@ -1953,6 +2200,7 @@ impl App {
         let host: Box<dyn GroundWorldHost + Send> = match host {
             Ok(host) => host,
             Err(e) => {
+                d2r_render::world_host::next_map_warm::clear();
                 eprintln!("d2r-client world: not opened: {e}");
                 if !d2r_assets::stop::requested() {
                     d2r_client_core::diag::write_crash_report(Some("world"), &format!("the game world did not open: {e}"), None, false);
@@ -1986,7 +2234,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new(), anomaly_frames: 0, anomaly_area: None, portal_missing_checks: Default::default(), portal_anomalies_logged: Default::default(), area_missing_logged: false, area_withheld_logged: false };
+        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new(), anomaly_frames: 0, anomaly_area: None, portal_missing_checks: Default::default(), portal_anomalies_logged: Default::default(), area_missing_logged: false, area_withheld_logged: false, next_map_hint: Default::default() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(mut gfx) => {
                 gfx.window_state.sync_occluded(self.occluded);
@@ -2014,6 +2262,7 @@ impl App {
                 Ok(true)
             }
             Err((error, view)) => {
+                d2r_render::world_host::next_map_warm::clear();
                 drop((view.frame_presentation, view.legacy_target));
                 close(view.host, view.identity, self.loading_actions.is_some());
                 Err(error)
@@ -2024,10 +2273,16 @@ impl App {
     /// Closes the open world for the server's next
     /// confirmed `identity` and rebuilds the window on its own device in the loading state; the ordinary open runs at
     /// the next redraw. `true`: the window was rebuilt in this call.
-    fn reopen_world(&mut self, identity: WorldIdentity) -> Result<bool, PresentationError> {
+    fn reopen_world(&mut self, identity: WorldIdentity, next: Option<&WorldOpenOptions>) -> Result<bool, PresentationError> {
         let Some(Gfx { window, surface, device, queue, renderer, world, device_epoch: _surface_epoch, .. }) = self.gfx.take() else {
             return Ok(false);
         };
+        // Overlap next-map CPU plan/biome warm with outgoing WorldScene::close().
+        if let Some(next) = next {
+            d2r_render::world_host::next_map_warm::promote_or_start(next);
+        } else {
+            d2r_render::world_host::next_map_warm::clear();
+        }
         d2r_render::world_host::frame_end::wait();
         // The window's swap chain, UI renderer and device handles go before the host releases its device.
         if let Some(ui) = self.ui.as_mut() {
@@ -2241,6 +2496,7 @@ impl WorldSlot {
     /// Only the thread-safe host or the owned opener crosses onto the drain worker.
     #[cfg(d2r_world_host)]
     pub(super) fn drain_attachment(self) -> WorldClose {
+        d2r_render::world_host::next_map_warm::clear();
         let (host, opener) = match self {
             Self::Open(WorldView { host, frame_presentation, legacy_target, .. }) => {
                 drop((frame_presentation, legacy_target));
@@ -3187,6 +3443,8 @@ impl Gfx {
                 return None;
             }
         };
+        world.next_map_hint.last_onscreen_missing = frame.telemetry.onscreen_missing;
+        world.next_map_hint.last_uploads_pending = frame.telemetry.uploads_pending;
         if let Some((format, size)) = refused
             && !world.copy_logged
         {
