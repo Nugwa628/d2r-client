@@ -514,6 +514,15 @@ pub struct StartRow {
     /// skills.txt `seqtrans` (the AnimData mode of an SQ skill) and `seqnum` (its sequence).
     pub seqtrans: Option<String>,
     pub seqnum: Option<u8>,
+    pub cltmissile: Option<String>,
+    pub srvmissile: Option<String>,
+    pub cltmissilea: Option<String>,
+}
+
+impl StartRow {
+    pub fn primary_missile(&self) -> Option<&str> {
+        self.cltmissile.as_deref().or(self.srvmissile.as_deref()).or(self.cltmissilea.as_deref())
+    }
 }
 
 /// skills.txt start sounds by skill id.
@@ -572,6 +581,9 @@ impl CastSounds {
                 dosound_b: t.has("dosound b").then(|| cell(r, "dosound b")).flatten(),
                 seqtrans: t.has("seqtrans").then(|| cell(r, "seqtrans")).flatten(),
                 seqnum: t.has("seqnum").then(|| cell(r, "seqnum")).flatten().and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+                cltmissile: t.has("cltmissile").then(|| cell(r, "cltmissile")).flatten(),
+                srvmissile: t.has("srvmissile").then(|| cell(r, "srvmissile")).flatten(),
+                cltmissilea: t.has("cltmissilea").then(|| cell(r, "cltmissilea")).flatten(),
             });
         }
         Ok(Self { rows, d2r: crate::ruleset::d2r() })
@@ -1487,26 +1499,84 @@ pub fn weapon_attack_sound(items: &crate::live_items::LiveItems, skill: u16) -> 
     weapon_attack_sound_for_unit(items, None, skill)
 }
 
-/// [`weapon_attack_sound`] for either the local player (`unit_id == None`) or another connected player
-/// (`unit_id == Some(id)`, `Holder::Unit { unit_type: 0, unit_id: id }`).
-pub fn weapon_attack_sound_for_unit(items: &crate::live_items::LiveItems, unit_id: Option<u32>, skill: u16) -> Option<&'static str> {
+pub fn throw_release_sound<'a>(
+    row: &StartRow,
+    missiles: Option<&'a crate::play::cast_missile_sounds::CastMissileTables>,
+) -> Option<&'a str> {
+    let is_throw = row.anim.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("TH"));
+    if row.passive
+        || !is_throw
+        || row.stsound.is_some()
+        || row.stsoundclass.is_some()
+        || row.dosound.is_some()
+        || row.tgtsound.is_some()
+        || row.prgsound.is_some()
+    {
+        return None;
+    }
+    if let Some(missile) = row.primary_missile() {
+        // Retail Lightning Bolt / Lightning Fury missiles already play `amazon_lightning_1` via `host_cast_missiles`.
+        if missile.eq_ignore_ascii_case("lightningjavelin") || missile.eq_ignore_ascii_case("lightningfury") {
+            return None;
+        }
+        if let Some(travel) = missiles.and_then(|m| m.travel(missile)) {
+            return Some(travel);
+        }
+    }
+    Some("weapon_throw_1")
+}
+
+pub fn weapon_attack_sound_with<'a>(
+    rows: Option<&CastSounds>,
+    missiles: Option<&'a crate::play::cast_missile_sounds::CastMissileTables>,
+    items: &crate::live_items::LiveItems,
+    unit_id: Option<u32>,
+    skill: u16,
+) -> Option<&'a str> {
     if CLIPLESS_SWING_SKILLS.contains(&skill) {
         return player_hit_class(items, unit_id).and_then(weapon_event_sound);
     }
     if skill == 19 {
-        // Amazon `Impale_Seq` binds `1ht_impale` (absent from `combined.timelines`, no HD weapon event) for 1HT
-        // javelins while `2ht_attack2` already carries its own HD weapon event (`skills.txt` `weaponsnd = 1`).
         return player_hit_class(items, unit_id)
             .filter(|&hc| hc == 6)
             .and_then(weapon_event_sound);
     }
-    if !WEAPON_RELEASE_SKILLS.contains(&skill) {
+    if skill == 0 {
+        return ranged_attack_sound_for_unit(items, unit_id, skill);
+    }
+    if let Some(row) = rows.and_then(|r| r.row(u32::from(skill))) {
+        if let Some(sound) = throw_release_sound(row, missiles) {
+            return Some(sound);
+        }
+        // Double Throw (140) uses `anim = SQ`, and minimal fixtures omit `anim` on Throw (2).
+        if matches!(skill, 2 | 140)
+            && !row.passive
+            && row.stsound.is_none()
+            && row.stsoundclass.is_none()
+            && row.dosound.is_none()
+            && row.tgtsound.is_none()
+            && row.prgsound.is_none()
+        {
+            return Some("weapon_throw_1");
+        }
         return None;
     }
     if matches!(skill, 2 | 140) {
         return Some("weapon_throw_1");
     }
-    ranged_attack_sound_for_unit(items, unit_id, skill)
+    None
+}
+
+/// [`weapon_attack_sound`] for either the local player (`unit_id == None`) or another connected player
+/// (`unit_id == Some(id)`, `Holder::Unit { unit_type: 0, unit_id: id }`).
+pub fn weapon_attack_sound_for_unit(items: &crate::live_items::LiveItems, unit_id: Option<u32>, skill: u16) -> Option<&'static str> {
+    weapon_attack_sound_with(
+        CastSounds::installed(),
+        crate::play::cast_missile_sounds::CastMissileTables::installed(),
+        items,
+        unit_id,
+        skill,
+    )
 }
 
 /// Compute the exact classic 25 Hz trigger tick for a weapon attack / bow /
@@ -1641,7 +1711,13 @@ pub fn other_cast_sounds_from_rows(
             out.push(seq.to_owned());
         }
     } else if let Ok(skill_u16) = u16::try_from(skill)
-        && let Some(swing) = weapon_attack_sound_for_unit(items, Some(unit_id), skill_u16)
+        && let Some(swing) = weapon_attack_sound_with(
+            Some(rows),
+            crate::play::cast_missile_sounds::CastMissileTables::installed(),
+            items,
+            Some(unit_id),
+            skill_u16,
+        )
         && !out.iter().any(|s| s == swing)
     {
         out.push(swing.to_owned());
@@ -2727,5 +2803,60 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
         let other = other_cast_sounds_from_rows(&rows, &items, Some(0), 7, 10);
         assert!(other.iter().any(|s| s == "weapon_1ht_1"), "{other:?}");
         assert!(!other.iter().any(|s| s == "weapon_2ht_1"), "{other:?}");
+    }
+
+    #[test]
+    fn throw_anim_skills_resolve_release_sound_from_missile_or_fallback() {
+        use crate::play::cast_missile_sounds::CastMissileTables;
+        let skills = concat!(
+            "skill\t*Id\tcharclass\tstsound\tstsoundclass\tstsounddelay\tstsuccessonly\tdosound\tanim\tcltmissile\tsrvmissile\tcltmissilea\n",
+            "ThrowMissile\t401\tama\t\t\t\t\t\tTH\tcustom_throw_msl\t\t\n",
+            "ThrowSrvMissile\t402\tama\t\t\t\t\t\tTH\t\tsrv_throw_msl\t\n",
+            "ThrowAltMissile\t407\tama\t\t\t\t\t\tTH\t\t\talt_throw_msl\n",
+            "ThrowFallback\t403\tama\t\t\t\t\t\tTH\tsilent_throw_msl\t\t\n",
+            "ThrowWithDo\t404\tass\t\t\t\t\tweapon_throw_1\tTH\tcustom_throw_msl\t\t\n",
+            "ThrowWithStart\t405\tpal\tsome_cast_snd\t\t\t\t\tTH\tcustom_throw_msl\t\t\n",
+            "SpellMissile\t406\tsor\t\t\t\t\t\tSC\tcustom_throw_msl\t\t\n",
+        );
+        let missiles = concat!(
+            "Missile\tTravelSound\tHitSound\n",
+            "custom_throw_msl\tweapon_throw_1\t\n",
+            "srv_throw_msl\tcustom_spin_sfx\t\n",
+            "alt_throw_msl\tcustom_alt_sfx\t\n",
+            "silent_throw_msl\t\t\n",
+        );
+        let rows = CastSounds::parse(skills.as_bytes(), CLASSES.as_bytes()).unwrap();
+        let mt = CastMissileTables::parse(missiles.as_bytes()).unwrap();
+        let items = crate::live_items::LiveItems::new(None);
+        assert_eq!(weapon_attack_sound_with(Some(&rows), Some(&mt), &items, None, 401), Some("weapon_throw_1"));
+        assert_eq!(weapon_attack_sound_with(Some(&rows), Some(&mt), &items, None, 402), Some("custom_spin_sfx"));
+        assert_eq!(weapon_attack_sound_with(Some(&rows), Some(&mt), &items, None, 407), Some("custom_alt_sfx"));
+        assert_eq!(weapon_attack_sound_with(Some(&rows), Some(&mt), &items, None, 403), Some("weapon_throw_1"));
+        assert_eq!(weapon_attack_sound_with(Some(&rows), Some(&mt), &items, None, 404), None);
+        assert_eq!(weapon_attack_sound_with(Some(&rows), Some(&mt), &items, None, 405), None);
+        assert_eq!(weapon_attack_sound_with(Some(&rows), Some(&mt), &items, None, 406), None);
+        assert_eq!(other_cast_sounds_from_rows(&rows, &items, Some(0), 7, 403), vec!["weapon_throw_1"]);
+        assert_eq!(other_cast_sounds_from_rows(&rows, &items, Some(6), 7, 404), vec!["weapon_throw_1"]);
+
+        let files = d2r_assets::gamefiles::require();
+        use d2r_assets::item_catalog::CatalogFiles;
+        let installed_rows = CastSounds::parse(
+            &CatalogFiles::read(files, SKILLS_TXT).unwrap(),
+            &CatalogFiles::read(files, PLAYERCLASS_TXT).unwrap(),
+        )
+        .unwrap();
+        let installed_mt = CastMissileTables::parse(
+            &CatalogFiles::read(files, crate::play::cast_missile_sounds::MISSILES_TXT).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(weapon_attack_sound_with(Some(&installed_rows), Some(&installed_mt), &items, None, 2), Some("weapon_throw_1"));
+        assert_eq!(weapon_attack_sound_with(Some(&installed_rows), Some(&installed_mt), &items, None, 140), Some("weapon_throw_1"));
+        for retail_non_release in [15u16, 20, 25, 35, 251, 256] {
+            assert_eq!(
+                weapon_attack_sound_with(Some(&installed_rows), Some(&installed_mt), &items, None, retail_non_release),
+                None,
+                "retail skill {retail_non_release} must not double-play"
+            );
+        }
     }
 }

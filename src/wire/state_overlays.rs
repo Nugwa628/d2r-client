@@ -5,7 +5,7 @@
 //!   Rows with overlay.txt `version` >= 100 require Expansion.
 //! - The states.txt `aura` flag links overlays to their state. Suppress `castoverlay` when another
 //!   linked state is active. Otherwise play the cast once (type 4, linked 9) before starting
-//!   `overlay1` and `overlay2`. Without a cast the loops start immediately.
+//!   `overlay1`..`overlay4`. Without a cast the loops start immediately.
 //! - Linked loops (type 8) persist through refreshes while the state remains active. Unlinked
 //!   loops (type 3) restart on refresh and run until removed.
 //! - 0xA9 plays `removerlay` once and removes the loops and their `1ofN` variants even if the state
@@ -42,7 +42,7 @@ pub struct OverlayColumns {
     /// `nooverlays`: the generic rule draws nothing.
     pub no_overlays: bool,
     pub cast: Option<String>,
-    /// `overlay1`, `overlay2`.
+    /// `overlay1`..`overlay4`.
     pub holds: Vec<String>,
     /// `removerlay`.
     pub removal: Option<String>,
@@ -77,11 +77,18 @@ impl OverlayColumns {
     /// `state`: the row's place, which is the number the server sends.
     pub fn read(t: &d2r_audio::tables::Tsv, state: usize, r: &[String]) -> Self {
         let cell = |c: &str| Some(t.get(r, c).trim().to_owned()).filter(|s| !s.is_empty());
+        let no_overlays = t.get(r, "nooverlays").trim() == "1";
+        // `nooverlays = 1` rows use overlay3/4 as setfunc tier placeholders rather than simultaneous loop holds.
+        let hold_cols: &[&str] = if no_overlays {
+            &["overlay1", "overlay2"]
+        } else {
+            &["overlay1", "overlay2", "overlay3", "overlay4"]
+        };
         Self {
             aura: t.get(r, "aura").trim() == "1",
-            no_overlays: t.get(r, "nooverlays").trim() == "1",
+            no_overlays,
             cast: cell("castoverlay"),
-            holds: ["overlay1", "overlay2"].into_iter().filter_map(cell).collect(),
+            holds: hold_cols.iter().copied().filter_map(cell).collect(),
             removal: cell("removerlay"),
             repurposed: u16::try_from(state).ok().and_then(function_name)
                 .zip(cell("state")).is_some_and(|(own, name)| !name.eq_ignore_ascii_case(own)),
@@ -529,3 +536,68 @@ impl NoOverlayMonsters {
 #[cfg(test)]
 #[path = "state_overlays/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod overlay_columns_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_columns_reads_overlay1_through_overlay4() {
+        let tsv = concat!(
+            "state\taura\tnooverlays\tcastoverlay\toverlay1\toverlay2\toverlay3\toverlay4\tremoverlay\n",
+            "quad_state\t0\t0\tov_cast\tov_one\tov_two\tov_three\tov_four\tov_end\n",
+            "tail_only\t1\t0\t\t\t\tov_three\tov_four\t\n",
+        );
+        let table = d2r_audio::tables::Tsv::parse(tsv.as_bytes());
+        let quad = OverlayColumns::read(&table, 10, &table.rows[0]);
+        assert_eq!(quad.cast.as_deref(), Some("ov_cast"));
+        assert_eq!(quad.holds, ["ov_one", "ov_two", "ov_three", "ov_four"]);
+        assert_eq!(quad.removal.as_deref(), Some("ov_end"));
+
+        let tail = OverlayColumns::read(&table, 11, &table.rows[1]);
+        assert!(tail.aura);
+        assert_eq!(tail.holds, ["ov_three", "ov_four"]);
+
+        let unit = (0u8, 42u32);
+        let set_cue = on_set(unit, 10, &quad, false).expect("set cue");
+        let off_cue = on_off(unit, 10, &quad).expect("off cue");
+        assert_eq!(
+            set_cue,
+            StateOverlay::Set {
+                unit,
+                state: 10,
+                cast: Some("ov_cast".into()),
+                holds: vec!["ov_one".into(), "ov_two".into(), "ov_three".into(), "ov_four".into()],
+                linked: false,
+            }
+        );
+        assert_eq!(
+            off_cue,
+            StateOverlay::Off {
+                unit,
+                state: 10,
+                removal: Some("ov_end".into()),
+                ends: vec!["ov_one".into(), "ov_two".into(), "ov_three".into(), "ov_four".into()],
+            }
+        );
+
+        let ov_txt = concat!(
+            "overlay\t*ID\tCharacter\t1ofN\n",
+            "ov_cast\t1\tcommon\t1\n",
+            "ov_one\t2\tcommon\t1\n",
+            "ov_two\t3\tcommon\t1\n",
+            "ov_three\t4\tcommon\t1\n",
+            "ov_four\t5\tcommon\t1\n",
+            "ov_end\t6\tcommon\t1\n",
+        );
+        let rows = OverlayRows::parse(ov_txt.as_bytes()).unwrap();
+        let mut missing = BTreeSet::new();
+        let resolved_set = rows.resolve(&set_cue, &mut missing);
+        let resolved_off = rows.resolve(&off_cue, &mut missing);
+        assert!(missing.is_empty());
+        let StateOverlayCue::Set { holds, .. } = resolved_set else { panic!("expected Set") };
+        assert_eq!(holds.iter().map(|h| h.id).collect::<Vec<_>>(), [2, 3, 4, 5]);
+        let StateOverlayCue::Off { ends, .. } = resolved_off else { panic!("expected Off") };
+        assert_eq!(ends.iter().map(|e| e.id).collect::<Vec<_>>(), [2, 3, 4, 5]);
+    }
+}
