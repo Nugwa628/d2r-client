@@ -552,6 +552,24 @@ impl<F: Fn(u32)> Drop for SessionCaps<F> {
     }
 }
 
+pub(crate) struct MissileOutcomesSessionGuard {
+    _private: (),
+}
+
+impl MissileOutcomesSessionGuard {
+    pub(crate) fn from_manifest(manifest: Option<&d2_gs::d2r::ModManifest>) -> Self {
+        let enabled = manifest.is_some_and(d2_gs::d2r::ModManifest::offers_missile_outcomes);
+        d2r_render::map_particles::outcomes::set_active(enabled);
+        Self { _private: () }
+    }
+}
+
+impl Drop for MissileOutcomesSessionGuard {
+    fn drop(&mut self) {
+        d2r_render::map_particles::outcomes::set_active(false);
+    }
+}
+
 enum StashRoute<'a> {
     Disabled,
     Realm,
@@ -835,6 +853,7 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, realm_edition: Opt
     } else {
         super::mod_net::ModNetSessionGuard::activate(d2_mod::ModChannelMap::new())
     };
+    let _missile_outcomes = MissileOutcomesSessionGuard::from_manifest(session.mod_manifest());
     // The guard's drop resets the policy; only this client's own hosted game is player-owned.
     super::mod_packets_bridge::global_world_bridge().set_session_policy(session_policy_of(open.as_ref()));
     // Scope the inbox to the negotiated socket, including preparation failures and leave drains.
@@ -1399,5 +1418,32 @@ mod tests {
         assert_eq!(receipt.kind(), NetworkCloseKind::JoinedBeforeStartup);
         assert!(!network.poisoned && !network.is_active() && network.binding.is_none());
         assert_eq!(crate::ruleset::negotiated_caps(), 0);
+    }
+
+    #[test]
+    fn missile_outcomes_session_guard_tracks_manifest_and_clears_on_drop() {
+        let _lock = crate::play::missile_outcomes_test_lock();
+        use d2_gs::d2r::ModManifest;
+        use d2r_render::map_particles::outcomes;
+
+        {
+            let _guard = MissileOutcomesSessionGuard::from_manifest(None);
+            assert!(!outcomes::is_active());
+        }
+        assert!(!outcomes::is_active());
+
+        {
+            let plain = ModManifest::default();
+            let _guard = MissileOutcomesSessionGuard::from_manifest(Some(&plain));
+            assert!(!outcomes::is_active());
+        }
+        assert!(!outcomes::is_active());
+
+        {
+            let offered = ModManifest::default().offering_missile_outcomes();
+            let _guard = MissileOutcomesSessionGuard::from_manifest(Some(&offered));
+            assert!(outcomes::is_active());
+        }
+        assert!(!outcomes::is_active());
     }
 }

@@ -9160,6 +9160,8 @@ impl Network {
             self.server_skill_delay_seen = false;
             #[cfg(feature = "world")]
             d2r_render::map_environment::set_cloak_of_shadows(false);
+            #[cfg(feature = "world")]
+            d2r_render::map_particles::outcomes::reset_area();
         }
         self.sync_skill_delay_state();
         if matches!(event, WorldEvent::ActLoaded { .. }) {
@@ -9501,6 +9503,8 @@ impl Network {
                 self.ui.set_player(id);
                 self.belt.set_player(id);
             }
+            #[cfg(feature = "world")]
+            d2r_render::map_particles::outcomes::set_local_player(self.world.player_id);
             self.player = self.world.player_id;
         }
         let now = self.now_ms();
@@ -10237,6 +10241,7 @@ impl PlayNetwork {
                             #[cfg(feature = "world")]
                             if hero_level_warp(&net.wire_frame, net.world.player_id) {
                                 d2r_render::map_particles::rain::hero_level_warp();
+                                d2r_render::map_particles::outcomes::reset_area();
                             }
                             net.portal_sounds(); // + door / stairs sounds and the portal loops
                             // The typed messages no older module reads; 0x06 / 0xB4 end the game.
@@ -10273,6 +10278,15 @@ impl PlayNetwork {
                             }
                             // Deliver decoded S2C 0xEC ModMessage frames into the active ModManager.
                             for (channel_id, payload) in net.wire.take_mod_messages() {
+                                #[cfg(feature = "world")]
+                                let tiles = (channel_id == d2_gs::d2r::MISSILE_OUTCOMES_CHANNEL)
+                                    .then(|| d2r_render::world_host::generated::with_plan(|plan| plan.origin_tiles))
+                                    .flatten();
+                                #[cfg(not(feature = "world"))]
+                                let tiles = None;
+                                if handle_missile_outcomes_mod_message(channel_id, &payload, tiles) {
+                                    continue;
+                                }
                                 if mod_net::global_sender()
                                     .mod_for_channel(channel_id)
                                     .as_deref()
@@ -11007,6 +11021,8 @@ pub static REALM_TEST_DRIVERS: AtomicBool = AtomicBool::new(false);
 
 /// True only for a presented game closed by the player after both sides succeeded.
 pub fn run(session: Session, world: ClientWorld, test_drivers: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    #[cfg(d2r_world_host)]
+    let _missile_outcomes = attached_network::MissileOutcomesSessionGuard::from_manifest(session.mod_manifest());
     let (network, presenter, config) = PlayNetwork::prepare(&session)?;
     let stopped = AtomicBool::new(false);
     let task = network.task_with_leave(session, world, test_drivers, &stopped);
@@ -11024,6 +11040,257 @@ pub fn run(session: Session, world: ClientWorld, test_drivers: bool) -> Result<b
         let sent_leave = transport?;
         Ok(direct_exit_confirmed(played, sent_leave, shared.end_reason().is_none()))
     })
+}
+
+#[cfg(feature = "world")]
+pub(crate) fn convert_missile_outcomes(
+    batch: &[d2_gs::missile_outcomes::MissileOutcome],
+    tiles: [i32; 2],
+) -> Vec<d2r_render::map_particles::outcomes::ClientOutcomeEvent> {
+    use d2_gs::missile_outcomes::MissileOutcome;
+    use d2r_render::map_particles::outcomes::{ClientOutcomeEvent, OwnerRef};
+
+    let to_plan = |x: f32, y: f32| {
+        d2r_render::object_pick::actors::act_to_plan_hd(crate::world_feed::ground_hd([x, y]), tiles)
+    };
+    let mut converted = Vec::with_capacity(batch.len());
+    for &outcome in batch {
+        let ev = match outcome {
+            MissileOutcome::Launch {
+                guid,
+                owner_kind,
+                owner_guid,
+                skill_id,
+                missile_id,
+                origin: (ox, oy),
+                dir_q12: (dx_q12, dy_q12),
+                pierce_budget,
+            } => {
+                let origin_hd = to_plan(f32::from(ox), f32::from(oy));
+                let dx = f32::from(dx_q12) / 4096.0;
+                let dy = f32::from(dy_q12) / 4096.0;
+                let tip_hd = to_plan(f32::from(ox) + dx, f32::from(oy) + dy);
+                let raw_dir = [tip_hd[0] - origin_hd[0], tip_hd[1] - origin_hd[1]];
+                let len = raw_dir[0].hypot(raw_dir[1]);
+                let dir_hd = if len > 1e-6 && len.is_finite() {
+                    [raw_dir[0] / len, raw_dir[1] / len]
+                } else {
+                    [0.0, 0.0]
+                };
+                ClientOutcomeEvent::Launch {
+                    guid,
+                    owner: OwnerRef { kind: owner_kind, id: owner_guid },
+                    skill_id,
+                    missile_id,
+                    origin_hd,
+                    dir_hd,
+                    pierce_budget,
+                }
+            }
+            MissileOutcome::Contact { guid, target_kind, target_guid, cell: (cx, cy), flags } => {
+                ClientOutcomeEvent::Contact {
+                    guid,
+                    target: OwnerRef { kind: target_kind, id: target_guid },
+                    cell_hd: to_plan(f32::from(cx), f32::from(cy)),
+                    flags,
+                }
+            }
+            MissileOutcome::RetireWall { guid, cell: (cx, cy) } => {
+                ClientOutcomeEvent::RetireWall {
+                    guid,
+                    cell_hd: to_plan(f32::from(cx), f32::from(cy)),
+                }
+            }
+        };
+        converted.push(ev);
+    }
+    converted
+}
+
+pub(crate) fn handle_missile_outcomes_mod_message(
+    channel_id: u16,
+    payload: &[u8],
+    tiles: Option<[i32; 2]>,
+) -> bool {
+    if channel_id != d2_gs::d2r::MISSILE_OUTCOMES_CHANNEL {
+        return false;
+    }
+    let batch = match d2_gs::missile_outcomes::decode_batch(payload) {
+        Ok(batch) => batch,
+        Err(err) => {
+            crate::diag::emit_stderr(
+                crate::diag::Category::Net,
+                crate::diag::Level::Warn,
+                &format!("missile outcomes decode failed on channel 0x{channel_id:04X}: {err}"),
+            );
+            return true;
+        }
+    };
+    #[cfg(feature = "world")]
+    if let Some(tiles) = tiles {
+        let converted = convert_missile_outcomes(&batch, tiles);
+        d2r_render::map_particles::outcomes::push_events(&converted);
+    }
+    #[cfg(not(feature = "world"))]
+    let _ = (batch, tiles);
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn missile_outcomes_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod missile_outcomes_tests {
+    use super::*;
+    use d2_gs::d2r::{MISSILE_OUTCOMES_CHANNEL, WIDE_STATES_CHANNEL, decode_mod_message};
+    use d2_gs::missile_outcomes::{
+        FLAG_LANDED, FLAG_PIERCED, MissileOutcome, OWNER_MONSTER, OWNER_PLAYER, encode_batch_frames,
+    };
+
+    #[test]
+    fn missile_outcomes_mod_message_consumes_reserved_channel_and_ignores_others() {
+        let _lock = missile_outcomes_test_lock();
+        let frames = encode_batch_frames(&[MissileOutcome::RetireWall { guid: 42, cell: (5100, 5200) }]);
+        let (channel_id, payload) = decode_mod_message(&frames[0]).unwrap();
+        assert_eq!(channel_id, MISSILE_OUTCOMES_CHANNEL);
+        assert!(handle_missile_outcomes_mod_message(channel_id, &payload, None));
+        assert!(handle_missile_outcomes_mod_message(MISSILE_OUTCOMES_CHANNEL, &[], None));
+        assert!(handle_missile_outcomes_mod_message(MISSILE_OUTCOMES_CHANNEL, &[99, 1, 2], None));
+        assert!(!handle_missile_outcomes_mod_message(1, &payload, None));
+        assert!(!handle_missile_outcomes_mod_message(WIDE_STATES_CHANNEL, &payload, None));
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn missile_outcomes_mod_message_transforms_and_routes_events_into_outcomes() {
+        let _lock = missile_outcomes_test_lock();
+        use d2r_render::map_particles::outcomes::{self, ClientOutcomeEvent, FlightMeta, OwnerRef};
+
+        let tiles = [120, 85];
+        let to_plan = |x: f32, y: f32| {
+            d2r_render::object_pick::actors::act_to_plan_hd(crate::world_feed::ground_hd([x, y]), tiles)
+        };
+        let ox = 5120u16;
+        let oy = 6240u16;
+        let dx_q12 = 3072i16;
+        let dy_q12 = -2700i16;
+        let launch = MissileOutcome::Launch {
+            guid: 777,
+            owner_kind: OWNER_PLAYER,
+            owner_guid: 55,
+            skill_id: 22,
+            missile_id: 77,
+            origin: (ox, oy),
+            dir_q12: (dx_q12, dy_q12),
+            pierce_budget: 2,
+        };
+        let contact = MissileOutcome::Contact {
+            guid: 777,
+            target_kind: OWNER_MONSTER,
+            target_guid: 901,
+            cell: (ox + 6, oy - 5),
+            flags: FLAG_LANDED | FLAG_PIERCED,
+        };
+        let wall = MissileOutcome::RetireWall {
+            guid: 777,
+            cell: (ox + 12, oy - 10),
+        };
+        let zero_dir = MissileOutcome::Launch {
+            guid: 778,
+            owner_kind: OWNER_PLAYER,
+            owner_guid: 55,
+            skill_id: 22,
+            missile_id: 77,
+            origin: (ox, oy),
+            dir_q12: (0, 0),
+            pierce_budget: 0,
+        };
+
+        let converted = convert_missile_outcomes(&[launch, contact, wall, zero_dir], tiles);
+        assert_eq!(converted.len(), 4);
+
+        let expected_origin = to_plan(f32::from(ox), f32::from(oy));
+        let expected_tip = to_plan(
+            f32::from(ox) + f32::from(dx_q12) / 4096.0,
+            f32::from(oy) + f32::from(dy_q12) / 4096.0,
+        );
+        let raw = [expected_tip[0] - expected_origin[0], expected_tip[1] - expected_origin[1]];
+        let raw_len = raw[0].hypot(raw[1]);
+        let expected_dir = [raw[0] / raw_len, raw[1] / raw_len];
+
+        let (origin_hd, dir_hd) = match converted[0] {
+            ClientOutcomeEvent::Launch { guid, owner, skill_id, missile_id, origin_hd, dir_hd, pierce_budget } => {
+                assert_eq!(guid, 777);
+                assert_eq!(owner, OwnerRef { kind: OWNER_PLAYER, id: 55 });
+                assert_eq!(skill_id, 22);
+                assert_eq!(missile_id, 77);
+                assert_eq!(pierce_budget, 2);
+                assert_eq!(origin_hd, expected_origin);
+                let dot = dir_hd[0] * expected_dir[0] + dir_hd[1] * expected_dir[1];
+                assert!(dot > 0.999, "expected aligned normalized dir_hd, got dot={dot}");
+                let len = dir_hd[0].hypot(dir_hd[1]);
+                assert!((len - 1.0).abs() < 1e-5, "expected unit dir_hd, got len={len}");
+                (origin_hd, dir_hd)
+            }
+            other => panic!("expected Launch, got {other:?}"),
+        };
+        assert_eq!(
+            converted[1],
+            ClientOutcomeEvent::Contact {
+                guid: 777,
+                target: OwnerRef { kind: OWNER_MONSTER, id: 901 },
+                cell_hd: to_plan(f32::from(ox + 6), f32::from(oy - 5)),
+                flags: FLAG_LANDED | FLAG_PIERCED,
+            }
+        );
+        assert_eq!(
+            converted[2],
+            ClientOutcomeEvent::RetireWall {
+                guid: 777,
+                cell_hd: to_plan(f32::from(ox + 12), f32::from(oy - 10)),
+            }
+        );
+        assert!(matches!(converted[3], ClientOutcomeEvent::Launch { dir_hd, .. } if dir_hd == [0.0, 0.0]));
+
+        let frames = encode_batch_frames(&[launch, contact, wall]);
+        assert_eq!(frames.len(), 1);
+        let (channel_id, payload) = decode_mod_message(&frames[0]).unwrap();
+        assert_eq!(channel_id, MISSILE_OUTCOMES_CHANNEL);
+
+        outcomes::set_active(true);
+        outcomes::set_local_player(Some(55));
+        assert!(handle_missile_outcomes_mod_message(channel_id, &payload, Some(tiles)));
+        outcomes::tick(10.0);
+
+        let speed = 25.0f32;
+        let handle = outcomes::register_flight(FlightMeta {
+            owner: OwnerRef { kind: OWNER_PLAYER, id: 55 },
+            skill_id: 22,
+            missile_id: 77,
+            origin_hd,
+            dir_hd,
+            speed_hd_per_s: speed,
+            born_s: 10.0,
+            life_s: 2.0,
+        })
+        .expect("active outcomes must register flight");
+        let pos_at = |age: f32| [origin_hd[0] + dir_hd[0] * speed * age, 1.5, origin_hd[1] + dir_hd[1] * speed * age];
+        let due = outcomes::poll(handle, 1.5, &pos_at);
+        assert_eq!(due.len(), 2);
+        assert!(due[0].landed && due[0].pierced && !due[0].stopped && !due[0].wall);
+        assert_eq!(due[0].target, Some(OwnerRef { kind: OWNER_MONSTER, id: 901 }));
+        assert!(due[1].wall && due[1].stopped && due[1].target.is_none());
+
+        outcomes::reset_area();
+        assert!(outcomes::is_active());
+        assert!(outcomes::poll(handle, 1.6, &pos_at).is_empty());
+        outcomes::set_active(false);
+    }
 }
 
 fn direct_exit_confirmed(played: bool, sent_leave: bool, clean: bool) -> bool {
