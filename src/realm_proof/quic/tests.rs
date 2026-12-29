@@ -430,6 +430,80 @@ fn quic_wire_profiles_mirror_the_tcp_joins() {
 }
 
 #[test]
+fn quic_non_stash_wire_profile_accepts_vanilla_and_extended_native_profiles() {
+    use d2_gs::d2r::{ALL_CAPABILITIES, EXTENDED_CAPABILITIES};
+    use d2_tables::DataProfile;
+    for build in [93847, 95032] {
+        for base in [
+            Profile::new(build, ALL_CAPABILITIES),
+            Profile::new(build, EXTENDED_CAPABILITIES),
+            Profile::for_data_profile(build, ALL_CAPABILITIES, DataProfile::D2r34Vanilla),
+            Profile::for_data_profile(build, ALL_CAPABILITIES, DataProfile::D2r34Extended),
+        ] {
+            let wire = wire_profile(None, Some(base), false).unwrap();
+            assert_eq!(wire, base.with_realm_proof(), "{base:?}");
+            assert_eq!(wire.data_profile(), base.data_profile(), "{base:?}");
+            wire.validate().unwrap();
+            assert_eq!(wire_profile(Some(RealmProofProfileMode::D2r), Some(base), false).unwrap(), wire, "{base:?}");
+        }
+    }
+}
+
+#[test]
+fn quic_non_stash_wire_profile_rejects_every_other_profile() {
+    use d2_gs::d2r::*;
+    for rejected in [
+        Profile::new(95032, STASH_CAPABILITIES),
+        Profile::new(95032, EXTENDED_STASH_CAPABILITIES),
+        Profile::new(95032, REQUIRED_CAPABILITIES),
+        Profile::new(95032, REQUIRED_CAPABILITIES | CAP_WIDE_STATS),
+        Profile::new(95032, ALL_CAPABILITIES & !CAP_MOD_PROTOCOL),
+        Profile::new(95032, EXTENDED_CAPABILITIES & !CAP_MOD_PROTOCOL),
+        Profile::new(95032, 0),
+        Profile::new(95032, CAP_WIDE_STATS),
+        Profile::new(95032, ALL_CAPABILITIES | 0x20),
+        Profile::new(95032, EXTENDED_CAPABILITIES | (1 << 12)),
+        Profile::new(95032, u32::MAX),
+        Profile::new(95032, ALL_CAPABILITIES).with_realm_proof(),
+        Profile::new(95032, EXTENDED_CAPABILITIES).with_realm_proof(),
+        Profile::new(95031, ALL_CAPABILITIES),
+        Profile::new(95031, EXTENDED_CAPABILITIES),
+        Profile { build: 95032, save_version: SAVE_VERSION + 1, layout: LAYOUT_VERSION, capabilities: EXTENDED_CAPABILITIES },
+        Profile { build: 95032, save_version: SAVE_VERSION, layout: LAYOUT_VERSION + 1, capabilities: EXTENDED_CAPABILITIES },
+        Profile::extended_114d_proof(),
+    ] {
+        let error = wire_profile(None, Some(rejected), false).err().unwrap_or_else(|| panic!("accepted {rejected:?}"));
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{rejected:?}");
+    }
+}
+
+#[test]
+fn quic_non_stash_extended_profile_still_conflicts_with_an_explicit_extended_114d_mode() {
+    let extended = Profile::new(95032, d2_gs::d2r::EXTENDED_CAPABILITIES);
+    let error = wire_profile(Some(RealmProofProfileMode::Extended114d), Some(extended), false).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("'extended-114d' conflicts with native"), "{error}");
+}
+
+#[test]
+fn quic_stash_wire_profile_accepts_only_the_stash_profiles() {
+    use d2_gs::d2r::*;
+    for base in [Profile::new(95032, STASH_CAPABILITIES), Profile::new(95032, EXTENDED_STASH_CAPABILITIES)] {
+        assert_eq!(wire_profile(None, Some(base), true).unwrap(), base.with_realm_proof(), "{base:?}");
+    }
+    for rejected in [
+        Profile::new(95032, ALL_CAPABILITIES),
+        Profile::new(95032, EXTENDED_CAPABILITIES),
+        Profile::new(93847, STASH_CAPABILITIES),
+        Profile::new(93847, EXTENDED_STASH_CAPABILITIES),
+        Profile::new(95032, REQUIRED_CAPABILITIES),
+    ] {
+        let error = wire_profile(None, Some(rejected), true).err().unwrap_or_else(|| panic!("accepted {rejected:?}"));
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{rejected:?}");
+    }
+}
+
+#[test]
 fn an_explicit_proof_profile_that_conflicts_with_the_base_fails_closed() {
     use RealmProofProfileMode::{D2r, Extended114d};
     let classic_with_d2r = wire_profile(Some(D2r), None, false).unwrap_err();
@@ -521,6 +595,19 @@ fn join_over_stream_negotiates_native_proof_and_mods() {
     let session = join_over_stream(client, fp(1), None, &logon(), wire, Some(native()), &[], &mut build).unwrap();
     assert_eq!(session.d2r_profile(), Some(native()));
     assert_eq!(session.mod_manifest(), Some(&ModManifest::default()));
+    node.join().unwrap().unwrap();
+}
+
+#[test]
+fn join_over_stream_negotiates_extended_native_proof_and_mods() {
+    let base = Profile::new(95032, d2r::EXTENDED_CAPABILITIES);
+    let wire = wire_profile(None, Some(base), false).unwrap();
+    let (client, server) = PeerStream::test_pair().unwrap();
+    let node = spawn_node(server, wire, ProofResult::accepted());
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+    let session = join_over_stream(client, fp(1), None, &logon(), wire, Some(base), &[], &mut build).unwrap();
+    assert_eq!(session.d2r_profile(), Some(base));
     node.join().unwrap().unwrap();
 }
 
@@ -1103,6 +1190,74 @@ mod over_quic {
             connect_realm_quic_with(&target, &logon(), TIMEOUT, None, Some(native()), false, &[], &mut build).unwrap();
         assert_eq!(session.d2r_profile(), Some(native()));
         seen.join().unwrap();
+    }
+
+    #[test]
+    fn extended_native_join_over_quic_negotiates_the_wide_stat_profile_with_and_without_a_ticket() {
+        let node = node();
+        let endpoint = client(Duration::from_secs(5));
+        for build_id in [93847, 95032] {
+            let base = Profile::new(build_id, d2r::EXTENDED_CAPABILITIES);
+            for ticket in [None, Some(phase2_ticket(280))] {
+                let seen = accept_node(&node, base.with_realm_proof());
+                let target = target(&node, &endpoint, vec![node.addr], ticket.clone());
+                let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+                let session =
+                    connect_realm_quic_with(&target, &logon(), TIMEOUT, None, Some(base), false, &[], &mut build).unwrap();
+                assert_eq!(session.d2r_profile(), Some(base));
+                assert_eq!(session.d2r_profile().map(Profile::data_profile), Some(d2_tables::DataProfile::D2r34Extended));
+                assert_eq!(session.mod_manifest(), Some(&ModManifest::default()));
+                let seen = seen.join().unwrap();
+                assert_eq!(seen.preface.ticket, ticket.unwrap_or_default());
+                assert_eq!(seen.presentation, presentation());
+                drop(session);
+            }
+        }
+    }
+
+    #[test]
+    fn extended_native_join_over_quic_without_proof_negotiates_the_wide_stat_profile() {
+        let node = node();
+        let endpoint = client(Duration::from_secs(5));
+        let base = Profile::new(95032, d2r::EXTENDED_CAPABILITIES);
+        let listener = node.listener.try_clone().unwrap();
+        let served = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let preface = GsPreface::read_from_stream(&mut stream, PREFACE_DEADLINE).unwrap();
+            d2r::negotiate_server_with_mods(&mut stream, base, &ModManifest::default()).unwrap();
+            stream.write_all(&open_game::GREETING).unwrap();
+            let mut login = [0u8; 37];
+            stream.read_exact(&mut login).unwrap();
+            finish_join(&mut stream);
+            preface
+        });
+        let target = target(&node, &endpoint, vec![node.addr], None);
+        let session = connect_without_proof(&target, &logon(), TIMEOUT, Some(base), false, &[]).unwrap();
+        assert_eq!(session.d2r_profile(), Some(base));
+        assert!(session.is_compressed());
+        assert_eq!(served.join().unwrap(), GsPreface::empty());
+
+        let ticketed = QuicTarget { ticket: Some(vec![9]), ..target };
+        let error = connect_without_proof(&ticketed, &logon(), TIMEOUT, Some(base), false, &[]).err().unwrap();
+        assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput && ticket_join_error(e) == Some(TicketJoinError::NeedsProof)), "{error:?}");
+    }
+
+    #[test]
+    fn a_stash_or_partial_profile_never_reaches_a_quic_dial_on_the_non_stash_join() {
+        let node = node();
+        let endpoint = client(Duration::from_secs(1));
+        let (sentinel, addr) = udp_sentinel();
+        let target = target(&node, &endpoint, vec![addr], None);
+        let mut build = |_: &ProofChallenge, _: &[u8; 32]| Ok(presentation());
+        for caps in [d2r::STASH_CAPABILITIES, d2r::EXTENDED_STASH_CAPABILITIES, d2r::REQUIRED_CAPABILITIES] {
+            let base = Profile::new(95032, caps);
+            let error = connect_realm_quic_with(&target, &logon(), TIMEOUT, None, Some(base), false, &[], &mut build).err().unwrap();
+            assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput), "{caps:#x}: {error:?}");
+            let error = connect_realm_quic(&target, &logon(), TIMEOUT, None, Some(base), false, &[]).err().unwrap();
+            assert!(matches!(&error, ModNegotiationError::Io(e) if e.kind() == ErrorKind::InvalidInput), "{caps:#x}: {error:?}");
+        }
+        assert!(sentinel_is_silent(&sentinel), "a QUIC dial happened");
     }
 
     #[test]

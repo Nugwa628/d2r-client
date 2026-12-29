@@ -952,13 +952,17 @@ pub(super) fn prepared_presentation(
 
 /// The wire profile of a QUIC game join: classic 1.14d with the proof, or the native profile with it. `mode` is the
 /// explicit `--realm-proof-profile`, which fails closed on a conflicting base as it does on the TCP joins. `stash`
-/// demands the shared-stash profile, otherwise the full native profile.
+/// demands the shared-stash profile, otherwise the full native profile, vanilla or wide-stat extended.
 #[cfg(any(feature = "quic", test))]
 pub(super) fn wire_profile(mode: Option<RealmProofProfileMode>, base_native: Option<Profile>, stash: bool) -> io::Result<Profile> {
     let Some(native) = base_native else {
         return super::wire_profile_for_mode(mode, None);
     };
-    let fits = if stash { native.shared_stash() } else { native.capabilities == d2_gs::d2r::ALL_CAPABILITIES };
+    let fits = if stash {
+        native.shared_stash()
+    } else {
+        matches!(native.capabilities, d2_gs::d2r::ALL_CAPABILITIES | d2_gs::d2r::EXTENDED_CAPABILITIES)
+    };
     if !fits {
         let wanted = if stash { "shared stash" } else { "native realm" };
         return Err(io::Error::new(ErrorKind::InvalidInput, format!("expected the {wanted} profile")));
