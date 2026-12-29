@@ -119,8 +119,14 @@ fn cast_target<'a>(
     (!queued || aim.is_some()).then_some((target, aim))
 }
 
-fn cast_point(queued: bool, x: u16, y: u16) -> Option<Position> {
-    (!queued || (x != 0 && y != 0)).then_some(Position { x, y })
+fn cast_point(queued: bool, x: u16, y: u16) -> Option<Option<Position>> {
+    if queued {
+        (x != 0 && y != 0).then_some(Some(Position { x, y }))
+    } else if x == 0 && y == 0 {
+        Some(None)
+    } else {
+        Some(Some(Position { x, y }))
+    }
 }
 
 /// `unit(id)` supplies a registry monster's class and position. Pass the player from [`projectile_player`].
@@ -141,7 +147,7 @@ pub fn trap_fact<'a>(event: &WorldEvent, unit: impl Fn(ServerUnitId) -> Option<(
             if !trap(m) && !(m.is_some_and(|s| s.eq_ignore_ascii_case("necromage")) && *skill == 338) {
                 return None;
             }
-            Some(TrapFact { trap: *unit_id, skill: *skill, level: *level, target: None, aim_delta: Some(delta(at, point)) })
+            Some(TrapFact { trap: *unit_id, skill: *skill, level: *level, target: None, aim_delta: point.map(|p| delta(at, p)) })
         }
         _ => None,
     }
@@ -203,7 +209,7 @@ pub fn monster_projectile_fact_with_allied<'a>(
                 monstats: monstats.to_owned(),
                 kind: MonsterProjectileKind::SkillCast { skill: *skill, level: *level },
                 target: None,
-                aim_delta: Some(delta(at, point)),
+                aim_delta: point.map(|p| delta(at, p)),
             })
         }
         WorldEvent::Monster(packet) => {
@@ -242,6 +248,19 @@ pub fn monster_projectile_fact_with_allied<'a>(
         }
         _ => None,
     }
+}
+
+/// Live server monster IDs on the opposing side of a monster projectile caster.
+pub fn monster_projectile_foes(
+    caster_allied: bool,
+    units: impl IntoIterator<Item = (ServerUnitId, bool)>,
+    is_allied: impl Fn(ServerUnitId) -> bool,
+) -> Vec<u32> {
+    units
+        .into_iter()
+        .filter(|&(id, alive)| alive && is_allied(id) != caster_allied)
+        .map(|(id, _)| id.0)
+        .collect()
 }
 
 /// The cast whose skills.txt `castoverlay` the host draws on a server monster: (unit id, skill id) of a non-queued
@@ -472,5 +491,85 @@ mod tests {
                 aim_delta: Some([14.0, 4.0]),
             })
         );
+    }
+
+    #[test]
+    fn unqueued_origin_point_casts_have_no_aim_delta() {
+        let unit = |id: ServerUnitId| match id.0 {
+            7 => Some((Some("chargeboltsentry"), pos(100, 100))),
+            8 => Some((Some("baalthrone"), pos(110, 104))),
+            _ => None,
+        };
+        let trap_origin = WorldEvent::Cast(CastPacket::AtPoint {
+            queued: false,
+            unit_type: UNIT_MONSTER,
+            unit_id: 7,
+            skill: 313,
+            level: 5,
+            x: 0,
+            y: 0,
+            item_effect: 0,
+        });
+        assert_eq!(
+            trap_fact(&trap_origin, unit, (None, None)),
+            Some(TrapFact { trap: 7, skill: 313, level: 5, target: None, aim_delta: None })
+        );
+
+        let monster_origin = WorldEvent::Cast(CastPacket::AtPoint {
+            queued: false,
+            unit_type: UNIT_MONSTER,
+            unit_id: 8,
+            skill: 285,
+            level: 2,
+            x: 0,
+            y: 0,
+            item_effect: 0,
+        });
+        assert_eq!(
+            monster_projectile_fact(&monster_origin, unit, (None, None)),
+            Some(MonsterProjectileFact {
+                monster: 8,
+                monstats: "baalthrone".into(),
+                kind: MonsterProjectileKind::SkillCast { skill: 285, level: 2 },
+                target: None,
+                aim_delta: None,
+            })
+        );
+
+        let monster_valid = WorldEvent::Cast(CastPacket::AtPoint {
+            queued: false,
+            unit_type: UNIT_MONSTER,
+            unit_id: 8,
+            skill: 160,
+            level: 2,
+            x: 118,
+            y: 100,
+            item_effect: 0,
+        });
+        assert_eq!(
+            monster_projectile_fact(&monster_valid, unit, (None, None)),
+            Some(MonsterProjectileFact {
+                monster: 8,
+                monstats: "baalthrone".into(),
+                kind: MonsterProjectileKind::SkillCast { skill: 160, level: 2 },
+                target: None,
+                aim_delta: Some([8.0, -4.0]),
+            })
+        );
+    }
+
+    #[test]
+    fn monster_projectile_foes_selects_live_opposing_units() {
+        let units = [
+            (ServerUnitId(10), true),
+            (ServerUnitId(11), false),
+            (ServerUnitId(20), true),
+            (ServerUnitId(21), false),
+            (ServerUnitId(22), true),
+        ];
+        let is_allied = |id: ServerUnitId| matches!(id.0, 10 | 11);
+
+        assert_eq!(monster_projectile_foes(true, units, is_allied), vec![20, 22]);
+        assert_eq!(monster_projectile_foes(false, units, is_allied), vec![10]);
     }
 }
