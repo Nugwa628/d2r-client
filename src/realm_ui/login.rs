@@ -577,12 +577,26 @@ fn create_text(e: &RealmError, nls: bool) -> String {
     }
 }
 
+/// d2-gateway's `CLOSED` texts that are not an account closure, shown as sent.
+const OPEN_ACCOUNT_REFUSALS: [&str; 5] = [
+    "Account already in use.",
+    "Account banned.",
+    "Too many logon attempts. Try again later.",
+    "This realm requires a QUIC connection.",
+    "Realm temporarily unavailable.",
+];
+
 /// The text of a failed sign-in (`worker::describe` of the session's error).
 fn sign_in_text(why: &str, cause: &CloseCause) -> String {
     match cause {
         CloseCause::AccountLogon { code: logon::NO_ACCOUNT, .. } => "@straccountdoesnotexist".into(),
         CloseCause::AccountLogon { code: logon::WRONG_PASSWORD, .. } => "@strwrongpassword".into(),
-        CloseCause::AccountLogon { code: logon::CLOSED, info } => format!("This account has been closed. {}", info.as_deref().unwrap_or("")).trim_end().to_string(),
+        CloseCause::AccountLogon { code: logon::CLOSED, info: Some(info) } if OPEN_ACCOUNT_REFUSALS.iter().any(|t| t.eq_ignore_ascii_case(info)) => info.clone(),
+        CloseCause::AccountLogon { code: logon::CLOSED, info } => {
+            let reason = info.as_deref().filter(|i| !i.eq_ignore_ascii_case("Account closed.")).unwrap_or("");
+            format!("This account has been closed. {reason}").trim_end().to_string()
+        }
+        CloseCause::AccountLogon { code: logon::UPGRADE, .. } => "This account must be upgraded before you can sign in.".into(),
         CloseCause::Connection => "@strcantconnectserver".into(),
         _ if why.trim().is_empty() => "Connection to the realm was lost.".into(),
         _ => why.to_string(),
@@ -895,6 +909,30 @@ mod tests {
         assert_eq!(create_text(&version, false), "The realm did not accept this client's Diablo II 1.14d version answer. (code 0x001)");
         assert_eq!(text(RealmError::Refused { step: "version check", code: 0x200, info: None }), "The realm asks for a valid classic CD key. This client does not send CD keys. (code 0x200)");
         assert_eq!(sign_in_text("   ", &CloseCause::Other), "Connection to the realm was lost.");
+    }
+
+    #[test]
+    fn account_logon_refusals_do_not_claim_a_closure_the_server_did_not() {
+        let text = |code, info: Option<&str>| {
+            let e = RealmError::Refused { step: "account logon", code, info: info.map(Into::into) };
+            sign_in_text(&worker::describe(&e), &CloseCause::of(&e))
+        };
+        for info in [
+            "Account already in use.",
+            "ACCOUNT ALREADY IN USE.",
+            "Account banned.",
+            "Too many logon attempts. Try again later.",
+            "This realm requires a QUIC connection.",
+            "Realm temporarily unavailable.",
+        ] {
+            assert_eq!(text(logon::CLOSED, Some(info)), info);
+        }
+        assert_eq!(text(logon::CLOSED, Some("Account closed.")), "This account has been closed.");
+        assert_eq!(text(logon::CLOSED, Some("")), "This account has been closed.");
+        assert_eq!(text(logon::CLOSED, Some("violation")), "This account has been closed. violation");
+        assert_eq!(text(logon::UPGRADE, None), "This account must be upgraded before you can sign in.");
+        assert_eq!(text(0x07, None), "The realm refused the account logon (code 0x07).");
+        assert_eq!(text(0x07, Some("Try later.")), "The realm refused the account logon (code 0x07): Try later.");
     }
 
     #[test]

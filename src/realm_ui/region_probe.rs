@@ -32,14 +32,14 @@ mod imp {
     const MAX_CONCURRENT_PROBES: usize = 6;
 
     enum ProbeCmd {
-        Targets(Vec<(String, Vec<SocketAddr>)>),
+        Targets(u64, Vec<(String, Vec<SocketAddr>)>),
         SetPaused(bool),
         Stop,
     }
 
     struct Running {
         cmd_tx: Sender<ProbeCmd>,
-        result_rx: Receiver<BTreeMap<String, u16>>,
+        result_rx: Receiver<(u64, BTreeMap<String, u16>)>,
         thread: Option<JoinHandle<()>>,
     }
 
@@ -49,7 +49,9 @@ mod imp {
         trust: Option<ServerTrust>,
         allow_quic: bool,
         targets: Vec<(String, Vec<SocketAddr>)>,
+        generation: u64,
         paused: bool,
+        awaiting_pass: bool,
         running: Option<Running>,
     }
 
@@ -60,7 +62,9 @@ mod imp {
                 trust: config.trust.clone(),
                 allow_quic: config.policy.allows_quic(),
                 targets: Vec::new(),
+                generation: 0,
                 paused: false,
+                awaiting_pass: false,
                 running: None,
             }
         }
@@ -104,11 +108,15 @@ mod imp {
                 return;
             }
             self.targets = targets;
+            self.generation = self.generation.wrapping_add(1);
             if !self.targets.is_empty() {
                 self.ensure_started();
             }
+            self.awaiting_pass = !self.targets.is_empty();
             if let Some(running) = &self.running {
-                let _ = running.cmd_tx.send(ProbeCmd::Targets(self.targets.clone()));
+                // Stale passes from earlier target sets are also filtered by generation in poll/wait.
+                running.result_rx.try_iter().for_each(drop);
+                let _ = running.cmd_tx.send(ProbeCmd::Targets(self.generation, self.targets.clone()));
             }
         }
 
@@ -122,8 +130,64 @@ mod imp {
             }
         }
 
-        pub fn poll(&self) -> Option<BTreeMap<String, u16>> {
-            self.running.as_ref()?.result_rx.try_iter().last()
+        pub fn poll(&mut self) -> Option<BTreeMap<String, u16>> {
+            let expected = self.generation;
+            let result = self
+                .running
+                .as_ref()?
+                .result_rx
+                .try_iter()
+                .filter_map(|(pass_gen, rtts)| (pass_gen == expected).then_some(rtts))
+                .last();
+            self.awaiting_pass &= result.is_none();
+            result
+        }
+
+        /// Blocks up to `timeout` for the first pass over the current targets; returns at once if none is due.
+        pub fn wait_for_result(&mut self, timeout: Duration) -> Option<BTreeMap<String, u16>> {
+            if self.paused || !self.awaiting_pass {
+                return None;
+            }
+            let expected = self.generation;
+            let deadline = Instant::now() + timeout;
+            let rx = &self.running.as_ref()?.result_rx;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let received = if remaining.is_zero() {
+                    rx.try_recv().ok()?
+                } else {
+                    rx.recv_timeout(remaining).ok()?
+                };
+                if received.0 == expected {
+                    self.awaiting_pass = false;
+                    return Some(received.1);
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn with_test_channel(
+            generation: u64,
+            awaiting_pass: bool,
+        ) -> (Self, Sender<(u64, BTreeMap<String, u16>)>) {
+            let (cmd_tx, _cmd_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+            let prober = Self {
+                endpoint: None,
+                trust: None,
+                allow_quic: true,
+                targets: Vec::new(),
+                generation,
+                paused: false,
+                awaiting_pass,
+                running: Some(Running { cmd_tx, result_rx, thread: None }),
+            };
+            (prober, result_tx)
+        }
+
+        #[cfg(test)]
+        pub(super) fn awaiting_pass(&self) -> bool {
+            self.awaiting_pass
         }
 
         pub fn stop(&mut self) {
@@ -152,6 +216,7 @@ mod imp {
     fn apply_cmd(
         cmd: ProbeCmd,
         targets: &mut Vec<(String, Vec<SocketAddr>)>,
+        generation: &mut u64,
         paused: &mut bool,
         next_probe: &mut Option<Instant>,
         stop: &mut bool,
@@ -167,10 +232,11 @@ mod imp {
                 if resuming && !targets.is_empty() && next_probe.is_none_or(|t| t <= Instant::now()) {
                     *next_probe = Some(Instant::now());
                 }
-                p
+                false
             }
-            ProbeCmd::Targets(next) => {
-                if next != *targets {
+            ProbeCmd::Targets(pass_gen, next) => {
+                if pass_gen != *generation || next != *targets {
+                    *generation = pass_gen;
                     *targets = next;
                     *next_probe = (!targets.is_empty()).then(Instant::now);
                     return true;
@@ -183,6 +249,7 @@ mod imp {
     fn drain_cmds(
         cmd_rx: &Receiver<ProbeCmd>,
         targets: &mut Vec<(String, Vec<SocketAddr>)>,
+        generation: &mut u64,
         paused: &mut bool,
         next_probe: &mut Option<Instant>,
         stop: &mut bool,
@@ -191,7 +258,7 @@ mod imp {
         loop {
             match cmd_rx.try_recv() {
                 Ok(cmd) => {
-                    interrupted |= apply_cmd(cmd, targets, paused, next_probe, stop);
+                    interrupted |= apply_cmd(cmd, targets, generation, paused, next_probe, stop);
                     if *stop {
                         return true;
                     }
@@ -209,9 +276,10 @@ mod imp {
         client: PingClient,
         trust: ServerTrust,
         cmd_rx: Receiver<ProbeCmd>,
-        result_tx: Sender<BTreeMap<String, u16>>,
+        result_tx: Sender<(u64, BTreeMap<String, u16>)>,
     ) {
         let mut targets: Vec<(String, Vec<SocketAddr>)> = Vec::new();
+        let mut generation: u64 = 0;
         let mut paused = false;
         let mut next_probe: Option<Instant> = None;
         let mut stop = false;
@@ -236,17 +304,18 @@ mod imp {
                 }
             };
             if let Some(first) = cmd {
-                apply_cmd(first, &mut targets, &mut paused, &mut next_probe, &mut stop);
+                apply_cmd(first, &mut targets, &mut generation, &mut paused, &mut next_probe, &mut stop);
                 if stop {
                     return;
                 }
-                drain_cmds(&cmd_rx, &mut targets, &mut paused, &mut next_probe, &mut stop);
+                drain_cmds(&cmd_rx, &mut targets, &mut generation, &mut paused, &mut next_probe, &mut stop);
                 continue;
             }
             if paused || targets.is_empty() {
                 continue;
             }
 
+            let pass_generation = generation;
             let snapshot = targets.clone();
             let mut unique_addrs = Vec::new();
             for (_, addrs) in &snapshot {
@@ -259,7 +328,8 @@ mod imp {
             let mut by_addr: BTreeMap<SocketAddr, u16> = BTreeMap::new();
             let mut interrupted = false;
             for chunk in unique_addrs.chunks(MAX_CONCURRENT_PROBES) {
-                if drain_cmds(&cmd_rx, &mut targets, &mut paused, &mut next_probe, &mut stop) {
+                // A pause stops further probes; a pass whose probes are all sent is still reported.
+                if drain_cmds(&cmd_rx, &mut targets, &mut generation, &mut paused, &mut next_probe, &mut stop) || paused {
                     interrupted = true;
                     break;
                 }
@@ -289,7 +359,7 @@ mod imp {
             if stop {
                 return;
             }
-            if interrupted || drain_cmds(&cmd_rx, &mut targets, &mut paused, &mut next_probe, &mut stop) {
+            if interrupted || drain_cmds(&cmd_rx, &mut targets, &mut generation, &mut paused, &mut next_probe, &mut stop) {
                 continue;
             }
 
@@ -299,7 +369,7 @@ mod imp {
                     per_region.insert(region_id.clone(), min_ms);
                 }
             }
-            if result_tx.send(per_region).is_err() {
+            if result_tx.send((pass_generation, per_region)).is_err() {
                 return;
             }
             next_probe = Some(Instant::now() + REFRESH_INTERVAL);
@@ -311,6 +381,7 @@ mod imp {
 mod imp {
     use std::collections::BTreeMap;
     use std::net::SocketAddr;
+    use std::time::Duration;
 
     use d2_bnet::session::Config;
 
@@ -326,7 +397,11 @@ mod imp {
 
         pub fn set_paused(&mut self, _: bool) {}
 
-        pub fn poll(&self) -> Option<BTreeMap<String, u16>> {
+        pub fn poll(&mut self) -> Option<BTreeMap<String, u16>> {
+            None
+        }
+
+        pub fn wait_for_result(&mut self, _: Duration) -> Option<BTreeMap<String, u16>> {
             None
         }
 
@@ -429,5 +504,52 @@ mod tests {
         prober.set_paused(true);
         prober.stop();
         server_ep.close();
+    }
+
+    #[cfg(feature = "quic")]
+    #[test]
+    fn stale_generation_results_are_discarded_and_preserve_wait_deadline() {
+        use std::collections::BTreeMap;
+        use std::time::Instant;
+
+        let stale = BTreeMap::from([("eu-fi".to_owned(), 250u16)]);
+        let fresh = BTreeMap::from([("jp-ok".to_owned(), 4u16), ("eu-fi".to_owned(), 240u16)]);
+
+        // Poll discards a stale-generation result and keeps awaiting_pass armed.
+        let (mut prober, tx) = RegionProber::with_test_channel(2, true);
+        tx.send((1, stale.clone())).unwrap();
+        assert_eq!(prober.poll(), None);
+        assert!(prober.awaiting_pass(), "stale poll result must not clear awaiting_pass");
+
+        // wait_for_result discards a stale result that arrived after set_targets and waits for the current generation.
+        tx.send((1, stale.clone())).unwrap();
+        let tx_fresh = tx.clone();
+        let fresh_copy = fresh.clone();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = tx_fresh.send((2, fresh_copy));
+        });
+        let got = prober.wait_for_result(Duration::from_millis(500));
+        producer.join().unwrap();
+        assert_eq!(got, Some(fresh));
+        assert!(!prober.awaiting_pass(), "matching generation result must clear awaiting_pass");
+
+        // When only stale results arrive, wait_for_result preserves the original deadline and does not clear awaiting_pass.
+        let (mut prober, tx) = RegionProber::with_test_channel(5, true);
+        let tx_stale = tx.clone();
+        let stale_copy = stale.clone();
+        let spammer = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let _ = tx_stale.send((4, stale_copy.clone()));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        let got = prober.wait_for_result(Duration::from_millis(80));
+        let elapsed = started.elapsed();
+        spammer.join().unwrap();
+        assert_eq!(got, None);
+        assert!(prober.awaiting_pass());
+        assert!(elapsed < Duration::from_millis(400), "stale messages must not reset wait deadline (took {elapsed:?})");
     }
 }

@@ -244,6 +244,101 @@ fn profile_precedes_greeting_then_realm_ticket_join_act_and_leave_without_upload
 }
 
 #[test]
+fn a_realm_disconnect_in_play_retires_the_slot_and_admits_the_next_join() {
+    let _lock = crate::play::missile_outcomes_test_lock();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (cut, cut_now) = std::sync::mpsc::channel::<()>();
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        socket.write_all(&[0xaf, 0]).unwrap();
+        socket.read_exact(&mut [0; 37]).unwrap();
+        let mut ready = ServerMessage::GameFlags(s2c::GameFlags {
+            difficulty: 0,
+            arena_flags: 0x0800,
+            expansion: 1,
+            ladder: 0,
+        })
+        .encode();
+        ready.push(0x00);
+        socket.write_all(&ready).unwrap();
+        socket.read_exact(&mut [0]).unwrap();
+        socket.write_all(&[0x02]).unwrap();
+        cut_now.recv_timeout(TIMEOUT).unwrap();
+        // A packet cut short by the close is a lost connection, not a server end.
+        socket.write_all(&[0x15, 0x00]).unwrap();
+        socket.shutdown(std::net::Shutdown::Write).unwrap();
+        let _ = io::copy(&mut socket, &mut io::sink());
+    });
+    let ticket = GameTicket {
+        address: Ipv4Addr::LOCALHOST,
+        port,
+        game_hash: 0x1234,
+        game_token: 0x5678,
+        game_name: "lost-in-play".into(),
+        character: Some(("Hero".into(), 1)),
+    };
+
+    let mut network = AttachedNetwork::<u32, u32>::default();
+    network
+        .slot
+        .start(1, ticket, || {}, |ticket, control| {
+            let mut report = WorkerReport { attempts: 0, startup_sent: false, cleanup: Cleanup::Complete };
+            let outcome = run_attached(ticket, None, None, control, false, &mut report);
+            (outcome, report)
+        })
+        .unwrap();
+    network.binding = Some((1, 301));
+
+    let deadline = Instant::now() + TIMEOUT * 4;
+    let mut presenter = None;
+    let (outcome, close) = loop {
+        assert!(Instant::now() < deadline, "the session did not end");
+        match network.poll_checked(1, 301) {
+            None => thread::sleep(Duration::from_millis(2)),
+            Some(CheckedNetworkEvent::Started { presenter: started, .. }) => {
+                presenter = Some(started);
+                cut.send(()).unwrap();
+            }
+            Some(CheckedNetworkEvent::Finished { outcome, close, .. }) => break (outcome, close),
+        }
+    };
+    peer.join().unwrap();
+
+    assert!(presenter.expect("the game started").shared.ended(), "the window was not told");
+    assert!(
+        matches!(
+            &outcome,
+            AttachedNetworkOutcome::Failed { phase: AttachedNetworkPhase::Session, error }
+                if error.kind() == io::ErrorKind::UnexpectedEof
+        ),
+        "{outcome:?}"
+    );
+    let receipt = close.expect("a realm disconnect in play must not poison the slot");
+    assert_eq!(receipt.key(), (1, 301));
+    assert_eq!(receipt.kind(), NetworkCloseKind::JoinedAfterStartup);
+    assert!(!network.poisoned && !network.is_active() && network.binding.is_none());
+    network
+        .start_checked_realm_logon_failure(2, 302, io::Error::from(io::ErrorKind::TimedOut), || {})
+        .expect("the next join is admitted");
+}
+
+#[test]
+fn a_disconnect_with_an_open_game_stays_unverified() {
+    let sink = crate::open_game::SaveSink::new(std::env::temp_dir().join("lost-hero.d2s"));
+    let open = OpenGame {
+        address: Ipv4Addr::LOCALHOST,
+        port: 4123,
+        character: "Hero".into(),
+        save: std::sync::Arc::new(vec![1]),
+        sink,
+    };
+    assert!(matches!(session_failed(Some(&open)), Cleanup::Unverified(NetworkUnverified::Session)));
+    assert!(matches!(session_failed(None), Cleanup::Complete));
+}
+
+#[test]
 fn incompatible_peer_gets_no_ticket_or_classic_retry() {
     let mut protocol = PROFILE.hello().unwrap();
     let mut layout = protocol;
