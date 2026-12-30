@@ -711,7 +711,7 @@ icebreaksmall\timpact_shatter_1\t\n";
             format!("state\t*ID\n{hurricane}\t144\n{armageddon}\t145\n").into_bytes()
         };
         assert_eq!(druid_states_in(&table("hurricane", "armageddon")), [true, true]);
-        assert_eq!(druid_states_in(&table("rathmastwin", "queenofbladesstate")), [false, false]);
-        assert_eq!(druid_states_in(&table("rathmastwin", "Armageddon")), [false, true]);
+        assert_eq!(druid_states_in(&table("replacement_a", "replacement_b")), [false, false]);
+        assert_eq!(druid_states_in(&table("replacement_a", "Armageddon")), [false, true]);
     }
 }
