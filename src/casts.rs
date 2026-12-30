@@ -48,6 +48,8 @@ use crate::monster_view::GameplayView;
 mod friendly_aim;
 #[cfg(feature = "world")]
 mod druid;
+#[cfg(feature = "world")]
+mod item_effect;
 pub use friendly_aim::{FriendlyAim, FriendlyPointerCast, FriendlyTargets};
 
 pub const SKILLS: &str = "data/global/excel/skills.txt";
@@ -371,6 +373,8 @@ pub struct CostRow {
     pub scroll: bool,
     /// skills.txt `aura` = 1 (auras are passive toggles, never continuously cast).
     pub aura: bool,
+    /// skills.txt `charclass` is present and blank (any class may hold the skill).
+    pub classless: bool,
     /// skills.txt `delay`, `localdelay` or `globaldelay` is present and non-zero. cast-guard 1212:
     /// the 1.14d `delay` once [`SkillCosts::with_server_delays`] ran (the server's refusal rule).
     pub has_delay: bool,
@@ -850,6 +854,7 @@ impl SkillCosts {
         let target_pet = col("TargetPet").ok();
         let scroll = col("scroll").ok();
         let aura = col("aura").ok();
+        let charclass = col("charclass").ok();
         let delay_cols = ["delay", "localdelay", "globaldelay"].map(|n| col(n).ok());
         let func_cols = ["srvstopfunc", "cltdofunc", "cltstfunc", "cltstopfunc"].map(|n| col(n).ok());
         let weapsel_col = col("weapsel").ok();
@@ -895,7 +900,7 @@ impl SkillCosts {
             let srvdofunc_val = srvdofunc.and_then(|c| cell(c).parse::<u16>().ok()).unwrap_or(0);
             let target_friendly = target_ally.and_then(|c| num(c).ok()) == Some(1)
                 || target_pet.and_then(|c| num(c).ok()) == Some(1);
-            table.rows.insert(skill, CostRow { mana: num(mana)?, lvlmana: num(lvlmana)?, manashift, minmana: num(minmana)?, startmana: startmana_col.and_then(|c| num(c).ok()).unwrap_or(0), leftskill: num(left)? == 1, passive: num(passive)? == 1, repeat: num(repeat)? == 1, intown: intown.map(num).transpose()?.is_some_and(|v| v == 1), target_corpse: target_corpse.map(num).transpose()?.is_some_and(|v| v == 1), target_item: target_item.map(num).transpose()?.is_some_and(|v| v == 1), targetable_only: targetable_only.and_then(|column| num(column).ok()) != Some(0), param1: param1.and_then(|c| num(c).ok()).unwrap_or(0), param2: param2.and_then(|c| num(c).ok()).unwrap_or(0), melee: range_cell == "h2h", range_both: range_cell == "both", srvdofunc: srvdofunc_val, srvstopfunc, cltdofunc, cltstfunc, cltstopfunc, target_friendly, scroll: scroll.and_then(|c| num(c).ok()) == Some(1), aura: aura.map(num).transpose()?.is_some_and(|v| v == 1), has_delay: delay_cols.into_iter().any(non_zero_delay), delay_ticks, weapon });
+            table.rows.insert(skill, CostRow { mana: num(mana)?, lvlmana: num(lvlmana)?, manashift, minmana: num(minmana)?, startmana: startmana_col.and_then(|c| num(c).ok()).unwrap_or(0), leftskill: num(left)? == 1, passive: num(passive)? == 1, repeat: num(repeat)? == 1, intown: intown.map(num).transpose()?.is_some_and(|v| v == 1), target_corpse: target_corpse.map(num).transpose()?.is_some_and(|v| v == 1), target_item: target_item.map(num).transpose()?.is_some_and(|v| v == 1), targetable_only: targetable_only.and_then(|column| num(column).ok()) != Some(0), param1: param1.and_then(|c| num(c).ok()).unwrap_or(0), param2: param2.and_then(|c| num(c).ok()).unwrap_or(0), melee: range_cell == "h2h", range_both: range_cell == "both", srvdofunc: srvdofunc_val, srvstopfunc, cltdofunc, cltstfunc, cltstopfunc, target_friendly, scroll: scroll.and_then(|c| num(c).ok()) == Some(1), aura: aura.map(num).transpose()?.is_some_and(|v| v == 1), classless: charclass.is_some_and(|c| cell(c).is_empty()), has_delay: delay_cols.into_iter().any(non_zero_delay), delay_ticks, weapon });
         }
         Ok(table)
     }
@@ -994,6 +999,15 @@ pub fn warlock_unit_skill(skill: u16) -> bool {
 
 pub fn warlock_unit_skill_with(skill: u16, is_retail: bool) -> bool {
     is_retail && matches!(skill, 375 | 379 | 381 | 382)
+}
+
+/// Whether `skill` is the id-keyed skill `vanilla` and the active tables still give that id to it.
+pub fn is_vanilla(skill: Option<u16>, vanilla: u16) -> bool {
+    is_vanilla_with(skill, vanilla, d2r_assets::skill_identity::retail)
+}
+
+fn is_vanilla_with(skill: Option<u16>, vanilla: u16, retail: impl Fn(u32) -> bool) -> bool {
+    skill == Some(vanilla) && retail(u32::from(vanilla))
 }
 
 fn telekinesis_skill(skill: Option<u16>, is_retail: bool) -> bool {
@@ -1132,7 +1146,12 @@ impl PointerHoldKind {
 
     /// Whether this hold gesture is restricted to Sorceress (class 1). Teleport (54), Charge (107), and generic holds work for any class/o-skill.
     pub fn sorceress_only(self) -> bool {
+        self.sorceress_only_with(active_skill_costs())
+    }
+
+    fn sorceress_only_with(self, costs: Option<&SkillCosts>) -> bool {
         !matches!(self, Self::RightTeleport | Self::RightCharge | Self::LeftCharge | Self::RightGeneric { .. } | Self::LeftGeneric { .. })
+            && !costs.and_then(|c| c.row(self.skill())).is_some_and(|row| row.classless)
     }
 
     /// The unit-bound Fire Ball / left-click-on-monster holds: the spawn is the target, the stance is fixed at the edge.
@@ -1981,6 +2000,9 @@ struct FeedState {
     skill_events: Vec<crate::hydra::SkillFact>,
     #[cfg(feature = "world")]
     druid: druid::Watch,
+    /// Player item-effect casts since the window's last frame.
+    #[cfg(feature = "world")]
+    item_casts: Vec<d2r_render::world_frame::ItemCast>,
     /// Script (`cast_script` walk-out, test driver): the asked walk route (from, to; act subtiles) the window has
     /// not answered yet.
     route_ask: Option<([u16; 2], [u16; 2])>,
@@ -3779,5 +3801,69 @@ mod tests {
         assert_eq!(PointerHoldKind::from_press_identity(&press(FIRE_BALL), false, false), None);
         assert!(telekinesis_skill(Some(TELEKINESIS), true));
         assert!(!telekinesis_skill(Some(TELEKINESIS), false));
+    }
+
+    #[test]
+    fn id_keyed_input_sites_follow_row_identity() {
+        for skill in [FIRE_BOLT, TELEKINESIS, FIRE_BALL, TELEPORT, BASH, DRAGON_FLIGHT] {
+            assert!(is_vanilla_with(Some(skill), skill, |id| id == u32::from(skill)), "retail {skill}");
+            assert!(!is_vanilla_with(Some(skill), skill, |_| false), "repurposed {skill}");
+            assert!(!is_vanilla_with(Some(skill + 1), skill, |_| true), "another skill than {skill}");
+            assert!(!is_vanilla_with(None, skill, |_| true));
+        }
+    }
+
+    #[test]
+    fn a_classless_fire_row_holds_on_any_class() {
+        let costs = |class: &str| {
+            let mut tsv = String::from("skill\t*Id\tcharclass\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\n");
+            for id in 0..=FIRE_BALL {
+                tsv.push_str(&format!("s{id}\t{id}\t{class}\t1\t0\t8\t0\t0\t0\t0\n"));
+            }
+            SkillCosts::parse(&tsv).unwrap()
+        };
+        let target = crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(7), spawn: 1 };
+        for kind in [
+            PointerHoldKind::RightFireBolt,
+            PointerHoldKind::RightFireBallGround,
+            PointerHoldKind::LeftFireBall { target, stand: false },
+            PointerHoldKind::RightFireBall { target, stand: false },
+        ] {
+            assert!(kind.sorceress_only_with(Some(&costs("sor"))), "{kind:?}");
+            assert!(!kind.sorceress_only_with(Some(&costs(""))), "{kind:?}");
+            assert!(kind.sorceress_only_with(None), "{kind:?}");
+        }
+        assert!(!PointerHoldKind::RightTeleport.sorceress_only_with(Some(&costs("sor"))));
+    }
+
+    #[test]
+    fn modded_tables_classify_the_colliding_ids() {
+        use d2r_assets::skill_identity::SkillIdentity;
+        let excel = |root: &str, name: &str| std::fs::read(format!("{root}/{name}")).ok();
+        let (Ok(mod_dir), Ok(base_dir)) = (std::env::var("D2R_TEST_MOD_DIR"), std::env::var("D2R_TEST_BASE_DIR")) else { return };
+        let modded = format!("{mod_dir}/data/global/excel");
+        let base = format!("{base_dir}/data/global/excel");
+        let (Some(skills), Some(states), Some(missiles), Some(base_skills), Some(base_states), Some(base_missiles)) = (
+            excel(&modded, "skills.txt"), excel(&modded, "states.txt"), excel(&modded, "missiles.txt"),
+            excel(&base, "skills.txt"), excel(&base, "states.txt"), excel(&base, "missiles.txt"),
+        ) else {
+            eprintln!("skipped: mod or installed tables are absent");
+            return;
+        };
+        let identity = SkillIdentity::from_tables(&skills, &base_skills, &missiles, &base_missiles);
+        let retail = |id| identity.is_retail(id);
+        for skill in [TELEKINESIS, FIRE_BALL, 254, 259, 265, 269, 274, DRAGON_FLIGHT, 280] {
+            assert!(!is_vanilla_with(Some(skill), skill, retail), "repurposed {skill}");
+        }
+        for skill in [FIRE_BOLT, TELEPORT, BASH] {
+            assert!(is_vanilla_with(Some(skill), skill, retail), "unchanged {skill}");
+        }
+        let costs = SkillCosts::parse(&String::from_utf8_lossy(&skills)).unwrap();
+        assert!(!PointerHoldKind::RightFireBolt.sorceress_only_with(Some(&costs)));
+        let base_costs = SkillCosts::parse(&String::from_utf8_lossy(&base_skills)).unwrap();
+        assert!(PointerHoldKind::RightFireBolt.sorceress_only_with(Some(&base_costs)));
+        use crate::play::cast_missile_sounds::druid_states_in;
+        assert_eq!(druid_states_in(&states), [false, false]);
+        assert_eq!(druid_states_in(&base_states), [true, true]);
     }
 }

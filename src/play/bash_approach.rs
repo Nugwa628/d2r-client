@@ -12,7 +12,7 @@ use d2_gs::monsters::MonsterPacket;
 use d2_gs::skill_casts::{CastHand, CastTarget};
 use d2_gs::ui_commands::UiCommand;
 
-use crate::casts::{BASH, CastAim, PlannedCast, UNIT_MONSTER};
+use crate::casts::{BASH, CastAim, PlannedCast, UNIT_MONSTER, is_vanilla};
 use crate::live_items::{LiveItems, Place};
 use crate::monster_view::ActorKey;
 use crate::presentation::Action;
@@ -205,7 +205,7 @@ impl Network {
 
     fn bash_reach(&self, now: u64) -> Option<WeaponReach> {
         let world = &self.world;
-        if world.hud.right_skill != Some(BASH)
+        if !is_vanilla(world.hud.right_skill, BASH)
             || world.hud.right_skill_source.is_some()
             || self.ui.pending() == Some(UiCommand::SwapWeaponSets)
             || self.movement.life != LifeState::Alive
@@ -252,7 +252,7 @@ impl Network {
         run: bool,
         now: u64,
     ) -> bool {
-        if planned.skill != BASH
+        if !is_vanilla(Some(planned.skill), BASH)
             || planned.command.hand != CastHand::Right
             || planned.command.stand
             || planned.command.target

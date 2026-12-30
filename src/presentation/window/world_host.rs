@@ -2972,6 +2972,7 @@ impl Gfx {
             feed.take_hydra();
             feed.take_skill_events();
             feed.take_druid(None);
+            feed.drain_item_casts(|c| eprintln!("d2r-client world: item cast {} not presented (no open world)", c.skill));
             return;
         };
         // Publish membership before any cast. A request or a pose never starts a
@@ -2981,6 +2982,11 @@ impl Gfx {
                 .and_then(|h| Some((h.player, owner?.generation_for(h.player)?)));
             world.host.set_druid_states(feed.take_druid(local));
         }
+        feed.drain_item_casts(|cast| {
+            if let Err(e) = world.host.item_cast(cast) {
+                eprintln!("d2r-client world: item cast not presented ({e})");
+            }
+        });
         let local_war_cry_owner = hero.filter(|hero| alive && hero.class == 4 && hero.world == world.identity)
             .and_then(|hero| Some(d2r_render::world_frame::LocalWarCryOwner {
                 player: hero.player,

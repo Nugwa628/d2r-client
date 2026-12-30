@@ -10359,7 +10359,7 @@ impl App {
                 let item_target = targets_item(active_skill_costs(), skill);
                 let hovered = world_pointer.as_deref().zip(picks.as_deref())
                     .and_then(|(snapshot, picks)| crate::world_pointer::cast_target(snapshot, picks, input.cursor, corpse));
-                let tk_object = (skill == Some(crate::casts::TELEKINESIS)
+                let tk_object = (crate::casts::is_vanilla(skill, crate::casts::TELEKINESIS)
                     && crate::casts::telekinesis_object_on()
                     && hovered.is_none())
                     .then(|| {
@@ -10369,7 +10369,7 @@ impl App {
                     })
                     .flatten();
                 let hero_pos = route_origin.or_else(|| world_pointer.as_ref().and_then(|p| p.player));
-                let is_teleport_hut = skill == Some(crate::casts::TELEPORT) && teleport_hut_on();
+                let is_teleport_hut = crate::casts::is_vanilla(skill, crate::casts::TELEPORT) && teleport_hut_on();
                 let ground = if config.world_units.is_some() {
                     if is_teleport_hut {
                         hero_pos
@@ -10410,7 +10410,7 @@ impl App {
                     sent.push(Action::FriendlyPointerCast(friendly));
                 } else if let Some(mut cast) = PointerCast::press(
                     press,
-                    if press.right && skill == Some(crate::casts::TELEPORT) && crate::casts::teleport_hold_on() {
+                    if press.right && crate::casts::is_vanilla(skill, crate::casts::TELEPORT) && crate::casts::teleport_hold_on() {
                         None
                     } else {
                         hovered
@@ -10434,7 +10434,7 @@ impl App {
                         cast.run = Some(ui.moves.press_runs(&ui.keys, ui.ctrl, press_shift, ui.snapshot.hud.stamina == Some(0)));
                     }
                     if secondary_pressed && !press.shift && cast.target.is_some()
-                        && skill == Some(crate::casts::BASH)
+                        && crate::casts::is_vanilla(skill, crate::casts::BASH)
                     {
                         cast.bash_run = Some(ui.moves.press_runs(&ui.keys, ui.ctrl, press_shift, ui.snapshot.hud.stamina == Some(0)));
                     }

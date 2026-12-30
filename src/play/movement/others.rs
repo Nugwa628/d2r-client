@@ -557,7 +557,7 @@ impl OthersTracker {
                     self.bump();
                 }
             }
-            WorldEvent::Cast(CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, level, target_type, target_id, .. }) => {
+            WorldEvent::Cast(CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, level, target_type, target_id, item_effect: 0 }) => {
                 d2r_render::shapeshift::note_cast_level(*unit_id, u32::from(*skill), *level);
                 let target = match (*target_type, *target_id) {
                     (0, t) if self.local.as_ref().is_some_and(|(l, _)| *l == t) || player == Some(t) => self.local_point,
@@ -567,7 +567,7 @@ impl OthersTracker {
                 let unit = target.is_none().then_some((*target_type, *target_id));
                 self.cast(*unit_id, u32::from(*skill), target, unit, now);
             }
-            WorldEvent::Cast(CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, level, x, y, .. }) => {
+            WorldEvent::Cast(CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, level, x, y, item_effect: 0 }) => {
                 d2r_render::shapeshift::note_cast_level(*unit_id, *skill, *level);
                 self.cast(*unit_id, *skill, Some([f32::from(*x), f32::from(*y)]), None, now);
             }

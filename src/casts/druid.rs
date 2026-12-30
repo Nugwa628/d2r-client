@@ -79,6 +79,10 @@ impl Watch {
     }
 
     fn state(&mut self, owner: Assignment, msg: &StateMessage, now: u64) {
+        self.state_with(owner, msg, now, crate::play::cast_missile_sounds::druid_state_is_retail);
+    }
+
+    fn state_with(&mut self, owner: Assignment, msg: &StateMessage, now: u64, retail: impl Fn(u16) -> bool) {
         use StateMessage::*;
         let (kind, player) = msg.unit();
         if kind != 0 {
@@ -86,7 +90,7 @@ impl Watch {
         }
         // A congested network batch can span an entire local settle window.
         self.settle(now);
-        for (row, skill) in STATES {
+        for (row, skill) in STATES.into_iter().filter(|&(row, _)| retail(row)) {
             let up = match msg {
                 All { states, .. } => states.iter().any(|(s, _)| *s == row),
                 On { state, .. } | Set { state, .. } if *state == row => true,
@@ -273,5 +277,14 @@ mod tests {
             w.observe(&event, owner, 11, |_| None);
             assert!(w.take(None).is_empty());
         }
+    }
+
+    #[test]
+    fn repurposed_druid_state_rows_start_no_presentation() {
+        let mut watch = Watch::default();
+        watch.state_with(Assignment::Remote(1), &snapshot(2, &[144, 145]), 0, |_| false);
+        assert!(watch.active.is_empty());
+        watch.state_with(Assignment::Remote(1), &snapshot(2, &[144, 145]), 1, |state| state == 145);
+        assert_eq!(watch.active.keys().copied().collect::<Vec<_>>(), [(2, 249)]);
     }
 }

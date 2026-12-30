@@ -214,7 +214,7 @@ impl SpellDamage {
 
 /// Character sheet damage for pure elemental `descdam == 5` spells.
 pub(crate) fn descdam5_synergy_ids(rules: &DamageRules, skill: u16) -> Option<Vec<u16>> {
-    if !descdam5_on() || skill == TELEKINESIS {
+    if !descdam5_on() || rules.is_telekinesis(skill) {
         return None;
     }
     let rule = rules.descdam5_spells.get(&skill)?;
@@ -235,7 +235,7 @@ pub(crate) fn descdam5_spell_range(
     level: Option<i32>,
     hidden: &BTreeSet<u16>,
 ) -> Option<Result<[u32; 2], String>> {
-    if !descdam5_on() || skill == TELEKINESIS {
+    if !descdam5_on() || rules.is_telekinesis(skill) {
         return None;
     }
     let rule = rules.descdam5_spells.get(&skill)?;
@@ -489,6 +489,7 @@ pub struct DamageRules {
     pub skills: HashMap<u16, SkillDamage>,
     hammer: Option<HammerRule>,
     telekinesis: Option<SpellDamage>,
+    telekinesis_row: bool,
     descdam5_spells: HashMap<u16, ElementalSpellRule>,
 }
 
@@ -500,6 +501,11 @@ fn rows(text: &str) -> (Vec<&str>, Vec<Vec<&str>>) {
 }
 
 impl DamageRules {
+    /// Whether id 43 is still the Sorceress Telekinesis row in the tables read.
+    fn is_telekinesis(&self, skill: u16) -> bool {
+        skill == TELEKINESIS && self.telekinesis_row
+    }
+
     /// Columns by name: itemstatcost.txt `*ID`, `fMin`, `MinAccr`, `ValShift`; weapons.txt `code`, `mindam`,
     /// `maxdam`, `2handmindam`, `2handmaxdam`, `StrBonus`, `DexBonus`, `2handed`, `1or2handed`. An empty number cell
     /// reads as 0, as the game's table loader does; an `Expansion` separator row is not a record.
@@ -565,6 +571,7 @@ impl DamageRules {
         let mut skills = HashMap::new();
         let mut hammer = None;
         let mut telekinesis = None;
+        let mut telekinesis_row = false;
         let mut descdam5_spells = HashMap::new();
         let skill_name_col = h.iter().position(|c| *c == "skill");
         let charclass_col = h.iter().position(|c| *c == "charclass");
@@ -606,6 +613,10 @@ impl DamageRules {
                 other_hand: !codes(&ib[..]).is_empty(),
             };
             if let std::collections::hash_map::Entry::Vacant(slot) = skills.entry(skill) {
+                if skill == TELEKINESIS {
+                    let value = |key| h.iter().position(|col| *col == key).map(text);
+                    telekinesis_row = value("charclass") == Some("sor") && value("srvdofunc") == Some("21");
+                }
                 match skill {
                     BLESSED_HAMMER => hammer = HammerRule::read(&h, row, &entry),
                     TELEKINESIS if entry.descdam == 5 && entry.ddam.iter().all(String::is_empty) => {
@@ -650,6 +661,7 @@ impl DamageRules {
         self.skills = skills;
         self.hammer = hammer;
         self.telekinesis = telekinesis;
+        self.telekinesis_row = telekinesis_row;
         self.descdam5_spells = descdam5_spells;
         Ok(())
     }
@@ -857,7 +869,7 @@ pub fn damage_range(
     hidden: &BTreeSet<u16>,
     is_type: &dyn Fn(u32, &str) -> Option<bool>,
 ) -> Result<[u32; 2], String> {
-    if skill == TELEKINESIS {
+    if rules.is_telekinesis(skill) {
         let stat = LIGHTNING_SKILL_DAMAGE;
         let spell = rules.telekinesis.filter(|_| class == Some(SORCERESS)).ok_or("Telekinesis: unsupported skill data or class")?;
         if hidden.contains(&stat) || ops.stats.iter().any(|(id, op)| op.targets.contains(&stat) && hidden.contains(id)) {
@@ -1830,5 +1842,27 @@ abyss\t5\t\t
         // Dual-wielding two 1or2handed swords uses primary 1H base + primary flat scaled by combined Str; secondary damage is excluded.
         let got = damage_range(None, &rules, ATTACK, SkillLevel::Exact(1), None, Some(BARBARIAN), &base, &[], &gear, &items, &ops, Some(30), &BTreeSet::new(), &|_, _| Some(false));
         assert_eq!(got, Ok([45, 75]));
+    }
+
+    #[test]
+    fn only_the_telekinesis_row_takes_the_telekinesis_path() {
+        let rules = |class: &str, srvdofunc: &str| {
+            let head = "*Id\tskilldesc\tcharclass\tsrvdofunc\tEDmgSymPerCalc\tSrcDam\tEType\tKick\tcalc1\tcalc2\tcalc3\tcalc4";
+            let skills = format!("{head}\n43\ttk\t{class}\t{srvdofunc}\t\t\t\t\t\t\t\t\n");
+            let mut rules = DamageRules::default();
+            rules.add_skills(&skills, "skilldesc\tdescdam\tddam calc1\tddam calc2\ntk\t5\t\t\n").unwrap();
+            rules
+        };
+        let retail = rules("sor", "21");
+        assert!(retail.is_telekinesis(TELEKINESIS) && !retail.is_telekinesis(44));
+        for (class, srvdofunc) in [("", "28"), ("", "21"), ("sor", "28")] {
+            assert!(!rules(class, srvdofunc).is_telekinesis(TELEKINESIS), "{class} {srvdofunc}");
+        }
+        let error = |rules: &DamageRules| {
+            damage_range(None, rules, TELEKINESIS, SkillLevel::Exact(1), None, Some(SORCERESS), &[], &[], &[], &ItemRules::default(),
+                         &OpRules::default(), Some(1), &BTreeSet::new(), &|_, _| None).unwrap_err()
+        };
+        assert!(error(&retail).starts_with("Telekinesis"));
+        assert!(!error(&rules("", "28")).starts_with("Telekinesis"));
     }
 }

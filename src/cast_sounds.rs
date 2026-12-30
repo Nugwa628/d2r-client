@@ -817,9 +817,9 @@ mod remote_ward {
 
     fn caster(event: &WorldEvent) -> Option<u32> {
         match event {
-            WorldEvent::Cast(CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, .. })
+            WorldEvent::Cast(CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, item_effect: 0, .. })
                 if u32::from(*skill) == WARD => Some(*unit_id),
-            WorldEvent::Cast(CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill: WARD, .. }) => Some(*unit_id),
+            WorldEvent::Cast(CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill: WARD, item_effect: 0, .. }) => Some(*unit_id),
             _ => None,
         }
     }
