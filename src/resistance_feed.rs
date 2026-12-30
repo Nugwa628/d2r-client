@@ -1075,12 +1075,20 @@ impl ResistanceFeed {
         ["item_pierce", "skill_pierce"].iter().filter_map(|name| self.items.stat_id(name)).collect()
     }
 
-    /// Confirmed `attackrate` (stat 68) across base attributes (classic base `100` when the
-    /// server omits unmodified stat 68 from `0x1D..0x1F`) + active skill states (Burst of Speed, Fanaticism,
-    /// Frenzy, Werewolf, Decrepify, Holy Freeze, Chilled) + worn items, for `animdata.d2` attack/cast audio timing.
+    /// Confirmed `attackrate` (stat 68, Burst of Speed, Fanaticism, Decrepify, Chilled, ...), for attack timing.
     pub fn attack_rate(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Option<i32> {
+        self.animation_rate(attributes, items, class, "attackrate", 68)
+    }
+
+    /// Confirmed `other_animrate` (stat 69), for sequences without `UseAttackRate`.
+    pub fn other_anim_rate(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>) -> Option<i32> {
+        self.animation_rate(attributes, items, class, "other_animrate", 69)
+    }
+
+    /// A rate stat over base (100 when `0x1D..0x1F` omits it), skill states and worn items.
+    fn animation_rate(&self, attributes: &BTreeMap<u16, u32>, items: &LiveItems, class: Option<u8>, name: &str, id: u16) -> Option<i32> {
         let j = self.joined_sources(attributes, items, class)?;
-        let stat = self.items.stat_id("attackrate").unwrap_or(68);
+        let stat = self.items.stat_id(name).unwrap_or(id);
         if j.unstamped_worn || j.hidden.contains(&stat) {
             return None;
         }

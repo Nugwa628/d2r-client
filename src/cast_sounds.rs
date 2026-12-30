@@ -81,13 +81,18 @@ pub fn attack_anim_speed(attackrate: i32, faster_attack: i32) -> u32 {
     attack_anim_speed_for_base(ANIM_DATA_SPEED, attackrate, faster_attack)
 }
 
-/// Effective IAS or FCR percentage, clamped to 15..=175 after adding `120 * v / (120 + v)`.
-pub fn rate_percent(base_rate: i32, bonus: i32) -> u32 {
+/// `base_rate` plus the diminished bonus `120 * v / (120 + v)`, unclamped.
+pub fn raw_rate(base_rate: i32, bonus: i32) -> i32 {
     let diminished = match bonus {
         0 => 0,
         v => (120 * v).checked_div(120 + v).unwrap_or(0),
     };
-    (base_rate + diminished).clamp(15, 175).unsigned_abs()
+    base_rate + diminished
+}
+
+/// Effective IAS or FCR percentage: [`raw_rate`] clamped to 15..=175.
+pub fn rate_percent(base_rate: i32, bonus: i32) -> u32 {
+    raw_rate(base_rate, bonus).clamp(15, 175).unsigned_abs()
 }
 
 /// Scale the `anim_speed` of an `animdata.d2` record
@@ -276,21 +281,29 @@ impl AnimData {
     }
 }
 
-/// Per-cast local hero animation timing context (weapons COF class + IAS/FCR rate percentages).
+/// Per-cast local hero animation timing context (weapons COF class + animation rates).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeroAnimContext {
     pub weapon_class: [u8; 3],
-    pub attack_rate_pct: u32,
+    /// attackrate + diminished IAS - weapon speed, unclamped (sequences subtract 30 before clamping).
+    pub attack_rate: i32,
+    /// `other_animrate` (stat 69).
+    pub other_anim_rate: i32,
     pub cast_rate_pct: u32,
 }
 
 impl Default for HeroAnimContext {
     fn default() -> Self {
-        Self { weapon_class: *b"HTH", attack_rate_pct: 100, cast_rate_pct: 100 }
+        Self { weapon_class: *b"HTH", attack_rate: 100, other_anim_rate: 100, cast_rate_pct: 100 }
     }
 }
 
 impl HeroAnimContext {
+    /// The attack mode rate percent.
+    pub fn attack_rate_pct(&self) -> u32 {
+        self.attack_rate.clamp(15, 175).unsigned_abs()
+    }
+
     pub fn weapon_class_str(&self) -> &str {
         std::str::from_utf8(&self.weapon_class).unwrap_or("HTH")
     }
@@ -414,8 +427,9 @@ impl HitClasses {
         let (wclass, speed) = self.weapon_rate_for_class(class, arms, has_shield);
         HeroAnimContext {
             weapon_class: wclass,
-            attack_rate_pct: rate_percent(attackrate.unwrap_or(100) - speed, faster_attack),
+            attack_rate: raw_rate(attackrate.unwrap_or(100) - speed, faster_attack),
             cast_rate_pct: rate_percent(100, faster_cast),
+            ..Default::default()
         }
     }
 
@@ -685,13 +699,13 @@ impl CastSounds {
         if r.delay {
             let mode = r.anim.as_deref().unwrap_or("A1");
             if let (Some(ad), Some(cls), Some(ctx)) = (anim, class, anim_ctx)
-                && let Some(ticks) = ad.player_action_ticks(cls, mode, ctx.weapon_class_str(), ctx.attack_rate_pct)
+                && let Some(ticks) = ad.player_action_ticks(cls, mode, ctx.weapon_class_str(), ctx.attack_rate_pct())
             {
                 let delayed = ticks.saturating_sub(3).max(1);
                 out.delay_ticks = delayed;
                 out.notes.push(format!(
                     "skill {skill} {}: stsounddelay animdata ({} {} @ {}%): {delayed} ticks (action {ticks})",
-                    r.name, mode, ctx.weapon_class_str(), ctx.attack_rate_pct
+                    r.name, mode, ctx.weapon_class_str(), ctx.attack_rate_pct()
                 ));
             } else {
                 match delay.map(|d| (d, d.frames())) {
@@ -1271,11 +1285,12 @@ pub const CLIPLESS_SWING_SKILLS: &[u16] = &[10];
 pub const SEQ_SOUND_DOFUNCS: &[u32] = &[16];
 // Mirrors `d2r_render::attack`, which the default build does not link.
 pub const SEQUENCE_DEFAULT_SPEED: u32 = 256;
-pub const SEQUENCE_ATTACK_RATE_PENALTY: u32 = 30;
+pub const SEQUENCE_ATTACK_RATE_PENALTY: i32 = 30;
 
-/// Rate percent of a non-cast player sequence; without `UseAttackRate` it ignores the attack rate.
-pub fn sequence_rate_pct(attack_rate_pct: u32, use_attack_rate: bool) -> u32 {
-    if use_attack_rate { attack_rate_pct.saturating_sub(SEQUENCE_ATTACK_RATE_PENALTY).clamp(15, 175) } else { 100 }
+/// Rate percent of a non-cast player sequence: `UseAttackRate` follows the unclamped attack rate - 30, else stat 69.
+pub fn sequence_rate_pct(attack_rate: i32, other_anim_rate: i32, use_attack_rate: bool) -> u32 {
+    let rate = if use_attack_rate { attack_rate.saturating_sub(SEQUENCE_ATTACK_RATE_PENALTY) } else { other_anim_rate };
+    rate.clamp(15, 175).unsigned_abs()
 }
 pub const ENV_SEQ_SOUNDS: &str = "D2R_SEQ_SOUNDS";
 
@@ -1323,7 +1338,7 @@ pub fn sequence_sounds(row: &StartRow, anim: &AnimData, class: u8, ctx: HeroAnim
     }
     let cof = format!("{}SQ{wc}", anim.class_token(class)?);
     let speed = anim.record(&cof).map_or(SEQUENCE_DEFAULT_SPEED, |r| r.anim_speed);
-    let rate = sequence_rate_pct(ctx.attack_rate_pct, row.use_attack_rate);
+    let rate = sequence_rate_pct(ctx.attack_rate, ctx.other_anim_rate, row.use_attack_rate);
     let step = (speed * rate / 100).max(1);
     let ticks = points.iter().map(|p| (p * 256).div_ceil(step)).collect();
     Some(SequenceSounds {
@@ -1601,7 +1616,7 @@ pub fn anim_attack_trigger_ticks(
 ) -> u32 {
     if let (Some(ad), Some(cls)) = (anim, class) {
         let wc = ctx.as_ref().map_or(if is_xbow { "XBW" } else if is_projectile_release { "BOW" } else { "HTH" }, HeroAnimContext::weapon_class_str);
-        let rate = ctx.map_or(100, |c| c.attack_rate_pct);
+        let rate = ctx.map_or(100, |c| c.attack_rate_pct());
         if let Some(ticks) = ad.player_action_ticks(cls, mode, wc, rate) {
             return if is_projectile_release { ticks } else { ticks.saturating_sub(3) };
         }
@@ -1874,7 +1889,7 @@ pub fn skill_cycle_ms(class: Option<u8>, skill: u32, anim_ctx: Option<HeroAnimCo
         .and_then(|r| r.anim.as_deref())
         .unwrap_or("SC");
     let is_cast = is_cast_skill(skill, mode);
-    let rate = if is_cast { ctx.cast_rate_pct } else { ctx.attack_rate_pct };
+    let rate = if is_cast { ctx.cast_rate_pct } else { ctx.attack_rate_pct() };
     let ticks = class
         .and_then(|c| AnimData::installed()?.player_record(c, mode, ctx.weapon_class_str()))
         .map(|rec| {
@@ -1913,7 +1928,7 @@ pub fn play_do(
     let mode = row.anim.as_deref().unwrap_or("SC");
     let ctx = anim_ctx.unwrap_or_default();
     let is_cast = is_cast_skill(skill, mode);
-    let rate = if is_cast { ctx.cast_rate_pct } else { ctx.attack_rate_pct };
+    let rate = if is_cast { ctx.cast_rate_pct } else { ctx.attack_rate_pct() };
     let tick = class
         .and_then(|c| AnimData::installed()?.player_action_ticks(c, mode, ctx.weapon_class_str(), rate))
         .unwrap_or(8);
@@ -2790,14 +2805,14 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
         assert!(sequence_sound_rows(1, "HTH").is_empty() && sequence_sound_rows(1, "1JT").is_empty());
         assert_eq!(sequence_sound_rows(4, "1HS"), &[10]);
         assert!(sequence_sound_rows(4, "BOW").is_empty());
-        let ctx = |wc: &[u8; 3], rate: u32| HeroAnimContext { weapon_class: *wc, attack_rate_pct: rate, cast_rate_pct: 100 };
+        let ctx = |wc: &[u8; 3], rate: i32| HeroAnimContext { weapon_class: *wc, attack_rate: rate, ..Default::default() };
         for (wc, points) in [(b"1HT", [1u32, 7, 13]), (b"2HT", [1, 8, 15])] {
             let cof = format!("AMSQ{}", std::str::from_utf8(wc).unwrap());
             let speed = ad.record(&cof).map_or(SEQUENCE_DEFAULT_SPEED, |r| r.anim_speed);
-            for rate in [100u32, 130, 40, 175] {
+            for rate in [100, 130, 40, 175] {
                 let s = sequence_sounds(jab, &ad, 0, ctx(wc, rate)).unwrap_or_else(|| panic!("{cof} rate {rate}"));
                 assert_eq!(s.sound, "weapon_1ht_1", "a player plays dosound a whatever spear it holds");
-                let step = speed * sequence_rate_pct(rate, jab.use_attack_rate) / 100;
+                let step = speed * sequence_rate_pct(rate, 100, jab.use_attack_rate) / 100;
                 let want: Vec<u32> = points.iter().map(|p| (p * 256).div_ceil(step)).collect();
                 assert_eq!(s.ticks, want, "{cof} rate {rate}: {}", s.source);
                 assert!(s.ticks.windows(2).all(|w| w[0] < w[1]));
@@ -2819,7 +2834,7 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
             Rated\t500\tama\t\t\t\t\tSQ\t16\tsnd\tA1\t1\t1\n\
             Fixed\t501\tama\t\t\t\t\tSQ\t16\tsnd\tA1\t1\t\n";
         let rows = CastSounds::parse(skills.as_bytes(), CLASSES.as_bytes()).unwrap();
-        let ticks = |records: &[(&str, u32)], skill: u32, rate: u32| {
+        let ticks = |records: &[(&str, u32)], skill: u32, rate: i32, other: i32| {
             let mut bin = (records.len() as u32).to_le_bytes().to_vec();
             for (name, speed) in records {
                 let mut rec = [0u8; 160];
@@ -2830,13 +2845,23 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
             }
             bin.extend([0u8; 255 * 4]);
             let ad = AnimData::parse(&bin, None).unwrap();
-            let ctx = HeroAnimContext { weapon_class: *b"1HT", attack_rate_pct: rate, cast_rate_pct: 100 };
+            let ctx = HeroAnimContext { weapon_class: *b"1HT", attack_rate: rate, other_anim_rate: other, ..Default::default() };
             sequence_sounds(rows.row(skill).unwrap(), &ad, 0, ctx).unwrap().ticks
         };
         let a1_only = [("AMA11HT", 384)];
-        assert_eq!(ticks(&a1_only, 500, 100), vec![2, 11, 19], "no SQ record: 256 at rate 70");
-        assert_eq!(ticks(&a1_only, 501, 175), vec![1, 7, 13], "no UseAttackRate: rate 100");
-        assert_eq!(ticks(&[("AMA11HT", 384), ("AMSQ1HT", 128)], 501, 100), vec![2, 14, 26], "the SQ record's speed");
+        assert_eq!(ticks(&a1_only, 500, 100, 100), vec![2, 11, 19], "no SQ record: 256 at rate 70");
+        assert_eq!(ticks(&a1_only, 501, 175, 100), vec![1, 7, 13], "no UseAttackRate: the attack rate is ignored");
+        assert_eq!(ticks(&[("AMA11HT", 384), ("AMSQ1HT", 128)], 501, 100, 100), vec![2, 14, 26], "the SQ record's speed");
+        assert_eq!(ticks(&a1_only, 501, 100, 50), vec![2, 14, 26], "a slowed stat 69 lengthens the cycle");
+        assert_eq!(ticks(&a1_only, 500, 200, 100), vec![1, 5, 8], "170%, not 175 - 30");
+    }
+
+    #[test]
+    fn sequence_penalty_comes_off_the_unclamped_attack_rate() {
+        assert_eq!(raw_rate(200, 0), 200);
+        assert_eq!(sequence_rate_pct(200, 100, true), 170);
+        assert_eq!(HeroAnimContext { attack_rate: 200, ..Default::default() }.attack_rate_pct(), 175);
+        assert_eq!(sequence_rate_pct(200, 50, false), 50);
     }
 
     #[cfg(feature = "world")]
@@ -2846,7 +2871,10 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
         assert_eq!(SEQUENCE_DEFAULT_SPEED, attack::SEQUENCE_DEFAULT_SPEED);
         for rate in [15, 45, 70, 100, 175, 200] {
             for used in [false, true] {
-                assert_eq!(sequence_rate_pct(rate, used), attack::sequence_rate_pct(rate, used), "{rate} {used}");
+                for other in [0, 50, 100, 220] {
+                    let rates = attack::AttackRates { attack: rate, other_anim: other };
+                    assert_eq!(sequence_rate_pct(rate, other, used), attack::sequence_rate_pct(rates, used), "{rate} {other} {used}");
+                }
             }
         }
     }

@@ -77,6 +77,10 @@ fn game(snapshot: &Snapshot) -> Option<u32> {
 }
 
 impl SheetMonsters {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// Remember `key` when it is a living hostile monster; NPCs, pets and corpses keep the last one.
     pub fn observe(
         &mut self,
@@ -86,6 +90,11 @@ impl SheetMonsters {
         key: Option<ActorKey>,
         native_caps: Option<u32>,
     ) {
+        // An ended session's last frames still hover; a same-seed reentry must not inherit them.
+        if snapshot.wire.as_deref().is_some_and(|w| w.session_end.is_some()) {
+            self.clear();
+            return;
+        }
         if self.game != game(snapshot) {
             *self = Self { game: game(snapshot), ..Self::default() };
         }

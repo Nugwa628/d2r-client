@@ -5,7 +5,7 @@ use d2r_ui::character_panel::resistance::ResistanceTotal;
 
 use super::*;
 use crate::presentation::{InventoryView, model};
-use crate::wire::{WireView, native::MonsterStatus};
+use crate::wire::{WireView, native::MonsterStatus, unit_facts::SessionEnd};
 use crate::world_pointer::PointerUnit;
 
 const FALLEN: u16 = 19;
@@ -161,6 +161,37 @@ fn a_new_game_forgets_the_hovered_monster() {
     seen.observe(&s, &t, Some(&pointer()), Some(key(1)), None);
     s.world_identity = Some(crate::world_feed::WorldIdentity { act: 0, area: 1, seed: 9 });
     assert!(build(&s, &t, &seen).view().left_attack_rating.is_some_and(|l| l.starts_with("Fallen:")));
+}
+
+#[test]
+fn a_same_seed_reentry_forgets_the_previous_sessions_monster() {
+    let (mut s, t) = (player(), tables());
+    s.world_identity = Some(crate::world_feed::WorldIdentity { act: 0, area: 1, seed: 9 });
+    let mut seen = SheetMonsters::default();
+    seen.observe(&s, &t, Some(&pointer()), Some(key(1)), None);
+    let tips = build(&s, &t, &seen);
+    assert!(tips.view().left_attack_rating.is_some_and(|l| l.starts_with("Brute:")));
+    assert!(tips.view().defense.is_some_and(|d| d.contains("Brute")));
+    seen.clear();
+    seen.observe(&s, &t, None, None, None);
+    let tips = build(&s, &t, &seen);
+    assert!(tips.view().left_attack_rating.is_some_and(|l| l.starts_with("Fallen:")));
+    assert!(tips.view().defense.is_some_and(|d| d.contains("Fallen")));
+}
+
+#[test]
+fn a_hover_after_the_session_ended_is_not_remembered() {
+    let (mut s, t) = (player(), tables());
+    let mut seen = SheetMonsters::default();
+    seen.observe(&s, &t, Some(&pointer()), Some(key(1)), None);
+    let mut wire = WireView::default();
+    wire.session_end = Some(SessionEnd::GameExit);
+    s.wire = Some(Arc::new(wire));
+    seen.observe(&s, &t, Some(&pointer()), Some(key(1)), None);
+    s.wire = None;
+    let tips = build(&s, &t, &seen);
+    assert!(tips.view().left_attack_rating.is_some_and(|l| l.starts_with("Fallen:")));
+    assert!(tips.view().defense.is_some_and(|d| d.contains("Fallen")));
 }
 
 #[test]

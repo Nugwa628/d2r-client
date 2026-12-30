@@ -2913,6 +2913,7 @@ impl UiState {
             d2r_render::corpse::set_external_hover(None);
         }
         self.chronicle = Default::default();
+        self.sheet_monsters.clear();
         self.belt_pointer = BeltPointer::default();
         self.close_gold();
         self.tree = SkillTreePanel::default();
