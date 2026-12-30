@@ -9926,8 +9926,8 @@ impl App {
                 && ui.moves.force_moving(&ui.keys, ui.ctrl, press_shift),
             ui.stash.is_open(),
             carrying || carried_from.is_some() || ui.snapshot.cursor_item.is_some(),
-            speech_options_input.is_some() || ui.overlay.screen != Screen::Closed || ui.picker.open.is_some()
-                || ui.chat_box.is_open() || ui.chat_window.wants_keys(),
+            npc_menu_was || speech_options_input.is_some() || ui.overlay.screen != Screen::Closed
+                || ui.picker.open.is_some() || ui.chat_box.is_open() || ui.chat_window.wants_keys(),
         );
         if stash_walk_dismissed {
             ui.dismiss_stash();

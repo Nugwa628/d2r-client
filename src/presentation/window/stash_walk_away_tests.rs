@@ -56,8 +56,6 @@ impl Window {
 
     fn with_graphics(snapshot: Snapshot, legacy: bool) -> Self {
         d2r_assets::gamefiles::require();
-        // SAFETY: every fixture writes the same value; no test in this binary sets it to anything else.
-        unsafe { std::env::set_var("D2R_CLIENT_BUTTON_RESYNC", "0") };
         let (publisher, presenter, actions) = crate::presentation::channel();
         let config = Config { size: SIZE, world_units: Some(CommandInbox::default()), ..Config::default() };
         let mut app = App::new(presenter.shared, presenter.actions, config);
@@ -319,6 +317,51 @@ fn a_modal_over_the_stash_keeps_it_open_on_a_ground_press() {
         assert!(window.stash_open(), "{modal}: {actions:?}");
         assert!(!actions.iter().any(|a| is_close(a) || is_walk(a)), "{modal}: {actions:?}");
     }
+}
+
+#[test]
+#[ignore = "requires installed English UI and item panel layouts"]
+fn an_outside_press_cancelling_an_npc_menu_does_not_also_walk_away_from_the_stash() {
+    use crate::npc_menu_view::NpcMenuView;
+    let menu = Arc::new(NpcMenuView {
+        npc: 9,
+        class: 148,
+        title: Some("Merchant".into()),
+        opened: 1,
+        talk_changes: 0,
+        rows: Vec::new(),
+        revive_quote: None,
+        revive_waiting: false,
+        revive_ticket: None,
+        talk: None,
+        close_deferrals: 0,
+        respec_at: None,
+        identify_cost: None,
+    });
+    let mut first = snapshot(false, false, false);
+    first.npc_menu = Some(Arc::clone(&menu));
+    let mut window = Window::new(first);
+    assert!(window.ui().npc_menu.is_open(), "the NPC menu opens first");
+    let mut both = snapshot(true, false, false);
+    both.npc_menu = Some(menu);
+    window.ui().accept_snapshot(both);
+    window.draw();
+    assert!(window.stash_open() && window.ui().npc_menu.is_open(), "both stash and NPC menu start open");
+    let ground = {
+        let ui = window.ui();
+        let viewport = ui_viewport_for(ui.effective_ui_mode(SIZE), EXTENT);
+        let covered = |p: [f32; 2]| {
+            ui.last_panel_rects.iter().chain(ui.bank_bounds.iter().flatten()).any(|r| r.contains(p))
+                || ui.npc_menu.covers(p)
+        };
+        (0..80).flat_map(|i| (0..30).map(move |j| [12. + 24. * i as f32, 12. + 24. * j as f32]))
+            .find(|&p| viewport.contains(p) && !covered(p))
+            .expect("a free ground pixel outside the stash, inventory, and NPC menu")
+    };
+    let actions = window.press_left(ground);
+    assert!(!window.ui().npc_menu.is_open(), "the outside press cancels the NPC menu: {actions:?}");
+    assert!(window.stash_open(), "cancelling the NPC menu must not also close the stash: {actions:?}");
+    assert!(!actions.iter().any(|a| is_close(a) || is_walk(a)), "{actions:?}");
 }
 
 #[test]
