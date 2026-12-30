@@ -545,6 +545,8 @@ pub fn character_sheet<'a>(snapshot: &'a Snapshot, tables: &'a Tables, skills: &
             .gated(hud.left_skill.and_then(|id| tables.attack(id))),
         right: SkillStats { skill: skills.1.as_deref(), damage: damage(snapshot.attack_damages[1]), rating: rating(snapshot.attack_ratings[1]), ..Default::default() }
             .gated(hud.right_skill.and_then(|id| tables.attack(id))),
+        // Filled by the window from `sheet_tips`.
+        tooltips: Default::default(),
     }
 }
 

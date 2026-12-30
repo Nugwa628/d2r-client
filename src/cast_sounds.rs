@@ -514,6 +514,8 @@ pub struct StartRow {
     /// skills.txt `seqtrans` (the AnimData mode of an SQ skill) and `seqnum` (its sequence).
     pub seqtrans: Option<String>,
     pub seqnum: Option<u8>,
+    /// skills.txt `UseAttackRate` = 1.
+    pub use_attack_rate: bool,
     pub cltmissile: Option<String>,
     pub srvmissile: Option<String>,
     pub cltmissilea: Option<String>,
@@ -581,6 +583,7 @@ impl CastSounds {
                 dosound_b: t.has("dosound b").then(|| cell(r, "dosound b")).flatten(),
                 seqtrans: t.has("seqtrans").then(|| cell(r, "seqtrans")).flatten(),
                 seqnum: t.has("seqnum").then(|| cell(r, "seqnum")).flatten().and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+                use_attack_rate: t.has("UseAttackRate") && t.get(r, "UseAttackRate").trim() == "1",
                 cltmissile: t.has("cltmissile").then(|| cell(r, "cltmissile")).flatten(),
                 srvmissile: t.has("srvmissile").then(|| cell(r, "srvmissile")).flatten(),
                 cltmissilea: t.has("cltmissilea").then(|| cell(r, "cltmissilea")).flatten(),
@@ -1258,7 +1261,7 @@ pub const CLIPLESS_SWING_SKILLS: &[u16] = &[10];
 // redirected to `weapon_onehandthrust_hd_4` in a group of six) on each thrust regardless of spear type.
 // Monsters use `dosound b` (`weapon_2ht_1`).
 //
-// Scale the `seqtrans` animation speed by the attack rate minus 30, clamped to 15..=175 percent.
+// Speed is the `<token>SQ<wclass>` record's (else 256); `UseAttackRate` scales it by the attack rate minus 30 (15..=175).
 // Row p starts on the first tick k where `k * step >= p * 256`. The local rate is already capped at 175
 // before the penalty. Another player's Jab plays the first thrust on receipt because remote 3D cues
 // cannot yet be delayed.
@@ -1266,8 +1269,14 @@ pub const CLIPLESS_SWING_SKILLS: &[u16] = &[10];
 
 /// skills.txt `cltdofunc` values that play `dosound a` (player) or `dosound b` (monster) on each sound row.
 pub const SEQ_SOUND_DOFUNCS: &[u32] = &[16];
-/// Attack rate penalty in percentage points for player sequences.
-pub const SEQUENCE_RATE_PENALTY: u32 = 30;
+// Mirrors `d2r_render::attack`, which the default build does not link.
+pub const SEQUENCE_DEFAULT_SPEED: u32 = 256;
+pub const SEQUENCE_ATTACK_RATE_PENALTY: u32 = 30;
+
+/// Rate percent of a non-cast player sequence; without `UseAttackRate` it ignores the attack rate.
+pub fn sequence_rate_pct(attack_rate_pct: u32, use_attack_rate: bool) -> u32 {
+    if use_attack_rate { attack_rate_pct.saturating_sub(SEQUENCE_ATTACK_RATE_PENALTY).clamp(15, 175) } else { 100 }
+}
 pub const ENV_SEQ_SOUNDS: &str = "D2R_SEQ_SOUNDS";
 
 pub fn seq_sounds_on() -> bool {
@@ -1303,7 +1312,7 @@ pub struct SequenceSounds {
 }
 
 /// The sound cues of the local hero's sequence cast of `row` (module note); None when the
-/// skill has no such rule, the weapon class no table with sound rows, or the `seqtrans` AnimData record is missing.
+/// skill has no such rule or the weapon class no table with sound rows.
 pub fn sequence_sounds(row: &StartRow, anim: &AnimData, class: u8, ctx: HeroAnimContext) -> Option<SequenceSounds> {
     let sound = sequence_sound_row(row, true)?.to_owned();
     let seqnum = row.seqnum?;
@@ -1312,16 +1321,15 @@ pub fn sequence_sounds(row: &StartRow, anim: &AnimData, class: u8, ctx: HeroAnim
     if points.is_empty() {
         return None;
     }
-    let trans = row.seqtrans.as_deref()?.trim().to_ascii_uppercase();
-    let cof = format!("{}{trans}{wc}", anim.class_token(class)?);
-    let rec = anim.records.get(&cof).copied()?;
-    let rate = ctx.attack_rate_pct.saturating_sub(SEQUENCE_RATE_PENALTY).clamp(15, 175);
-    let step = (rec.anim_speed * rate / 100).max(1);
+    let cof = format!("{}SQ{wc}", anim.class_token(class)?);
+    let speed = anim.record(&cof).map_or(SEQUENCE_DEFAULT_SPEED, |r| r.anim_speed);
+    let rate = sequence_rate_pct(ctx.attack_rate_pct, row.use_attack_rate);
+    let step = (speed * rate / 100).max(1);
     let ticks = points.iter().map(|p| (p * 256).div_ceil(step)).collect();
     Some(SequenceSounds {
         sound,
         ticks,
-        source: format!("sequence {seqnum} {wc} sound rows {points:?}, {cof} speed {} at rate {rate}% (attack rate - 30)", rec.anim_speed),
+        source: format!("sequence {seqnum} {wc} sound rows {points:?}, {cof} speed {speed} at rate {rate}%"),
     })
 }
 
@@ -2759,7 +2767,7 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
     }
 
     /// Jab plays skills.txt `dosound a` at the three sound event rows of its sequence (module
-    /// "Sequence sound rows"), timed by the Sequence-mode attack rate (rate - 30) on the `seqtrans` A1 record; only
+    /// "Sequence sound rows"), timed on the `SQ` record speed (else 256) under [`sequence_rate_pct`]; only
     /// Jab has the rule; a monster caster takes `dosound b`; another player's Jab plays `dosound a`, not the
     /// hit-class swing.
     #[test]
@@ -2784,17 +2792,17 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
         assert!(sequence_sound_rows(4, "BOW").is_empty());
         let ctx = |wc: &[u8; 3], rate: u32| HeroAnimContext { weapon_class: *wc, attack_rate_pct: rate, cast_rate_pct: 100 };
         for (wc, points) in [(b"1HT", [1u32, 7, 13]), (b"2HT", [1, 8, 15])] {
-            let cof = format!("AMA1{}", std::str::from_utf8(wc).unwrap());
-            let rec = ad.record(&cof).unwrap_or_else(|| panic!("{cof}"));
+            let cof = format!("AMSQ{}", std::str::from_utf8(wc).unwrap());
+            let speed = ad.record(&cof).map_or(SEQUENCE_DEFAULT_SPEED, |r| r.anim_speed);
             for rate in [100u32, 130, 40, 175] {
                 let s = sequence_sounds(jab, &ad, 0, ctx(wc, rate)).unwrap_or_else(|| panic!("{cof} rate {rate}"));
                 assert_eq!(s.sound, "weapon_1ht_1", "a player plays dosound a whatever spear it holds");
-                let step = rec.anim_speed * (rate - 30).clamp(15, 175) / 100;
+                let step = speed * sequence_rate_pct(rate, jab.use_attack_rate) / 100;
                 let want: Vec<u32> = points.iter().map(|p| (p * 256).div_ceil(step)).collect();
                 assert_eq!(s.ticks, want, "{cof} rate {rate}: {}", s.source);
                 assert!(s.ticks.windows(2).all(|w| w[0] < w[1]));
                 if rate == 100 {
-                    eprintln!("jab: {cof} speed {} at rate 100: ticks {:?} ({})", rec.anim_speed, s.ticks, s.source);
+                    eprintln!("jab: {cof} speed {speed} at rate 100: ticks {:?} ({})", s.ticks, s.source);
                 }
             }
         }
@@ -2803,6 +2811,44 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
         let other = other_cast_sounds_from_rows(&rows, &items, Some(0), 7, 10);
         assert!(other.iter().any(|s| s == "weapon_1ht_1"), "{other:?}");
         assert!(!other.iter().any(|s| s == "weapon_2ht_1"), "{other:?}");
+    }
+
+    #[test]
+    fn sequence_sounds_take_the_sq_record_speed_not_seqtrans() {
+        let skills = "skill\t*Id\tcharclass\tstsound\tstsoundclass\tstsounddelay\tstsuccessonly\tanim\tcltdofunc\tdosound a\tseqtrans\tseqnum\tUseAttackRate\n\
+            Rated\t500\tama\t\t\t\t\tSQ\t16\tsnd\tA1\t1\t1\n\
+            Fixed\t501\tama\t\t\t\t\tSQ\t16\tsnd\tA1\t1\t\n";
+        let rows = CastSounds::parse(skills.as_bytes(), CLASSES.as_bytes()).unwrap();
+        let ticks = |records: &[(&str, u32)], skill: u32, rate: u32| {
+            let mut bin = (records.len() as u32).to_le_bytes().to_vec();
+            for (name, speed) in records {
+                let mut rec = [0u8; 160];
+                rec[..name.len()].copy_from_slice(name.as_bytes());
+                rec[8..12].copy_from_slice(&13u32.to_le_bytes());
+                rec[12..16].copy_from_slice(&speed.to_le_bytes());
+                bin.extend(rec);
+            }
+            bin.extend([0u8; 255 * 4]);
+            let ad = AnimData::parse(&bin, None).unwrap();
+            let ctx = HeroAnimContext { weapon_class: *b"1HT", attack_rate_pct: rate, cast_rate_pct: 100 };
+            sequence_sounds(rows.row(skill).unwrap(), &ad, 0, ctx).unwrap().ticks
+        };
+        let a1_only = [("AMA11HT", 384)];
+        assert_eq!(ticks(&a1_only, 500, 100), vec![2, 11, 19], "no SQ record: 256 at rate 70");
+        assert_eq!(ticks(&a1_only, 501, 175), vec![1, 7, 13], "no UseAttackRate: rate 100");
+        assert_eq!(ticks(&[("AMA11HT", 384), ("AMSQ1HT", 128)], 501, 100), vec![2, 14, 26], "the SQ record's speed");
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn sequence_law_matches_the_renderer() {
+        use d2r_render::attack;
+        assert_eq!(SEQUENCE_DEFAULT_SPEED, attack::SEQUENCE_DEFAULT_SPEED);
+        for rate in [15, 45, 70, 100, 175, 200] {
+            for used in [false, true] {
+                assert_eq!(sequence_rate_pct(rate, used), attack::sequence_rate_pct(rate, used), "{rate} {used}");
+            }
+        }
     }
 
     #[test]
