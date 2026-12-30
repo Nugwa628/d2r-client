@@ -50,6 +50,7 @@
 //!   quest log). Its close button, Esc, closing the inventory, or opening another left panel close it locally until
 //!   the next server open (`StashView::opened`) or until the snapshot drops the stash and brings it back. Each such
 //!   local close sends [`Action::CloseStash`] once per server open (the product sends the close and drops the stash).
+//!   With nothing held, a press on open ground closes it and the inventory, and the same press acts on the world.
 //!   The withdraw button and the inventory gold button while the stash is open (a deposit, never a drop) open the
 //!   shared gold dialog with the installed `@strGoldWithdraw` / `@strGoldDeposit` title (stash module
 //!   HYPOTHESIS) and the snapshot's `max_withdraw` / `max_deposit`; its OK sends [`Action::StashWithdraw`] /
@@ -9918,8 +9919,22 @@ impl App {
         if press.free() && ui.waypoint.is_open() && super::waypoint::close_rules_on() {
             ui.waypoint.dismiss();
         }
+        let stash_walk_dismissed = stash_walk_dismisses(
+            press,
+            window_focused && secondary_pressed && ui_viewport.contains(input.cursor),
+            window_focused && world_cursor.is_some() && crate::casts::force_move_on()
+                && ui.moves.force_moving(&ui.keys, ui.ctrl, press_shift),
+            ui.stash.is_open(),
+            carrying || carried_from.is_some() || ui.snapshot.cursor_item.is_some(),
+            speech_options_input.is_some() || ui.overlay.screen != Screen::Closed || ui.picker.open.is_some()
+                || ui.chat_box.is_open() || ui.chat_window.wants_keys(),
+        );
+        if stash_walk_dismissed {
+            ui.dismiss_stash();
+            ui.set_inventory_open(false);
+        }
         // Keep the close frame gated so its pointer edge cannot become a ground press.
-        let stash_blocks_movement = stash_was || ui.stash.is_open();
+        let stash_blocks_movement = stash_movement_blocked(stash_was, ui.stash.is_open(), stash_walk_dismissed);
         let movement_press = press.for_movement(stash_blocks_movement);
         // The frame's ground target (`ground_pick::ground_frame` in the UI pass above: the label under the pointer, else
         // the drawn item box of the single pick): an item takes the press from the NPC and the stash (`world_pickup`).
@@ -11074,9 +11089,9 @@ impl App {
                 sent.push(action);
             }
         }
-        // ui: this frame's NPC close (client 0x30) is written before its walk, so the server ends the
-        // interaction first (classic order: the menu cancel, then the move).
-        for a in ui.npc_menu.take_cancels().into_iter().chain(ui.vendor.take_closes()) {
+        // ui: this frame's NPC close (0x30) and stash close (0x4F 18) are written before its walk, so the server ends them first.
+        let stash_close = ui.stash_close_requested.take().map(|opened| Action::CloseStash { opened });
+        for a in ui.npc_menu.take_cancels().into_iter().chain(ui.vendor.take_closes()).chain(stash_close) {
             if ui.trace {
                 eprintln!("d2r-client ui: action {a:?}");
             }
@@ -11157,8 +11172,7 @@ impl App {
             && !ui.chat_box.is_open()
             && !ui.chat_window.wants_keys();
         ui.hud_clicks(hud_events, automap_input);
-        // Every local stash close of this frame or of the keys since the last one (Esc, inventory, character, quest
-        // log): one close request per server open (`stash_closed`).
+        // A HUD button that closed the stash just now (`hud_clicks`): one close request per server open (`stash_closed`).
         if let Some(opened) = ui.stash_close_requested.take() {
             let action = Action::CloseStash { opened };
             if ui.trace {
@@ -19343,6 +19357,17 @@ fn world_modal(gold_open: bool, notice_modal: bool, npc_menu_open: bool) -> bool
     gold_open || notice_modal || npc_menu_open
 }
 
+/// With nothing held, a left, right or force-move press on open world leaves the open stash and acts on that press.
+fn stash_walk_dismisses(press: WorldPress, right: bool, force_move: bool, stash_open: bool, carrying: bool, overlay_open: bool) -> bool {
+    stash_open && !carrying && !overlay_open
+        && [press.pressed, right, force_move].into_iter().any(|pressed| WorldPress { pressed, ..press }.free())
+}
+
+/// A stash closed by anything but that walk (its X button) still gates movement on the close frame.
+fn stash_movement_blocked(stash_was: bool, stash_open: bool, dismissed_for_walk: bool) -> bool {
+    (stash_was && !dismissed_for_walk) || stash_open
+}
+
 /// The world click path with an item on the cursor (`cursor_item` module note): an unconsumed left press over no drawn
 /// panel, not on the lower HUD art or the open belt, with no modal and no menu open drops the server's cursor item
 /// ([`Action::DropCursorItem`], 0x17). With an empty server cursor it drops the item the inventory or stash panel
@@ -19825,6 +19850,36 @@ mod world_drop_tests {
             assert_eq!(world_drop(press, Some(5), carried, None), None, "{press:?}");
             assert_eq!(world_drop(press, None, carried, None), None, "{press:?}");
         }
+    }
+
+    #[test]
+    fn only_a_free_world_press_with_nothing_held_and_no_overlay_walks_away_from_an_open_stash() {
+        let left = WorldPress { pressed: true, ..WorldPress::default() };
+        let idle = WorldPress::default();
+        assert!(stash_walk_dismisses(left, false, false, true, false, false), "left");
+        assert!(stash_walk_dismisses(idle, true, false, true, false, false), "right");
+        assert!(stash_walk_dismisses(idle, false, true, true, false, false), "force move");
+        assert!(!stash_walk_dismisses(idle, false, false, true, false, false), "no press");
+        assert!(!stash_walk_dismisses(left, true, true, false, false, false), "the stash is not open");
+        assert!(!stash_walk_dismisses(left, true, true, true, true, false), "an item is held");
+        assert!(!stash_walk_dismisses(left, true, true, true, false, true), "an overlay has the input");
+        for press in [
+            WorldPress { consumed: true, ..left },
+            WorldPress { over_panel: true, ..left },
+            WorldPress { over_hud: true, ..left },
+            WorldPress { blocked: true, ..left },
+        ] {
+            assert!(!stash_walk_dismisses(press, true, true, true, false, false), "{press:?}");
+        }
+    }
+
+    #[test]
+    fn a_stash_gates_movement_while_open_and_on_a_close_frame_that_was_not_a_walk_away() {
+        assert!(!stash_movement_blocked(false, false, false), "no stash");
+        assert!(stash_movement_blocked(true, true, false), "open");
+        assert!(stash_movement_blocked(false, true, false), "just opened");
+        assert!(stash_movement_blocked(true, false, false), "closed by its own button");
+        assert!(!stash_movement_blocked(true, false, true), "closed to walk away");
     }
 
     #[test]
@@ -21544,6 +21599,9 @@ mod full_bag_pickup;
 
 #[cfg(test)]
 mod hand_ctrl_tests;
+
+#[cfg(test)]
+mod stash_walk_away_tests;
 
 fn bag_pick_is_charm(
     bag_pick: Option<crate::inventory_actions::BagBirth>,
