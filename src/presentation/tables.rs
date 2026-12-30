@@ -45,6 +45,8 @@ use d2r_ui::character_panel::resistance::ResistanceRules;
 use d2r_ui::item_stat_lines::{SkillNames, StatText, SKILL_STRINGS};
 use d2r_ui::skill_tree_panel::SkillTreeTable;
 use super::skill_hover_damage::SkillHoverDamageTable;
+use crate::portal_pick::MONSTER_STRINGS;
+use d2r_assets::monster_catalog::MONSTATS;
 
 pub const PLAYERCLASS: &str = "data/global/excel/playerclass.txt";
 pub const EXPERIENCE: &str = "data/global/excel/experience.txt";
@@ -56,6 +58,7 @@ pub const ITEMTYPES: &str = "data/global/excel/itemtypes.txt";
 pub const SKILLS: &str = "data/global/excel/skills.txt";
 pub const SKILLDESC: &str = "data/global/excel/skilldesc.txt";
 pub const LEVELS: &str = "data/global/excel/levels.txt";
+pub const MONLVL: &str = "data/global/excel/monlvl.txt";
 pub const LEVEL_STRINGS: &str = "data/local/lng/strings/levels.json";
 
 pub use crate::skill_requirements::SkillRule;
@@ -118,6 +121,8 @@ pub struct Tables {
     /// difficultylevels.txt resistance rows; None: not read (logged in `missing`).
     resistance_rules: Option<ResistanceRules>,
     pub shields: shield_tooltip::Shields,
+    /// monstats / monlvl / monster names (character sheet tooltips); None: not read (logged in `missing`).
+    combat_monsters: Option<super::sheet_tips::CombatMonsters>,
     /// The weapon class and attack speed row and the kick damage row of the item description.
     pub weapon_rows: weapon_speed::WeaponRows,
     /// Installed `levels.txt` `Id` -> localized `levels.json` area name (for Party screen).
@@ -215,6 +220,13 @@ impl Tables {
             Err(e) => t.missing.push(format!("resistance rules: {e}")),
         }
         let text = |rel: &str| files.read(rel).map(|b| String::from_utf8_lossy(&b).into_owned());
+        match (files.read(MONSTATS), files.read(MONLVL), text(MONSTER_STRINGS).and_then(|s| strings_en(&s))) {
+            (Ok(monstats), Ok(monlvl), Ok(mut names)) => {
+                overlay_namespaced_strings(&mut names, files);
+                t.combat_monsters = Some(super::sheet_tips::CombatMonsters::new(&monstats, &monlvl, names));
+            }
+            (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => t.missing.push(format!("character sheet monsters: {e}")),
+        }
         let skills_txt = text(SKILLS);
         if let Ok(s) = &skills_txt {
             t.skill_rules = skill_rules_of(s.trim_start_matches('\u{feff}'));
@@ -287,6 +299,15 @@ impl Tables {
     /// The installed itemstatcost wording (Advanced Stats rows); None: not read (logged in `missing`).
     pub fn stat_descriptions(&self) -> Option<&StatDescriptions> {
         self.stat_descriptions.as_ref()
+    }
+
+    pub(crate) fn combat_monsters(&self) -> Option<&super::sheet_tips::CombatMonsters> {
+        self.combat_monsters.as_ref()
+    }
+
+    /// `playerclass.txt` `Player Class` of a class id (not localized).
+    pub fn class_key(&self, class: u8) -> Option<&str> {
+        self.classes.get(usize::from(class)).map(|(key, _)| key.as_str())
     }
 
     /// The installed resistance rules (character sheet); None: not read (logged in `missing`).

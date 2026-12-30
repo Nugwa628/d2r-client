@@ -413,8 +413,8 @@ mod live {
     }
 
     /// The rates of a cast: unknown ones are the unmodified 100%.
-    pub fn cast_rates(fcr: Option<u32>, attack_rate_pct: Option<u32>) -> CastRates {
-        CastRates { fcr: fcr.unwrap_or(0), attack_rate_pct: attack_rate_pct.unwrap_or(100) }
+    pub fn cast_rates(fcr: Option<u32>, attack: Option<d2r_render::attack::AttackRates>) -> CastRates {
+        CastRates { fcr: fcr.unwrap_or(0), attack: attack.unwrap_or_default() }
     }
 
     fn is_walking(mode: LegacyHeroMode) -> bool {
@@ -2139,7 +2139,7 @@ mod tests {
     mod actions {
         use super::live::cast_rates;
         use super::*;
-        use d2r_render::attack::ModeTables;
+        use d2r_render::attack::{AttackRates, ModeTables};
         use d2r_render::d2r_legacy::anim_data::{AnimDataRecord, AnimDataTable, ANIM_DATA_FLAGS_LEN};
         use d2r_render::locomotion::{HeroMotion, Locomotion};
         use d2r_render::world_frame::{CastRates, OtherPlayer, OtherPlayerPose};
@@ -2159,6 +2159,10 @@ mod tests {
 ";
         const ANIMS: [(&str, u32, u32); 5] =
             [("AMA11HT", 15, 256), ("AMA21HT", 15, 256), ("AMTH1HT", 16, 256), ("AMKK1HT", 12, 256), ("AMSC1HT", 20, 320)];
+
+        fn rate(attack: i32) -> AttackRates {
+            AttackRates { attack, ..Default::default() }
+        }
 
         fn resolve(skill: u32, rates: CastRates) -> Option<LegacyAction> {
             let mut anims = AnimDataTable::new();
@@ -2204,9 +2208,9 @@ mod tests {
             let near = |got: u64, want: u64| assert!(got.abs_diff(want) <= 10, "{got} ms, want {want} ms");
             // Attack: 15 frames at 25 per second (the old pose ended at 360 ms), attack rate only.
             near(end(0, cast_rates(None, None)), 600);
-            near(end(0, cast_rates(Some(200), Some(150))), 400);
+            near(end(0, cast_rates(Some(200), Some(rate(150)))), 400);
             // Cast: 20 frames at speed 320, cast rate only.
-            near(end(36, cast_rates(None, Some(175))), 640);
+            near(end(36, cast_rates(None, Some(rate(175)))), 640);
             near(end(36, cast_rates(Some(120), None)), 400);
         }
 
@@ -2307,8 +2311,8 @@ mod tests {
                 let mut b = LegacyClientBridge::default();
                 (0..2000).step_by(5).find(|&at| see(&mut b, ms(t, at), &casting(skill, 1, Some(rates))).is_none()).unwrap()
             };
-            assert_eq!(ends(0, CastRates { fcr: 120, attack_rate_pct: 150 }), 400);
-            assert_eq!(ends(36, CastRates { fcr: 120, attack_rate_pct: 15 }), 400);
+            assert_eq!(ends(0, CastRates { fcr: 120, attack: rate(150) }), 400);
+            assert_eq!(ends(36, CastRates { fcr: 120, attack: rate(15) }), 400);
             // The next serial restarts; standing keeps the swing; walking ends it.
             let mut b = LegacyClientBridge::default();
             assert_eq!(see(&mut b, t, &casting(0, 1, None)), Some((M::Attack, 0)));

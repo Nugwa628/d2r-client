@@ -136,6 +136,8 @@ pub struct PointerSnapshot {
     /// The local player's server position (`ClientWorld::position`): the focus of the gameplay camera.
     pub player: Option<Position>,
     pub units: Vec<PointerUnit>,
+    /// monstats row of each living killable non-NPC monster (`presentation::sheet_tips`).
+    pub monster_classes: HashMap<ActorKey, u16>,
     /// Confirmed death lifetimes for corpse rows, included in snapshot equality.
     pub corpse_revisions: HashMap<ActorKey, u64>,
     pub warlock_minions: HashMap<ActorKey, crate::world::SkillOwner>,
@@ -194,7 +196,12 @@ impl PointerSnapshot {
                 ));
             }
         }
-        Self { player, units, objects: stash.pickables(facts), classic_select: stash.classic_select_boxes(), automap_marks, town_npc_subtiles, ..Default::default() }
+        let monster_classes = actors
+            .actors()
+            .filter(|a| !a.dying() && !a.corpse() && !a.class.npc && a.class.killable)
+            .map(|a| (a.key, a.class.class.0))
+            .collect();
+        Self { player, units, monster_classes, objects: stash.pickables(facts), classic_select: stash.classic_select_boxes(), automap_marks, town_npc_subtiles, ..Default::default() }
     }
 
     fn capture_corpse_revisions(&mut self, world: &ClientWorld) {

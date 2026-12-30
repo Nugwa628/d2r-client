@@ -1246,6 +1246,8 @@ struct UiState {
     stash_press: Option<crate::inventory_actions::StashClick>,
     char_layout: Option<CharacterPanelLayout>,
     char_panel: CharacterPanel,
+    /// The last hovered monster the sheet tooltips are measured against.
+    sheet_monsters: super::sheet_tips::SheetMonsters,
     char_side_layout: Option<CharacterPanelLayout>,
     char_side_panel: StatBookSidePanel,
     desired_tabs_placement: d2r_ui::stat_book::TabsPlacement,
@@ -2911,6 +2913,7 @@ impl UiState {
             d2r_render::corpse::set_external_hover(None);
         }
         self.chronicle = Default::default();
+        self.sheet_monsters.clear();
         self.belt_pointer = BeltPointer::default();
         self.close_gold();
         self.tree = SkillTreePanel::default();
@@ -4834,6 +4837,7 @@ impl App {
             stash_press: None,
             char_layout,
             char_panel: CharacterPanel::default(),
+            sheet_monsters: Default::default(),
             char_side_layout,
             char_side_panel: StatBookSidePanel::default(),
             desired_tabs_placement,
@@ -6650,6 +6654,12 @@ impl App {
                 m.locomotion_at(at).0 == crate::play::movement::locomotion::Locomotion::Run
             });
         }
+        let sheet_tips = if char_open {
+            super::sheet_tips::SheetTips::build(&ui.snapshot, &ui.tables, &sheet, &ui.sheet_monsters, &ui.overlay.assets.strings)
+        } else {
+            Default::default()
+        };
+        sheet.tooltips = sheet_tips.view();
         let clock_shown = speech_options_input.is_none() && crate::ui::live::clock_enabled(&ui.overlay);
         let fps_overlay = speech_options_input.is_none() && ui.fps_overlay;
         let fps_now = ui.ui.hud.timing.recent_fps();
@@ -6923,6 +6933,7 @@ impl App {
             };
             let legacy_open_panels = super::legacy_panels::LegacyPanelOpenState {
                 character_open: char_panel.is_open(),
+                sheet_tips: sheet_tips.clone(),
                 inventory_open: panel.is_open(),
                 skill_tree_open: tree.open && tables.skill_tree().is_some(),
                 quest_log_open: quest_log.is_open(),
@@ -7204,7 +7215,7 @@ impl App {
             let hand_cursor = &ui.ui.cursor;
             let multiplayer = ui.snapshot.party.is_some() || ui.snapshot.others.is_some();
 
-            ui.overlay.custom(&legacy_custom_input, w, h, |u| {
+            let drawn = ui.overlay.custom(&legacy_custom_input, w, h, |u| {
                 if reset_panel_pointer {
                     u.st.active = None;
                     u.st.tip = None;
@@ -7273,7 +7284,14 @@ impl App {
                     });
                 }
                 legacy_res = Some(res);
-            })
+            });
+            if !over_panel && !over_hud {
+                let key = crate::world_pointer::hovered_unit(
+                    world_pointer.as_deref(), picks.as_deref(), legacy_title_cursor, &[], corpse_skill_active,
+                );
+                ui.sheet_monsters.observe(&ui.snapshot, tables, world_pointer.as_deref(), legacy_hovered_key.or(key), native_caps);
+            }
+            drawn
         } else {
             ui.overlay.custom(&input, w, h, |u| {
                 u.set_mode(ui_mode);
@@ -7743,6 +7761,7 @@ impl App {
                     )
                 };
                 hud_hovered_unit = hovered_key.map(|key| key.id.0);
+                ui.sheet_monsters.observe(&ui.snapshot, &ui.tables, world_pointer.as_deref(), hovered_key, native_caps);
                 #[cfg(feature = "world")]
                 if ui.snapshot.fury_form.is_some() && pointer.is_none() && !skill_pointer_modal
                     && world_bounds.is_some() && hovered.is_some()

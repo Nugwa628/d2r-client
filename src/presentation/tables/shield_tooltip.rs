@@ -143,6 +143,16 @@ impl Shields {
         self.lookup(hover).is_some()
     }
 
+    /// armor.txt `block` of a shield; None: not a shield.
+    pub fn base_block(&self, hover: &ItemHover) -> Option<i32> {
+        i32::try_from(self.lookup(hover)?.block).ok()
+    }
+
+    /// charstats.txt `BlockFactor` of a `Player Class` name.
+    pub fn class_block(&self, class: &str) -> Option<i32> {
+        i32::try_from(*self.class_block.get(&class.to_ascii_lowercase())?).ok()
+    }
+
     fn lookup(&self, hover: &ItemHover) -> Option<&Shield> {
         self.shields.get(hover.armor_base_code.as_deref()?)
     }

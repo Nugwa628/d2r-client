@@ -20,7 +20,7 @@ fn equipped_bow_attack_draws_once_and_releases_on_the_action_tick() {
     CastSounds::installed().unwrap().row(0).expect("Attack");
     let (mut host, mixer) = memory_audio();
     for (rate, release) in [(100, 6), (127, 5)] {
-        let ctx = HeroAnimContext { weapon_class: *b"BOW", attack_rate_pct: rate, ..Default::default() };
+        let ctx = HeroAnimContext { weapon_class: *b"BOW", attack_rate: rate as i32, ..Default::default() };
         assert_eq!(ad.player_action_ticks(0, "A1", "BOW", rate), Some(release));
         // No fallback delay input. A missing animation lookup cannot pass the faster shot.
         play_ranged_attack(&mut host, &items, Some(0), 0, None, Some(ctx));
@@ -73,7 +73,7 @@ fn amazon_bow_and_saturated_ui_cap_still_play_bow_draw_and_release() {
         assert_eq!(mixer.lock().unwrap().active(), 4, "{code}: all 4 2D UI slots filled");
         host.started.clear();
         let release = ad.player_action_ticks(0, "A1", "BOW", 100).unwrap();
-        let ctx = HeroAnimContext { weapon_class: *b"BOW", attack_rate_pct: 100, ..Default::default() };
+        let ctx = HeroAnimContext { weapon_class: *b"BOW", ..Default::default() };
         play_ranged_attack(&mut host, &items, Some(0), 0, None, Some(ctx));
         assert_eq!(host.started, ["weapon_bow_draw_1", "weapon_bow_1+delay"], "{code}: draw + delayed release");
         for tick in 1..=release {

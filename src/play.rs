@@ -1041,6 +1041,42 @@ mod connected_skill_picker_tests;
 mod warlock_level_tests;
 #[cfg(test)]
 pub(crate) use connected_skill_picker_tests::StarterNetwork;
+#[cfg(all(test, feature = "world"))]
+mod sequence_cadence_tests {
+    /// A held claw sequence (seqnum 16, no `SQ` record: 256) resends only after the server's last strike.
+    #[test]
+    fn claw_sequence_hold_repeats_after_the_server_strikes() {
+        use d2r_render::attack::{AttackRates, ModeTables, note_local_attack_rate};
+        let mut animdata = 2u32.to_le_bytes().to_vec();
+        for name in ["AIA1HT1", "AIA1HT2"] {
+            let mut rec = [0u8; 160];
+            rec[..name.len()].copy_from_slice(name.as_bytes());
+            rec[8..12].copy_from_slice(&13u32.to_le_bytes());
+            rec[12..16].copy_from_slice(&384u32.to_le_bytes());
+            animdata.extend(rec);
+        }
+        animdata.extend([0u8; 255 * 4]);
+        let plrtype = "Name\tToken\nAmazon\tAM\nSorceress\tSO\nNecromancer\tNE\nPaladin\tPA\nBarbarian\tBA\nDruid\tDZ\nAssassin\tAI\n";
+        let skills = "skill\t*Id\tanim\tseqtrans\tseqnum\tUseAttackRate\nClaws\t500\tSQ\tA1\t16\t1\nPlain\t501\tSQ\tA1\t16\t\n";
+        let modes = ModeTables::parse(animdata, plrtype.as_bytes(), skills.as_bytes());
+        note_local_attack_rate(Some(AttackRates::default()));
+        let got = [("ht1", 9), ("ht2", 15)].map(|(family, last_strike)| {
+            (super::mode_cycle_ms(&modes, 500, 6, family, None, None, false), last_strike * crate::casts::HELD_FRAME_MS)
+        });
+        assert_eq!(got.map(|g| g.0), [Some(17 * crate::casts::HELD_FRAME_MS), Some(22 * crate::casts::HELD_FRAME_MS)]);
+        for (cycle, strike) in got {
+            assert!(cycle.unwrap() > strike, "{cycle:?} <= {strike}");
+        }
+        // Raw 200 runs the sequence at 170, not 145; a slowed stat 69 lengthens one without UseAttackRate.
+        let cycle = |skill, attack, other_anim| {
+            note_local_attack_rate(Some(AttackRates { attack, other_anim }));
+            super::mode_cycle_ms(&modes, skill, 6, "ht1", None, None, false).unwrap() / crate::casts::HELD_FRAME_MS
+        };
+        assert_eq!(cycle(500, 200, 100), 7);
+        assert_eq!((cycle(501, 100, 100), cycle(501, 100, 50)), (11, 23));
+        note_local_attack_rate(None);
+    }
+}
 
 impl Network {
     /// Whether a held item grants `skill` (any stat 97 `item_nonclassskill`
@@ -1290,8 +1326,11 @@ pub(crate) fn spawn_bin_table_prewarm() {
 /// The network side of one game session (runs on the network thread).
 #[cfg(feature = "world")]
 fn cast_cycle_ms(skill: u16, class: Option<u8>, family: &str, fcr: Option<u32>, ias: Option<i32>, exact_end_tick: bool) -> Option<u64> {
-    let class = class?;
-    let modes = installed_mode_tables()?;
+    mode_cycle_ms(installed_mode_tables()?, skill, class?, family, fcr, ias, exact_end_tick)
+}
+
+#[cfg(feature = "world")]
+fn mode_cycle_ms(modes: &d2r_render::attack::ModeTables, skill: u16, class: u8, family: &str, fcr: Option<u32>, ias: Option<i32>, exact_end_tick: bool) -> Option<u64> {
     let eff_family = if family.is_empty() {
         if class == 1 { d2r_render::weaponcast::weapon_class().token() } else { "hth" }
     } else {
@@ -1301,9 +1340,9 @@ fn cast_cycle_ms(skill: u16, class: Option<u8>, family: &str, fcr: Option<u32>, 
     // (attackrate + diminished IAS - weapon speed, `cast_sounds::hero_anim_context_for_class`), the cycle the
     // presented A1 clip spans (`ModeTables::attack_timing`). Off: `D2R_ATTACK_SCALE=0`.
     // Root item 2: every skill whose `anim` uses the attack rate (A1, A2, TH, KK) resends on its own classic mode cycle
-    // (`ModeTables::skill_attack_timing`; `D2R_ATTACK_SKILLS=0`: Attack only). SQ sequences whose `seqtrans`
-    // uses the attack rate run their sequence rows under the same law (`sequence_timing`, HYPOTHESIS;
-    // `D2R_SEQ_SKILLS=0` off). SC casts and the other sequences keep the law below.
+    // (`ModeTables::skill_attack_timing`; `D2R_ATTACK_SKILLS=0`: Attack only). SQ sequences run their rows at the
+    // `SQ` record speed (else 256), `UseAttackRate` at the attack rate - 30, as the server does (`sequence_timing`;
+    // `D2R_SEQ_SKILLS=0` off). SC casts keep the law below.
     if let Some(t) = modes.skill_attack_timing(class, u32::from(skill), eff_family) {
         return Some(u64::from(if exact_end_tick { t.cycle_ticks + 1 } else { t.cycle_ticks }) * crate::casts::HELD_FRAME_MS);
     }
@@ -4438,7 +4477,7 @@ impl Network {
     }
 
     /// Local hero's `HeroAnimContext` (COF weapon class + live
-    /// skill-state `attackrate` stat 68 + IAS stat 93 + FCR stat 105) for `data/global/animdata.d2` trigger-frame timing.
+    /// skill-state `attackrate` stat 68, `other_animrate` stat 69, IAS stat 93 and FCR stat 105) for animation timing.
     fn anim_context(&self) -> crate::cast_sounds::HeroAnimContext {
         let w = &self.world;
         let totals = w.resistance.stat_totals(&w.hud.attributes, &w.items, w.hud.class);
@@ -4448,13 +4487,19 @@ impl Network {
             .resistance
             .attack_rate(&w.hud.attributes, &w.items, w.hud.class)
             .or_else(|| w.hud.attributes.get(&68).and_then(|&v| i32::try_from(v).ok()));
-        crate::cast_sounds::hero_anim_context_for_class(&w.items, w.hud.class, attackrate, ias, fcr)
+        let other_anim_rate = w.resistance.other_anim_rate(&w.hud.attributes, &w.items, w.hud.class).unwrap_or(100);
+        let ctx = crate::cast_sounds::hero_anim_context_for_class(&w.items, w.hud.class, attackrate, ias, fcr);
+        crate::cast_sounds::HeroAnimContext { other_anim_rate, ..ctx }
     }
 
-    /// melee: the host scales Attack's A1 clip to the classic attack cycle at this rate percent.
+    /// melee: the host scales attack clips and held sequences by these rates.
     fn note_attack_rate(&self) {
         #[cfg(feature = "world")]
-        d2r_render::attack::note_local_attack_rate(Some(self.anim_context().attack_rate_pct));
+        {
+            let ctx = self.anim_context();
+            let rates = d2r_render::attack::AttackRates { attack: ctx.attack_rate, other_anim: ctx.other_anim_rate };
+            d2r_render::attack::note_local_attack_rate(Some(rates));
+        }
     }
 
     fn presented_cast(&self, planned: &crate::casts::PlannedCast, _from_hold: bool) -> crate::casts::PresentedCast {
@@ -4693,7 +4738,7 @@ impl Network {
         }
         self.cast_sound_gate_until_ms = now.saturating_add(gate_ms);
         if log {
-            eprintln!("melee sound played skill {skill} at {now} ms (gate {gate_ms} ms, rate {}%, class {})", anim_ctx.attack_rate_pct, anim_ctx.weapon_class_str());
+            eprintln!("melee sound played skill {skill} at {now} ms (gate {gate_ms} ms, rate {}%, class {})", anim_ctx.attack_rate_pct(), anim_ctx.weapon_class_str());
         }
         true
     }
@@ -5867,7 +5912,7 @@ impl Network {
                 travel: unit.travel.map(|m| matches!(m.locomotion, movement::locomotion::Locomotion::Run)),
             });
             // tcpip-mp 1212: the partner's derived rates, velocity bonus and last published cast.
-            partner.rates = unit.item_speed.rates(unit.attack_rate_base).map(|r| (r.fcr, r.attack_rate_pct));
+            partner.rates = unit.item_speed.rates(unit.attack_rate_base).map(|r| (r.fcr, r.attack_rate_pct()));
             partner.velocity = Some(unit.item_speed.velocity);
             partner.cast = unit.cast.as_ref().map(|c| (c.skill, c.serial));
         }

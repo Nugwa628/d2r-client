@@ -4399,8 +4399,8 @@ mod tests {
         ).unwrap();
         for skill_id in [15u32, 19, 25, 30, 96, 97, 126, 139, 144, 152] {
             for wc in [*b"1HS", *b"2HS", *b"BOW", *b"XBW", *b"HT1"] {
-                let slow = crate::cast_sounds::HeroAnimContext { weapon_class: wc, attack_rate_pct: 60, cast_rate_pct: 100 };
-                let fast = crate::cast_sounds::HeroAnimContext { weapon_class: wc, attack_rate_pct: 165, cast_rate_pct: 100 };
+                let slow = crate::cast_sounds::HeroAnimContext { weapon_class: wc, attack_rate: 60, ..Default::default() };
+                let fast = crate::cast_sounds::HeroAnimContext { weapon_class: wc, attack_rate: 165, ..Default::default() };
                 let cls = cs.row(skill_id).and_then(|r| r.charclass).unwrap_or(4);
                 let a_slow = cs.at_send_anim(Some(cls), skill_id, None, Some(slow), Some(&ad));
                 let a_fast = cs.at_send_anim(Some(cls), skill_id, None, Some(fast), Some(&ad));
@@ -4569,8 +4569,8 @@ mod tests {
             &skills_raw,
             &read_raw("data/global/excel/playerclass.txt").unwrap(),
         ).unwrap();
-        let pal_ctx = crate::cast_sounds::HeroAnimContext { weapon_class: *b"1HS", attack_rate_pct: 100, cast_rate_pct: 100 };
-        let pal_fast = crate::cast_sounds::HeroAnimContext { weapon_class: *b"1HS", attack_rate_pct: 150, cast_rate_pct: 140 };
+        let pal_ctx = crate::cast_sounds::HeroAnimContext { weapon_class: *b"1HS", ..Default::default() };
+        let pal_fast = crate::cast_sounds::HeroAnimContext { weapon_class: *b"1HS", attack_rate: 150, cast_rate_pct: 140, ..Default::default() };
         // Smite (97): stsound=weapon_2hs_large_1, stsounddelay=1, PAS11HS frame 7 -> delay 4 ticks (base), faster with IAS.
         let smite = cs.at_send_anim(Some(3), 97, None, Some(pal_ctx), Some(&ad));
         let smite_fast = cs.at_send_anim(Some(3), 97, None, Some(pal_fast), Some(&ad));
@@ -7495,8 +7495,9 @@ mod tests {
         assert_eq!(pal_hs_fbr, 2, "ord36: Paladin Holy Shield + 86 FBR must hit 2-frame block");
         let rapid_ctx = HeroAnimContext {
             weapon_class: *b"1HS",
-            attack_rate_pct: rate_percent(100, 120),
+            attack_rate: rate_percent(100, 120) as i32,
             cast_rate_pct: rate_percent(100, 200),
+            ..Default::default()
         };
         for &(cls, skill) in &[(1u8, 49u32), (1, 53), (3, 112), (2, 84), (4, 154), (3, 106), (5, 248), (4, 147), (0, 26), (0, 10), (0, 30), (6, 255)] {
             let cyc = crate::cast_sounds::skill_cycle_ms(Some(cls), skill, Some(rapid_ctx));

@@ -45,6 +45,7 @@ pub struct LegacyPanelOpenState {
     pub trade_open: bool,
     pub mercenary_open: bool,
     pub party_open: bool,
+    pub sheet_tips: super::sheet_tips::SheetTips,
 
     pub skill_tree_tab: u8,
     pub quest_tab: usize,
@@ -549,7 +550,8 @@ impl LegacyPanelsBridge {
                 speech_available: open.quest_speech_available,
             }))
         } else if open.character_open {
-            let sheet = model::character_sheet(snapshot, tables, &skill_pair);
+            let mut sheet = model::character_sheet(snapshot, tables, &skill_pair);
+            sheet.tooltips = open.sheet_tips.view();
             let can_spend =
                 Attribute::ALL.map(|a| snapshot.stat_point_offers[usize::from(a.stat_id())].is_some());
             Some(LegacyLeftPanel::Character(LegacyCharacterFrame {

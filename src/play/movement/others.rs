@@ -138,6 +138,8 @@ pub struct ItemSpeed {
     pub attack_rate: i32,
     /// Stat 93 `item_fasterattackrate`.
     pub faster_attack: i32,
+    /// Stat 69 `other_animrate` beyond its base 100.
+    pub other_anim_rate: i32,
     /// Stat 105 `item_fastercastrate`.
     pub faster_cast: i32,
     /// The weapon speed the attack rate loses (`cast_sounds::HitClasses::weapon_rate_for_class`); None
@@ -147,6 +149,8 @@ pub struct ItemSpeed {
 
 /// itemstatcost.txt `attackrate`.
 pub const ATTACK_RATE: u16 = 68;
+/// itemstatcost.txt `other_animrate`.
+pub const OTHER_ANIM_RATE: u16 = 69;
 /// itemstatcost.txt `item_fasterattackrate`.
 pub const FASTER_ATTACK_RATE: u16 = 93;
 /// itemstatcost.txt `item_fastercastrate`.
@@ -157,8 +161,17 @@ pub const FASTER_CAST_RATE: u16 = 105;
 pub struct OtherRates {
     /// The total faster cast rate (stat 105, negative totals as 0), before the diminishing.
     pub fcr: u32,
-    /// clamp(attackrate + 120 IAS / (120 + IAS) - weapon speed, 15, 175).
-    pub attack_rate_pct: u32,
+    /// attackrate + 120 IAS / (120 + IAS) - weapon speed, unclamped.
+    pub attack_rate: i32,
+    /// Stat 69 `other_animrate`, 100 when unmodified.
+    pub other_anim_rate: i32,
+}
+
+impl OtherRates {
+    /// The attack mode rate percent.
+    pub fn attack_rate_pct(&self) -> u32 {
+        self.attack_rate.clamp(15, 175).unsigned_abs()
+    }
 }
 
 impl ItemSpeed {
@@ -170,6 +183,7 @@ impl ItemSpeed {
             velocity: total(VELOCITY_PERCENT),
             attack_rate: total(ATTACK_RATE),
             faster_attack: total(FASTER_ATTACK_RATE),
+            other_anim_rate: total(OTHER_ANIM_RATE),
             faster_cast: total(FASTER_CAST_RATE),
             weapon_speed: None,
         }
@@ -182,14 +196,15 @@ impl ItemSpeed {
     }
 
     /// Use 0x20 stat 68 (default 100), add state and item bonuses, subtract weapon speed and
-    /// add `120 * IAS / (120 + IAS)`. Clamp attack rate to 15..175. Cast speed uses merged stat 105.
+    /// add `120 * IAS / (120 + IAS)`, unclamped. Cast speed uses merged stat 105.
     /// Return `None` without weapon tables.
     pub fn rates(&self, attack_rate_base: Option<i32>) -> Option<OtherRates> {
         let weapon_speed = self.weapon_speed?;
         let rate = attack_rate_base.unwrap_or(100) + self.attack_rate - weapon_speed;
         Some(OtherRates {
             fcr: u32::try_from(self.faster_cast).unwrap_or(0),
-            attack_rate_pct: crate::cast_sounds::rate_percent(rate, self.faster_attack),
+            attack_rate: crate::cast_sounds::raw_rate(rate, self.faster_attack),
+            other_anim_rate: 100 + self.other_anim_rate,
         })
     }
 }
@@ -729,7 +744,7 @@ impl OthersTracker {
                 "others-rate: player {} class {} FCR {} IAS {} attackrate {:+} (base {:?}) weapon speed {:?} FRW {} velocity {:+} (base {:?}) -> {}",
                 u.id, u.class, speed.faster_cast, speed.faster_attack, speed.attack_rate, u.attack_rate_base, speed.weapon_speed,
                 speed.frw, speed.velocity, u.velocity_percent,
-                rates.map_or_else(|| "rates unknown".to_owned(), |r| format!("cast FCR {} attack rate {}%", r.fcr, r.attack_rate_pct)),
+                rates.map_or_else(|| "rates unknown".to_owned(), |r| format!("cast FCR {} attack rate {}%", r.fcr, r.attack_rate_pct())),
             );
             if let Some(m) = u.travel.filter(|_| u.travelling(now as f64).is_some()) {
                 let to = u.path.to;
@@ -964,7 +979,10 @@ impl OthersView {
                     sampled.insert(id, c.serial);
                 }
                 // The unit's derived cast and attack rates time its cast clip.
-                let rates = u.item_speed.rates(u.attack_rate_base).map(|r| CastRates { fcr: r.fcr, attack_rate_pct: r.attack_rate_pct });
+                let rates = u.item_speed.rates(u.attack_rate_base).map(|r| CastRates {
+                    fcr: r.fcr,
+                    attack: d2r_render::attack::AttackRates { attack: r.attack_rate, other_anim: r.other_anim_rate },
+                });
                 (id, generation, class, at, pose, worn, corpse_of, rates)
             })
             .map(|(id, generation, class, at, pose, worn, corpse_of, rates)| OtherPlayer {

@@ -51,6 +51,7 @@ pub mod panels; // The Quest Log dialogue replay (questlogspeechpanelhd.json) an
 mod side_panel_input;
 pub mod skill_hover_damage;
 pub mod skill_desc; // Skilldesc.txt tooltips (tree, skill bar) from installed tables
+pub mod sheet_tips; // Character sheet hover tooltips
 pub mod skill_ui; // Draws the skill tooltips, the tree's granted ranks and the weapon swap hover
 pub mod tables;
 pub mod vendor;

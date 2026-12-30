@@ -558,9 +558,13 @@ fn other_player_rates_from_items_states_and_weapon() {
     ];
     for &(case, items, states, weapon, base, expected) in cases {
         let speed = ItemSpeed::of_parts(items, states, weapon);
-        let got = speed.rates(base).map(|r| (r.fcr, r.attack_rate_pct));
+        let got = speed.rates(base).map(|r| (r.fcr, r.attack_rate_pct()));
         assert_eq!(got, expected, "{case}");
     }
+    let chilled = ItemSpeed::of_parts(&[], &[(68, -50), (69, -50)], Some(0)).rates(None).unwrap();
+    assert_eq!((chilled.attack_rate, chilled.other_anim_rate), (50, 50));
+    let fast = ItemSpeed::of_parts(&[], &[(68, 100)], Some(0)).rates(None).unwrap();
+    assert_eq!((fast.attack_rate, fast.other_anim_rate), (200, 100));
 }
 
 /// The drawn speed of another player follows its state stat lists as well as its items (Burst of
@@ -606,12 +610,12 @@ fn other_player_speeds_follow_the_states_revision() {
     };
     t.set_item_speeds((1, 1), &speed, &sorc, 0);
     assert_eq!(*classes.borrow(), vec![(7, 4)], "the other unit with its class, never the local player");
-    assert_eq!(t.units[&7].item_speed.rates(None).map(|r| r.attack_rate_pct), Some(100));
+    assert_eq!(t.units[&7].item_speed.rates(None).map(|r| r.attack_rate_pct()), Some(100));
     frenzy.set(true);
     t.set_item_speeds((1, 1), &speed, &sorc, 10);
     assert_eq!(t.units[&7].item_speed.attack_rate, 0, "same revisions: no recompute");
     t.set_item_speeds((1, 2), &speed, &sorc, 20);
-    assert_eq!(t.units[&7].item_speed.rates(None).map(|r| r.attack_rate_pct), Some(150), "a new states revision");
+    assert_eq!(t.units[&7].item_speed.rates(None).map(|r| r.attack_rate_pct()), Some(150), "a new states revision");
 }
 
 #[cfg(d2r_private_overlay)]
