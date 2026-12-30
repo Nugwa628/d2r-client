@@ -10,6 +10,7 @@ use super::Network;
 use super::movement::LifeState;
 use super::owner_whirlwind::{Fact, OwnerScope, OwnerWhirlwind, ReassignKind, WrittenCast};
 use super::whirlwind_sound::WhirlwindSound;
+use crate::casts::CastGuard;
 use crate::item_sounds::ItemSounds;
 use crate::server_stats::ServerColumns;
 
@@ -128,27 +129,27 @@ impl Network {
             CastHand::Right => self.world.hud.right_skill,
         };
         let cast = match (skill, command.hand, command.repeat, command.target, self.world.position) {
-            // Either hand at any rank (including Chaos oskill 151); a held repeat during the spin is the same action.
-            (151, hand, repeat, CastTarget::Point { x, y }, Some(origin))
-                if selected_hand(hand) == Some(151) =>
+            // Either hand at any rank (oskills too); a held repeat during the spin is the same action.
+            (skill, hand, repeat, CastTarget::Point { x, y }, Some(origin))
+                if holds_spin(&self.casts, skill, selected_hand(hand)) =>
             {
                 if repeat == CastRepeat::Held && self.whirlwind.owner.current_write().is_some() {
                     return self.whirlwind.owner.current_write().filter(|&(s, _)| s == scope);
                 }
-                WrittenCast::PointWhirlwind { origin, aim: Position { x, y } }
+                WrittenCast::PointWhirlwind { skill, origin, aim: Position { x, y } }
             }
             // Aim at the monster's position. A target in melee reach gets a plain attack. Server state
             // still confirms the spin. `D2R_WHIRLWIND_UNIT=0` limits ownership to point casts.
-            (151, hand, repeat, CastTarget::Unit { unit_type: 1, unit_id }, Some(origin))
+            (skill, hand, repeat, CastTarget::Unit { unit_type: 1, unit_id }, Some(origin))
                 if whirlwind_unit_on()
-                    && selected_hand(hand) == Some(151) =>
+                    && holds_spin(&self.casts, skill, selected_hand(hand)) =>
             {
                 if repeat == CastRepeat::Held && self.whirlwind.owner.current_write().is_some() {
                     return self.whirlwind.owner.current_write().filter(|&(s, _)| s == scope);
                 }
                 // The same rule as the drawn travel ([`Self::whirlwind_unit_aim`]).
                 match self.whirlwind_unit_aim(unit_id, self.now_ms()) {
-                    Some(aim) => WrittenCast::PointWhirlwind { origin, aim },
+                    Some(aim) => WrittenCast::PointWhirlwind { skill, origin, aim },
                     None => WrittenCast::Other,
                 }
             }
@@ -201,13 +202,7 @@ impl Network {
     }
 
     pub(super) fn whirlwind_point(&mut self, scope: Option<OwnerScope>, event: &WorldEvent) -> Option<Position> {
-        let local_confirmed_stop = match event {
-            WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::QueueSkillStop(stop)) => {
-                (stop.unit_type, Some(stop.unit_id), stop.skill) == (0, self.world.player_id, 151)
-            }
-            WorldEvent::Vitals { life: 0, .. } => true,
-            _ => false,
-        };
+        let local_confirmed_stop = confirms_local_stop(&self.casts, self.world.player_id, event);
         let Some(scope) = scope else {
             if local_confirmed_stop {
                 self.whirlwind.observe_confirmed_stop(&mut self.sounds);
@@ -222,7 +217,7 @@ impl Network {
             |stat| self.world.resistance.send_width(stat),
         );
         self.whirlwind.deliver(previous, receipt, now_ms, &mut self.sounds, self.cast_feed.as_ref());
-        if local_confirmed_stop && receipt.is_none() {
+        if local_confirmed_stop && receipt.is_none() && self.whirlwind.owner.current_write().is_none() {
             // Unowned / state-only spins have no active owner attempt, so retire their voice directly.
             self.whirlwind.observe_confirmed_stop(&mut self.sounds);
         }
@@ -272,6 +267,22 @@ impl Network {
     }
 }
 
+/// The pressed skill is a Whirlwind and the pressing hand has it selected.
+fn holds_spin(casts: &CastGuard, skill: u16, selected: Option<u16>) -> bool {
+    casts.is_whirlwind(skill) && selected == Some(skill)
+}
+
+/// The hero's death, or the server's stop of the hero's own Whirlwind.
+fn confirms_local_stop(casts: &CastGuard, player: Option<u32>, event: &WorldEvent) -> bool {
+    match event {
+        WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::QueueSkillStop(stop)) => {
+            stop.unit_type == 0 && Some(stop.unit_id) == player && casts.is_whirlwind(stop.skill)
+        }
+        WorldEvent::Vitals { life: 0, .. } => true,
+        _ => false,
+    }
+}
+
 /// `D2R_WHIRLWIND_UNIT=0` owns point Whirlwinds only, as before.
 pub(super) fn whirlwind_unit_on() -> bool {
     std::env::var("D2R_WHIRLWIND_UNIT").map_or(true, |v| v.trim() != "0")
@@ -312,5 +323,51 @@ mod unit_whirlwind_tests {
         // The offset (4, 0) has the range 2: out of reach with `rangeadder` 0, in reach with 1.
         assert!(!unit_in_melee_reach(hero, Position { x: 5267, y: 6069 }, 2, 1));
         assert!(unit_in_melee_reach(hero, Position { x: 5267, y: 6069 }, 2, 2));
+    }
+}
+
+#[cfg(test)]
+mod data_driven_whirlwind_tests {
+    use super::*;
+    use crate::casts::SkillCosts;
+
+    const CUSTOM_DO: u16 = 27;
+    const CUSTOM_STOP: u16 = 724;
+
+    fn guard() -> CastGuard {
+        let mut t = String::from("skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tsrvdofunc\tsrvstopfunc\n");
+        for id in 0..=CUSTOM_STOP {
+            let (do_func, stop_func) = match id { CUSTOM_DO => ("76", ""), CUSTOM_STOP => ("", "1"), _ => ("", "") };
+            t.push_str(&format!("s{id}\t{id}\t1\t0\t0\t0\t0\t0\t0\t{do_func}\t{stop_func}\n"));
+        }
+        CastGuard::new(Some(SkillCosts::parse(&t).unwrap()))
+    }
+
+    fn stop(unit_type: u8, unit: u32, skill: u16) -> WorldEvent {
+        let mut packet = vec![0xa5, unit_type];
+        packet.extend(unit.to_le_bytes());
+        packet.extend(skill.to_le_bytes());
+        d2_gs::d2gs::decode_world_typed(&packet).unwrap().unwrap().0
+    }
+
+    #[test]
+    fn a_custom_whirlwind_row_is_held_by_the_hand_that_selected_it() {
+        let casts = guard();
+        for skill in [CUSTOM_DO, CUSTOM_STOP] {
+            assert!(holds_spin(&casts, skill, Some(skill)));
+            assert!(!holds_spin(&casts, skill, Some(1)) && !holds_spin(&casts, skill, None));
+        }
+        assert!(!holds_spin(&casts, 151, Some(151)), "a repurposed row 151 is not a Whirlwind");
+    }
+
+    #[test]
+    fn the_stop_of_a_custom_whirlwind_is_recognized_for_the_hero_only() {
+        let casts = guard();
+        for skill in [CUSTOM_DO, CUSTOM_STOP] {
+            assert!(confirms_local_stop(&casts, Some(5), &stop(0, 5, skill)));
+            assert!(!confirms_local_stop(&casts, Some(5), &stop(0, 6, skill)));
+            assert!(!confirms_local_stop(&casts, Some(5), &stop(1, 5, skill)));
+        }
+        assert!(!confirms_local_stop(&casts, Some(5), &stop(0, 5, 151)));
     }
 }

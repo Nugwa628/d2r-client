@@ -7769,16 +7769,16 @@ mod tests {
             assert!(m2.lock().unwrap().playing(v7) && m2.lock().unwrap().playing(v8));
             // Both spin (state 174), past the retrigger: each restarts once, the old voice stopped.
             let both = |g: u32| match g { 7 => Some([12.5f32, 10.0]), 8 => Some([14.0, 11.5]), _ => None };
-            t.sync(&mut sounds, &ww_row, both, |_| true, [7, 8], Some(listener), 200);
-            t.sync(&mut sounds, &ww_row, both, |_| true, [7, 8], Some(listener), rw::RETRIGGER_MS + 1);
+            t.sync(&mut sounds, Some(&ww_row), both, |_| true, [7, 8], Some(listener), 200);
+            t.sync(&mut sounds, Some(&ww_row), both, |_| true, [7, 8], Some(listener), rw::RETRIGGER_MS + 1);
             let v7b = t.voice(7).expect("restarted 7");
             assert_ne!(v7b, v7, "ord37: spin 7 must restart before its clip ends");
             // 0x0A removes player 8; player 7's state ends.
             let only7 = |g: u32| (g == 7).then_some([13.0f32, 10.0]);
-            t.sync(&mut sounds, &ww_row, only7, |_| false, [], Some(listener), rw::RETRIGGER_MS + 300);
+            t.sync(&mut sounds, Some(&ww_row), only7, |_| false, [], Some(listener), rw::RETRIGGER_MS + 300);
             assert!(t.tracked().is_empty(), "ord37: remote spins left after state end + removal: {:?}", t.tracked());
             // A fresh mid-spin entry, then the act load.
-            t.sync(&mut sounds, &ww_row, |g| (g == 9).then_some([11.0f32, 12.0]), |g| g == 9, [9], Some(listener), 4_000);
+            t.sync(&mut sounds, Some(&ww_row), |g| (g == 9).then_some([11.0f32, 12.0]), |g| g == 9, [9], Some(listener), 4_000);
             assert!(t.voice(9).is_some(), "ord37: a player entering view mid-spin must sound");
             remote_spins = 3;
             t.reset(&mut sounds);

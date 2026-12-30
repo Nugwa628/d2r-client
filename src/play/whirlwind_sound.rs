@@ -14,9 +14,28 @@ pub(super) fn play_sent(
     delay: Option<cast_sounds::StartDelay>,
     anim_ctx: Option<cast_sounds::HeroAnimContext>,
 ) {
-    if skill != WHIRLWIND {
+    let has_spin_sound = installed_spin_sound(Some(skill)).is_some();
+    if !should_defer_to_spin_sound(skill, crate::casts::is_whirlwind_skill(skill), has_spin_sound) {
         cast_sounds::play(sounds, class, u32::from(skill), delay, anim_ctx);
     }
+}
+
+fn should_defer_to_spin_sound(_skill: u16, is_whirlwind: bool, has_spin_sound: bool) -> bool {
+    is_whirlwind && has_spin_sound
+}
+
+/// The skill's own `stsound`, else that of row 151 while row 151 is still the retail Whirlwind.
+/// An ownerless state-174 fallback (`skill == None`) only reads row 151 while it is still retail.
+fn spin_sound_row(table: &CastSounds, skill: Option<u16>, retail_151: bool) -> Option<&str> {
+    let start = |id: u16| table.row(u32::from(id)).and_then(|row| row.stsound.as_deref());
+    match skill {
+        Some(id) => start(id).or_else(|| (id != WHIRLWIND && retail_151).then(|| start(WHIRLWIND)).flatten()),
+        None => retail_151.then(|| start(WHIRLWIND)).flatten(),
+    }
+}
+
+fn installed_spin_sound(skill: Option<u16>) -> Option<&'static str> {
+    spin_sound_row(CastSounds::installed()?, skill, d2r_assets::skill_identity::retail(u32::from(WHIRLWIND)))
 }
 
 /// `barbarian_whirlwind_hd.flac` is a 3.286 s non-looping clip (`Loop 0`, `Fade Out 6`); when the server's
@@ -30,6 +49,8 @@ pub(super) struct WhirlwindSound {
     last_admitted_write: Option<u64>,
     /// State 174 can replace the clip (or retry a refused start) within the same admitted spin.
     owner: Option<Attempt>,
+    /// The last admitted skill; kept for retriggers until state 174 goes off.
+    active_skill: Option<u16>,
     voice: Option<(u64, u64)>,
     /// The owner reducer ended the admitted spin (`StoppedFollowing` / `StateRemoved` / `Retired`) while the
     /// server's state 174 may still be on for a few milliseconds. Until that state goes off or a new spin is admitted,
@@ -47,19 +68,16 @@ fn state_wants_start(voice_started_ms: Option<u64>, ended_by_owner: bool, now_ms
 }
 
 pub(super) trait SpinAudio {
-    fn start_spin(&mut self) -> Option<u64>;
+    fn start_spin(&mut self, skill: Option<u16>) -> Option<u64>;
     fn stop_spin(&mut self, voice: u64);
 }
 
 impl SpinAudio for ItemSounds {
-    fn start_spin(&mut self) -> Option<u64> {
+    fn start_spin(&mut self, skill: Option<u16>) -> Option<u64> {
         if !cast_sounds::on() {
             return None;
         }
-        let row = CastSounds::installed()
-            .and_then(|table| table.row(u32::from(WHIRLWIND)))
-            .and_then(|row| row.stsound.as_deref())?;
-        self.play_resolved_voice(row)
+        self.play_resolved_voice(installed_spin_sound(skill)?)
     }
 
     fn stop_spin(&mut self, voice: u64) {
@@ -79,6 +97,7 @@ impl WhirlwindSound {
                 }
                 self.last_admitted_write = Some(attempt.written_at);
                 self.owner = Some(attempt);
+                self.active_skill = Some(attempt.skill);
                 self.ended_by_owner = false;
                 self.restart_voice(now_ms, sounds);
             }
@@ -100,6 +119,7 @@ impl WhirlwindSound {
     pub(super) fn observe_state(&mut self, spinning: bool, now_ms: u64, sounds: &mut impl SpinAudio) {
         if !spinning {
             self.owner = None;
+            self.active_skill = None;
             self.stop_voice(sounds);
             self.ended_by_owner = false;
             return;
@@ -110,7 +130,7 @@ impl WhirlwindSound {
     }
 
     /// Stop any active Whirlwind voice on a confirmed server end (such as `0xA5 QueueSkillStop` for
-    /// skill 151 or hero death) even when the voice was started from state 174 without an admitted owner.
+    /// a Whirlwind skill or hero death) even when the voice was started from state 174 without an admitted owner.
     /// Latches against a stray restart while state 174 lingers briefly before `0xA9`.
     pub(super) fn observe_confirmed_stop(&mut self, sounds: &mut impl SpinAudio) {
         self.owner = None;
@@ -123,7 +143,7 @@ impl WhirlwindSound {
 
     fn restart_voice(&mut self, now_ms: u64, sounds: &mut impl SpinAudio) {
         self.stop_voice(sounds);
-        self.voice = sounds.start_spin().map(|id| (id, now_ms));
+        self.voice = sounds.start_spin(self.active_skill).map(|id| (id, now_ms));
     }
 
     fn stop_voice(&mut self, sounds: &mut impl SpinAudio) {
@@ -154,5 +174,56 @@ mod tests {
         // A live voice restarts only past the retrigger, owner end or not.
         assert!(!state_wants_start(Some(29_267), false, 29_749));
         assert!(state_wants_start(Some(1_000), false, 1_000 + WHIRLWIND_RETRIGGER_MS));
+    }
+
+    #[derive(Default)]
+    struct Started(Vec<Option<u16>>);
+
+    impl SpinAudio for Started {
+        fn start_spin(&mut self, skill: Option<u16>) -> Option<u64> {
+            self.0.push(skill);
+            Some(self.0.len() as u64)
+        }
+
+        fn stop_spin(&mut self, _voice: u64) {}
+    }
+
+    #[test]
+    fn the_admitted_skill_is_kept_for_retriggers_until_state_off() {
+        let scope = super::super::owner_whirlwind::OwnerScope { connection: 1, world: 1, player: 1, assignment: 1, placement: 1 };
+        let at = d2_gs::d2gs::Position { x: 1, y: 1 };
+        let attempt = Attempt { scope, skill: 724, written_at: 1, origin: at, aim: at };
+        let mut sound = WhirlwindSound::default();
+        let mut audio = Started::default();
+        sound.observe(Receipt { attempt, ordinal: 2, fact: Fact::Admitted }, 0, &mut audio);
+        sound.observe_state(true, WHIRLWIND_RETRIGGER_MS, &mut audio);
+        assert_eq!(audio.0, [Some(724), Some(724)]);
+        sound.observe_state(false, WHIRLWIND_RETRIGGER_MS + 1, &mut audio);
+        sound.observe_state(true, WHIRLWIND_RETRIGGER_MS + 2, &mut audio);
+        assert_eq!(audio.0, [Some(724), Some(724), None]);
+    }
+
+    fn table(retail_start: &str, custom_start: &str) -> CastSounds {
+        let skills = format!(
+            "skill\t*Id\tcharclass\tstsound\tstsoundclass\tstsounddelay\tstsuccessonly\n\
+             a\t151\t\t{retail_start}\t\t\t\nb\t724\t\t{custom_start}\t\t\t\n"
+        );
+        CastSounds::parse(skills.as_bytes(), b"Player Class\tCode\nAmazon\tama\n").unwrap()
+    }
+
+    #[test]
+    fn the_spin_sound_prefers_the_skill_row_and_cast_audio_stays_without_one() {
+        assert_eq!(spin_sound_row(&table("", "custom_spin"), Some(724), true), Some("custom_spin"));
+        assert_eq!(spin_sound_row(&table("retail_spin", ""), Some(724), true), Some("retail_spin"));
+        assert_eq!(spin_sound_row(&table("retail_spin", ""), Some(724), false), None);
+        // Ownerless state-174 fallback only reads row 151 while it is still the retail skill.
+        assert_eq!(spin_sound_row(&table("retail_spin", ""), None, true), Some("retail_spin"));
+        assert_eq!(spin_sound_row(&table("unrelated_spin", ""), None, false), None);
+        let silent = table("", "");
+        for skill in [WHIRLWIND, 724] {
+            let has_sound = spin_sound_row(&silent, Some(skill), true).is_some();
+            assert!(!should_defer_to_spin_sound(skill, true, has_sound));
+        }
+        assert!(should_defer_to_spin_sound(724, true, true));
     }
 }

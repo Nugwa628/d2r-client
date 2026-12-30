@@ -124,7 +124,12 @@ pub struct SkillFact {
 /// The no-target point form of 249 belongs to the named player. Visibility and
 /// active-state membership are checked together by the cast feed.
 pub fn armageddon_point(m: &d2_gs::d2gs_messages::s2c::QueueSkillEvent) -> Option<(u32, [f32; 2])> {
-    (m.unit_type == 0 && m.skill == 249 && m.target_id == u32::MAX && (m.x != 0 || m.y != 0))
+    armageddon_point_for(m, d2r_assets::skill_identity::retail(249))
+}
+
+/// [`armageddon_point`] with id 249's identity supplied: a reassigned id has no such form.
+pub fn armageddon_point_for(m: &d2_gs::d2gs_messages::s2c::QueueSkillEvent, is_retail: bool) -> Option<(u32, [f32; 2])> {
+    (is_retail && m.unit_type == 0 && m.skill == 249 && m.target_id == u32::MAX && (m.x != 0 || m.y != 0))
         .then_some((m.unit_id, [m.x as f32, m.y as f32]))
 }
 
@@ -147,12 +152,23 @@ fn skill_event_for_rules<'a>(
     other: impl Fn(u32) -> Option<Position>,
     native: bool,
 ) -> Option<SkillFact> {
-    if m.skill == 249 || m.unit_type != 0 {
+    skill_event_for_rules_with(m, unit, player, other, native, d2r_assets::skill_identity::retail)
+}
+
+fn skill_event_for_rules_with<'a>(
+    m: &d2_gs::d2gs_messages::s2c::QueueSkillEvent,
+    unit: impl Fn(ServerUnitId) -> Option<UnitFacts<'a>>,
+    player: (Option<u32>, Option<Position>),
+    other: impl Fn(u32) -> Option<Position>,
+    native: bool,
+    retail: impl Fn(u32) -> bool,
+) -> Option<SkillFact> {
+    if (m.skill == 249 && retail(249)) || m.unit_type != 0 {
         return None;
     }
     let caster = if player.0 == Some(m.unit_id) { None } else { Some((m.unit_id, sub(other(m.unit_id)?))) };
     let target = (m.target_id != u32::MAX).then_some(m.target_id);
-    if native && matches!(m.skill, 254 | 259 | 265 | 269 | 274 | 280) {
+    if native && matches!(m.skill, 254 | 259 | 265 | 269 | 274 | 280) && retail(u32::from(m.skill)) {
         // Martial Arts uses the coordinate fields for the release roll.
         // Never infer the remaining charges from this event, even on repeated kicks.
         if !(1..=3).contains(&m.param) || m.target_type != UNIT_MONSTER {
@@ -246,6 +262,28 @@ mod tests {
         ] {
             assert_eq!(armageddon_point(&invalid), None);
         }
+    }
+
+    #[test]
+    fn a_reassigned_249_keeps_its_skill_events() {
+        use d2_gs::d2gs_messages::s2c::QueueSkillEvent;
+        let m = QueueSkillEvent { skill: 249, unit_id: 6, target_id: u32::MAX, x: 21, y: 99, ..Default::default() };
+        assert_eq!(armageddon_point_for(&m, false), None);
+        assert_eq!(armageddon_point_for(&m, true), Some((6, [21., 99.])));
+        for native in [true, false] {
+            let event = |retail: fn(u32) -> bool| skill_event_for_rules_with(&m, |_| None, (Some(6), None), |_| None, native, retail);
+            assert_eq!(event(|id| id != 249), Some(SkillFact { skill: 249, param: 0, caster: None, target: None, at: Some([21., 99.]) }));
+            assert_eq!(event(|_| true), None);
+        }
+    }
+
+    #[test]
+    fn a_reassigned_martial_arts_id_skips_the_release_check() {
+        use d2_gs::d2gs_messages::s2c::QueueSkillEvent;
+        let m = QueueSkillEvent { skill: 280, param: 0, unit_id: 5, target_id: u32::MAX, x: 8, y: 9, ..Default::default() };
+        let event = |retail: fn(u32) -> bool| skill_event_for_rules_with(&m, |_| None, (Some(5), None), |_| None, true, retail);
+        assert_eq!(event(|id| id != 280), Some(SkillFact { skill: 280, param: 0, caster: None, target: None, at: Some([8., 9.]) }));
+        assert_eq!(event(|_| true), None);
     }
 
     #[test]

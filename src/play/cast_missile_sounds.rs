@@ -32,6 +32,7 @@ const SHATTER_UNIT_DEDUPE_MS: u64 = 1_000;
 const SHATTER_GLOBAL_DEDUPE_MS: u64 = 80;
 /// Confirmed Hurricane loop sound row (`skills.txt` `250` `prgsound`).
 pub const HURRICANE_LOOP_SOUND: &str = "druid_hurricane";
+const HURRICANE_STATE: usize = 144;
 
 pub fn on() -> bool {
     std::env::var(ENV).map_or(true, |v| v.trim() != "0")
@@ -49,6 +50,36 @@ pub(crate) fn owned_elsewhere(sound: &str) -> bool {
             | "barbarian_circle_1"
             | "druid_hurricane"
     )
+}
+
+/// Whether `states.txt` row `144` is still named `hurricane`; a repurposed row must not play the loop.
+pub(crate) fn states_txt_row_is_hurricane(bytes: &[u8]) -> bool {
+    let t = d2r_audio::tables::Tsv::parse(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
+    let row = if t.has("*ID") {
+        t.rows.iter().find(|r| t.get(r, "*ID").parse() == Ok(HURRICANE_STATE))
+    } else {
+        t.rows.get(HURRICANE_STATE)
+    };
+    row.is_some_and(|r| t.get(r, "state").eq_ignore_ascii_case("hurricane"))
+}
+
+fn hurricane_state_is_retail() -> bool {
+    use d2r_assets::item_catalog::CatalogFiles;
+    static RETAIL: OnceLock<bool> = OnceLock::new();
+    // Not cached until the game files are open, so an early call cannot pin the answer.
+    let Some(files) = d2r_assets::gamefiles::active() else {
+        return true;
+    };
+    *RETAIL.get_or_init(|| {
+        let path = crate::wire::state_cues::STATES_TXT;
+        match CatalogFiles::read(files, path) {
+            Ok(bytes) => states_txt_row_is_hurricane(&bytes),
+            Err(e) => {
+                eprintln!("cast missile sounds: assuming retail Hurricane state ({path}: {e})");
+                true
+            }
+        }
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,13 +208,17 @@ impl CastMissileSounds {
 
     /// Sync the confirmed Druid Hurricane (`state 144`) continuous loop (`skills.txt` `250` `prgsound = druid_hurricane`).
     pub fn sync_hurricane(&mut self, sounds: &mut ItemSounds, active: bool) {
+        self.sync_hurricane_for(sounds, active, hurricane_state_is_retail());
+    }
+
+    pub fn sync_hurricane_for(&mut self, sounds: &mut ItemSounds, active: bool, state_is_hurricane: bool) {
         if !on() {
             if let Some(voice) = self.hurricane_voice.take() {
                 sounds.stop_voice(voice);
             }
             return;
         }
-        match (active, self.hurricane_voice) {
+        match (active && state_is_hurricane, self.hurricane_voice) {
             (true, None) => {
                 self.hurricane_voice = sounds.play_loop(HURRICANE_LOOP_SOUND);
             }
@@ -482,6 +517,54 @@ icebreaksmall\timpact_shatter_1\t\n";
         assert_eq!(sounds.resolved_sounds().last().map(String::as_str), Some("druid_hurricane"));
         tracker.reset_act(&mut sounds);
         assert!(tracker.hurricane_voice.is_none());
+    }
+
+    fn states_txt(name_144: Option<&str>, id_column: bool, bom: bool) -> Vec<u8> {
+        let mut text = String::from(if bom { "\u{feff}" } else { "" });
+        text.push_str(if id_column { "state\t*ID\n" } else { "state\n" });
+        for id in 0..HURRICANE_STATE + usize::from(name_144.is_some()) {
+            let name = match name_144 {
+                Some(name) if id == HURRICANE_STATE => name.to_owned(),
+                _ => format!("state_{id}"),
+            };
+            text.push_str(&name);
+            if id_column {
+                text.push_str(&format!("\t{id}"));
+            }
+            text.push('\n');
+        }
+        text.into_bytes()
+    }
+
+    #[test]
+    fn states_txt_row_144_name_decides_hurricane() {
+        for id_column in [false, true] {
+            for bom in [false, true] {
+                let check = |name| states_txt_row_is_hurricane(&states_txt(name, id_column, bom));
+                assert!(check(Some("hurricane")));
+                assert!(check(Some(" Hurricane ")));
+                assert!(!check(Some("custom_buff")));
+                assert!(!check(None));
+            }
+        }
+    }
+
+    #[test]
+    fn repurposed_hurricane_state_never_loops_and_stops_an_active_voice() {
+        let mut tracker = CastMissileSounds::default();
+        let mut sounds = ItemSounds::silent("test");
+
+        tracker.sync_hurricane_for(&mut sounds, true, false);
+        assert!(tracker.hurricane_voice.is_none());
+        assert!(sounds.resolved_sounds().is_empty());
+
+        tracker.hurricane_voice = Some(7);
+        tracker.sync_hurricane_for(&mut sounds, true, false);
+        assert!(tracker.hurricane_voice.is_none());
+        assert!(sounds.resolved_sounds().is_empty());
+
+        tracker.sync_hurricane_for(&mut sounds, true, true);
+        assert_eq!(sounds.resolved_sounds(), [HURRICANE_LOOP_SOUND]);
     }
 
     #[test]

@@ -61,6 +61,7 @@ impl VoiceHost for ItemSounds {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Spin {
+    row: String,
     voice: Option<(u64, String, String)>,
     started_ms: u64,
     /// Confirmed state 174 was seen on the unit since this spin's voice started.
@@ -92,7 +93,7 @@ impl RemoteWhirlwind {
         let state_seen = self.spins.get(&guid).is_some_and(|s| s.state_seen && !s.ended_by_stop);
         self.stop(host, guid);
         let voice = host.start(row, emitter, listener);
-        self.spins.insert(guid, Spin { voice, started_ms: now_ms, state_seen, ended_by_stop: false });
+        self.spins.insert(guid, Spin { row: row.to_owned(), voice, started_ms: now_ms, state_seen, ended_by_stop: false });
     }
 
     /// A confirmed server stop (`0xA5 QueueSkillStop` for skill 151) of remote player `guid`:
@@ -115,7 +116,7 @@ impl RemoteWhirlwind {
     pub fn sync(
         &mut self,
         host: &mut impl VoiceHost,
-        row: &str,
+        default_row: Option<&str>,
         at: impl Fn(u32) -> Option<[f32; 2]>,
         spinning: impl Fn(u32) -> bool,
         spinners: impl IntoIterator<Item = u32>,
@@ -124,11 +125,12 @@ impl RemoteWhirlwind {
     ) {
         let Some(listener) = listener else { return };
         for guid in spinners {
-            if !self.spins.contains_key(&guid)
+            if let Some(row) = default_row
+                && !self.spins.contains_key(&guid)
                 && let Some(p) = at(guid)
             {
                 let voice = host.start(row, p, listener);
-                self.spins.insert(guid, Spin { voice, started_ms: now_ms, state_seen: true, ended_by_stop: false });
+                self.spins.insert(guid, Spin { row: row.to_owned(), voice, started_ms: now_ms, state_seen: true, ended_by_stop: false });
             }
         }
         let guids: Vec<u32> = self.spins.keys().copied().collect();
@@ -155,7 +157,7 @@ impl RemoteWhirlwind {
                 if let Some(v) = spin.voice.take() {
                     host.stop(v.0);
                 }
-                spin.voice = host.start(row, p, listener);
+                spin.voice = host.start(&spin.row, p, listener);
                 spin.started_ms = now_ms;
                 continue;
             }
@@ -197,17 +199,21 @@ mod tests {
         next: u64,
         live: Vec<u64>,
         started: Vec<(u64, [f32; 2])>,
+        rows: Vec<String>,
+        placed: Vec<(u64, [f32; 2])>,
         stopped: Vec<u64>,
     }
 
     impl VoiceHost for Fake {
-        fn start(&mut self, _row: &str, emitter: [f32; 2], _listener: [f32; 2]) -> Option<(u64, String, String)> {
+        fn start(&mut self, row: &str, emitter: [f32; 2], _listener: [f32; 2]) -> Option<(u64, String, String)> {
             self.next += 1;
             self.live.push(self.next);
             self.started.push((self.next, emitter));
+            self.rows.push(row.to_owned());
             Some((self.next, String::new(), String::new()))
         }
-        fn place(&mut self, voice: &(u64, String, String), _e: [f32; 2], _l: [f32; 2]) -> bool {
+        fn place(&mut self, voice: &(u64, String, String), e: [f32; 2], _l: [f32; 2]) -> bool {
+            self.placed.push((voice.0, e));
             self.live.contains(&voice.0)
         }
         fn stop(&mut self, voice: u64) {
@@ -227,13 +233,13 @@ mod tests {
         t.on_cast(&mut h, ROW, 7, [12.0, 10.0], [10.0, 10.0], 0);
         assert_eq!(t.voice(7), Some(1));
         // State arrives, holds past the retrigger: one clean restart, the old voice stopped first.
-        t.sync(&mut h, ROW, at, |_| true, [7], L, 100);
+        t.sync(&mut h, Some(ROW), at, |_| true, [7], L, 100);
         assert_eq!(t.voice(7), Some(1));
-        t.sync(&mut h, ROW, at, |_| true, [7], L, RETRIGGER_MS + 1);
+        t.sync(&mut h, Some(ROW), at, |_| true, [7], L, RETRIGGER_MS + 1);
         assert_eq!(h.stopped, vec![1]);
         assert_eq!(t.voice(7), Some(2));
         // State ends: the voice stops at once (no 3.3 s tail).
-        t.sync(&mut h, ROW, at, |_| false, [], L, RETRIGGER_MS + 400);
+        t.sync(&mut h, Some(ROW), at, |_| false, [], L, RETRIGGER_MS + 400);
         assert_eq!(h.stopped, vec![1, 2]);
         assert!(t.tracked().is_empty());
         assert!(h.live.is_empty(), "no remote Whirlwind voice may outlive its spin");
@@ -246,7 +252,7 @@ mod tests {
         t.on_cast(&mut h, ROW, 7, [12.0, 10.0], [10.0, 10.0], 0);
         t.on_cast(&mut h, ROW, 8, [14.0, 10.0], [10.0, 10.0], 0);
         // 0x0A removes player 7 (gone from the other-player list): only its voice stops.
-        t.sync(&mut h, ROW, |g| (g == 8).then_some([14.0, 10.0]), |_| true, [8], L, 50);
+        t.sync(&mut h, Some(ROW), |g| (g == 8).then_some([14.0, 10.0]), |_| true, [8], L, 50);
         assert_eq!(h.stopped, vec![1]);
         assert_eq!(t.tracked(), vec![8]);
         // Act load / world leave: everything stops.
@@ -261,8 +267,8 @@ mod tests {
         let mut t = RemoteWhirlwind::default();
         let at = |g: u32| (g == 9).then_some([20.0, 20.0]);
         // Entered view already spinning: one voice at its drawn point.
-        t.sync(&mut h, ROW, at, |_| true, [9], L, 0);
-        t.sync(&mut h, ROW, at, |_| true, [9], L, 40);
+        t.sync(&mut h, Some(ROW), at, |_| true, [9], L, 0);
+        t.sync(&mut h, Some(ROW), at, |_| true, [9], L, 40);
         assert_eq!(h.started, vec![(1, [20.0, 20.0])]);
         // A recast replaces the voice instead of stacking a second one.
         t.on_cast(&mut h, ROW, 9, [20.0, 20.0], [10.0, 10.0], 80);
@@ -276,10 +282,10 @@ mod tests {
         let mut t = RemoteWhirlwind::default();
         let at = |g: u32| (g == 7).then_some([12.0, 10.0]);
         t.on_cast(&mut h, ROW, 7, [12.0, 10.0], [10.0, 10.0], 0);
-        t.sync(&mut h, ROW, at, |_| false, [], L, 1_000);
+        t.sync(&mut h, Some(ROW), at, |_| false, [], L, 1_000);
         assert_eq!(t.voice(7), Some(1), "no state seen yet: the cast's clip keeps playing");
         h.live.clear(); // the clip ended by itself
-        t.sync(&mut h, ROW, at, |_| false, [], L, CLIP_MS + 10);
+        t.sync(&mut h, Some(ROW), at, |_| false, [], L, CLIP_MS + 10);
         assert!(t.tracked().is_empty());
         assert!(h.stopped.is_empty(), "no restart and no stop without a confirmed spin state");
     }
@@ -290,20 +296,37 @@ mod tests {
         let mut t = RemoteWhirlwind::default();
         let at = |g: u32| (g == 7).then_some([12.0, 10.0]);
         t.on_cast(&mut h, ROW, 7, [12.0, 10.0], [10.0, 10.0], 0);
-        t.sync(&mut h, ROW, at, |_| true, [7], L, 50);
+        t.sync(&mut h, Some(ROW), at, |_| true, [7], L, 50);
         assert_eq!(t.voice(7), Some(1));
         // Confirmed 0xA5 stop arrives before 0xA9 clears state 174.
         t.on_stop(&mut h, 7);
         assert_eq!(h.stopped, vec![1]);
         assert_eq!(t.voice(7), None);
         // Lingering state 174 must not start a fresh voice.
-        t.sync(&mut h, ROW, at, |_| true, [7], L, 51);
+        t.sync(&mut h, Some(ROW), at, |_| true, [7], L, 51);
         assert_eq!(t.voice(7), None);
         assert_eq!(h.started.len(), 1);
         // Once state 174 clears, a subsequent spin starts cleanly.
-        t.sync(&mut h, ROW, at, |_| false, [], L, 52);
+        t.sync(&mut h, Some(ROW), at, |_| false, [], L, 52);
         assert!(t.tracked().is_empty());
-        t.sync(&mut h, ROW, at, |_| true, [7], L, 100);
+        t.sync(&mut h, Some(ROW), at, |_| true, [7], L, 100);
         assert_eq!(t.voice(7), Some(2));
+    }
+
+    #[test]
+    fn remote_whirlwind_custom_row_lives_without_a_default_row() {
+        let mut h = Fake::default();
+        let mut t = RemoteWhirlwind::default();
+        t.on_cast(&mut h, "custom_spin", 7, [12.0, 10.0], [10.0, 10.0], 0);
+        t.sync(&mut h, None, |_| Some([13.0, 10.0]), |_| true, [7, 8], L, 100);
+        assert_eq!(h.placed, vec![(1, [13.0, 10.0])]);
+        assert_eq!(t.tracked(), vec![7], "no unseen spinner starts without a default row");
+        t.sync(&mut h, None, |_| Some([13.0, 10.0]), |_| true, [7], L, RETRIGGER_MS + 1);
+        assert_eq!(h.rows, ["custom_spin", "custom_spin"]);
+        assert_eq!(h.stopped, vec![1]);
+        t.sync(&mut h, None, |_| Some([13.0, 10.0]), |_| false, [], L, RETRIGGER_MS + 40);
+        assert_eq!(h.stopped, vec![1, 2]);
+        assert!(t.tracked().is_empty());
+        assert!(h.live.is_empty());
     }
 }

@@ -55,7 +55,7 @@ pub struct UseRow {
     pub lvlmana: i64,
     pub manashift: u8,
     pub startmana: i64,
-    /// Skills.txt `delay` or `localdelay` is present and non-zero.
+    /// Skills.txt `delay`, `localdelay` or `globaldelay` is present and non-zero.
     pub has_delay: bool,
 }
 
@@ -73,7 +73,7 @@ impl UseTable {
         let col = |name: &str| header.iter().position(|h| *h == name).ok_or_else(|| format!("skills.txt: no column {name}"));
         let id = col("*Id")?;
         let cols = [col("InGame")?, col("InTown")?, col("passive")?, col("aura")?, col("scroll")?, col("mana")?, col("lvlmana")?, col("manashift")?, col("startmana")?];
-        let delay_cols = [col("delay").ok(), col("localdelay").ok()];
+        let delay_cols = [col("delay").ok(), col("localdelay").ok(), col("globaldelay").ok()];
         let mut rows = HashMap::new();
         for (index, line) in lines.filter(|l| !l.trim().is_empty()).enumerate() {
             let cells: Vec<&str> = line.split('\t').map(str::trim).collect();
@@ -248,7 +248,7 @@ pub struct Rule<'a> {
     in_town: bool,
     view: Option<&'a SkillsView>,
     mana: Option<u32>,
-    weapon_skills: Option<crate::casts::WeaponSkillAvailability>,
+    weapon_skills: Option<&'a crate::casts::WeaponSkillAvailability>,
     /// Cooldown from the skill delay state or local timer.
     skill_delay: bool,
 }
@@ -265,7 +265,7 @@ impl<'a> Rule<'a> {
             return Self::default();
         }
         Self {
-            weapon_skills: snapshot.weapon_skills,
+            weapon_skills: snapshot.weapon_skills.as_ref(),
             skill_delay: snapshot.skill_delay_active,
             ..Self::with(table(), in_town_at(snapshot, drawn), snapshot.skills.as_deref(), snapshot.hud.mana)
         }
@@ -372,6 +372,25 @@ mod tests {
         assert!(rule.unusable(32, None), "Valkyrie must turn red during skill delay");
         assert!(rule.unusable(59, None), "Blizzard must turn red during skill delay");
         assert!(!rule.unusable(48, None), "Nova has no cooldown delay and stays white");
+    }
+
+    #[test]
+    fn equipment_restriction_tints_skill_ids_above_511_red() {
+        use crate::casts::{CastGuard, SkillCosts};
+        const HIGH: [u16; 5] = [512, 547, 724, 1110, 2048];
+        let mut tsv = String::from("skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\titypea1\n");
+        for id in 0..=2048u16 {
+            let itype = if HIGH.contains(&id) { "mele" } else { "" };
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t0\t{itype}\n"));
+        }
+        // An unconfirmed inventory blocks every skill with a weapon requirement.
+        let blocked = CastGuard::new(Some(SkillCosts::parse(&tsv).unwrap())).weapon_skills(&crate::live_items::LiveItems::new(None), true);
+        let mut rule = Rule::with(None, false, None, None);
+        rule.weapon_skills = Some(&blocked);
+        for id in HIGH {
+            assert!(rule.unusable(id, None), "skill {id} must tint red");
+        }
+        assert!(!rule.unusable(511, None) && !rule.unusable(513, None));
     }
 
     #[test]

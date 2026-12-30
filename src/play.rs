@@ -739,14 +739,93 @@ fn has_throwable_equipped(world: &ClientWorld) -> bool {
     })
 }
 
-/// Skills universally or item-granted selectable even on a newbie join (`world.skills.new_character()` with no `0x94`).
+/// Each class's selectable `charstats.txt` `Skill 1..10` innates, keyed by the class's data-row index.
+fn parse_charstats_innates(charstats_txt: &str, skills_txt: &str) -> std::collections::HashMap<u8, Vec<u16>> {
+    fn table(text: &str) -> (Vec<String>, impl Iterator<Item = Vec<&str>>) {
+        let mut lines = text.trim_start_matches('\u{feff}').lines();
+        let header = lines.next().unwrap_or("").split('\t').map(|h| h.trim().to_ascii_lowercase()).collect();
+        (header, lines.filter(|l| !l.trim().is_empty()).map(|l| l.split('\t').map(str::trim).collect()))
+    }
+    fn cell<'a>(header: &[String], row: &[&'a str], name: &str) -> &'a str {
+        header.iter().position(|h| h == name).and_then(|i| row.get(i)).copied().unwrap_or("")
+    }
+
+    let (header, rows) = table(skills_txt);
+    let mut by_name = std::collections::HashMap::new();
+    for row in rows {
+        let name = cell(&header, &row, "skill").to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let flag = |column| cell(&header, &row, column) == "1";
+        let selectable = flag("ingame") && !flag("scroll") && (flag("leftskill") || flag("rightskill"));
+        let id = cell(&header, &row, "*id").parse::<u16>().ok().filter(|_| selectable);
+        by_name.entry(name).or_insert(id);
+    }
+
+    let (header, rows) = table(charstats_txt);
+    rows.filter(|row| !cell(&header, row, "class").eq_ignore_ascii_case("Expansion"))
+        .zip(0u8..)
+        .map(|(row, class)| {
+            let mut skills = Vec::new();
+            for slot in 1..=10 {
+                let name = cell(&header, &row, &format!("skill {slot}")).to_ascii_lowercase();
+                if let Some(&Some(id)) = by_name.get(&name)
+                    && !skills.contains(&id)
+                {
+                    skills.push(id);
+                }
+            }
+            (class, skills)
+        })
+        .collect()
+}
+
+/// [`parse_charstats_innates`] of the installed tables, read once the game files are open.
+fn installed_charstats_innates() -> Option<&'static std::collections::HashMap<u8, Vec<u16>>> {
+    use d2r_assets::item_catalog::CatalogFiles;
+    static INNATES: std::sync::OnceLock<Option<std::collections::HashMap<u8, Vec<u16>>>> = std::sync::OnceLock::new();
+    let files = d2r_assets::gamefiles::active()?;
+    INNATES
+        .get_or_init(|| {
+            let read = |rel: &str| CatalogFiles::read(files, rel).map_err(|e| format!("{rel}: {e}"));
+            read("data/global/excel/charstats.txt")
+                .and_then(|charstats| Ok((charstats, read(crate::casts::SKILLS)?)))
+                .map(|(charstats, skills)| {
+                    parse_charstats_innates(&String::from_utf8_lossy(&charstats), &String::from_utf8_lossy(&skills))
+                })
+                .inspect_err(|e| eprintln!("skills: class innate skills unavailable: {e}"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Skills universally, class-innate or item-granted selectable even on a newbie join (`world.skills.new_character()` with no `0x94`).
 fn base_and_item_skills(world: &ClientWorld) -> Vec<u16> {
+    base_and_item_skills_with(world, installed_charstats_innates(), d2r_assets::skill_identity::retail)
+}
+
+fn base_and_item_skills_with(
+    world: &ClientWorld, innates: Option<&std::collections::HashMap<u8, Vec<u16>>>, retail: impl Fn(u32) -> bool,
+) -> Vec<u16> {
     if !new_char_fix_on() || !world.skills.list_received() {
         return Vec::new();
     }
     let mut out = vec![0u16]; // Universal Attack (0)
     if has_throwable_equipped(world) {
         out.push(2); // Universal Throw (2) when holding a throwing weapon
+    }
+    let owns_pet = || world.pets.entries().iter().any(|pet| Some(pet.owner) == world.player_id);
+    for &id in world.hud.class.and_then(|class| innates?.get(&class)).into_iter().flatten() {
+        let gated = match id {
+            0 | 2 => true,
+            3 => retail(3) && !owns_pet(), // Unsummon needs a pet.
+            4 => retail(4),                // Left Hand Throw is an engine utility.
+            _ => false,
+        };
+        if !gated && !out.contains(&id) {
+            out.push(id);
+        }
     }
     for (id, _) in crate::skill_ui_bonus::item_granted_skills(world) {
         if !out.contains(&id) {
@@ -803,11 +882,13 @@ fn request_missing_hands(
     }
     if world.hud.right_skill.is_none() && !restoring[1] && session.allows_hand(rules, 0, SkillSide::Right) {
         // Prefer the first non-passive item grant, then Throw, then Attack.
-        let mut available = base_and_item_skills(world);
-        available.retain(|&id| session.allows_hand(rules, id, SkillSide::Right) && own_grant_allowed(world, rules, session, id));
-        let right = available.iter().copied()
-            .find(|&id| id != 0 && id != 2 && !casts.is_passive(id))
-            .or_else(|| available.iter().copied().find(|&id| id == 2))
+        let allowed = |id| session.allows_hand(rules, id, SkillSide::Right) && own_grant_allowed(world, rules, session, id);
+        // Class innates stay selectable but never replace the default hand.
+        let right = crate::skill_ui_bonus::item_granted_skills(world)
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|&id| id != 0 && id != 2 && !casts.is_passive(id) && allowed(id))
+            .or_else(|| (base_and_item_skills(world).contains(&2) && allowed(2)).then_some(2))
             .unwrap_or(0);
         send(Command::SelectSkill { id: right, hand: SkillHand::Right, source: u32::MAX });
     }
@@ -1138,6 +1219,22 @@ pub(crate) fn cube_belt_polish_on() -> bool {
 /// `D2R_ITEM_UX_POLISH=0` disables.
 pub(crate) fn item_ux_polish_on() -> bool {
     std::env::var("D2R_ITEM_UX_POLISH").map_or(true, |v| v.trim() != "0")
+}
+
+fn holds_whirlwind(casts: &crate::casts::CastGuard, own_hand_skill: Option<u16>) -> bool {
+    own_hand_skill.is_some_and(|s| casts.is_whirlwind(s))
+}
+
+fn charge_param1(casts: &crate::casts::CastGuard, skill: u16) -> i64 {
+    casts.row(skill).or_else(|| crate::casts::active_skill_costs().and_then(|c| c.row(skill))).map_or(0, |r| r.param1)
+}
+
+fn is_retail_teleport(skill: u16) -> bool {
+    is_retail_teleport_with(skill, d2r_assets::skill_identity::retail(u32::from(skill)))
+}
+
+fn is_retail_teleport_with(skill: u16, is_retail: bool) -> bool {
+    skill == crate::casts::TELEPORT && is_retail
 }
 
 /// melee: an attack-rate skill's swing sound is gated for one classic frame only (`allow_cast_sound`).
@@ -4000,7 +4097,7 @@ impl Network {
                             // cycle for ANY non-repeat skill (Teleport, Inner Sight, Nova, Valkyrie, etc.); if the
                             // player keeps holding RMB, arm the continuous hold to fire right when the lock expires.
                             let skill_is_repeat = current_skill.is_some_and(|s| self.casts.repeat(s));
-                            let locked_until = if current_skill == Some(crate::casts::TELEPORT)
+                            let locked_until = if current_skill.is_some_and(is_retail_teleport)
                                 && press.hand == CastHand::Right
                                 && crate::casts::teleport_hold_on()
                                 && now < self.teleport_lock_until
@@ -4286,7 +4383,7 @@ impl Network {
         // Weapon-dependent missile ports (Attack 0, Multiple Shot 12, Strafe 26, Double Throw 140)
         // read confirmed hand weapons; melee: Throw 2 reads the held throwing potion (throw).
         #[cfg(feature = "world")]
-        if matches!(cast.skill, 0 | 2 | 12 | 26 | 140) {
+        if matches!(cast.skill, 0 | 2 | 12 | 140) || (cast.skill == 26 && d2r_assets::skill_identity::retail(26)) {
             let [right, left] = crate::casts::hand_weapon_codes(&self.world.items);
             d2r_render::classfx::double_throw::set_arms(right.as_deref(), left.as_deref());
         }
@@ -4389,7 +4486,7 @@ impl Network {
         }
         // Pass the typed target so Enchant swirls appear on the selected mercenary or ally.
         #[cfg(feature = "world")]
-        if planned.skill == 52 {
+        if planned.skill == 52 && d2r_assets::skill_identity::retail(52) {
             let target = match planned.command.target {
                 d2_gs::skill_casts::CastTarget::Unit { unit_type, unit_id } => Some((unit_type as u8, unit_id)),
                 d2_gs::skill_casts::CastTarget::Point { .. } => None,
@@ -4409,7 +4506,11 @@ impl Network {
     /// movement lane (`MovementLane::leap`) and the landing point (subtiles) the presented cast faces and times.
     fn leap_written(&mut self, planned: &crate::casts::PlannedCast, now: u64) -> LeapDraw {
         use crate::casts::{leap_lift_ms, LEAP, LEAP_ATTACK};
-        if !matches!(planned.skill, LEAP | LEAP_ATTACK) || self.world.hud.class != Some(4) || !leap_on() {
+        if !matches!(planned.skill, LEAP | LEAP_ATTACK)
+            || !d2r_assets::skill_identity::retail(u32::from(planned.skill))
+            || self.world.hud.class != Some(4)
+            || !leap_on()
+        {
             return LeapDraw::Cast;
         }
         let Some(server) = self.world.position else { return LeapDraw::Cast };
@@ -4530,16 +4631,18 @@ impl Network {
         self.movement.units.set(units, now);
     }
 
-    /// A point Charge (107) or Whirlwind (151) is written at the point the server's path from the drawn
+    /// A point Charge or Whirlwind (by its skills.txt functions) is written at the point the server's path from the drawn
     /// hero ends at (`MovementLane::skill_aim`, HOST POLICY, `D2R_SKILL_AIM=0` off). A held repeat during a
     /// drawn travel keeps its aim.
     fn skill_aim(&mut self, mut planned: crate::casts::PlannedCast, now: u64) -> crate::casts::PlannedCast {
         use d2_gs::skill_casts::CastTarget;
-        if let (107 | 151, CastTarget::Point { x, y }) = (planned.skill, planned.command.target)
+        let is_whirlwind = self.casts.is_whirlwind(planned.skill);
+        if (is_whirlwind || self.casts.is_charge(planned.skill))
+            && let CastTarget::Point { x, y } = planned.command.target
             && (!self.movement.spinning() || self.movement.travel_drawn_out(now))
         {
             let aim = d2_gs::d2gs::Position { x, y };
-            let end = self.movement.skill_aim(planned.skill == 151, aim, self.world.player_id, self.world.position, now);
+            let end = self.movement.skill_aim(is_whirlwind, aim, self.world.player_id, self.world.position, now);
             if end != aim {
                 eprintln!("casts: skill {} aim ({x}, {y}) written at its path end ({}, {})", planned.skill, end.x, end.y);
                 planned.command.target = CastTarget::Point { x: end.x, y: end.y };
@@ -4616,7 +4719,7 @@ impl Network {
     /// (`spin`) draws the hero's travel through the movement lane; a held repeat during a drawn spin keeps it.
     fn whirlwind_travel(&mut self, planned: &crate::casts::PlannedCast, spin: bool, now: u64) {
         use d2_gs::skill_casts::{CastRepeat, CastTarget};
-        if planned.skill != 151 || !movement::whirlwind_travel_on() {
+        if !self.casts.is_whirlwind(planned.skill) || !movement::whirlwind_travel_on() {
             return;
         }
         // Share the spin owner's aim. In melee reach, attack in place. Otherwise travel to the monster.
@@ -4676,7 +4779,7 @@ impl Network {
         use d2_gs::skill_casts::CastTarget;
         // A Charge written after the drawn travel ran out is drawn too; the server runs it whether or
         // not its last point of the travel before has arrived (`MovementLane::travel_drawn_out`).
-        if planned.skill != 107 || !movement::charge_travel_on() || (self.movement.spinning() && !self.movement.travel_drawn_out(now)) {
+        if !self.casts.is_charge(planned.skill) || !movement::charge_travel_on() || (self.movement.spinning() && !self.movement.travel_drawn_out(now)) {
             return;
         }
         let (Some(class), Some(origin)) = (self.world.hud.class, self.world.position) else { return };
@@ -4698,7 +4801,7 @@ impl Network {
         let units: Vec<[f32; 2]> = self.world.monsters.units().filter(|m| !routed && m.alive() && Some(m.id.0) != hireling)
             .map(|m| [f32::from(m.position.x), f32::from(m.position.y)]).chain(unit.then_some(to)).collect();
         let stop = movement::charge_stop(from, to, &units);
-        let param1 = crate::casts::active_skill_costs().and_then(|c| c.row(107)).map_or(0, |r| r.param1);
+        let param1 = charge_param1(&self.casts, planned.skill);
         match self.movement.charge(stop, class, param1, 100, self.world.player_id, Some(origin), now) {
             Ok(()) => {
                 eprintln!("casts: charge travel from ({}, {}) to ({}, {}) (aim {to:?}, param1 {param1})", origin.x, origin.y, stop.x, stop.y);
@@ -5138,7 +5241,7 @@ impl Network {
             self.casts.plan(&facts, hand, aim, stand)
         };
         #[cfg(feature = "world")]
-        let fitted = (self.world.hud.own_hand_ids()[usize::from(hand == d2_gs::skill_casts::CastHand::Right)] == Some(151))
+        let fitted = holds_whirlwind(&self.casts, self.world.hud.own_hand_ids()[usize::from(hand == d2_gs::skill_casts::CastHand::Right)])
             .then(|| self.cast_feed.as_ref()?.fitted_at_press()).flatten();
         match planned.and_then(|cast| self.check_cast_equipment(cast)) {
             // With the melee approach on, a right-button Bash takes the gate of the next arm (drawn hero,
@@ -5183,16 +5286,16 @@ impl Network {
                         LeapDraw::Cast => {}
                     }
                     cast.held_fire_bolt = hold.is_some_and(|(_, repeat)| repeat == CastRepeat::Held)
-                        || (planned.skill == crate::casts::TELEPORT && crate::casts::teleport_hold_on());
+                        || (is_retail_teleport(planned.skill) && crate::casts::teleport_hold_on());
                     let family = active_weapon_family(&self.world.items, self.world.hud.class);
                     let ias = self.player_ias();
-                    if planned.skill == crate::casts::TELEPORT && crate::casts::teleport_hold_on()
+                    if is_retail_teleport(planned.skill) && crate::casts::teleport_hold_on()
                         && let Some(cycle_ms) = pointer_hold_cycle_ms(crate::casts::PointerHoldKind::RightTeleport, self.world.hud.class, family, cast.faster_cast_rate, ias)
                     {
                         self.teleport_lock_until = sent_at.saturating_add(cycle_ms);
                     }
                     if crate::casts::all_skills_hold_on() && !self.casts.repeat(planned.skill) {
-                        let lock_exact = (planned.skill == crate::casts::TELEPORT
+                        let lock_exact = (is_retail_teleport(planned.skill)
                             && crate::casts::teleport_fcr_exact_on())
                             || !crate::casts::all_caster_fcr_cadence_on();
                         if let Some(cycle_ms) = cast_cycle_ms(planned.skill, self.world.hud.class, family, cast.faster_cast_rate, ias, lock_exact) {
@@ -5265,7 +5368,7 @@ impl Network {
             charged_hand,
         };
         #[cfg(feature = "world")]
-        let fitted = (self.world.hud.own_hand_ids()[usize::from(hand == d2_gs::skill_casts::CastHand::Right)] == Some(151))
+        let fitted = holds_whirlwind(&self.casts, self.world.hud.own_hand_ids()[usize::from(hand == d2_gs::skill_casts::CastHand::Right)])
             .then(|| self.cast_feed.as_ref()?.fitted_at_press()).flatten();
         match self.casts.plan_held(&facts, hand, aim, stand, busy, now) {
             HeldPlan::Wait => {}
@@ -5825,11 +5928,15 @@ impl Network {
         let confirmed = remote.map(|u| [f32::from(u.confirmed.x), f32::from(u.confirmed.y)]);
         let drawn = remote.map(|u| u.at(self.now_ms() as f64));
         let listener = self.world.position.map(|p| [f32::from(p.x), f32::from(p.y)]);
-        let ww_row = (skill == remote_whirlwind::WHIRLWIND_SKILL && remote_whirlwind::on())
-            .then(|| crate::cast_sounds::CastSounds::installed()
-                .and_then(|t| t.row(skill))
-                .and_then(|r| r.stsound.clone()))
-            .flatten();
+        let whirlwind = remote_whirlwind::on() && u16::try_from(skill).is_ok_and(|s| self.casts.is_whirlwind(s));
+        let start_row = |id| crate::cast_sounds::CastSounds::installed().and_then(|t| t.row(id)).and_then(|r| r.stsound.clone());
+        let own_row = whirlwind.then(|| start_row(skill)).flatten();
+        // A Whirlwind row without its own `stsound` still loops the retail spin voice.
+        let ww_row = own_row.clone().or_else(|| {
+            (whirlwind && d2r_assets::skill_identity::retail(remote_whirlwind::WHIRLWIND_SKILL))
+                .then(|| start_row(remote_whirlwind::WHIRLWIND_SKILL))
+                .flatten()
+        });
         crate::cast_sounds::play_other_cast_filtered(
             &mut self.sounds,
             &self.world.items,
@@ -5838,7 +5945,7 @@ impl Network {
             skill,
             confirmed,
             listener,
-            |row| ww_row.as_deref().is_none_or(|ww| !row.eq_ignore_ascii_case(ww)),
+            |row| own_row.as_deref().is_none_or(|ww| !row.eq_ignore_ascii_case(ww)),
         );
         if let (Some(row), Some(at), Some(l)) = (ww_row.as_deref(), drawn, self.sound_listener())
             && crate::cast_sounds::on()
@@ -5854,12 +5961,10 @@ impl Network {
             self.remote_whirlwind.reset(&mut self.sounds);
             return;
         }
-        let Some(row) = crate::cast_sounds::CastSounds::installed()
-            .and_then(|t| t.row(remote_whirlwind::WHIRLWIND_SKILL))
-            .and_then(|r| r.stsound.clone())
-        else {
-            return;
-        };
+        // Tracked spins keep their own row; only unseen spinners need the retail one.
+        let default_row = d2r_assets::skill_identity::retail(remote_whirlwind::WHIRLWIND_SKILL)
+            .then(|| crate::cast_sounds::CastSounds::installed().and_then(|t| t.row(remote_whirlwind::WHIRLWIND_SKILL)).and_then(|r| r.stsound.clone()))
+            .flatten();
         let now = self.now_ms();
         let listener = self.sound_listener();
         let own = self.world.player_id;
@@ -5882,7 +5987,7 @@ impl Network {
                 .filter(|u| Some(g) != own && u.life == movement::others::OtherLife::Alive)
                 .map(|u| u.at(now as f64))
         };
-        self.remote_whirlwind.sync(&mut self.sounds, &row, at, spinning, spinners, listener, now);
+        self.remote_whirlwind.sync(&mut self.sounds, default_row.as_deref(), at, spinning, spinners, listener, now);
     }
 
     fn sound_listener(&self) -> Option<[f32; 2]> {
@@ -6336,7 +6441,7 @@ impl Network {
             }
             Some(crate::gate_block::Escape::Escape { nth }) => {
                 let cap = crate::gate_block::ESCAPE_CAP;
-                let teleport = self.world.hud.right_skill == Some(crate::casts::TELEPORT) && self.world.in_town() == Some(false);
+                let teleport = self.world.hud.right_skill.is_some_and(is_retail_teleport) && self.world.in_town() == Some(false);
                 if teleport {
                     let hop = crate::cast_script::teleport_route_hop(feed, here, dest)
                         .unwrap_or_else(|| crate::gate_block::clip_hop(here, (x, y), crate::cast_script::TP_ROUTE_REACH));
@@ -8954,7 +9059,7 @@ impl Network {
         if let WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::QueueSkillStop(stop)) = event
             && stop.unit_type == 0
             && Some(stop.unit_id) != self.world.player_id
-            && u32::from(stop.skill) == remote_whirlwind::WHIRLWIND_SKILL
+            && self.casts.is_whirlwind(stop.skill)
         {
             self.remote_whirlwind.on_stop(&mut self.sounds, stop.unit_id);
         }
@@ -9089,12 +9194,14 @@ impl Network {
                 self.remote_cast_sound(*unit_id, *skill);
             }
             WorldEvent::Cast(d2_gs::skill_casts::CastPacket::OnUnit { queued: false, unit_type: 0, unit_id, skill, .. })
-                if Some(*unit_id) == self.world.player_id && matches!(*skill, 13 | 18 | 29) =>
+                if Some(*unit_id) == self.world.player_id && matches!(*skill, 13 | 18 | 29)
+                    && d2r_assets::skill_identity::retail(u32::from(*skill)) =>
             {
                 crate::cast_sounds::play(&mut self.sounds, self.world.hud.class, u32::from(*skill), None, None);
             }
             WorldEvent::Cast(d2_gs::skill_casts::CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, .. })
-                if Some(*unit_id) == self.world.player_id && matches!(*skill, 13 | 18 | 29) =>
+                if Some(*unit_id) == self.world.player_id && matches!(*skill, 13 | 18 | 29)
+                    && d2r_assets::skill_identity::retail(*skill) =>
             {
                 crate::cast_sounds::play(&mut self.sounds, self.world.hud.class, *skill, None, None);
             }
@@ -10796,7 +10903,7 @@ impl PlayNetwork {
                     (resistance_totals, stat_totals.clone(), defense_total, vital_maxima, vital_max_stamina_q8, attack_ratings, attack_damages),
                     (hud.clone(), fury_form.as_ref().map(|form| form.ordinal), requirement_totals),
                     (world.items.revision(), confirmed_cursor, net.inventory.targeting(), net.inventory.targeting_cursor(), player_states.clone()), // + states + R51 targeting key
-                    (weapon_set, weapon_skills),
+                    (weapon_set, weapon_skills.clone()),
                     (max_gold_drop, stat_point_offers),
                     skills.clone(),
                     (stash_publication_key(stash.as_ref(), shared_negotiated, shared_bank.as_deref()),
@@ -11903,6 +12010,28 @@ mod melee_hold_tests {
         fn contains(&self, rel: &str) -> bool {
             self.1.contains(rel)
         }
+    }
+
+    #[test]
+    fn whirlwind_and_charge_follow_the_skill_row_not_the_retail_id() {
+        let mut tsv = String::from("skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tsrvdofunc\tParam1\n");
+        for id in 0..=401u16 {
+            let (df, param1) = match id { 107 => (19, 5), WHIRLWIND => (27, 0), 400 => (76, 0), 401 => (67, 33), _ => (0, 0) };
+            tsv.push_str(&format!("s{id}\t{id}\t1\t0\t8\t0\t0\t0\t0\t{df}\t{param1}\n"));
+        }
+        let casts = crate::casts::CastGuard::new(Some(SkillCosts::parse(&tsv).unwrap()));
+        assert!(casts.is_whirlwind(400) && !casts.is_whirlwind(WHIRLWIND));
+        assert!(holds_whirlwind(&casts, Some(400)));
+        assert!(!holds_whirlwind(&casts, Some(WHIRLWIND)) && !holds_whirlwind(&casts, None));
+        assert!(casts.is_charge(401) && !casts.is_charge(CHARGE));
+        assert_eq!(charge_param1(&casts, 401), 33);
+    }
+
+    #[test]
+    fn teleport_handling_needs_the_retail_skill() {
+        assert!(is_retail_teleport_with(TELEPORT, true));
+        assert!(!is_retail_teleport_with(TELEPORT, false));
+        assert!(!is_retail_teleport_with(CHARGE, true));
     }
 
     fn skill_costs() -> SkillCosts {

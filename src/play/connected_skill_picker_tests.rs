@@ -445,6 +445,90 @@ fn a_restored_hand_keeps_the_load_fallback_off_items() {
     }
 }
 
+const CLASSES: [&str; 8] = ["Amazon", "Sorceress", "Necromancer", "Paladin", "Barbarian", "Druid", "Assassin", "Warlock"];
+
+fn synthetic_innates() -> std::collections::HashMap<u8, Vec<u16>> {
+    // (name, id, InGame, scroll, leftskill, rightskill)
+    let mut skills = String::from("skill\t*Id\tInGame\tscroll\tleftskill\trightskill\tTargetPet\n");
+    for (name, id, in_game, scroll, left, right, pet) in [
+        ("Attack", 0, 1, 0, 1, 1, 0),
+        ("Kick", 1, 1, 0, 0, 0, 0),
+        ("Throw", 2, 1, 0, 1, 1, 0),
+        ("Unsummon", 3, 1, 0, 1, 1, 1),
+        ("Left Hand Throw", 4, 1, 0, 1, 0, 0),
+        ("Left Hand Swing", 5, 1, 0, 0, 0, 0),
+        ("Scroll of Townportal", 219, 1, 1, 1, 1, 0),
+        ("Unfinished", 6, 0, 0, 1, 1, 0),
+        ("Pet Order", 700, 1, 0, 1, 1, 1),
+        ("High Id", 1200, 1, 0, 1, 1, 0),
+        ("Right Only", 701, 1, 0, 0, 1, 0),
+        ("High Id", 999, 1, 0, 1, 1, 0),
+    ] {
+        skills += &format!("{name}\t{id}\t{in_game}\t{scroll}\t{left}\t{right}\t{pet}\n");
+    }
+    let mut charstats = String::from("Class\tStartSkill\t");
+    charstats += &(1..=10).map(|n| format!("Skill {n}")).collect::<Vec<_>>().join("\t");
+    charstats.push('\n');
+    for (class, name) in CLASSES.iter().enumerate() {
+        // Each class gets its own marker skill in the tenth slot.
+        skills += &format!("{name} Art\t{}\t1\t0\t1\t1\t0\n", 800 + class);
+        if *name == "Druid" {
+            charstats += "Expansion\r\n\r\n";
+        }
+        charstats += &format!(
+            "{name}\tRight Only\tAttack\tThrow\tKick\tScroll of Townportal\tleft hand swing\tUnsummon\t Pet Order \tHigh Id\tLeft Hand Throw\t{name} Art\r\n"
+        );
+    }
+    charstats = charstats.replace("Amazon\tRight Only\tAttack", "Amazon\tRight Only\tUnfinished");
+    parse_charstats_innates(&charstats, &skills)
+}
+
+#[test]
+fn charstats_innates_keep_selectable_skills_under_their_class_row() {
+    let innates = synthetic_innates();
+    assert_eq!(innates.len(), CLASSES.len());
+    for class in 0..8u8 {
+        let attack: &[u16] = if class == 0 { &[] } else { &[0] };
+        let expected = [attack, &[2, 3, 700, 1200, 4, 800 + u16::from(class)]].concat();
+        assert_eq!(innates[&class], expected, "{}", CLASSES[usize::from(class)]);
+    }
+}
+
+#[test]
+fn a_newbie_of_every_class_gets_its_innates_and_utilities_stay_gated() {
+    let innates = synthetic_innates();
+    let casts = CastGuard::new(None);
+    for (class, name) in (0u8..).zip(CLASSES) {
+        let mut world = join(name, class);
+        assert!(base_and_item_skills_with(&world, Some(&innates), |_| true).is_empty(), "no skill list before LoadComplete");
+        load(&mut world, &casts);
+        assert!(world.skills.new_character());
+        let art = 800 + u16::from(class);
+        assert_eq!(base_and_item_skills_with(&world, Some(&innates), |_| true), [0, 700, 1200, art], "{name}");
+        assert_eq!(base_and_item_skills_with(&world, None, |_| true), [0]);
+        // Repurposed ids are ordinary class skills.
+        assert_eq!(base_and_item_skills_with(&world, Some(&innates), |_| false), [0, 3, 700, 1200, 4, art]);
+
+        let pet = |owner| d2_gs::hirelings::PetPacket::Update { added: true, pet_type: 1, monster_class: 1, owner, pet: 50 };
+        world.pets.apply(&pet(OTHER));
+        assert_eq!(base_and_item_skills_with(&world, Some(&innates), |_| true), [0, 700, 1200, art]);
+        world.pets.apply(&pet(HERO));
+        assert_eq!(base_and_item_skills_with(&world, Some(&innates), |_| true), [0, 3, 700, 1200, art]);
+    }
+}
+
+#[test]
+#[ignore = "requires installed game files and classic 1.14d item stat widths"]
+fn throw_joins_the_innates_only_with_a_throwable_equipped() {
+    d2r_assets::gamefiles::require();
+    let innates = synthetic_innates();
+    let mut world = join("Amber", 0);
+    load(&mut world, &CastGuard::new(None));
+    assert!(!base_and_item_skills_with(&world, Some(&innates), |_| true).contains(&2));
+    starter_item(&mut world, HERO, false, ItemAction::Equip, BodyLoc::RightArm);
+    assert_eq!(base_and_item_skills_with(&world, Some(&innates), |_| true), [0, 2, 700, 1200, 800]);
+}
+
 #[test]
 #[ignore = "requires installed game files and classic 1.14d item stat widths"]
 fn new_character_default_hands_wait_for_confirmation() {

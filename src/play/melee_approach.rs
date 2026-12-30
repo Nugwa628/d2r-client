@@ -45,7 +45,7 @@ use d2_gs::d2gs::Position;
 use d2_gs::monsters::{Aim, ServerUnitId, mode};
 use d2_gs::skill_casts::{CastHand, CastRepeat, CastTarget};
 
-use crate::casts::{CastAim, PlannedCast, SKILLS, UNIT_MONSTER};
+use crate::casts::{CastAim, CastGuard, PlannedCast, SKILLS, UNIT_MONSTER};
 use crate::presentation::Action;
 use crate::world_feed::WorldIdentity;
 
@@ -1051,11 +1051,9 @@ impl Network {
         self.melee.pending = Some(Pending { walked: None, tick_ms: 0, refused: w.p.refused + 1, ..w.p });
     }
 
-    /// A skill command was written. A drawn walk ends where the hero is drawn
-    /// (`MovementLane::cast_stops_walk`); Charge (107), Leap (132), Leap Attack (143) and Whirlwind (151) draw
-    /// their own travel.
+    /// A skill command was written. A drawn walk ends where the hero is drawn, unless the skill draws its own travel.
     pub(super) fn cast_written(&mut self, planned: &PlannedCast, now: u64) {
-        if !matches!(planned.skill, 107 | 132 | 143 | 151) {
+        if !skips_cast_stops_walk(&self.casts, planned.skill, d2r_assets::skill_identity::retail) {
             self.movement.cast_stops_walk(now);
         }
         // a melee skill at a monster: its start is watched (module note "the refused swing")
@@ -1068,6 +1066,11 @@ impl Network {
             Some(Written { p, at_ms: now, stop, server: self.movement.confirmed_after(0), after: None })
         });
     }
+}
+
+/// Whirlwind and Charge by their row functions; Leap (132) and Leap Attack (143) only as the retail skills.
+fn skips_cast_stops_walk(casts: &CastGuard, skill: u16, retail: impl Fn(u32) -> bool) -> bool {
+    casts.is_whirlwind(skill) || casts.is_charge(skill) || (matches!(skill, 132 | 143) && retail(u32::from(skill)))
 }
 
 fn measure_text(m: &Measure) -> String {
@@ -1102,6 +1105,41 @@ mod tests {
         // Attack is melee unless a bow or crossbow is drawn.
         assert_eq!((weapon_class(Range::Both, false), weapon_class(Range::Both, true)), (1, 2));
         assert_eq!((weapon_class(Range::HandToHand, true), weapon_class(Range::Ranged, false), weapon_class(Range::None, false), weapon_class(Range::Location, false)), (1, 2, 0, 4));
+    }
+
+    fn travel_guard(rows: &[(u16, u16)]) -> CastGuard {
+        let mut t = String::from("skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tsrvdofunc\n");
+        for id in 0..=724u16 {
+            let func = rows.iter().find(|r| r.0 == id).map_or(0, |r| r.1);
+            t.push_str(&format!("s{id}\t{id}\t1\t0\t0\t0\t0\t0\t0\t{func}\n"));
+        }
+        CastGuard::new(Some(crate::casts::SkillCosts::parse(&t).unwrap()))
+    }
+
+    #[test]
+    fn custom_whirlwind_and_charge_rows_draw_their_own_travel() {
+        let casts = travel_guard(&[(177, 67), (724, 76)]);
+        assert!(skips_cast_stops_walk(&casts, 724, |_| false));
+        assert!(skips_cast_stops_walk(&casts, 177, |_| false));
+        assert!(!skips_cast_stops_walk(&casts, 1, |_| true));
+    }
+
+    #[test]
+    fn repurposed_leap_ids_stop_the_walk() {
+        let casts = travel_guard(&[]);
+        for skill in [107, 132, 143, 151] {
+            assert!(!skips_cast_stops_walk(&casts, skill, |_| false), "{skill}");
+        }
+    }
+
+    #[test]
+    fn the_retail_travel_skills_still_draw_their_own_travel() {
+        let tabled = travel_guard(&[(107, 67), (132, 77), (143, 78), (151, 76)]);
+        for casts in [tabled, CastGuard::new(None)] {
+            for skill in [107, 132, 143, 151] {
+                assert!(skips_cast_stops_walk(&casts, skill, |_| true), "{skill}");
+            }
+        }
     }
 
     /// A blocked line prevents a swing unless the hero touches the target.

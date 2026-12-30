@@ -24,7 +24,7 @@ impl Audio {
 }
 
 impl SpinAudio for Audio {
-    fn start_spin(&mut self) -> Option<u64> {
+    fn start_spin(&mut self, _skill: Option<u16>) -> Option<u64> {
         self.mixer.start(
             Source::Clip(self.clip.clone()),
             VoiceSpec {
@@ -50,7 +50,7 @@ fn receipts(write: u64) -> (Receipt, Receipt) {
     let scope = OwnerScope { connection: 1, world: 1, player: 1, assignment: 1, placement: 1 };
     let mut owner = OwnerWhirlwind::default();
     assert_eq!(owner.bind(write - 1, Some(scope)), None);
-    let cast = WrittenCast::PointWhirlwind { origin: Position { x: 10, y: 10 }, aim: Position { x: 30, y: 10 } };
+    let cast = WrittenCast::PointWhirlwind { skill: 151, origin: Position { x: 10, y: 10 }, aim: Position { x: 30, y: 10 } };
     assert_eq!(owner.written(scope, write, cast), None);
     let width = |stat: u16| {
         let bits = match stat {

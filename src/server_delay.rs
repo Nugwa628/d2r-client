@@ -10,7 +10,7 @@
 //! frames, 6 s; Hydra 62: 40; Werewolf 223 / Werebear 228 / Dragon Flight 275: 25). The 1.14d values are the
 //! `delay` cells of d2-compat's `LATER_BUILD.balance.gameplay` `skills` rules (the pinned d2-proto revision): its
 //! classic profile restores an empty `delay` column and sets those cells, so every other skill has no 1.14d delay.
-//! In classic mode `D2R_SERVER_DELAY=0` restores the installed columns. Native D2R skips the overlay.
+//! In classic mode `D2R_SERVER_DELAY=0` restores the installed columns. Native D2R and an overlaid skills.txt skip this.
 
 use std::collections::HashMap;
 
@@ -143,12 +143,12 @@ pub fn local_delay_holds(now: u64, until: u64, confirm_by: u64, server_seen: boo
 
 /// The installed table's 1.14d delays, once per process (None before the game files are open, or on a read error).
 pub fn installed(read: impl Fn(&str) -> Result<Vec<u8>, String>) -> Option<&'static ServerDelays> {
-    installed_for(crate::ruleset::d2r(), read)
+    installed_for(crate::ruleset::d2r(), d2r_assets::gamefiles::is_overlay(crate::casts::SKILLS), read)
 }
 
-fn installed_for(d2r: bool, read: impl Fn(&str) -> Result<Vec<u8>, String>) -> Option<&'static ServerDelays> {
-    // Both the cast guard and the HUD have already read the installed skill rows.
-    if d2r {
+fn installed_for(d2r: bool, skills_overlaid: bool, read: impl Fn(&str) -> Result<Vec<u8>, String>) -> Option<&'static ServerDelays> {
+    // Native D2R and an overlaid table keep their own delay columns, which the callers have already read.
+    if d2r || skills_overlaid {
         return None;
     }
     static DELAYS: std::sync::OnceLock<Option<ServerDelays>> = std::sync::OnceLock::new();
@@ -183,7 +183,32 @@ mod tests {
 
     #[test]
     fn native_skill_delays_skip_classic_loader() {
-        assert!(installed_for(true, |_| panic!("unexpected read of classic overlay")).is_none());
+        assert!(installed_for(true, false, |_| panic!("unexpected read of classic overlay")).is_none());
+    }
+
+    #[test]
+    fn overlaid_skills_table_skips_classic_delay_overlay() {
+        use crate::casts::SkillCosts;
+        use crate::ui::skill_use::UseTable;
+
+        assert!(installed_for(false, true, |_| panic!("unexpected read of classic overlay")).is_none());
+        let mut tsv = String::from(
+            "skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tInTown\tInGame\taura\tscroll\tstartmana\tlocaldelay\tglobaldelay\n",
+        );
+        let cells = [("40", ""), ("max((200-(ulvl*4)),0)", ""), ("par5", ""), ("", "25"), ("", "")];
+        for (id, (local, global)) in cells.iter().enumerate() {
+            tsv.push_str(&format!("synthetic{id}\t{id}\t0\t0\t8\t0\t0\t0\t0\t0\t1\t0\t0\t0\t{local}\t{global}\n"));
+        }
+        let guard = SkillCosts::parse(&tsv).unwrap();
+        let hud = UseTable::parse(&tsv).unwrap();
+        let ids = [0u16, 1, 2, 3, 4];
+        assert_eq!(ids.map(|id| guard.row(id).unwrap().has_delay), [true, true, true, true, false]);
+        assert_eq!(ids.map(|id| hud.row(id).unwrap().has_delay), [true, true, true, true, false]);
+        assert_eq!(ids.map(|id| guard.row(id).unwrap().delay_ticks), [40, 0, 0, 25, 0]);
+        // What the overlay would have done to the same table: rows outside its names lose their delay.
+        let classic = ServerDelays::parse(&tsv, &[("synthetic4", 1, "150")]).unwrap();
+        let wiped = guard.with_server_delays(&classic);
+        assert_eq!(ids.map(|id| wiped.row(id).unwrap().has_delay), [false, false, false, false, true]);
     }
 
     #[test]
@@ -195,8 +220,9 @@ mod tests {
         d2r_assets::gamefiles::require();
         let files = d2r_assets::gamefiles::active().expect("game files");
         let read = |rel: &str| CatalogFiles::read(files, rel);
-        let classic = installed_for(false, read).expect("classic overlay");
-        assert!(installed_for(true, read).is_none(), "must not reuse cached classic delays");
+        let classic = installed_for(false, false, read).expect("classic overlay");
+        assert!(installed_for(true, false, read).is_none(), "must not reuse cached classic delays");
+        assert!(installed_for(false, true, read).is_none(), "an overlaid table must not reuse cached classic delays");
         let guard = SkillCosts::load(read).unwrap();
         let hud = UseTable::load(read).unwrap();
         // Valkyrie, Hydra, Armageddon, Hurricane, Summon Goatman and Apocalypse.

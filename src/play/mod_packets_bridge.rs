@@ -778,6 +778,10 @@ pub fn encode_request_corpse_transport(req: RequestCorpseTransport) -> [u8; 15] 
     out
 }
 
+fn skill_impulse_kind(skill: u16, is_whirlwind: impl Fn(u16) -> bool) -> CorpseImpulseKind {
+    if is_whirlwind(skill) { CorpseImpulseKind::Whirlwind } else { CorpseImpulseKind::Tornado }
+}
+
 /// Decodes a `ragdoll-physics` S2C `0xEC` payload (`0x01 CorpseAirborne` / `CorpseGrab`,
 /// `0x02 CorpseLanded` / `CorpseLaunch`, or `0x03 CorpseLand`) into the client hover/position
 /// bridge event.
@@ -800,11 +804,7 @@ pub fn decode_corpse_transport_s2c(payload: &[u8]) -> Result<CorpseTransportS2c,
         (SUB_OP_CORPSE_AIRBORNE, 15) => {
             let unit_id = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
             let skill_id = u16::from_le_bytes([payload[9], payload[10]]);
-            let impulse_kind = if skill_id == 151 {
-                CorpseImpulseKind::Whirlwind
-            } else {
-                CorpseImpulseKind::Tornado
-            };
+            let impulse_kind = skill_impulse_kind(skill_id, crate::casts::is_whirlwind_skill);
             Ok(CorpseTransportS2c::Airborne(CorpseAirborneEvent {
                 unit_id,
                 impulse_kind,
@@ -1422,6 +1422,20 @@ mod tests {
 
     fn isolated_bridge() -> ClientModWorldBridge {
         ClientModWorldBridge::new(Arc::new(ClientCorpseTransportStore::new()))
+    }
+
+    #[test]
+    fn a_custom_whirlwind_row_launches_corpses_as_whirlwind() {
+        let mut t = String::from("skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tsrvdofunc\n");
+        for id in 0..=724u16 {
+            let func = if id == 724 { "76" } else { "" };
+            t.push_str(&format!("s{id}\t{id}\t1\t0\t0\t0\t0\t0\t0\t{func}\n"));
+        }
+        let costs = crate::casts::SkillCosts::parse(&t).unwrap();
+        let kind = |skill| skill_impulse_kind(skill, |s| costs.is_whirlwind(s));
+        assert_eq!(kind(724), CorpseImpulseKind::Whirlwind);
+        assert_eq!(kind(151), CorpseImpulseKind::Tornado);
+        assert_eq!(kind(1), CorpseImpulseKind::Tornado);
     }
 
     #[test]

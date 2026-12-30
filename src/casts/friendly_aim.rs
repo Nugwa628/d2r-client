@@ -82,7 +82,7 @@ impl FriendlyAim {
             && costs.friendly.row(skill).is_some_and(|(ally, pet)| match self {
                 Self::Player { .. } => ally,
                 Self::OwnedPet { .. } => pet,
-                Self::WarlockMinion { .. } => pet && skill == 381 && hand == CastHand::Right,
+                Self::WarlockMinion { .. } => pet && skill == 381 && super::warlock_unit_skill(skill) && hand == CastHand::Right,
             })
     }
 }

@@ -514,7 +514,8 @@ impl PointerProducer {
     /// without a new event or town list it returns the last `Arc` (no rebuild), and an equal build keeps it too.
     pub fn publish(&mut self, world: &ClientWorld, town: &Arc<TownNpcList>, now_ms: u64) -> Arc<PointerSnapshot> {
         let hands = self.friendly.hands([world.hud.left_skill, world.hud.right_skill]);
-        let hover_hands = (hands, world.hud.right_skill == Some(381));
+        let consume = is_warlock_consume(world.hud.right_skill);
+        let hover_hands = (hands, consume);
         if self.hands != Some(hover_hands) {
             self.hands = Some(hover_hands);
             self.dirty = true;
@@ -583,7 +584,7 @@ impl PointerProducer {
                 unit.hoverable &= pet_hover(hands, Some(owner) == world.player_id, same_party(world, owner));
             } else if summoned {
                 unit.pet = true;
-                unit.hoverable &= hands.1 && world.hud.right_skill == Some(381);
+                unit.hoverable &= hands.1 && consume;
             }
         }
         let doors = self.portals.doors();
@@ -823,6 +824,15 @@ fn same_party(world: &ClientWorld, owner: u32) -> bool {
 /// owned pets and `TargetAlly` for party pets. Reject other pets. The monstats2 `isSel` flag still applies.
 pub fn pet_hover(hands: (bool, bool), own: bool, party: bool) -> bool {
     if own { hands.1 } else { party && hands.0 }
+}
+
+/// Whether the selected skill is Warlock Consume; a reassigned id 381 is not.
+fn is_warlock_consume(skill: Option<u16>) -> bool {
+    is_warlock_consume_with(skill, d2r_assets::skill_identity::retail(381))
+}
+
+fn is_warlock_consume_with(skill: Option<u16>, is_retail: bool) -> bool {
+    skill == Some(381) && is_retail
 }
 
 /// skills.txt `TargetAlly` / `TargetPet` from the active installed tables (empty on a failed read: no pet is hovered).
@@ -1283,8 +1293,16 @@ fn multi_hit_exempt(monsters: &crate::monsters::MonsterRegistry, pets: &[d2_gs::
 
 #[cfg(test)]
 mod pet_hover_tests {
-    use super::pet_hover;
+    use super::{is_warlock_consume_with, pet_hover};
     use crate::casts::FriendlyTargets;
+
+    #[test]
+    fn consume_needs_the_retail_id() {
+        assert!(is_warlock_consume_with(Some(381), true));
+        assert!(!is_warlock_consume_with(Some(381), false));
+        assert!(!is_warlock_consume_with(Some(380), true));
+        assert!(!is_warlock_consume_with(None, true));
+    }
 
     /// Authored skills.txt in the installed shape (row = `*Id`): 0 Attack (no flag),
     /// 1 an ally skill, 2 a pet skill.
