@@ -187,10 +187,128 @@ fn apocalypse_local_cast_uses_confirmed_equipment_before_explicit_bonus_update()
     equip(&mut world, true);
     let mut guard = CastGuard::new(None);
     guard.set_effective_levels(crate::skill_ui_bonus::levels(&world).ranks);
-    assert_eq!(local_cast_skill_level(&guard, &world, native(), APOCALYPSE), Some(7));
-    assert_eq!(local_cast_skill_level(&guard, &world, SkillSession::new(false, ALL_CAPABILITIES), APOCALYPSE), None);
+    assert_eq!(local_cast_skill_level(&guard, &world, native(), CastHand::Right, APOCALYPSE), Some(7));
+    assert_eq!(
+        local_cast_skill_level(&guard, &world, SkillSession::new(false, ALL_CAPABILITIES), CastHand::Right, APOCALYPSE),
+        None
+    );
     update(&mut world, APOCALYPSE, 5, 3);
-    assert_eq!(local_cast_skill_level(&guard, &world, native(), APOCALYPSE), Some(8));
+    assert_eq!(local_cast_skill_level(&guard, &world, native(), CastHand::Right, APOCALYPSE), Some(8));
+}
+
+#[cfg(feature = "world")]
+fn equip_apocalypse_item(world: &mut ClientWorld, oskill_rank: Option<u8>, all_skills: Option<u8>, charge_rank: Option<(u8, u8)>) {
+    const APOCALYPSE: u16 = 401;
+    let mut bits = d2_items::stream::Writer::default();
+    let flags = ItemFlags::IDENTIFIED | ItemFlags::ITEM | ItemFlags::JUST_SAVED;
+    for (value, width) in [
+        (flags, 32),
+        (101, 10),
+        (1, 3),
+        (u32::from(BodyLoc::RightArm.raw()), 4),
+        (0, 11),
+        (u32::from_le_bytes(*b"dgr "), 32),
+        (0, 3),
+        (1, 7),
+        (2, 4),
+        (0, 2),
+        (16, 8),
+        (16, 9),
+    ] {
+        bits.bits(u64::from(value), width);
+    }
+    if let Some(rank) = oskill_rank {
+        bits.bits(97, 9);
+        bits.bits(u64::from(APOCALYPSE), 9);
+        bits.bits(u64::from(rank), 6);
+    }
+    if let Some(all) = all_skills {
+        bits.bits(127, 9);
+        bits.bits(u64::from(all), 3);
+    }
+    if let Some((rank, remaining)) = charge_rank {
+        let layer = (APOCALYPSE << 6) | u16::from(rank);
+        let value = 0x0c00u16 | u16::from(remaining);
+        bits.bits(204, 9);
+        bits.bits(u64::from(layer), 16);
+        bits.bits(u64::from(value), 16);
+    }
+    bits.bits(511, 9);
+    let data = bits.finish();
+    let mut packet = vec![0x9d, ItemAction::Equip.raw(), (13 + data.len()) as u8, 0];
+    packet.extend(ITEM.to_le_bytes());
+    packet.push(0);
+    packet.extend(PLAYER.to_le_bytes());
+    packet.extend(data);
+    receive(world, &packet);
+}
+
+#[cfg(feature = "world")]
+fn select_hand(world: &mut ClientWorld, left: bool, skill: u16, source: u32) {
+    let mut packet = vec![0x23, 0];
+    packet.extend(PLAYER.to_le_bytes());
+    packet.push(u8::from(left));
+    packet.extend(skill.to_le_bytes());
+    packet.extend(source.to_le_bytes());
+    receive(world, &packet);
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn apocalypse_oskill_absent_from_skill_list_uses_equipment_rank_until_explicit_update() {
+    const APOCALYPSE: u16 = 401;
+    // Non-Warlock class with no 0x94 entry for Apocalypse; pure oskill (+10) + +2 all skills = rank 12.
+    let (mut world, _, _, _) = setup_as(1, TELEPORT);
+    equip_apocalypse_item(&mut world, Some(10), Some(2), None);
+    assert!(world.skills.skill(APOCALYPSE).is_none());
+    let mut guard = CastGuard::new(None);
+    guard.set_effective_levels(crate::skill_ui_bonus::levels(&world).ranks);
+    assert_eq!(local_cast_skill_level(&guard, &world, native(), CastHand::Right, APOCALYPSE), Some(12));
+    assert_eq!(
+        local_cast_skill_level(&guard, &world, SkillSession::new(false, ALL_CAPABILITIES), CastHand::Right, APOCALYPSE),
+        None
+    );
+    // Explicit 0x21 update still takes precedence once reported.
+    update(&mut world, APOCALYPSE, 0, 20);
+    assert_eq!(local_cast_skill_level(&guard, &world, native(), CastHand::Right, APOCALYPSE), Some(20));
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn apocalypse_charge_cast_uses_selected_hand_owner_rank_over_learned_rank() {
+    const APOCALYPSE: u16 = 401;
+    // Absent from 0x94: charged hand still resolves rank 15 instead of falling back to None / default 1.
+    let (mut world, _, _, _) = setup_as(1, TELEPORT);
+    equip_apocalypse_item(&mut world, None, None, Some((15, 3)));
+    select_hand(&mut world, false, APOCALYPSE, ITEM);
+    let mut guard = CastGuard::new(None);
+    guard.set_effective_levels(crate::skill_ui_bonus::levels(&world).ranks);
+    assert_eq!(local_cast_skill_level(&guard, &world, native(), CastHand::Right, APOCALYPSE), Some(15));
+    assert_eq!(
+        local_cast_skill_level(&guard, &world, SkillSession::new(false, ALL_CAPABILITIES), CastHand::Right, APOCALYPSE),
+        None
+    );
+
+    // Learned rank on Left hand + charge rank 15 on Right hand stay distinct per hand.
+    let (mut warlock, _, _, _) = setup_as(7, APOCALYPSE);
+    equip_apocalypse_item(&mut warlock, None, None, Some((15, 3)));
+    update(&mut warlock, APOCALYPSE, 5, 3);
+    select_hand(&mut warlock, true, APOCALYPSE, u32::MAX);
+    select_hand(&mut warlock, false, APOCALYPSE, ITEM);
+    let mut warlock_guard = CastGuard::new(None);
+    warlock_guard.set_effective_levels(crate::skill_ui_bonus::levels(&warlock).ranks);
+    assert_eq!(local_cast_skill_level(&warlock_guard, &warlock, native(), CastHand::Right, APOCALYPSE), Some(15));
+    assert_eq!(local_cast_skill_level(&warlock_guard, &warlock, native(), CastHand::Left, APOCALYPSE), Some(8));
+
+    // A still-selected depleted charge owner returns None instead of inheriting the learned rank.
+    let depleted = WorldEvent::ItemUse(UseReply::Stat(ItemStat {
+        item: ItemGuid(ITEM),
+        stat: 204,
+        value: 0x0c00,
+        layer: (APOCALYPSE << 6) | 15,
+    }));
+    warlock.apply(&depleted);
+    assert_eq!(local_cast_skill_level(&warlock_guard, &warlock, native(), CastHand::Right, APOCALYPSE), None);
 }
 
 #[cfg(feature = "world")]

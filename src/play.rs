@@ -841,7 +841,27 @@ fn warlock_skill(session: SkillSession, rules: Option<&SkillRequirementsTable>, 
 }
 
 #[cfg(feature = "world")]
-fn local_cast_skill_level(guard: &crate::casts::CastGuard, world: &ClientWorld, session: SkillSession, skill: u16) -> Option<u8> {
+fn local_cast_skill_level(
+    guard: &crate::casts::CastGuard,
+    world: &ClientWorld,
+    session: SkillSession,
+    hand: d2_gs::skill_casts::CastHand,
+    skill: u16,
+) -> Option<u8> {
+    if matches!(skill, 392 | 401) && !session.allows_class(Some(7)) {
+        return None;
+    }
+    let (selected_skill, selected_source) = match hand {
+        d2_gs::skill_casts::CastHand::Left => (world.hud.left_skill, world.hud.left_skill_source),
+        d2_gs::skill_casts::CastHand::Right => (world.hud.right_skill, world.hud.right_skill_source),
+    };
+    if selected_skill == Some(skill)
+        && let Some(owner) = selected_source
+    {
+        return world.player_id.and_then(|player| {
+            charged_skills::active_charge_rank(&world.items, player, skill, owner)
+        });
+    }
     if matches!(skill, 392 | 401) {
         warlock_effect_level(guard, world, session, skill)
     } else {
@@ -854,13 +874,13 @@ fn warlock_effect_level(guard: &crate::casts::CastGuard, world: &ClientWorld, se
     if !session.allows_class(Some(7)) {
         return None;
     }
-    let state = world.skills.skill(skill)?;
-    if matches!(&state.bonus, Bonus::Unreported)
-        && let Some(level) = guard.planned_level(skill)
-    {
-        return Some(level);
+    match world.skills.skill(skill) {
+        None => guard.planned_level(skill),
+        Some(state) if matches!(&state.bonus, Bonus::Unreported) => {
+            guard.planned_level(skill).or_else(|| crate::casts::exact_level(&world.skills, skill))
+        }
+        Some(_) => crate::casts::exact_level(&world.skills, skill),
     }
-    crate::casts::exact_level(&world.skills, skill)
 }
 
 /// Only a current 0x21 can veto an equipped grant. A zero hard rank in 0x94 or a stale
@@ -4667,7 +4687,13 @@ impl Network {
         // and blade counts depend on it.
         #[cfg(feature = "world")]
         {
-            let level = local_cast_skill_level(&self.casts, world, SkillSession::current(), planned.skill);
+            let level = local_cast_skill_level(
+                &self.casts,
+                world,
+                SkillSession::current(),
+                planned.command.hand,
+                planned.skill,
+            );
             d2r_render::world_frame::note_local_skill_level(u32::from(planned.skill), level);
         }
         // Echoing Strike (388) calc5 scales projectile count from Mirrored Blades (392) hard points.

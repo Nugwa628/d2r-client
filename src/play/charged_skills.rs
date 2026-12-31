@@ -46,6 +46,12 @@ pub(super) fn has_active_charge(items: &LiveItems, player: u32, id: u16, owner: 
     charge(items, player, id, owner, ACTIVE_SLOTS).is_some()
 }
 
+/// Rank of `owner`'s active charge for `id` when equipped with remaining charges > 0.
+#[cfg(feature = "world")]
+pub(super) fn active_charge_rank(items: &LiveItems, player: u32, id: u16, owner: u32) -> Option<u8> {
+    charge(items, player, id, owner, ACTIVE_SLOTS).map(|skill| skill.rank)
+}
+
 fn charge(items: &LiveItems, player: u32, id: u16, owner: u32, slots: RangeInclusive<u8>) -> Option<ChargedSkill> {
     item_skills(items.get(owner)?, player, slots).find(|skill| skill.id == id)
 }
