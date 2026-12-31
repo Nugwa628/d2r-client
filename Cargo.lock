@@ -1624,7 +1624,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2346,7 +2346,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "naga"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -2372,7 +2372,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "bytemuck",
  "hashbrown 0.17.2",
@@ -3271,7 +3271,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3488,7 +3488,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3838,7 +3838,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4572,7 +4572,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -4601,7 +4601,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -4634,7 +4634,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "wgpu-hal",
 ]
@@ -4642,7 +4642,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-linux-android-bsd"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "wgpu-hal",
 ]
@@ -4650,7 +4650,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "wgpu-hal",
 ]
@@ -4658,7 +4658,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -4704,7 +4704,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -4713,7 +4713,7 @@ dependencies = [
 [[package]]
 name = "wgpu-sync"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "cfg-if",
  "lock_api",
@@ -4726,7 +4726,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "31.0.0"
-source = "git+https://github.com/5andr0/wgpu?rev=553ac1dcd05339119c3c476cb191b6827ab9d1e4#553ac1dcd05339119c3c476cb191b6827ab9d1e4"
+source = "git+https://github.com/Nugwa628/wgpu?rev=a495fa1788e28c151d2afbdea0f7ebf3c36b12a0#a495fa1788e28c151d2afbdea0f7ebf3c36b12a0"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -4745,7 +4745,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
