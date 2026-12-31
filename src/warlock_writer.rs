@@ -215,6 +215,18 @@ struct ClassSpec {
     items: Vec<StarterItemSpec>,
 }
 
+/// One base stat list for a complete starter item. `grant_skill` adds the
+/// single-skill grant; `None` still emits the empty base list.
+fn starter_lists(grant_skill: Option<u16>) -> Vec<Vec<Stat>> {
+    vec![grant_skill.map_or_else(Vec::new, |skill| {
+        vec![Stat {
+            id: u32::from(SINGLE_SKILL),
+            param: u32::from(skill),
+            value: 1,
+        }]
+    })]
+}
+
 fn parse_class_specs(
     classes: &Table,
     skills: &Table,
@@ -742,16 +754,9 @@ impl Writer {
             } else {
                 let item_seed = seed;
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223).max(1);
-                let lists = s
-                    .grant_skill
-                    .map(|skill| {
-                        vec![vec![Stat {
-                            id: u32::from(SINGLE_SKILL),
-                            param: u32::from(skill),
-                            value: 1,
-                        }]]
-                    })
-                    .unwrap_or_else(|| vec![Vec::new()]);
+                // A complete item always carries its base stat list. An empty
+                // list is the 0x1FF terminator; omitting the list is rejected.
+                let lists = starter_lists(s.grant_skill);
                 Some(Extended {
                     n_socketed: 0,
                     seed: item_seed,
@@ -1138,7 +1143,85 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use super::{INPUTS, Input, Profile, Writer, check_new_name, d2r, md5, reserved_device_stem, supports_profile};
+    use super::{
+        BASE_INPUTS, INPUTS, Input, Profile, Stat, Writer, check_new_name, d2r, game_version, md5,
+        reserved_device_stem, starter_lists, supports_profile,
+    };
+
+    #[test]
+    fn complete_starter_items_always_emit_one_base_stat_list() {
+        assert_eq!(starter_lists(None), [Vec::<Stat>::new()]);
+        assert_eq!(
+            starter_lists(Some(395)),
+            [vec![Stat {
+                id: 107,
+                param: 395,
+                value: 1,
+            }]]
+        );
+    }
+
+    fn load_inputs(
+        files: &d2r_assets::gamefiles::GameFiles,
+        names: &[&'static str],
+        base: bool,
+    ) -> Vec<(&'static str, Vec<u8>, [u8; 16])> {
+        names
+            .iter()
+            .map(|name| {
+                let path = if *name == "dataversionbuild" {
+                    "data/global/dataversionbuild.txt".to_owned()
+                } else if base {
+                    format!("data/global/excel/base/{name}.txt")
+                } else {
+                    format!("data/global/excel/{name}.txt")
+                };
+                let key = files
+                    .content_key_bytes(&path)
+                    .unwrap_or_else(|| panic!("missing content key for {path}"));
+                let bytes = files.read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+                (*name, bytes, key)
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires installed 93847 or 95032 through D2R_GAME_FILES"]
+    fn encode_for_edition_accepts_every_class_and_edition() {
+        let files = d2r_assets::gamefiles::require();
+        let profile = crate::native_profile::installed_profile().expect("installed profile");
+        let raw = load_inputs(files, &INPUTS, false);
+        let inputs: Vec<_> = raw
+            .iter()
+            .map(|(name, bytes, key)| Input { name, bytes, key: *key })
+            .collect();
+        let base_raw = load_inputs(files, &BASE_INPUTS, true);
+        let base_inputs: Vec<_> = base_raw
+            .iter()
+            .map(|(name, bytes, key)| Input { name, bytes, key: *key })
+            .collect();
+        let writer =
+            Writer::from_installed_with_base(profile, &inputs, &base_inputs).expect("starter writer");
+        let request = super::Request {
+            name: b"QaHero",
+            created: 1_700_000_000,
+            item_seed: 123,
+        };
+        for (edition, last_class) in [
+            (game_version::CLASSIC, 4u8),
+            (game_version::EXPANSION, 6),
+            (game_version::WARLOCK, 7),
+        ] {
+            for class in 0..=last_class {
+                let bytes = writer
+                    .encode_for_edition(class, edition, request, &[])
+                    .unwrap_or_else(|e| panic!("class {class} edition {edition}: {e}"));
+                writer
+                    .verify_for_edition(class, edition, request, &bytes)
+                    .unwrap_or_else(|e| panic!("round trip class {class} edition {edition}: {e}"));
+            }
+        }
+    }
 
     #[test]
     fn only_current_layout_reaches_starter_table_checks() {

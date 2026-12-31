@@ -1825,6 +1825,75 @@ Pet	1		1
     }
 
     #[test]
+    fn installed_sewer_stairs_marker_follows_confirmed_mode_and_reassignment() {
+        use crate::automap_marks::{Kind, Mark};
+        use crate::portal_pick::{PortalBinding, Tables};
+        use d2_gs::d2gs::decode_world_typed;
+
+        d2r_assets::gamefiles::require();
+        let tables = Tables::from_active().expect("installed object tables");
+        assert_eq!(tables.objects[&366].automap, 223);
+        assert_eq!(tables.objects[&74].automap, 223);
+        let mut p = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        p.portals = PortalBinding::new(tables);
+        p.doors = crate::door_pick::DoorBinding::from_active();
+        p.rotate_object_inputs();
+        let mut world = ClientWorld::new("Sage");
+        let town = Arc::new(TownNpcList::default());
+        let load = || WorldEvent::ActLoaded { act: 2, area: 75, seed: 3 };
+        let feed = |world: &mut ClientWorld, p: &mut PointerProducer, raw: &[u8]| {
+            let (event, len) = decode_world_typed(raw).unwrap().unwrap();
+            assert_eq!(len, raw.len());
+            step(world, p, event);
+            p.on_frame(raw);
+        };
+        let assign = |record: u16, mode| {
+            let [lo, hi] = record.to_le_bytes();
+            [0x51, 2, 42, 0, 0, 0, lo, hi, 0xf6, 1, 0x58, 2, mode, 0]
+        };
+        let state = |mode| [0x0e, 2, 42, 0, 0, 0, 3, 1, mode, 0, 0, 0];
+        let check = |p: &mut PointerProducer, world: &ClientWorld, visible: bool| {
+            let snap = p.publish(world, &town, 0);
+            let expected = Mark {
+                subtile: [502., 600.], walk: None,
+                kind: Kind::ObjectCel { cel: 223, replace_static: Some(223) },
+            };
+            assert_eq!(snap.automap_marks.as_slice(), visible.then_some(expected).as_slice());
+        };
+        step(&mut world, &mut p, load());
+        feed(&mut world, &mut p, &[0x07, 100, 0, 120, 0, 92]);
+        feed(&mut world, &mut p, &state(2));
+        check(&mut p, &world, false);
+        feed(&mut world, &mut p, &assign(366, 0));
+        check(&mut p, &world, false);
+        feed(&mut world, &mut p, &state(2));
+        check(&mut p, &world, true);
+        feed(&mut world, &mut p, &state(0));
+        check(&mut p, &world, false);
+        feed(&mut world, &mut p, &state(1));
+        assert!(p.portals.advance_at(Instant::now() + std::time::Duration::from_secs(10)));
+        check(&mut p, &world, false);
+        feed(&mut world, &mut p, &state(2));
+        check(&mut p, &world, true);
+        feed(&mut world, &mut p, &[0x0a, 2, 42, 0, 0, 0]);
+        feed(&mut world, &mut p, &state(2));
+        check(&mut p, &world, false);
+        feed(&mut world, &mut p, &assign(366, 2));
+        check(&mut p, &world, true);
+        feed(&mut world, &mut p, &assign(366, 0));
+        check(&mut p, &world, false);
+        feed(&mut world, &mut p, &assign(74, 0));
+        check(&mut p, &world, true);
+        step(&mut world, &mut p, WorldEvent::UnloadComplete);
+        check(&mut p, &world, false);
+        step(&mut world, &mut p, load());
+        feed(&mut world, &mut p, &assign(366, 2));
+        check(&mut p, &world, true);
+        step(&mut world, &mut p, load());
+        check(&mut p, &world, false);
+    }
+
+    #[test]
     fn hidden_door_cursor_follows_the_live_assignment_and_shown_mode() {
         use crate::door_pick::{DoorBinding, DoorHoverRelay, door_definitions};
         use crate::portal_pick::{PortalBinding, Tables, OBJECT_STRINGS, label_in};

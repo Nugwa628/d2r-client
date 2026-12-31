@@ -7,7 +7,7 @@
 //! optionally centres the name below it. Positions and areas default to zero until updated.
 //! Town ids 1, 40, 75, 103 and 109 start successive acts. Levels 0 and 1024 or higher map to act 0.
 //!
-//! The connected HUD requires explicit current-level points and the current roster.
+//! The connected HUD requires paired areas and points, the current roster and a common automap layer.
 //!
 //! Off switch: `D2R_CLIENT_AUTOMAP_PARTY=0` (no member is listed).
 
@@ -76,7 +76,8 @@ pub struct ConfirmedView {
     pub local: u32,
     pub party: u16,
     pub roster_revision: u64,
-    pub points: BTreeMap<u32, [u32; 2]>,
+    /// Player GUID to the last area and a position received after that area was established.
+    pub points: BTreeMap<u32, (u16, [u32; 2])>,
 }
 
 /// The area-custody reducer retires old positions on scope changes. Its paired facts can
@@ -89,15 +90,17 @@ pub(super) fn confirmed_view(
     positions: &BTreeMap<u32, (u32, u32)>,
 ) -> Option<ConfirmedView> {
     let party = roster.local_party.filter(|&party| party != NO_PARTY)?;
-    if level == 0 {
+    let in_act = |id: u16| (1..1024).contains(&id) && act_of_level(u32::from(id)) == world.act;
+    if !in_act(level) {
         return None;
     }
     let points: BTreeMap<_, _> = roster.members.iter().filter_map(|m| {
-        if m.player == roster.local || m.party != Some(party) || areas.get(&m.player) != Some(&level) {
+        let &area = areas.get(&m.player)?;
+        if m.player == roster.local || m.party != Some(party) || !in_act(area) || m.area.is_some_and(|id| id != area) {
             return None;
         }
         let &(x, y) = positions.get(&m.player)?;
-        Some((m.player, [x, y]))
+        Some((m.player, (area, [x, y])))
     }).collect();
     if points.is_empty() {
         return None;
@@ -207,7 +210,7 @@ mod tests {
         feed(&mut wire, &mut world, FIRST);
         feed(&mut wire, &mut world, &remove(0));
         assert_eq!(wire.units.party_areas[&ALLY], 3, "roster survives view loss");
-        assert!(!wire.units.party_positions.contains_key(&ALLY));
+        assert_eq!(wire.units.party_positions[&ALLY], (4312, 5707), "position belongs to the roster");
 
         feed(&mut wire, &mut world, FIRST);
         feed(&mut wire, &mut world, &[0x8d, 2, 0, 0, 0, 0xff, 0xff]);
@@ -225,17 +228,39 @@ mod tests {
         assert!(wire.units.party_areas.is_empty() && wire.units.party_positions.is_empty());
 
         let identity = crate::world_feed::WorldIdentity { act: 0, area: 1, seed: 7 };
-        let publication = |wire: &Wire, world: &ClientWorld| {
+        let publication = |wire: &Wire, world: &ClientWorld, level| {
             let roster = crate::party_feed::view(&world.party, None)?;
-            confirmed_view(identity, 3, &roster, &wire.units.party_areas, &wire.units.party_positions)
+            confirmed_view(identity, level, &roster, &wire.units.party_areas, &wire.units.party_positions)
         };
         feed(&mut wire, &mut world, &area(1, ALLY as i32, 3));
         feed(&mut wire, &mut world, SECOND);
-        assert_eq!(publication(&wire, &world).unwrap().points[&ALLY], [4320, 5702]);
+        assert_eq!(publication(&wire, &world, 3).unwrap().points[&ALLY], (3, [4320, 5702]));
+        feed(&mut wire, &mut world, &area(1, ALLY as i32, 27));
+        assert!(publication(&wire, &world, 26).is_none(), "a level change invalidates the old coordinate");
+        feed(&mut wire, &mut world, FIRST);
+        let view = publication(&wire, &world, 26).unwrap();
+        assert_eq!(view.level, 26);
+        assert_eq!(view.points[&ALLY], (27, [4312, 5707]));
+        // An update can precede view loss. There is no guarantee that the next
+        // position update will arrive in the same frame as the removal.
+        step(&mut wire, &mut world, &WorldEvent::PlayerAssigned {
+            id: ALLY, class: 1, name: b"New".to_vec(), position: Position { x: 4312, y: 5707 },
+        }, &[]);
+        feed(&mut wire, &mut world, SECOND);
+        feed(&mut wire, &mut world, &remove(0));
+        assert_eq!(publication(&wire, &world, 26).unwrap().points[&ALLY], (27, [4320, 5702]));
+        feed(&mut wire, &mut world, FIRST);
+        assert_eq!(publication(&wire, &world, 26).unwrap().points[&ALLY], (27, [4312, 5707]));
+        for invalid in [0, 40, 1024] {
+            assert!(publication(&wire, &world, invalid).is_none());
+            feed(&mut wire, &mut world, &area(1, ALLY as i32, invalid));
+            feed(&mut wire, &mut world, SECOND);
+            assert!(publication(&wire, &world, 26).is_none());
+        }
         feed(&mut wire, &mut world, &[0x5c, 1, 0, 0, 0]);
         assert!(wire.units.party_areas.is_empty() && wire.units.party_positions.is_empty());
         step(&mut wire, &mut world, &join(LOCAL, b"Sage"), &[]);
-        assert!(publication(&wire, &world).is_none(), "a reused local party cannot inherit its former points");
+        assert!(publication(&wire, &world, 3).is_none(), "a reused local party cannot inherit its former points");
 
         feed(&mut wire, &mut world, &area(1, ALLY as i32, 3));
         feed(&mut wire, &mut world, FIRST);

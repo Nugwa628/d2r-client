@@ -175,9 +175,10 @@ impl Roots {
         self.read()?;
         let (primary, others) = self.roots.split_first_mut().ok_or(UNSAFE)?;
         let created = platform::create_primary(primary).map_err(io_error)?;
-        let dir = created.dir.as_deref().ok_or(UNSAFE)?;
-        let mut entries = fs::read_dir(dir).map_err(io_error)?;
-        if entries.next().transpose().map_err(io_error)?.is_some() {
+        if created.dir.is_none() {
+            return Err(UNSAFE.into());
+        }
+        if !pinned_names(&created)?.is_empty() {
             return Err(CHANGED.into());
         }
         // Two spellings of the same pinned parent and fixed leaf can both
@@ -228,17 +229,19 @@ impl Roots {
         let mut images = Images::new();
         for (index, root) in self.roots.iter().enumerate() {
             root.check(&self.roots[0].pin)?;
-            let Some(dir) = root.pin.dir.as_deref() else { continue };
+            if root.pin.dir.is_none() {
+                continue;
+            }
             // The executable directory and working directory can coincide.
             // Compare pinned directory identities, never case-fold pathnames.
             if self.roots[..index].iter().any(|r| r.pin.key == root.pin.key) {
                 continue;
             }
-            let files = candidates(dir)?;
+            let files = pinned_names(&root.pin)?;
             for leaf in &files {
                 let path = root.path.join(leaf);
                 check_path(&path)?;
-                let bytes = read_image(&dir.join(leaf))?;
+                let bytes = pinned_image(&root.pin, leaf)?;
                 // Skip valid-magic saves outside the active version so foreign saves or misnamed stashes never disable Create New.
                 if let Some(foreign) = foreign_save(&bytes, crate::native_profile::data_profile()) {
                     match foreign {
@@ -281,7 +284,7 @@ impl Roots {
                 images.insert(path, bytes);
                 rows.push(c);
             }
-            if files != candidates(dir)? {
+            if files != pinned_names(&root.pin)? {
                 return Err(CHANGED.into());
             }
         }
@@ -323,6 +326,30 @@ impl Root {
     }
 }
 
+fn pinned_names(pin: &platform::Pin) -> Result<Vec<PathBuf>> {
+    #[cfg(target_os = "macos")]
+    {
+        platform::names(pin).map_err(io_error)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dir = pin.dir.as_deref().ok_or(UNSAFE)?;
+        candidates(dir)
+    }
+}
+
+fn pinned_image(pin: &platform::Pin, leaf: &Path) -> Result<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        read_bounded(platform::open_leaf(pin, leaf).map_err(io_error)?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dir = pin.dir.as_deref().ok_or(UNSAFE)?;
+        read_image(&dir.join(leaf))
+    }
+}
+
 fn candidates(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).map_err(io_error)? {
@@ -357,11 +384,11 @@ pub(in crate::realm_ui) fn read_selected(path: &Path) -> Result<Vec<u8>> {
 // The parent was checked by the listing or selection. Open the final
 // component without following a substituted link on supported platforms.
 pub(in crate::realm_ui) fn open_file(path: &Path) -> io::Result<File> {
-    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
     let file = platform::file(path)?;
     // Creation is unavailable on other targets. Preserve ordinary selection
     // there without requiring creation support or enabling publication.
-    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos")))]
     let file = {
         let meta = fs::symlink_metadata(path)?;
         if !meta.is_file() || is_link(&meta) {
@@ -567,7 +594,146 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+// macOS has no /proc/self/fd. Walk from `/` with openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+// and list or open leaves through that directory descriptor. `/var`, `/tmp` and `/etc` are
+// rewritten to `/private/...` first; every later component is still refused if it is a symlink.
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    pub(super) struct Pin {
+        pub(super) dir: Option<PathBuf>,
+        pub(super) key: (bool, u64, u64),
+        _guard: File,
+    }
+
+    fn owned(fd: i32) -> io::Result<File> {
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| io::Error::other(UNSAFE))
+    }
+
+    fn open_root() -> io::Result<File> {
+        let root = CString::new("/").unwrap();
+        owned(unsafe { libc::open(root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })
+    }
+
+    fn open_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+        let name = c_name(name)?;
+        owned(unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })
+    }
+
+    fn identity(file: &File, present: bool) -> io::Result<(bool, u64, u64)> {
+        let meta = file.metadata()?;
+        if !meta.is_dir() {
+            return Err(io::Error::other(UNSAFE));
+        }
+        Ok((present, meta.dev(), meta.ino()))
+    }
+
+    fn pinned(handle: File) -> io::Result<Pin> {
+        Ok(Pin {
+            dir: Some(PathBuf::from("pinned")),
+            key: identity(&handle, true)?,
+            _guard: handle,
+        })
+    }
+
+    pub(super) fn pin(path: &Path, optional: bool, _: Option<&Pin>) -> io::Result<Pin> {
+        let walked = crate::unix_fs_compat::macos_system_prefix(path);
+        if !walked.is_absolute()
+            || walked.components().any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+        {
+            return Err(io::Error::other(UNSAFE));
+        }
+        let mut handle = open_root()?;
+        let mut parts = walked.components().filter_map(|part| match part {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        }).peekable();
+        while let Some(part) = parts.next() {
+            handle = match open_dir(&handle, part) {
+                Err(e) if optional && parts.peek().is_none() && e.kind() == io::ErrorKind::NotFound => {
+                    return Ok(Pin {
+                        dir: None,
+                        key: identity(&handle, false)?,
+                        _guard: handle,
+                    });
+                }
+                other => other?,
+            };
+        }
+        pinned(handle)
+    }
+
+    pub(super) fn create_primary(root: &Root) -> io::Result<Pin> {
+        let name = match root.path.file_name().and_then(|n| n.to_str()) {
+            Some(name @ (CLASSIC_DIR | NATIVE_DIR)) => name,
+            _ => return Err(io::Error::other(UNSAFE)),
+        };
+        let leaf = c_name(OsStr::new(name))?;
+        if unsafe { libc::mkdirat(root.pin._guard.as_raw_fd(), leaf.as_ptr(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        pinned(open_dir(&root.pin._guard, OsStr::new(name))?)
+    }
+
+    pub(super) fn file(path: &Path) -> io::Result<File> {
+        let name = c_name(path.as_os_str())?;
+        owned(unsafe { libc::open(name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) })
+    }
+
+    fn one_component(leaf: &Path) -> io::Result<CString> {
+        let name = leaf.as_os_str();
+        let bytes = name.as_bytes();
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(io::Error::other(UNSAFE));
+        }
+        c_name(name)
+    }
+
+    pub(super) fn open_leaf(pin: &Pin, leaf: &Path) -> io::Result<File> {
+        let name = one_component(leaf)?;
+        owned(unsafe {
+            libc::openat(pin._guard.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        })
+    }
+
+    pub(super) fn names(pin: &Pin) -> io::Result<Vec<PathBuf>> {
+        if pin.dir.is_none() {
+            return Err(io::Error::other(UNSAFE));
+        }
+        // /proc/self/fd does not exist. F_GETPATH names the pinned vnode; refuse the
+        // listing if that path no longer is this descriptor.
+        let path = crate::unix_fs_compat::fd_path(&pin._guard)?;
+        let opened = File::open(&path)?;
+        let held = pin._guard.metadata()?;
+        let current = opened.metadata()?;
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            return Err(io::Error::other(UNSAFE));
+        }
+        super::candidates(&path).map_err(|error| io::Error::other(error))
+    }
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos")))]
 mod platform {
     use super::*;
 
@@ -586,7 +752,7 @@ mod platform {
     }
 }
 
-#[cfg(all(test, any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+#[cfg(all(test, any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos")))]
 mod tests {
     use super::*;
     use d2_save::d2r::game_version::{CLASSIC, EXPANSION, WARLOCK};

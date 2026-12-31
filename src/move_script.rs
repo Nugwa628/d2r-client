@@ -2363,8 +2363,24 @@ fn waypoint_steps() -> Vec<(&'static str, u64, Move)> {
     v
 }
 
+/// Repeated confirmations while a cast is in flight do not count as a reversal.
+#[cfg(feature = "world")]
+#[derive(Debug, Default)]
+struct RoomProgress {
+    step: (usize, u16),
+    last: Option<(u16, u16)>,
+    before: Option<(u16, u16)>,
+    same: u32,
+    back: u32,
+    warp: Option<(u16, u16)>,
+    local: bool,
+    refresh: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct MoveScript {
+    #[cfg(feature = "world")]
+    rooms: RoomProgress,
     /// When an `AwaitLevel` step first saw its level ready, and whether a
     /// loading screen covered the world since.
     arrive: Option<(u64, bool)>,
@@ -2467,6 +2483,45 @@ pub fn arrive_after_screen_on() -> bool {
 }
 
 impl MoveScript {
+    /// Keep a working local route after leaving a room-hop loop. A plan can
+    /// replace the live warp outside its room range. Match the same eight-subtile
+    /// tolerance used by the warp press, and never carry this into another step.
+    #[cfg(feature = "world")]
+    pub(crate) fn room_attempt(
+        &mut self,
+        level: u16,
+        here: (u16, u16),
+        dest: (u16, u16),
+        live: bool,
+        route_ready: impl FnOnce() -> bool,
+    ) -> (u32, bool, bool) {
+        let w = &mut self.rooms;
+        let step = (self.at, level);
+        if w.step != step || w.warp.is_some_and(|(x, y)| x.abs_diff(dest.0).max(y.abs_diff(dest.1)) > 8) {
+            *w = RoomProgress { step, ..Default::default() };
+        }
+        if live {
+            w.warp = Some(dest);
+        }
+        if w.last == Some(here) {
+            w.same += 1;
+        } else {
+            w.same = 0;
+            w.back = if w.before == Some(here) { w.back + 1 } else { 0 };
+            w.before = w.last.replace(here);
+        }
+        let undo = w.back >= 4;
+        // A confirmed move normally ends the reversal fallback. Give a local
+        // route that was actually usable one more turn to refresh at its new
+        // origin. If the route is lost, the next attempt resumes room routing.
+        let eligible = w.same < 4 && w.warp.is_some();
+        let working = eligible && (undo || w.local || w.refresh) && route_ready();
+        let keep = eligible && (w.local || (w.refresh && working));
+        w.refresh = eligible && (undo || w.local) && !working;
+        w.local = working;
+        (w.same, undo, keep && !undo)
+    }
+
     /// The destination can be ready before its loading screen appears. Wait for the world to
     /// return if the screen covers it. Otherwise allow [`ARRIVE_SCREEN_GRACE_MS`] so the
     /// old level's last frame cannot immediately satisfy the arrival check.
@@ -2901,6 +2956,57 @@ pub fn nearest_npc<K: Copy>(npcs: impl IntoIterator<Item = (K, [i32; 2])>, at: (
 mod tests {
     use super::*;
     use d2_gs::movement::MoveCommand;
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn warp_room_loop_keeps_a_working_local_route_only_for_the_same_entrance() {
+        let mut m = MoveScript::default();
+        let warp = (4780, 1935);
+        let plan = (4782, 1937);
+        let a = (4787, 2039);
+        let b = (4757, 2039);
+        let moved = (4759, 2015);
+        let looped = |m: &mut MoveScript, live, ready| {
+            assert_eq!(m.room_attempt(80, (4723, 1895), warp, live, || false), (0, false, false));
+            // No fallback before four confirmed reversals. Repeated positions are retries.
+            for p in [a, b, a, b, a] {
+                assert_eq!(m.room_attempt(80, p, plan, false, || true), (0, false, false));
+                assert_eq!(m.room_attempt(80, p, plan, false, || true), (1, false, false));
+            }
+            assert_eq!(m.room_attempt(80, b, plan, false, || false), (0, true, false));
+            assert_eq!(m.room_attempt(80, b, plan, false, || ready), (1, true, false));
+        };
+        let route = [[4757, 2039], [4759, 2015], [4762, 1991], [4782, 1937]];
+        let hop = |p| crate::cast_script::route_hop(&route, p, crate::cast_script::TP_ROUTE_REACH);
+        assert_eq!(hop(b), Some(moved));
+        looped(&mut m, true, true);
+        assert_eq!(m.room_attempt(80, moved, plan, false, || hop(moved).is_some()), (0, false, true));
+        assert_eq!(m.room_attempt(80, moved, warp, true, || false), (1, false, true));
+        assert_eq!(m.room_attempt(80, moved, warp, true, || true), (2, false, true));
+        assert_eq!(m.room_attempt(80, moved, warp, true, || false), (3, false, true));
+        let next = (4762, 1991);
+        assert_eq!(m.room_attempt(80, next, warp, true, || false), (0, false, false));
+        for (live, ready) in [(false, true), (true, false)] {
+            let mut s = MoveScript::default();
+            looped(&mut s, live, ready);
+            assert_eq!(s.room_attempt(80, moved, plan, false, || ready), (0, false, false));
+        }
+        // A route may first become available after the initial straight fallback already moved.
+        let mut late = MoveScript::default();
+        looped(&mut late, true, false);
+        assert_eq!(late.room_attempt(80, moved, plan, false, || true), (0, false, true));
+        for (at, level, point) in [(1, 80, plan), (0, 93, plan), (0, 80, (4790, 1937))] {
+            let mut s = MoveScript::default();
+            looped(&mut s, true, true);
+            s.at = at;
+            assert_eq!(s.room_attempt(level, moved, point, false, || true), (0, false, false));
+        }
+        let mut s = MoveScript::default();
+        looped(&mut s, true, true);
+        for n in 0..=4 {
+            assert_eq!(s.room_attempt(80, moved, plan, false, || true), (n, false, n < 4));
+        }
+    }
 
     /// Every town's scroll seller has a MonPreset place name, so `NpcGo 0` can walk to its plan spot
     /// while the seller is out of view, as Akara can be at the Normal start.

@@ -308,6 +308,43 @@ fn travincal_binding() -> PortalBinding {
 }
 
 #[test]
+fn boss_nav_reports_confirmed_object_mode_for_exact_key_and_record() {
+    let mut t = tables();
+    t.objects.insert(366, ObjectDef {
+        record: 366, kind: ObjectKind::Stairs, open_warp: false, path: None,
+        selectable: [false, false, true, false, false, false, false, false],
+        operate_ms: Some(50),
+        ..t.objects[&2].clone()
+    });
+    let mut b = PortalBinding::new(t);
+    let id = 181;
+    let report = |b: &PortalBinding, key, rec| format!("{:?}", b.script_object_mode(key, rec));
+    assert!(b.on_event(&assign(id, 366, 100, 101, 0, 0), Some(92)));
+    let key = b.script_key(UNIT_OBJECT, id).unwrap();
+    assert_eq!(report(&b, key, 366), "0");
+    assert!(b.on_frame(&mode_frame(id, 1)));
+    assert!(b.advance_at(std::time::Instant::now() + std::time::Duration::from_secs(1)));
+    assert_eq!(b.press(key), Some((UNIT_OBJECT, id)));
+    assert_eq!(report(&b, key, 366), "1", "animation advanced locally");
+    let mut state = mode_frame_with_targetable(id, 0, 2);
+    state[6] = 3;
+    assert!(b.on_frame(&state));
+    assert_eq!(report(&b, key, 366), "2");
+    assert_eq!(report(&b, key, 74), "unknown");
+
+    // A type-5 warp and type-2 stairs can both be offered with this GUID.
+    assert!(b.on_frame(&warp_frame(id, 0, 110, 110)));
+    let warp = b.script_key(UNIT_WARP, id).unwrap();
+    assert_eq!(report(&b, warp, 366), "unknown(warp)");
+    assert_eq!(report(&b, key, 366), "2");
+    assert_eq!(b.press(warp), Some((UNIT_WARP, id)));
+    assert_eq!(b.press(key), Some((UNIT_OBJECT, id)));
+    assert!(b.on_event(&assign(id, 366, 100, 101, 2, 0), Some(92)));
+    assert_eq!(report(&b, key, 366), "unknown", "stale generation");
+    assert_eq!(report(&b, b.script_key(UNIT_OBJECT, id).unwrap(), 366), "2");
+}
+
+#[test]
 fn travincal_landing_keeps_the_landmark_separate_from_clicks() {
     let mut b = travincal_binding();
     let landing = |b: &PortalBinding| b.script_return_warp_landing(83, 100, (101, 102));
@@ -975,8 +1012,8 @@ fn multi_destination_duplicate_warp_class_disambiguates_labels() {
     b.level = Some(10);
     let k_stony = b.next_warp_key(1);
     let k_dark = b.next_warp_key(2);
-    b.warps.insert(1, LiveWarp { key: k_stony, class: 4, subtile: [100.0, 100.0], room: None, plan_level: None, dir: None, dest: Some(4) });
-    b.warps.insert(2, LiveWarp { key: k_dark, class: 4, subtile: [200.0, 200.0], room: None, plan_level: None, dir: None, dest: Some(5) });
+    b.warps.insert(1, LiveWarp { key: k_stony, class: 4, subtile: [100.0, 100.0], room: None, plan_level: None, dir: None, pending_level: None, dest: Some(4) });
+    b.warps.insert(2, LiveWarp { key: k_dark, class: 4, subtile: [200.0, 200.0], room: None, plan_level: None, dir: None, pending_level: None, dest: Some(5) });
     let frame = b.frame();
     let lbl = |k: ObjectKey| frame.regions.iter().find(|r| r.key == k).and_then(|r| r.label.as_ref()).map(|l| l.1.as_str());
     assert_eq!(lbl(k_stony), Some("To The Stony Field"));
@@ -1005,7 +1042,7 @@ fn warp_region_names_its_roomtile() {
     assert_eq!(t.warp_name(9, None), None);
     let mut b = PortalBinding::new(t);
     let k = b.next_warp_key(1);
-    b.warps.insert(1, LiveWarp { key: k, class: 3, subtile: [100.0, 100.0], room: None, plan_level: None, dir: None, dest: None });
+    b.warps.insert(1, LiveWarp { key: k, class: 3, subtile: [100.0, 100.0], room: None, plan_level: None, dir: None, pending_level: None, dest: None });
     let frame = b.frame();
     let r = frame.regions.iter().find(|r| r.key == k).expect("warp region");
     assert!(r.warp);
@@ -1421,4 +1458,81 @@ fn duriel_portal_spawn_in_operating_mode_plays_opening_sound_once() {
     pkt[8..12].copy_from_slice(&1u32.to_le_bytes());
     assert!(b.on_frame(&pkt));
     assert!(b.take_sounds().is_empty(), "duplicate mode 1 must not replay object_door_duriel");
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn warp_metadata_cannot_cross_layouts_at_the_same_origin() {
+    let origin = [1500, 1600];
+    let rect = Some([0, 0, 64, 64]);
+    let vis = [4, 5, 0, 0, 0, 0, 0, 0];
+    let first = (14, 0, [7, 4]);
+    let second = (15, 1, [9, 8]);
+    let cache = CachedLevelMeta {
+        level: 10, origin, rect, vis, sources: vec![first, second], rows: Vec::new(),
+    };
+    let same = |sources: &[_]| cache.matches(10, origin, rect, vis, sources.iter().copied());
+    assert!(same(&[first, second]));
+    assert!(!same(&[first]));
+    assert!(!same(&[second, first]));
+    assert!(!same(&[(14, 0, [7, 5]), second]));
+    assert!(!same(&[(14, 1, [7, 4]), second]));
+    assert!(!same(&[(13, 0, [7, 4]), second]));
+    let mut swapped = vis;
+    swapped.swap(0, 1);
+    assert!(!cache.matches(10, origin, rect, swapped, [first, second].into_iter()));
+    assert!(!cache.matches(10, origin, None, vis, [first, second].into_iter()));
+}
+
+#[test]
+fn warp_destination_retry_is_scoped_to_the_assignment() {
+    let mut t = tables();
+    let row = t.levels.get_mut(&2).unwrap();
+    row.vis = [8, 8, 0, 0, 0, 0, 0, 0];
+    row.warp = [0, 0, -1, -1, -1, -1, -1, -1];
+    assert!(t.ambiguous_exit(2, 0).is_none());
+    t.levels.get_mut(&2).unwrap().vis[1] = 1;
+    assert!(t.ambiguous_exit(2, 0).is_some());
+    let mut b = PortalBinding::new(t);
+    b.level = Some(2);
+    let assign = |b: &mut PortalBinding| {
+        assert!(b.on_frame(&warp_frame(9, 0, 100, 100)));
+        let w = b.warps.get_mut(&9).unwrap();
+        w.pending_level = Some(2);
+        w.key
+    };
+    let key = assign(&mut b);
+    let w = b.warps.get_mut(&9).unwrap();
+    assert!(!w.retry_destination(Some(2), |_| WarpLookup { waiting: true, meta: None }));
+    assert_eq!(w.pending_level, Some(2));
+    assert!(w.retry_destination(Some(2), |level| {
+        assert_eq!(level, 2);
+        WarpLookup { waiting: false, meta: Some((b'l', Some(1))) }
+    }));
+    assert_eq!((w.key, w.dest, w.pending_level), (key, Some(1), None));
+    assert!(!w.retry_destination(Some(2), |_| panic!("already resolved")));
+    assert_eq!(b.press(key), Some((UNIT_WARP, 9)));
+
+    let replacement = assign(&mut b);
+    assert_ne!(replacement, key);
+    assert_eq!(b.press(key), None);
+    let w = b.warps.get_mut(&9).unwrap();
+    assert_eq!(w.dest, None);
+    assert!(!w.retry_destination(Some(8), |_| panic!("player moved without a room hint")));
+    assert_eq!(w.pending_level, None);
+    assign(&mut b);
+    let w = b.warps.get_mut(&9).unwrap();
+    w.room = Some((20, 20, 2));
+    assert!(!w.retry_destination(Some(8), |level| {
+        assert_eq!(level, 2);
+        WarpLookup::default()
+    }));
+    assert_eq!((w.dest, w.pending_level), (None, None), "no repeated scans on a ready-plan miss");
+    assign(&mut b);
+    assert!(b.on_frame(&[0x0a, UNIT_WARP, 9, 0, 0, 0]));
+    assert!(b.warps.is_empty());
+    let last = assign(&mut b);
+    assert!(b.on_event(&WorldEvent::UnloadComplete, None));
+    assert!(b.warps.is_empty());
+    assert_eq!(b.press(last), None);
 }

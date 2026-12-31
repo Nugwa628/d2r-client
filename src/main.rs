@@ -48,7 +48,7 @@ mod frame_bench; // headless world frame timing (`d2r-client frame-bench`, a tes
 mod memcensus; // mem-footprint 1212: memory census files of `frame-bench --census`
 #[cfg(all(windows, feature = "world"))]
 mod realm_replay; // Offline monster walk replay and map frames (`d2r-client realm-replay`)
-#[cfg(d2r_world_host)]
+#[cfg(all(d2r_world_host, any(windows, target_os = "linux")))]
 #[global_allocator]
 static ALLOCATOR: allocator::Switch = allocator::Switch;
 mod gate_approach; // stall: the release gate approach progress and reachable targets (test driver)
@@ -76,7 +76,11 @@ fn main() {
     // SAFETY: this is the first operation, before any worker, option export or relaunch.
     unsafe { switch_env::initialize() };
     let _output = diag::async_output::AtExit; // Also when the main thread unwinds
-    let prompt_on_exit = match run() {
+    let result = run();
+    // The render hosts have returned. Reap persistent workers before prompting or exiting.
+    #[cfg(feature = "world")]
+    d2r_render::pretrans::shutdown();
+    let prompt_on_exit = match result {
         Ok(prompt_on_exit) => prompt_on_exit,
         Err(error) => {
             diag::async_output::finish();
@@ -639,7 +643,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     ui::boot::early_exports(); // The stored Video options for the world host, before any thread
     #[cfg(d2r_world_host)]
     stop::watch(); // Only with D2R_STOP_FILE set (capped runners)
-    #[cfg(d2r_world_host)]
+    #[cfg(all(d2r_world_host, any(windows, target_os = "linux")))]
     {
         d2r_render::workers::register_allocator_hooks(
             d2r_client_core::allocator_trim::collect_current_thread,

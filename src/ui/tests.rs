@@ -939,6 +939,7 @@ fn ui_gpu_dump() {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Bgra8Unorm,
             usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let extent = wgpu::Extent3d { width: bw, height: bh, depth_or_array_layers: 1 };
@@ -951,7 +952,7 @@ fn ui_gpu_dump() {
         let rgba_tex = conv.rgba(&device, &mut enc, &swap);
         assert_eq!(rgba_tex.format(), wgpu::TextureFormat::Rgba8Unorm, "the recorder's copy takes it");
         enc.copy_texture_to_buffer(rgba_tex.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(bh) } }, extent);
-        queue.submit([enc.finish()]);
+        queue.submit([enc.finish()]).expect("GPU test submission failed");
         buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let errors: Vec<String> = pollster::block_on(scope.pop()).into_iter().map(|e| e.to_string()).collect();
@@ -1637,6 +1638,7 @@ fn ui_gpu_dump_movie_device_move() {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
@@ -1646,7 +1648,7 @@ fn ui_gpu_dump_movie_device_move() {
             win.hud.on_device(epoch);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui movie move") });
             super::hud_pass(win, &o, &snapshot, device, queue, &mut encoder, &view, wgpu::TextureFormat::Rgba8Unorm, [w, h], false);
-            queue.submit([encoder.finish()]);
+            queue.submit([encoder.finish()]).expect("GPU test submission failed");
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             errors.extend(pollster::block_on(scope.pop()).into_iter().map(|e| e.to_string()));
             std::thread::sleep(std::time::Duration::from_millis(33));

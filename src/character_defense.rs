@@ -177,7 +177,7 @@ pub fn defense(
     }
     let relevant = |id: u16| id == ARMORCLASS || ac_ops.contains(&id);
     let groups = item_groups(held, items, level, &relevant, &|h: &Held| base_armor_class(h) != Ok(0))?;
-    let sets = set_bonuses(held, items, &relevant)?;
+    let sets = set_bonuses(held, items, &|id| relevant(id) || id == ITEM_ARMOR_PERCENT)?;
     let mut armorclass = 0i32;
     let mut item_pct = 0i32;
     for own in [base, states, &sets] {

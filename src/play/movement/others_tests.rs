@@ -338,6 +338,80 @@ fn other_players_casts_stop_the_unit_and_hold_the_cast_pose() {
     assert_eq!(t.units[&2].cast.unwrap().serial, 4);
 }
 
+#[cfg(feature = "world")]
+#[test]
+fn same_ms_peer_cast_and_stop_follow_receipt_order_without_losing_a_short_cast() {
+    use d2r_render::world_frame::OtherPlayerPose;
+    let mut t = OthersTracker::default();
+    let observe = |t: &mut OthersTracker, e: &WorldEvent, ms| t.observe(e, Some(1), false, &sorc, ms);
+    observe(&mut t, &WorldEvent::PlayerAssigned { id: 2, name: b"Peer".to_vec(), class: 1, position: at(100, 100) }, 0);
+    let cast = WorldEvent::Cast(CastPacket::AtPoint { queued: false, unit_type: 0, unit_id: 2, skill: 0, level: 1, x: 110, y: 100, item_effect: 0 });
+    let stop = WorldEvent::Cast(CastPacket::PlayerHit { unit_type: 0, unit_id: 2, hit_class: 7, x: 100, y: 100, hit_type: 0, life: 100 });
+    let start = std::time::Instant::now();
+    let items = crate::live_items::LiveItems::new(None);
+    let sample = |t: &mut OthersTracker, ms| {
+        let v = t.publish(&items, false);
+        v.players(start, start + std::time::Duration::from_millis(ms))[0].pose
+    };
+
+    // Both messages before the first frame. Keep the one-shot latch, then stand.
+    observe(&mut t, &cast, 100);
+    observe(&mut t, &stop, 100);
+    assert!(matches!(sample(&mut t, 1500), OtherPlayerPose::Cast { serial: 1, .. }));
+    assert!(matches!(sample(&mut t, 1501), OtherPlayerPose::Loco(_)));
+
+    // Reverse order. The new cast owns the pose, including after the latch window.
+    observe(&mut t, &stop, 2000);
+    observe(&mut t, &cast, 2000);
+    assert!(matches!(sample(&mut t, 2100), OtherPlayerPose::Cast { serial: 2, .. }));
+    assert!(matches!(sample(&mut t, 8000), OtherPlayerPose::Cast { serial: 2, .. }));
+
+    // A render between the receipts consumes the latch before the stop.
+    observe(&mut t, &cast, 9000);
+    assert!(matches!(sample(&mut t, 9000), OtherPlayerPose::Cast { serial: 3, .. }));
+    observe(&mut t, &stop, 9000);
+    assert!(matches!(sample(&mut t, 9001), OtherPlayerPose::Loco(_)));
+
+    // A stopped, never sampled attack remains subject to the original expiry.
+    observe(&mut t, &cast, 10_000);
+    observe(&mut t, &stop, 10_000);
+    assert!(matches!(sample(&mut t, 10_001 + CAST_LATCH_MS as u64), OtherPlayerPose::Loco(_)));
+}
+
+#[test]
+fn same_ms_peer_cast_cannot_resume_after_a_path_or_lose_to_an_older_move() {
+    let mut t = OthersTracker::default();
+    let observe = |t: &mut OthersTracker, e: &WorldEvent, ms| t.observe(e, Some(1), false, &sorc, ms);
+    observe(&mut t, &WorldEvent::PlayerAssigned { id: 2, name: b"Peer".to_vec(), class: 1, position: at(100, 100) }, 0);
+    let cast = WorldEvent::Cast(CastPacket::OnUnit { queued: false, unit_type: 0, unit_id: 2, skill: 0, level: 1, target_type: 1, target_id: 77, item_effect: 0 });
+    let walk = WorldEvent::Movement { unit_type: 0, id: 2, origin: at(100, 100), target: at(110, 100), mode: 0x17 };
+    let point = WorldEvent::Position { unit_type: 0, id: 2, position: at(110, 100) };
+    let items = crate::live_items::LiveItems::new(None);
+    let pose = |t: &mut OthersTracker, ms| t.publish(&items, false).at(ms)[0].4;
+
+    observe(&mut t, &cast, 100);
+    observe(&mut t, &walk, 100);
+    assert!(matches!(pose(&mut t, 101.), OtherPose::Travel(_)));
+    assert_eq!(pose(&mut t, 10_000.), OtherPose::Standing);
+
+    observe(&mut t, &walk, 11_000);
+    observe(&mut t, &cast, 11_000);
+    assert!(matches!(pose(&mut t, 11_000.), OtherPose::Cast(c) if c.serial == 2));
+    observe(&mut t, &point, 11_000);
+    t.resolve_cast_targets(&|_, _| Some([105., 100.]));
+    assert_eq!(pose(&mut t, 11_001.), OtherPose::Standing);
+
+    // Non-player 0x10 has a deferred lookup. A newer cast invalidates that move
+    // even if its target becomes available in the same millisecond.
+    let chase = WorldEvent::Cast(CastPacket::ToTarget { unit_type: 0, unit_id: 2, flags: 0x18, target_type: 1, target_id: 77, x: 110, y: 100 });
+    observe(&mut t, &chase, 12_000);
+    assert!(t.pending_unit_move.is_some());
+    observe(&mut t, &cast, 12_000);
+    t.resolve_unit_move_targets(12_000, &|_| Some(MoveTargetSample { generation: 1, point: at(140, 100) }));
+    assert!(matches!(pose(&mut t, 12_001.), OtherPose::Cast(c) if c.serial == 3));
+    assert!(matches!(pose(&mut t, 22_000.), OtherPose::Cast(c) if c.serial == 3));
+}
+
 /// clientmove cast latch (clientsorc duo 33, a window at about 1 FPS): one 1.5 s frame step across a short
 /// cast (0x4C, then a move 300 ms later) gives exactly one cast sample; the next frame and a frame at the same serial
 /// do not restart it; a new serial is sampled once more; a cast older than the latch window is not replayed.
@@ -616,6 +690,199 @@ fn other_player_speeds_follow_the_states_revision() {
     assert_eq!(t.units[&7].item_speed.attack_rate, 0, "same revisions: no recompute");
     t.set_item_speeds((1, 2), &speed, &sorc, 20);
     assert_eq!(t.units[&7].item_speed.rates(None).map(|r| r.attack_rate_pct()), Some(150), "a new states revision");
+}
+
+#[cfg(feature = "world")]
+mod peer_attack_wire {
+    use crate::{play::movement::MovementLane, world::ClientWorld};
+    use d2_gs::d2gs::decode_world_typed;
+    use d2_items::items::{ItemAction, ItemFlags};
+    use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose};
+    use std::time::{Duration, Instant};
+
+    // 1.14d observer messages. 0x4C names the local target, 0x4D the same point.
+    const TARGET: [u8; 16] = [0x4c, 0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0];
+    const POINT: [u8; 17] = [0x4d, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 95, 0, 100, 0, 0, 0];
+    const IDLE: [u8; 13] = [0x0d, 0, 2, 0, 0, 0, 7, 100, 0, 100, 0, 0, 100];
+
+    fn assign(id: u8, name: &[u8], x: u8) -> [u8; 26] {
+        let mut frame = [0; 26];
+        frame[0] = 0x59;
+        frame[1] = id;
+        frame[5] = 1;
+        frame[6..6 + name.len()].copy_from_slice(name);
+        frame[22] = x;
+        frame[24] = 100;
+        frame
+    }
+
+    // Identified normal weapon, equipped mode, active or alternate right arm.
+    // The test only consumes the item header and base, without a local catalogue.
+    fn weapon(action: ItemAction, item: u32, code: &[u8; 4], active: bool) -> Vec<u8> {
+        let flags = ItemFlags::IDENTIFIED
+            | ItemFlags::ITEM
+            | ItemFlags::JUST_SAVED
+            | match (action, active) {
+                (ItemAction::WeaponSwitch, true) => ItemFlags::SWITCH_IN,
+                (ItemAction::WeaponSwitch, false) => ItemFlags::SWITCH_OUT,
+                _ => 0,
+            };
+        let mut frame = vec![0x9d, action.raw(), 0, 0];
+        frame.extend(item.to_le_bytes());
+        frame.extend([0, 2, 0, 0, 0]);
+        let mut at = frame.len() * 8;
+        for (value, width) in [
+            (flags, 32),
+            (101, 10),
+            (1, 3),
+            (if active { 4 } else { 11 }, 4),
+            (0, 4),
+            (0, 4),
+            (0, 3),
+            (u32::from_le_bytes(*code), 32),
+            (0, 3),
+            (20, 7),
+            (2, 4),
+            (0, 1),
+            (0, 1),
+            (12, 8),
+            (12, 9),
+            (511, 9),
+        ] {
+            for bit in 0..width {
+                if at % 8 == 0 {
+                    frame.push(0);
+                }
+                frame[at / 8] |= (((value >> bit) & 1) as u8) << (at % 8);
+                at += 1;
+            }
+        }
+        frame[2] = frame.len() as u8;
+        frame
+    }
+
+    struct Session {
+        world: ClientWorld,
+        lane: MovementLane,
+        start: Instant,
+    }
+
+    impl Session {
+        fn new() -> Self {
+            let mut s = Self {
+                world: ClientWorld::new("Me"),
+                lane: MovementLane::new(None, false, false),
+                start: Instant::now(),
+            };
+            s.world.items = crate::live_items::LiveItems::with_server_columns(
+                None,
+                &crate::server_stats::ServerColumns::Installed,
+            );
+            s.receive(0, &assign(1, b"Me", 95));
+            s.receive(1, &assign(2, b"Peer", 100));
+            assert_eq!(s.world.player_id, Some(1));
+            s.receive(2, &weapon(ItemAction::Equip, 41, b"ssd ", true));
+            s
+        }
+        fn receive(&mut self, ms: u64, bytes: &[u8]) {
+            let (event, n) = decode_world_typed(bytes).unwrap().unwrap();
+            assert_eq!(n, bytes.len());
+            self.world.apply(&event);
+            self.lane
+                .observe(&event, self.world.position, self.world.player_id, ms);
+        }
+        fn swap(&mut self, ms: u64) {
+            // The observer sees the changed item locations. 0x97 belongs to the owner.
+            self.receive(ms, &weapon(ItemAction::WeaponSwitch, 41, b"ssd ", false));
+            self.receive(ms, &weapon(ItemAction::WeaponSwitch, 42, b"hax ", true));
+        }
+        fn frame(&mut self, ms: u64) -> Vec<OtherPlayer> {
+            self.lane
+                .players
+                .publish_with_world(&self.world, false)
+                .players(self.start, self.start + Duration::from_millis(ms))
+        }
+        fn peer(&mut self, ms: u64) -> OtherPlayer {
+            let mut frame = self.frame(ms);
+            assert_eq!(frame.len(), 1);
+            let unit = frame.pop().unwrap();
+            assert_eq!((unit.id, unit.class, unit.corpse_of), (2, 1, None));
+            assert_eq!(unit.ground_hd, crate::world_feed::ground_hd([100., 100.]));
+            unit
+        }
+    }
+
+    fn attack(unit: &OtherPlayer, expected: u32) {
+        let OtherPlayerPose::Cast {
+            skill,
+            serial,
+            target_hd,
+            ..
+        } = unit.pose
+        else {
+            panic!("missing attack: {unit:?}")
+        };
+        assert_eq!((skill, serial), (0, expected));
+        assert_eq!(target_hd, Some(crate::world_feed::ground_hd([95., 100.])));
+    }
+
+    #[test]
+    fn stationary_attack_serial_survives_observer_item_receipts() {
+        let mut s = Session::new();
+        s.receive(20, &TARGET);
+        let before = s.peer(21);
+        attack(&before, 1);
+        assert_eq!(before.worn, [("ssd".to_owned(), "rarm".to_owned())]);
+        // Exercise the held-pose contract in the absence of an intervening mode message.
+        // This is a reducer sequence, not a claim that a busy player can switch weapons.
+        s.swap(1500);
+        let after = s.peer(6000);
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(after.worn, [("hax".to_owned(), "rarm".to_owned())]);
+        attack(&after, 1);
+        let mut queued_target = TARGET;
+        queued_target[0] = 0x99;
+        let mut queued_point = POINT;
+        queued_point[0] = 0x9a;
+        s.receive(6001, &queued_target);
+        s.receive(6002, &queued_point);
+        attack(&s.peer(6003), 1);
+        s.receive(6004, &POINT);
+        attack(&s.peer(6005), 2);
+        s.receive(6010, &IDLE);
+        assert!(matches!(s.peer(6011).pose, OtherPlayerPose::Loco(_)));
+        s.receive(6012, &[0x0a, 0, 2, 0, 0, 0]);
+        assert!(s.frame(6013).is_empty());
+        s.receive(6014, &assign(2, b"Peer", 100));
+        let again = s.peer(6015);
+        assert_ne!(again.generation, before.generation);
+        assert!(matches!(again.pose, OtherPlayerPose::Loco(_)));
+        s.receive(6020, &TARGET);
+        attack(&s.peer(6021), 3);
+        s.receive(6022, &[0x05]);
+        assert!(s.frame(6023).is_empty());
+    }
+
+    #[test]
+    fn observer_weapon_switch_after_idle_only_latches_an_unsampled_attack() {
+        for sampled in [false, true] {
+            let mut s = Session::new();
+            s.receive(100, &POINT);
+            if sampled {
+                attack(&s.peer(150), 1);
+            }
+            s.receive(900, &IDLE);
+            s.swap(1000);
+            let unit = s.peer(1100);
+            assert_eq!(unit.worn, [("hax".to_owned(), "rarm".to_owned())]);
+            if sampled {
+                assert!(matches!(unit.pose, OtherPlayerPose::Loco(_)));
+            } else {
+                attack(&unit, 1);
+            }
+            assert!(matches!(s.peer(1101).pose, OtherPlayerPose::Loco(_)));
+        }
+    }
 }
 
 #[cfg(d2r_private_overlay)]

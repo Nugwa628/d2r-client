@@ -476,6 +476,12 @@ pub(super) fn snapshot_file(path: &Path) -> Option<(File, Vec<File>)> {
 
 // Inspect parents first so a junction in the path cannot redirect the scan.
 fn plain_directory(dir: &Path) -> bool {
+    // macOS `/var`, `/tmp` and `/etc` are symlinks to `/private/...`. Check the
+    // resolved prefix; a symlink in any later component is still refused.
+    #[cfg(target_os = "macos")]
+    let rewritten = crate::unix_fs_compat::macos_system_prefix(dir);
+    #[cfg(target_os = "macos")]
+    let dir = rewritten.as_path();
     if dir.components().any(|c| c == std::path::Component::ParentDir) {
         return false;
     }

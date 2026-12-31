@@ -321,6 +321,10 @@ fn native_look_from_reader(save: &LocalCharacter, input: impl Read, size: u64) -
 // The listed copy or one of its parents may have become a link since
 // enumeration. Check parents first, including Windows directory junctions.
 fn plain_save(path: &std::path::Path) -> bool {
+    #[cfg(target_os = "macos")]
+    let rewritten = crate::unix_fs_compat::macos_system_prefix(path);
+    #[cfg(target_os = "macos")]
+    let path = rewritten.as_path();
     if path
         .components()
         .any(|c| c == std::path::Component::ParentDir)
@@ -1092,7 +1096,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
     #[test]
     fn native_return_recovers_only_after_a_fresh_unambiguous_listing() {
         offline_roster::create_scan::Roots::with_test_snapshot(true, |root, _, reopen| {

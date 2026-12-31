@@ -68,8 +68,8 @@ pub mod window {
     pub use move_input::{GroundLeg, GroundPress, GroundRouteOffer, GroundWriteResult, world_audio_ready};
 }
 
-/// The wgpu backend the world host opens its device on: DX12 on Windows, Vulkan elsewhere (Linux).
-pub const WORLD_BACKEND: &str = if cfg!(windows) { "dx12" } else { "vulkan" };
+/// The wgpu backend the world host opens its device on: DX12 on Windows, Metal on macOS, Vulkan elsewhere (Linux).
+pub const WORLD_BACKEND: &str = if cfg!(windows) { "dx12" } else if cfg!(target_os = "macos") { "metal" } else { "vulkan" };
 
 /// Standalone UI windows and headless captures use only DX12 on Windows. Set the mask
 /// before instance creation so wgpu never initializes another backend for these paths.
@@ -77,6 +77,8 @@ pub fn ui_instance_descriptor() -> wgpu::InstanceDescriptor {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     if cfg!(windows) {
         desc.backends = wgpu::Backends::DX12;
+    } else if cfg!(target_os = "macos") {
+        desc.backends = wgpu::Backends::METAL;
     }
     desc
 }

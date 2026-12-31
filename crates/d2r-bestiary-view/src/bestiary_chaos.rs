@@ -625,6 +625,7 @@ impl ShadowResolve {
             size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         }).create_view(&Default::default());
         let rows = device.create_buffer(&wgpu::BufferDescriptor {
@@ -723,6 +724,7 @@ impl LinearDepth {
             label: Some("Bestiary Chaos t38"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let view = linear.create_view(&Default::default());

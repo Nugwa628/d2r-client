@@ -263,7 +263,7 @@ impl Material {
         let inputs: Vec<_> = images.iter().map(|(_, view)| texture_array(view.texture())).collect();
         let dummy = texture_array(&device.create_texture(&wgpu::TextureDescriptor {
             label: Some("stone unused path, stamp and decal input"), size: extent(1), dimension: wgpu::TextureDimension::D2,
-            mip_level_count: 1, sample_count: 1, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+            mip_level_count: 1, sample_count: 1, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[],
         }));
         let samplers = composite::SAMPLERS.map(|(_, address)| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -276,7 +276,7 @@ impl Material {
         let out = ["stone immutable ground albedo", "stone immutable ground normal/ORM"].map(|label| device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label), size: extent(PATCH_TILES * TILE_PIXELS), dimension: wgpu::TextureDimension::D2,
             mip_level_count: 2, sample_count: 1, format: composite::uav_format(composite::RING_FORMAT),
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[],
         }));
         let out_views = std::array::from_fn::<_, 4, _>(|i| out[i % 2].create_view(&wgpu::TextureViewDescriptor {
             base_mip_level: (i / 2) as u32, mip_level_count: Some(1), ..Default::default()
@@ -306,8 +306,9 @@ impl Material {
                 pass.dispatch_workgroups(16, 16, 1);
             }
         }
-        queue.submit([encoder.finish()]);
+        let submission = queue.submit([encoder.finish()]);
         if let Some(e) = terrain::pollster_block(scope.pop()) { return Err(format!("stone material validation: {e}")); }
+        submission.ok_or("stone material submission failed")?;
         if let Some(path) = std::env::var_os("D2R_STONE_MATERIAL_PROOF") {
             material_proof(device, queue, &out, Path::new(&path))?;
         }
@@ -332,7 +333,7 @@ fn material_proof(device: &wgpu::Device, queue: &wgpu::Queue, textures: &[wgpu::
         );
         (buf, size.width, name)
     });
-    let submission = queue.submit([encoder.finish()]);
+    let submission = queue.submit([encoder.finish()]).ok_or("stone material proof submission failed")?;
     let mut maps = Vec::new();
     for (buf, _, _) in &readbacks {
         let (tx, rx) = mpsc::channel();

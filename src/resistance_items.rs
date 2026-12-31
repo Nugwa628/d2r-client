@@ -15,7 +15,8 @@
 //!   items. Each bit is the piece's index within its set. For function 1, list i corresponds to the
 //!   i-th other piece. Function 2 uses the first `popcount(mask) - 1` lists. Function 0 uses none.
 //! - **Set bonuses** from sets.txt follow the counted pieces ([`set_bonuses`]): two partial slots per piece after the
-//!   first, and the full bonus with every piece. They belong to the player, not to an item.
+//!   first, and the full bonuses with every piece. The server keeps them on player states `itemset1..6` and does not
+//!   send their stats; `resistance_feed` leaves out any it does send. More than six sets with a bonus are unknown.
 //! - **Sockets** merge through the parent. Jewels carry their own lists. Gems and runes use gems.txt
 //!   mods selected by the parent's `gemapplytype` (0 weapon, 1 helm, 2 shield). For a resistance input,
 //!   properties.txt function 1 uses `min` when `min == max`, shifted by `ValShift`. Function 3 uses the
@@ -1126,7 +1127,7 @@ mod tests {
         (a1.quality, a1.row) = (Some(ItemQuality::Set), WireRow::Row(0));
         // alone: add func 1 list 0 belongs to the other item (A2), which is not worn
         assert_eq!(known(item_layer(&[a1.clone()], &r, Some(10), &relevant)), [(39, 10)]);
-        // A2 worn too (record 1, after the Expansion separator): sets.txt bonuses make the layer unknown
+        // A2 worn too (record 1, after the Expansion separator): without sets.txt the layer is unknown
         let mut a2 = a1.clone();
         (a2.id, a2.place, a2.row) = (2, Place::Equipped(3), WireRow::Row(1));
         assert!(matches!(item_layer(&[a1.clone(), a2.clone()], &r, Some(10), &relevant), Layer::Unknown(_)));
@@ -1224,6 +1225,28 @@ mod tests {
         assert_eq!(all(&[piece(1, 3, 1), piece(2, 4, 3), unusable]), [(31, 40)]);
         // pieces only on the weapon switch give nothing
         assert_eq!(all(&[piece(1, 3, 11), piece(2, 4, 12)]), NONE);
+    }
+
+    /// Every complete installed set gives known strength, dexterity, defense and resistance bonuses.
+    #[test]
+    #[ignore = "requires installed D2R game files (D2R_GAME_FILES)"]
+    fn installed_sets_have_known_bonuses() {
+        let files = d2r_assets::gamefiles::require();
+        let read = |path: &str| d2r_assets::item_catalog::CatalogFiles::read(files, path).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+        let rules = ItemRules::parse(&read("data/global/excel/itemstatcost.txt").unwrap(), read);
+        let wanted = |id: u16| relevant(id) || matches!(id, 0 | 2 | 31);
+        for set in rules.sets.as_ref().unwrap().keys() {
+            for pieces in 2..=6 {
+                for m in rules.earned(set, pieces).unwrap() {
+                    rules.fixed_mods(m, &wanted).unwrap_or_else(|why| panic!("{set}: {why}"));
+                }
+            }
+        }
+        let resist = |set: &str| {
+            let mods = rules.earned(set, 6).unwrap();
+            mods.iter().flat_map(|m| rules.fixed_mods(m, &|id| id == 39).unwrap()).map(|s| s.value).sum::<i32>()
+        };
+        assert_eq!(resist("Tal Rasha's Wrappings"), 50);
     }
 
     #[test]

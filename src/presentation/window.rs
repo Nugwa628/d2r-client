@@ -1661,6 +1661,9 @@ impl UiState {
         self.pictures_sent.send(&self.overlay.assets, &self.snapshot, self.active_ui_mode, self.legacy_mode_active);
     }
 
+    /// Synchronizes Classic Legacy 2D UI cursor mode, active Act palette (`1..=5`), and
+    /// transient state whenever `legacy_active` changes (via `G`, `D2R_LEGACY_MODE=1`,
+    /// `D2R_LEGACY_TOGGLE_AT`, or Classic Options). Returns `true` when `legacy_active` changed.
     fn sync_legacy_ui_mode(&mut self, active: bool) -> bool {
         let act = self
             .snapshot
@@ -5484,7 +5487,7 @@ impl App {
             .unwrap_or_default();
         let world_shown = world_drawn && world_revealed && !crate::ui::spawn_waiting();
         move_input::set_world_shown(world_shown);
-        #[cfg(d2r_world_host)]
+        #[cfg(all(d2r_world_host, any(windows, target_os = "linux")))]
         d2r_client_core::allocator::set_loading(!world_shown);
         #[cfg(feature = "world")]
         {
@@ -5607,7 +5610,15 @@ impl App {
         #[cfg(not(d2r_world_host))]
         let late = false;
         let mut encoder = Some(encoder);
-        let _ui_submit = (!late).then(|| g.queue.submit(encoder.take().map(|e| e.finish())));
+        let _ui_submit = if !late {
+            Some(
+                g.queue
+                    .submit(encoder.take().map(|e| e.finish()))
+                    .ok_or_else(|| PresentationError("UI frame submission failed".into()))?,
+            )
+        } else {
+            None
+        };
         #[cfg(feature = "world")]
         if !late {
             world_host::finish_ui();

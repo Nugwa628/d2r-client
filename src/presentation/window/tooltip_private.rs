@@ -249,8 +249,13 @@ fn unresolved_damage_inputs_withhold_the_header() {
     assert_eq!(incomplete.hover.weapon_damage, WeaponDamage::default());
     let per_level = authored_weapon(w, b"hax ", 2, ItemFlags::IDENTIFIED, &[(218, 1)], true);
     assert_eq!(per_level.hover.weapon_damage, WeaponDamage::default());
+}
+
+#[test]
+fn known_weapon_damage_raises_an_inverted_maximum_above_the_minimum() {
+    let w = Witness::get();
     let inversion = authored_weapon(w, b"hax ", 2, ItemFlags::IDENTIFIED, &[(21, 20)], true);
-    assert_eq!(inversion.hover.weapon_damage, WeaponDamage::default());
+    assert_eq!(inversion.hover.weapon_damage, WeaponDamage { one_hand: Some((23, 24)), ..WeaponDamage::default() });
 }
 
 /// An installed string of the description rows: item-modifiers.json, then the rows' own strings.

@@ -152,6 +152,7 @@ impl UnshadowedDecals {
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: sh::SHADOW_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let array = empty.create_view(&wgpu::TextureViewDescriptor {
@@ -244,6 +245,7 @@ impl SceneShadows {
             size: wgpu::Extent3d { width: sh::SPOT_RESOLUTION, height: sh::SPOT_RESOLUTION, depth_or_array_layers: SPOT_LAYERS },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: sh::SHADOW_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let spot_view = spots.create_view(&wgpu::TextureViewDescriptor {

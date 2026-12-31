@@ -3790,6 +3790,13 @@ mod cursor_place_tests {
         assert_eq!(g.items.get(QUIVER).map(|i| i.place), Some(Place::Equipped(5)));
         assert!(worn(&g), "the topped-up quiver is still worn");
         assert_eq!(g.items.cursor().map(|c| c.id), Some(CAP), "the cursor item stays");
+        assert_eq!(g.actions.cursor(), Cursor::Holding(ItemGuid(CAP)));
+        // A later equipment-state packet still controls whether the quiver is usable.
+        g.items.apply_no_equip(QUIVER, ME, true);
+        assert!(!worn(&g));
+        g.items.apply_no_equip(QUIVER, ME, false);
+        assert!(worn(&g));
+        assert_eq!(g.actions.cursor(), Cursor::Holding(ItemGuid(CAP)));
     }
 
     #[test]

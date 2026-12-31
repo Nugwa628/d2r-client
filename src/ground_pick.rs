@@ -153,7 +153,9 @@ pub struct GroundItemView {
     pub amount: GroundAmount,
     /// Item inventory footprint `[w, h]` from catalog, for full-bag pickup guard.
     pub size: Option<[u8; 2]>,
+    /// Wire item quality number (`5 = Set`, `7 = Unique`), for classic ground art lookup.
     pub quality: Option<u8>,
+    /// Decoded `uniqueitems.txt` / `setitems.txt` row index, for classic ground art lookup.
     pub quality_row: Option<u32>,
 }
 

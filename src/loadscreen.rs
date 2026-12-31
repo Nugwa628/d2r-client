@@ -400,6 +400,7 @@ pub fn check(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         dimension: wgpu::TextureDimension::D2,
         format: FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());

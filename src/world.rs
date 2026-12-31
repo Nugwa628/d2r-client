@@ -58,6 +58,13 @@ pub fn narrow_attribute(event: WorldEvent) -> WorldEvent {
     }
 }
 
+/// Whether gains count from 0 while stat 13 has not arrived. 1.14d sends experience as the change since the value it
+/// last sent, starting from 0, and as a total only when that change is 65,535 or more. A character below that joins
+/// with its whole total as one gain and never gets stat 13, so once the join has loaded the gains are the total.
+fn gains_count_from_zero(level: Option<u32>, loaded: bool, d2r: bool) -> bool {
+    level.is_some_and(|level| level <= 1) || (loaded && !d2r)
+}
+
 /// Values published by the game server during this character's session.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PlayerHud {
@@ -215,7 +222,8 @@ pub struct ClientWorld {
     /// The last 0x23 for each hand of the opposite set, scoped to this local assignment.
     inactive_hands: [Option<ConfirmedHand>; 2],
     hand_join_complete: bool,
-    /// Relative XP gains (`0x1A`/`0x1B`) buffered while stat 13 (`experience`) is not yet anchored.
+    /// Relative XP gains (`0x1A`/`0x1B`) buffered while stat 13 (`experience`) is not yet anchored
+    /// (`settle_pending_experience`).
     pending_exp_gain: u32,
     pub monsters: crate::monsters::MonsterRegistry,
     pub items: crate::live_items::LiveItems,
@@ -277,7 +285,35 @@ mod tests {
     use d2_gs::d2gs::Position;
 
     #[test]
-    fn an_omitted_experience_stat_anchors_at_zero_only_at_level_one() {
+    fn classic_join_experience_follows_byte_word_and_total_packets() {
+        let receive = |world: &mut ClientWorld, packet: &[u8]| {
+            let (event, used) = d2_gs::d2gs::decode_world_typed(packet).unwrap().unwrap();
+            assert_eq!(used, packet.len());
+            world.apply(&event);
+        };
+        for (packet, expected) in [
+            (&[0x1a, 0xfe][..], 254),
+            (&[0x1b, 0xff, 0x00][..], 255),
+            (&[0x1b, 0xfe, 0xff][..], 65_534),
+            (&[0x1c, 0xff, 0xff, 0x00, 0x00][..], 65_535),
+        ] {
+            let mut world = ClientWorld::new("Sage");
+            world.apply(&WorldEvent::PlayerAssigned {
+                id: 9, class: 1, name: b"Sage".to_vec(), position: Position { x: 5646, y: 5524 },
+            });
+            world.apply(&WorldEvent::Attribute { id: 12, raw: if expected < 500 { 1 } else { 10 } });
+            receive(&mut world, packet);
+            receive(&mut world, &[0x04]);
+            assert_eq!(world.hud.attributes.get(&13), Some(&expected));
+            receive(&mut world, &[0x1a, 1]);
+            assert_eq!(world.hud.attributes.get(&13), Some(&(expected + 1)));
+            receive(&mut world, &[0x1c, 0x00, 0x00, 0x01, 0x00]);
+            assert_eq!(world.hud.attributes.get(&13), Some(&65_536));
+        }
+    }
+
+    #[test]
+    fn an_omitted_experience_stat_anchors_at_zero_at_level_one_or_once_loaded() {
         let assigned = || {
             let mut world = ClientWorld::new("Sage");
             world.apply(&WorldEvent::PlayerAssigned { id: 9, class: 1, name: b"Sage".to_vec(), position: Position { x: 5646, y: 5524 } });
@@ -319,6 +355,32 @@ mod tests {
         assert_eq!(higher.hud.attributes.get(&13), Some(&625));
         higher.apply(&WorldEvent::ExperienceGain(25));
         assert_eq!(higher.hud.attributes.get(&13), Some(&650));
+
+        // 1.14d joins a character below 65,535 XP with its total as one gain and no stat 13, before or after the
+        // load completes. A later total replaces the count.
+        for gain_first in [true, false] {
+            let mut low = assigned();
+            low.apply(&WorldEvent::Attribute { id: 12, raw: 4 });
+            if gain_first {
+                low.apply(&WorldEvent::ExperienceGain(4200));
+                assert_eq!(low.hud.attributes.get(&13), None, "stat 13 may still arrive during the load");
+            }
+            low.apply(&WorldEvent::LoadComplete);
+            if !gain_first {
+                assert_eq!(low.hud.attributes.get(&13), None, "nothing received yet");
+                low.apply(&WorldEvent::ExperienceGain(4200));
+            }
+            assert_eq!(low.hud.attributes.get(&13), Some(&4200));
+            low.apply(&WorldEvent::LoadComplete);
+            low.apply(&WorldEvent::ExperienceGain(25));
+            assert_eq!(low.hud.attributes.get(&13), Some(&4225));
+            low.apply(&WorldEvent::Attribute { id: 13, raw: 70_000 });
+            assert_eq!(low.hud.attributes.get(&13), Some(&70_000), "a total already includes the gains");
+            low.apply(&WorldEvent::ExperienceGain(25));
+            assert_eq!(low.hud.attributes.get(&13), Some(&70_025));
+        }
+        assert!(!gains_count_from_zero(Some(4), true, true), "3.4 waits for stat 13");
+        assert!(!gains_count_from_zero(Some(4), false, false) && gains_count_from_zero(Some(1), false, true));
 
         // Post-LoadComplete 0x1C absolute total overrides cleanly and clears any buffered delta.
         let mut post_load = assigned();
@@ -448,7 +510,18 @@ mod tests {
         fresh_l1.apply(&WorldEvent::ExperienceGain(40));
         assert_eq!(fresh_l1.hud.attributes.get(&13), Some(&40));
 
-        // A second LoadComplete during an act switch never promotes a post-load kill delta when stat 13 was never anchored.
+        // A level 2+ classic character whose first delta follows LoadComplete counts it from zero.
+        let mut late_delta = assigned();
+        late_delta.apply(&WorldEvent::Attribute { id: 12, raw: 2 });
+        late_delta.apply(&WorldEvent::LoadComplete);
+        assert_eq!(late_delta.hud.attributes.get(&13), None);
+        assert_eq!(wire(&mut late_delta, d2gs_send::experience(25, 0)), WorldEvent::ExperienceGain(25));
+        assert_eq!(late_delta.hud.attributes.get(&13), Some(&25));
+        late_delta.apply(&WorldEvent::ExperienceGain(15));
+        assert_eq!(late_delta.hud.attributes.get(&13), Some(&40));
+        assert_eq!(late_delta.pending_exp_gain, 0);
+
+        // The post-load delta stays anchored through an act switch.
         let mut unanchored = assigned();
         unanchored.apply(&WorldEvent::Attribute { id: 12, raw: 50 });
         unanchored.apply(&WorldEvent::LoadComplete);
@@ -457,8 +530,8 @@ mod tests {
         unanchored.apply(&WorldEvent::UnloadComplete);
         unanchored.apply(&WorldEvent::ActLoaded { act: 1, seed: 1, area: 40 });
         unanchored.apply(&WorldEvent::LoadComplete);
-        assert_eq!(unanchored.hud.attributes.get(&13), None);
-        assert_eq!(unanchored.pending_exp_gain, 75);
+        assert_eq!(unanchored.hud.attributes.get(&13), Some(&75));
+        assert_eq!(unanchored.pending_exp_gain, 0);
     }
 
     #[test]
@@ -1127,6 +1200,18 @@ impl ClientWorld {
         }
     }
 
+    /// Makes the buffered gains the experience total once they count from 0 (`gains_count_from_zero`).
+    fn settle_pending_experience(&mut self) {
+        let level = self.hud.attributes.get(&12).copied();
+        if exp_tracking_on()
+            && self.pending_exp_gain > 0
+            && !self.hud.attributes.contains_key(&13)
+            && gains_count_from_zero(level, self.hand_join_complete, crate::ruleset::d2r())
+        {
+            self.hud.attributes.insert(13, std::mem::take(&mut self.pending_exp_gain));
+        }
+    }
+
     pub fn character_sheet_hands(&self, hands: [Option<u16>; 2]) -> [Option<u16>; 2] {
         std::array::from_fn(|hand| {
             hands[hand].filter(|id| *id != crate::character_damage::BLESSED_HAMMER || self.sheet_hammer_hands[hand])
@@ -1229,14 +1314,8 @@ impl ClientWorld {
             self.skills.on_attribute(classic, value);
         }
         self.hud.attributes.insert(id, value);
-        if id == 12
-            && exp_tracking_on()
-            && value <= 1
-            && !self.hud.attributes.contains_key(&13)
-            && self.pending_exp_gain > 0
-        {
-            let pending = std::mem::take(&mut self.pending_exp_gain);
-            self.hud.attributes.insert(13, pending);
+        if id == 12 {
+            self.settle_pending_experience();
         }
         // These six hit-point, mana and stamina stats have eight fractional bits.
         let field = match id {
@@ -1531,6 +1610,7 @@ impl ClientWorld {
                     let pending = std::mem::take(&mut self.pending_exp_gain);
                     self.hud.attributes.insert(13, pending);
                 }
+                self.settle_pending_experience();
                 self.items.confirm_inventory_loaded();
                 if self.skills.on_load_complete() {
                     eprintln!("skills: new character, no skill learned (no skill list before the load completed)");
@@ -1564,15 +1644,12 @@ impl ClientWorld {
                 self.apply_vitals(*life, *mana, *stamina, *position);
             }
             WorldEvent::ExperienceGain(gain) => {
-                // Only a confirmed level-1 character can start at 0 XP when 1.14d omits stat 13 on join.
-                // Higher-level characters or packets arriving before stat 12 buffer gains until anchored.
+                // Without a total, gains wait for stat 13 or until they count from 0 (`gains_count_from_zero`).
                 if let Some(&total) = self.hud.attributes.get(&13) {
                     self.hud.attributes.insert(13, total.saturating_add(*gain));
-                } else if exp_tracking_on() && self.hud.attributes.get(&12).is_some_and(|&level| level <= 1) {
-                    let next = std::mem::take(&mut self.pending_exp_gain).saturating_add(*gain);
-                    self.hud.attributes.insert(13, next);
                 } else {
                     self.pending_exp_gain = self.pending_exp_gain.saturating_add(*gain);
+                    self.settle_pending_experience();
                 }
             }
             WorldEvent::Attribute { .. } | WorldEvent::WideAttribute { .. } => {

@@ -87,6 +87,9 @@ pub struct OtherUnit {
     pub item_speed: ItemSpeed,
     /// The last cast the server published for the unit (0x4C / 0x4D).
     pub cast: Option<OtherCast>,
+    // Whether the cast still owns the stationary pose. The last cast stays available
+    // to the slow-frame latch even after a later path replaces it in the same millisecond.
+    holds_cast: bool,
 }
 
 /// The current confirmed sample for a unit resolved by its type and ID.
@@ -257,6 +260,11 @@ impl OtherUnit {
         [f32::from(p.x), f32::from(p.y)]
     }
 
+    fn replace_path(&mut self, path: PredictedPath) {
+        self.path = path;
+        self.holds_cast = false;
+    }
+
     /// The drawn point at `now_ms`.
     pub fn at(&self, now_ms: f64) -> [f32; 2] {
         self.path.at(now_ms)
@@ -366,19 +374,19 @@ impl OthersTracker {
         let motion = locomotion.filter(|l| l.moving()).and_then(|l| Self::speed(unit, l, class));
         match motion {
             Some(m) => {
-                unit.path = PredictedPath { from, since_ms: now, to: target, speed: m.subtiles_per_second, ..PredictedPath::default() };
+                unit.replace_path(PredictedPath { from, since_ms: now, to: target, speed: m.subtiles_per_second, ..PredictedPath::default() });
                 unit.travel = Some(m);
             }
             // No velocity (no charstats row) or a standing mode: at the server point at once.
             None => {
-                unit.path = PredictedPath { from: target, since_ms: now, to: target, speed: 0., ..PredictedPath::default() };
+                unit.replace_path(PredictedPath { from: target, since_ms: now, to: target, speed: 0., ..PredictedPath::default() });
                 unit.travel = None;
             }
         }
     }
 
     fn place(unit: &mut OtherUnit, at: [f32; 2], now: u64) {
-        unit.path = PredictedPath { from: at, since_ms: now, to: at, speed: 0., ..PredictedPath::default() };
+        unit.replace_path(PredictedPath { from: at, since_ms: now, to: at, speed: 0., ..PredictedPath::default() });
         unit.travel = None;
         unit.unit_move = None;
     }
@@ -445,6 +453,7 @@ impl OthersTracker {
                     attack_rate_base: if owner.is_some() { None } else { attack_rate_base },
                     item_speed: if owner.is_some() { ItemSpeed::default() } else { item_speed },
                     cast: None,
+                    holds_cast: false,
                 };
                 if local.is_some() {
                     self.own_corpses.insert(*id, (at, unit.name.clone()));
@@ -610,7 +619,7 @@ impl OthersTracker {
                             self.tolerance_warps += 1;
                         }
                         match travel {
-                            Some(m) if (to[0] - at[0]).hypot(to[1] - at[1]) > 1e-3 => u.path = PredictedPath { from: at, since_ms: now, to, speed: m.subtiles_per_second, ..PredictedPath::default() },
+                            Some(m) if (to[0] - at[0]).hypot(to[1] - at[1]) > 1e-3 => u.replace_path(PredictedPath { from: at, since_ms: now, to, speed: m.subtiles_per_second, ..PredictedPath::default() }),
                             _ => Self::place(u, at, now),
                         }
                         changed = true;
@@ -649,10 +658,10 @@ impl OthersTracker {
     }
 
     fn aim_unit_move(unit: &mut OtherUnit, target: Position, motion: Motion, now: u64) {
-        unit.path = PredictedPath {
+        unit.replace_path(PredictedPath {
             from: unit.at(now as f64), to: OtherUnit::point(target), since_ms: now,
             speed: motion.subtiles_per_second, ..PredictedPath::default()
-        };
+        });
         unit.travel = Some(motion);
     }
 
@@ -698,6 +707,7 @@ impl OthersTracker {
             *s
         };
         Self::place(u, u.path.at(now as f64), now);
+        u.holds_cast = true;
         u.cast = Some(OtherCast { skill, serial, at_ms: now, target, target_unit });
         self.bump();
     }
@@ -941,8 +951,7 @@ impl OthersView {
                     OtherLife::Dying(_) => OtherPose::Death,
                     OtherLife::Alive => match (u.travelling(now_ms), u.cast) {
                         (Some(m), _) => OtherPose::Travel(m),
-                        // a cast stays the pose until a later move or server point (they restart the path clock)
-                        (None, Some(c)) if c.at_ms >= u.path.since_ms => OtherPose::Cast(c),
+                        (None, Some(c)) if u.holds_cast => OtherPose::Cast(c),
                         (None, _) => OtherPose::Standing,
                     },
                 };

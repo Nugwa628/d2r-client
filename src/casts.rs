@@ -3023,6 +3023,7 @@ mod tests {
                 35 => format!("Lightning Fury\t35\tama\t10\t0\t8\t0\t1\t0\t0\t0\t\tjave\t\t\t\t\t\t\t\t\t\t0"),
                 73 => format!("Poison Dagger\t73\tnec\t12\t0\t8\t0\t1\t0\t0\t0\t\tknif\t\t\t\t\t\t\t\t\t\t0"),
                 97 => format!("Smite\t97\tpal\t2\t0\t8\t0\t1\t0\t0\t0\t1\tshld\t\t\t\t\t\t\t\t\t\t0"),
+                125 => String::from("WeaponTest\t125\tbar\t2\t0\t8\t0\t1\t0\t0\t0\t\tweap\t\t\t\t\t\t\t\t\t\t0"),
                 126 => format!("Bash\t126\tbar\t2\t0\t8\t0\t1\t0\t0\t0\t\tmele\t\t\t\t\t\t\t\t\t\t0"),
                 133 => format!("Double Swing\t133\tbar\t2\t0\t8\t0\t1\t0\t0\t0\t\tmele\t\t\t\t\tmele\t\t\t\t\t0"),
                 140 => format!("Double Throw\t140\tbar\t1\t0\t8\t0\t1\t0\t0\t0\t\tthro\t\t\t\t\tthro\t\t\t\t\t0"),
@@ -3132,6 +3133,15 @@ mod tests {
         assert!(weapon_skills(Some(&costs), &one_empty_double, false).blocks(140), "empty off-hand blocks Double Throw");
         let sword_only = make_items(&[(1, 4, "ssd", None)]);
         assert!(weapon_skills(Some(&costs), &sword_only, false).blocks(2), "non-throwing melee sword blocks Throw");
+
+        // A missing inventory or a pending set swap cannot establish that the hero is unarmed.
+        let empty = LiveItems::new(Some(catalog.clone()));
+        for skill in [125, 126, 151, 259] {
+            assert!(weapon_skills_for_rules(Some(&costs), &empty, false, false).blocks(skill));
+            assert!(weapon_skills_for_rules(Some(&costs), &unarmed, true, false).blocks(skill));
+            assert!(!weapon_skills_for_rules(Some(&costs), &unarmed, false, false).blocks(skill));
+            assert!(weapon_skills_for_rules(Some(&costs), &unarmed, false, true).blocks(skill));
+        }
 
         // 9. Bare fists (1.14d): an empty hand meets `mele` / `h2h` while the other hand holds no weapon.
         for skill in [126, 151, 259] {

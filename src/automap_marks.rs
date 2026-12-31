@@ -130,6 +130,8 @@ pub fn include_npc(corpse: bool, interact: bool, class_id: u16) -> bool {
     !corpse && interact && !NOT_NPC.contains(&class_id) && !DUMMY_GUARDS.contains(&class_id)
 }
 
+pub(crate) const SEWER_STAIRS: u16 = 366;
+
 /// Maps a live server object (`0x51`/`0x0E`) to its HD automap icon cel
 /// (`default03/tiles.sprite` / `objects.txt` `AutoMap` column) and optional static DS1 cel to replace.
 /// - Portals (`59` TownPortal, `60` PortalPermanent, `298` Arcane, `321`, `342` HellGate, `377`, `563` FinalPortal,
@@ -137,6 +139,7 @@ pub fn include_npc(corpse: bool, interact: bool, class_id: u16) -> bool {
 /// - Shrines (`SubClass & 1` / `AutoMap == 310`): mode 0 -> active gold `310`, mode != 0 -> used amber `311`.
 /// - Wells (`OperateFn == 22` / `AutoMap == 309`): mode 0 -> full cyan `309`, mode != 0 -> empty `308`.
 /// - Waypoints (`AutoMap == 307`): cel `307` (drawn over Act II/IV/V town pictures).
+/// - Sewer stairs (366): require confirmed mode 2. Ordinary trapdoors (74) share the same cel.
 /// - Other quest objects with `AutoMap != 0` (excluding Bank `319` which has its own Stash rule): `AutoMap` cel.
 pub fn object_automap_cel(
     record: u16,
@@ -146,6 +149,9 @@ pub fn object_automap_cel(
     is_well: bool,
     mode: u8,
 ) -> Option<(u16, Option<u16>)> {
+    if record == SEWER_STAIRS && mode != 2 {
+        return None;
+    }
     if is_portal || matches!(record, 59 | 60 | 298 | 321 | 342 | 377 | 563 | 565 | 566) {
         return Some((339, (base_automap != 0).then_some(base_automap)));
     }
@@ -230,6 +236,10 @@ mod tests {
         assert_eq!(object_automap_cel(111, 309, false, false, true, 2), Some((308, Some(309))));
         assert_eq!(object_automap_cel(119, 307, false, false, false, 2), Some((307, Some(307))));
         assert_eq!(object_automap_cel(267, 319, false, false, false, 0), None);
+        for mode in [0, 1, 2, 3, 7, u8::MAX] {
+            assert_eq!(object_automap_cel(366, 223, false, false, false, mode), (mode == 2).then_some((223, Some(223))));
+            assert_eq!(object_automap_cel(74, 223, false, false, false, mode), Some((223, Some(223))));
+        }
     }
 
     #[test]

@@ -20,6 +20,8 @@
 
 use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 
 /// What a store holds for the life of an open game's save or stash: the exclusive advisory lock on its lock file.
 /// Dropping it closes the file and releases the lock. (Windows: a named mutex handle.)
@@ -119,6 +121,53 @@ pub fn try_lock_shared(file: &File) -> io::Result<bool> {
     }
 }
 
+/// Path of an open Unix file. Linux reads `/proc/self/fd/N`; macOS uses `fcntl(F_GETPATH)`.
+pub fn fd_path(file: &File) -> io::Result<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        if path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "The file was already removed"));
+        }
+        Ok(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..end])))
+    }
+}
+
+/// Exclusive rename that refuses an existing destination. Linux uses `renameat2(RENAME_NOREPLACE)`;
+/// macOS uses `renameatx_np(RENAME_EXCL)`.
+pub fn rename_noreplace(from_dir: libc::c_int, from: &std::ffi::CStr, to_dir: libc::c_int, to: &std::ffi::CStr) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let moved = unsafe { libc::renameat2(from_dir, from.as_ptr(), to_dir, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    #[cfg(target_os = "macos")]
+    let moved = unsafe { libc::renameatx_np(from_dir, from.as_ptr(), to_dir, to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let moved = {
+        let _ = (from_dir, from, to_dir, to);
+        return Err(io::Error::other("exclusive rename is unavailable on this Unix"));
+    };
+    if moved != 0 {
+        let error = io::Error::last_os_error();
+        return Err(match error.raw_os_error() {
+            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => {
+                io::Error::other("The folder's filesystem cannot rename without replacing")
+            }
+            _ => error,
+        });
+    }
+    Ok(())
+}
+
 /// An absolute path made of plain names only: it starts at the filesystem root and holds no `.` or `..`. The stores
 /// that pin every directory from the root refuse any other settings path.
 pub fn is_plain_absolute(path: &std::path::Path) -> bool {
@@ -170,6 +219,32 @@ fn c_name(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
     std::ffi::CString::new(name.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in filename"))
 }
 
+/// Rewrite macOS system symlink prefixes (`/var`, `/tmp`, `/etc`) to `/private/...`.
+/// Later user-controlled components stay unresolved so `O_NOFOLLOW` still refuses them.
+#[cfg(target_os = "macos")]
+pub fn macos_system_prefix(dir: &std::path::Path) -> std::path::PathBuf {
+    let Some(text) = dir.to_str() else {
+        return dir.to_path_buf();
+    };
+    for (from, to) in [("/var", "/private/var"), ("/tmp", "/private/tmp"), ("/etc", "/private/etc")] {
+        if text == from {
+            return std::path::PathBuf::from(to);
+        }
+        let prefix = format!("{from}/");
+        if let Some(rest) = text.strip_prefix(&prefix) {
+            return std::path::PathBuf::from(format!("{to}/{rest}"));
+        }
+    }
+    dir.to_path_buf()
+}
+
+/// Rewrite macOS system symlink prefixes (`/var`, `/tmp`, `/etc`) to `/private/...`.
+/// Later user-controlled components stay unresolved so `O_NOFOLLOW` still refuses them.
+#[cfg(target_os = "macos")]
+fn macos_real_dir(dir: &std::path::Path, _create: bool) -> io::Result<std::path::PathBuf> {
+    Ok(macos_system_prefix(dir))
+}
+
 /// Walks `dir` from `/` using descriptor-relative `openat` / `mkdirat` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`
 /// so an ancestor cannot be swapped for a symlink between components.
 pub fn pin_dir_unix(dir: &std::path::Path, create: bool, err_msg: &str) -> io::Result<Vec<File>> {
@@ -178,6 +253,12 @@ pub fn pin_dir_unix(dir: &std::path::Path, create: bool, err_msg: &str) -> io::R
     if !is_plain_absolute(dir) {
         return Err(io::Error::other(err_msg));
     }
+    // macOS `/var` and `/tmp` are symlinks to `/private/...`. Resolve the existing
+    // prefix before the no-follow walk so the pin still refuses a swapped leaf.
+    #[cfg(target_os = "macos")]
+    let dir = macos_real_dir(dir, create)?;
+    #[cfg(target_os = "macos")]
+    let dir = dir.as_path();
     let root_c = std::ffi::CString::new("/").unwrap();
     let root_fd = unsafe {
         libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)

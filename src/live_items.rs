@@ -7136,5 +7136,4 @@ Odd	odd	1	1	x
             assert!(!l.is_local(item), "item {id} must stay non-local");
         }
     }
-
 }

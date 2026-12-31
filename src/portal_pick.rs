@@ -507,6 +507,14 @@ impl Tables {
         u16::try_from(row.vis[k]).ok().filter(|&v| v != 0)
     }
 
+    /// Only a class shared by distinct destinations needs a second look when a plan opens.
+    fn ambiguous_exit(&self, level: u16, class: u8) -> Option<&LevelRow> {
+        let row = self.levels.get(&level)?;
+        let mut exits = row.warp.iter().zip(row.vis).filter_map(|(&w, to)| (w == i32::from(class) && to > 0).then_some(to));
+        let first = exits.next()?;
+        exits.any(|to| to != first).then_some(row)
+    }
+
     /// Localized warp label.
     pub fn warp_label(&self, level: u16, class: u8, den_available: Option<bool>) -> Option<String> {
         let to = self.warp_destination(level, class)?;
@@ -586,6 +594,32 @@ struct LiveWarp {
     /// Exact destination level resolved from the scanned DS1 `Vis[m]` slot in `MapPlan`
     /// (`D2R_WARP_VIS_DEST=0` off), disambiguating all 12 multi-destination duplicate-`Warp`-class levels.
     dest: Option<u16>,
+    /// Source of an ambiguous assignment received before its plan opened. Retired with the unit.
+    pending_level: Option<u16>,
+}
+
+impl LiveWarp {
+    fn retry_destination(&mut self, player: Option<u16>, lookup: impl FnOnce(u16) -> WarpLookup) -> bool {
+        let Some(level) = self.pending_level.take() else { return false };
+        // A player-level hint alone cannot be carried across a level change.
+        if self.room.is_none() && self.plan_level.is_none() && player != Some(level) {
+            return false;
+        }
+        let result = lookup(level);
+        if result.waiting {
+            self.pending_level = Some(level);
+        } else if let Some((_, Some(dest))) = result.meta {
+            self.dest = Some(dest);
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct WarpLookup {
+    waiting: bool,
+    meta: Option<(u8, Option<u16>)>,
 }
 
 /// Whether DS1 `Vis[m]` destination disambiguation is active (default ON; `=0` off).
@@ -620,43 +654,73 @@ pub(crate) fn prewarm() {
     }
 }
 
-/// destination level for a warp from the active `MapPlan`'s scanned DS1 cells (cached per level).
+#[cfg(feature = "world")]
+struct CachedLevelMeta {
+    level: u16,
+    origin: [i32; 2],
+    rect: Option<[i64; 4]>,
+    vis: [i32; 8],
+    sources: Vec<(u16, u8, [i32; 2])>,
+    rows: Vec<([i32; 2], i32, u8, u16)>,
+}
+
+#[cfg(feature = "world")]
+impl CachedLevelMeta {
+    fn matches(
+        &self, level: u16, origin: [i32; 2], rect: Option<[i64; 4]>, vis: [i32; 8],
+        sources: impl Iterator<Item = (u16, u8, [i32; 2])>,
+    ) -> bool {
+        self.level == level && self.origin == origin && self.rect == rect
+            && self.vis == vis && sources.eq(self.sources.iter().copied())
+    }
+}
+
+/// Destination level for a warp from the active `MapPlan`'s scanned DS1 cells.
 ///
 /// `level`: the level of the warp's room. A joined plan (several levels of an act) keeps the `level` of its first
 /// level with out rooms, so the scan runs on the pieces of the warp's own level (travel: the Cave mouth in the
 /// Cold Plains of plan 2+3 resolved with Blood Moor's row, to the Den of Evil).
-fn resolve_plan_warp_meta(class: u8, subtile: [f32; 2], level: Option<u16>) -> Option<(u8, Option<u16>)> {
+fn resolve_plan_warp_meta(class: u8, subtile: [f32; 2], level: Option<u16>, expected_name: Option<&str>) -> WarpLookup {
     #[cfg(feature = "world")]
     {
         use std::sync::Mutex;
-        type CachedLevelMeta = (u16, [i32; 2], Option<[i64; 4]>, Vec<([i32; 2], i32, u8, u16)>);
         static CACHE: Mutex<Option<CachedLevelMeta>> = Mutex::new(None);
         let tile = [subtile[0] as i32 / SUBTILES_PER_TILE, subtile[1] as i32 / SUBTILES_PER_TILE];
+        let mut waiting = true;
         let rows = d2r_render::world_host::generated::with_plan(|plan| {
             let levels = d2r_render::world_host::generated::plan_levels();
             let local = [i64::from(tile[0] - plan.origin_tiles[0]), i64::from(tile[1] - plan.origin_tiles[1])];
-            let rect = (levels.len() > 1).then(|| levels.iter().map(|(_, r)| *r)
-                .find(|&[x, y, w, h]| (x..x + w).contains(&local[0]) && (y..y + h).contains(&local[1]))).flatten();
+            let owner = levels.iter().find(|(_, [x, y, w, h])| (*x..x + w).contains(&local[0]) && (*y..y + h).contains(&local[1]));
+            let rect = owner.filter(|_| levels.len() > 1).map(|(_, r)| *r);
+            if let Some(name) = expected_name {
+                if levels.len() > 1 {
+                    if owner.is_none_or(|(key, _)| key != name) { return None; }
+                } else if level != Some(plan.level) {
+                    return None;
+                }
+            }
+            waiting = false;
             let lvl = level.filter(|_| rect.is_some()).unwrap_or(plan.level);
+            let tables = outdoor_tables()?;
+            let vis = tables.levels.get(&i32::from(lvl)).filter(|_| rect.is_some()).map_or(plan.vis, |r| r.vis);
+            let inside = |t: [i32; 2]| rect.is_none_or(|[x, y, w, h]| (x..x + w).contains(&i64::from(t[0])) && (y..y + h).contains(&i64::from(t[1])));
+            // Different games can place a maze at the same origin. Compare exactly the ordered
+            // DS1 inputs read by plan_warp_meta, without holding the plan or copying its pieces on a hit.
+            let sources = || plan.pieces.iter().filter(|p| inside(p.tile_origin())).map(|p| (p.def, p.file, p.tile_origin()));
             if let Ok(g) = CACHE.lock()
-                && let Some((l, orig, r, rows)) = g.as_ref()
-                && *l == lvl
-                && *orig == plan.origin_tiles
-                && *r == rect
+                && let Some(cache) = g.as_ref()
+                && cache.matches(lvl, plan.origin_tiles, rect, vis, sources())
             {
-                return Some(rows.clone());
+                return Some(cache.rows.clone());
             }
             let files = d2r_assets::gamefiles::active()?;
             let mut src = ActiveSource(files);
-            let tables = outdoor_tables()?;
             // A joined plan: the warp's own level, its pieces and its levels.txt `Vis` row (the scan reads the
             // destination from the plan's `vis` first, which is the first level's).
             let sub;
             let plan = match rect {
-                Some([x, y, w, h]) => {
-                    let inside = |t: [i32; 2]| (x..x + w).contains(&i64::from(t[0])) && (y..y + h).contains(&i64::from(t[1]));
+                Some(_) => {
                     let pieces = plan.pieces.iter().filter(|p| inside(p.tile_origin())).cloned().collect();
-                    let vis = tables.levels.get(&i32::from(lvl)).map_or(plan.vis, |r| r.vis);
                     sub = d2r_map::placement::MapPlan { level: lvl, vis, pieces, ..plan.clone() };
                     &sub
                 }
@@ -664,22 +728,44 @@ fn resolve_plan_warp_meta(class: u8, subtile: [f32; 2], level: Option<u16>) -> O
             };
             let rows = d2r_map::generation::entrance::plan_warp_meta(&mut src, tables, plan).ok()?;
             if let Ok(mut g) = CACHE.lock() {
-                *g = Some((plan.level, plan.origin_tiles, rect, rows.clone()));
+                *g = Some(CachedLevelMeta {
+                    level: lvl, origin: plan.origin_tiles, rect, vis, sources: sources().collect(), rows: rows.clone(),
+                });
             }
             Some(rows)
         })
-        .flatten()?;
+        .flatten();
+        let Some(rows) = rows else { return WarpLookup { waiting, meta: None } };
         let cid = i32::from(class);
-        rows.iter()
+        let meta = rows.iter()
             .filter(|(_, wid, _, _)| *wid == cid)
             .min_by_key(|(t, _, _, _)| (t[0] - tile[0]).abs() + (t[1] - tile[1]).abs())
             .filter(|(t, _, _, _)| (t[0] - tile[0]).abs() <= 4 && (t[1] - tile[1]).abs() <= 4)
-            .map(|(_, _, dir, dest)| (*dir, (*dest > 0).then_some(*dest)))
+            .map(|(_, _, dir, dest)| (*dir, (*dest > 0).then_some(*dest)));
+        WarpLookup { waiting: false, meta }
     }
     #[cfg(not(feature = "world"))]
     {
-        let _ = (class, subtile, level);
-        None
+        let _ = (class, subtile, level, expected_name);
+        WarpLookup::default()
+    }
+}
+
+/// Test-driver output. A warp may share an object GUID but has no object mode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScriptObjectMode {
+    Known(u8),
+    Warp,
+    Unknown,
+}
+
+impl std::fmt::Debug for ScriptObjectMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Known(mode) => write!(f, "{mode}"),
+            Self::Warp => f.write_str("unknown(warp)"),
+            Self::Unknown => f.write_str("unknown"),
+        }
     }
 }
 
@@ -689,6 +775,8 @@ struct LiveObject {
     record: u16,
     subtile: [f32; 2],
     mode: u8,
+    /// Last assignment or object state. Finishing an animation locally does not confirm access.
+    confirmed_mode: u8,
     interact_type: u8,
     /// Mode 1 of a record with [`ObjectDef::operate_ms`]: when the client moves it to mode 2.
     opens_at: Option<std::time::Instant>,
@@ -1329,6 +1417,7 @@ impl PortalBinding {
         }
         let prev_mode = o.mode;
         o.mode = mode;
+        o.confirmed_mode = mode;
         o.opens_at = opens_at;
         if self.tables.as_ref().and_then(|t| t.objects.get(&o.record)).is_some_and(|d| d.kind == ObjectKind::Shrine) {
             eprintln!("shrine: 0x0E guid {guid} rec {} code {} mode {prev_mode} -> {mode}", o.record, o.interact_type);
@@ -1438,7 +1527,7 @@ impl PortalBinding {
                     def.kind == ObjectKind::Portal,
                     def.kind == ObjectKind::Shrine,
                     def.kind == ObjectKind::Well,
-                    o.mode,
+                    if o.record == crate::automap_marks::SEWER_STAIRS { o.confirmed_mode } else { o.mode },
                 )?;
                 Some(Mark { subtile: o.subtile, walk: None, kind: Kind::ObjectCel { cel, replace_static } })
             })
@@ -1447,7 +1536,17 @@ impl PortalBinding {
 
     /// [`Self::advance_at`] now (play HOOK, once per loop tick).
     pub fn advance(&mut self) -> bool {
-        self.advance_at(std::time::Instant::now())
+        let mut changed = self.advance_at(std::time::Instant::now());
+        if let Some(tables) = self.tables.as_deref() {
+            for w in self.warps.values_mut().filter(|w| w.pending_level.is_some()) {
+                let (class, subtile) = (w.class, w.subtile);
+                changed |= w.retry_destination(self.level, |level| {
+                    let Some(row) = tables.ambiguous_exit(level, class) else { return WarpLookup::default() };
+                    resolve_plan_warp_meta(class, subtile, Some(level), Some(&row.name))
+                });
+            }
+        }
+        changed
     }
 
     /// Call after `ClientWorld::apply(event)` (world_pointer HOOK). `level`: `ClientWorld::current_level`.
@@ -1515,7 +1614,7 @@ impl PortalBinding {
                     eprintln!("portal: object {} record {} at ({}, {}) mode {} area {} definition {:?}", a.guid, a.class, a.position.x, a.position.y, a.mode, a.interact_type, def.path);
                 }
                 let level = room_of(&self.rooms, subtile).map(|r| u16::from(r.2)).or(self.level);
-                self.objects.insert(a.guid, LiveObject { key, record: a.class, subtile, mode: a.mode, interact_type: a.interact_type, opens_at, level });
+                self.objects.insert(a.guid, LiveObject { key, record: a.class, subtile, mode: a.mode, confirmed_mode: a.mode, interact_type: a.interact_type, opens_at, level });
                 self.update_loop(a.guid);
                 if a.class == 60 && a.mode != 0 {
                     self.set_cairn_stones_silenced(true);
@@ -1551,19 +1650,22 @@ impl PortalBinding {
                         .or_else(|| room_of(&self.rooms, subtile));
                     let plan_level = self.tables.as_deref().and_then(|t| plan_level_at(t, subtile));
                     let level = plan_level.or(room.map(|r| u16::from(r.2))).or(self.level);
-                    let meta = resolve_plan_warp_meta(w.class_id, subtile, level);
+                    let use_vis = warp_vis_dest_on();
+                    let expected = level.filter(|_| use_vis).and_then(|id| self.tables.as_ref()?.ambiguous_exit(id, w.class_id));
+                    let WarpLookup { waiting, meta } = resolve_plan_warp_meta(w.class_id, subtile, level, expected.map(|r| r.name.as_str()));
+                    let pending_level = level.filter(|_| waiting && expected.is_some());
                     eprintln!("warp: warp {} class {} at ({}, {}) room {room:?} plan level {plan_level:?} level {level:?} meta {meta:?}", w.unit_id, w.class_id, w.x, w.y);
                     let dir = self
                         .tables
                         .as_ref()
                         .filter(|t| t.has_split_dir(w.class_id))
                         .and_then(|_| meta.map(|(d, _)| d));
-                    let dest = if warp_vis_dest_on() { meta.and_then(|(_, dest)| dest) } else { None };
+                    let dest = if use_vis { meta.and_then(|(_, dest)| dest) } else { None };
                     #[cfg(feature = "world")]
                     if let Some(name) = self.tables.as_deref().and_then(|t| t.warp_name(w.class_id, dir)) {
                         d2r_render::world_host::warp_light::preload_roomtile(name);
                     }
-                    self.warps.insert(w.unit_id, LiveWarp { key, class: w.class_id, subtile, room, plan_level, dir, dest });
+                    self.warps.insert(w.unit_id, LiveWarp { key, class: w.class_id, subtile, room, plan_level, dir, dest, pending_level });
                     true
                 }
                 _ => false,
@@ -1849,6 +1951,17 @@ impl PortalBinding {
                 Some((o.key, o.record, o.mode, o.subtile, self.object_selectable(o), label))
             })
             .collect()
+    }
+
+    /// Test driver only. A locally finished animation is not a server mode change.
+    pub fn script_object_mode(&self, key: ObjectKey, record: u16) -> ScriptObjectMode {
+        if self.script_key(UNIT_WARP, key.guid) == Some(key) {
+            return ScriptObjectMode::Warp;
+        }
+        match self.objects.get(&key.guid) {
+            Some(o) if o.key == key && o.record == record => ScriptObjectMode::Known(o.confirmed_mode),
+            _ => ScriptObjectMode::Unknown,
+        }
     }
 
     /// Test driver: the pick key of a live warp (unit type 5) or object (unit type 2).
@@ -2154,6 +2267,7 @@ mod namespaced_tests {
                 subtile: [100.0, 200.0],
                 room: None,
                 plan_level: Some(2),
+                pending_level: None,
                 dir: None,
                 dest: Some(8),
             },
@@ -2165,6 +2279,7 @@ mod namespaced_tests {
                 record: 59,
                 subtile: [110.0, 210.0],
                 mode: 2,
+                confirmed_mode: 2,
                 interact_type: 0,
                 opens_at: None,
                 level: Some(2),
@@ -2178,6 +2293,7 @@ mod namespaced_tests {
                 record: 1,
                 subtile: [120.0, 220.0],
                 mode: 0,
+                confirmed_mode: 0,
                 interact_type: 0,
                 opens_at: None,
                 level: Some(2),

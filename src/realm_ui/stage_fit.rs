@@ -103,6 +103,7 @@ fn pass(device: &wgpu::Device, format: wgpu::TextureFormat, size: wgpu::Extent3d
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("d2r-client realm stage fit"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
@@ -234,6 +235,7 @@ mod tests {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };

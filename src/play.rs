@@ -7696,33 +7696,20 @@ impl Network {
                     (format!("walk leg -> [{x}, {y}] toward {dest:?} (d={d}, try {try_n}, stuck {stuck})"), this.on_action(Action::Move { target: d2_gs::d2gs::Position { x, y }, run: true }))
                 };
                 // Room-graph Teleport hops over the MapPlan rooms (D2R_ROOM_ROUTE=0 = greedy hop only).
-                let route_or_greedy = |this: &mut Self, dest: (u16, u16), try_n: u32| -> (String, std::io::Result<bool>) {
-                    static LAST_HERE: AtomicU32 = AtomicU32::new(u32::MAX);
-                    static SAME: AtomicU32 = AtomicU32::new(0);
-                    // Track the previous position to detect two hops that undo each other.
-                    static BEFORE_HERE: AtomicU32 = AtomicU32::new(u32::MAX);
-                    static BACK: AtomicU32 = AtomicU32::new(0);
+                let route_or_greedy = |this: &mut Self, dest: (u16, u16), try_n: u32, _live_warp: bool| -> (String, std::io::Result<bool>) {
                     #[cfg(feature = "world")]
                     if crate::room_route::on() && this.world.hud.right_skill.is_some_and(is_retail_teleport) && !this.world.in_town().unwrap_or(true) {
-                        let packed = (u32::from(here.0) << 16) | u32::from(here.1);
-                        let last = LAST_HERE.swap(packed, Ordering::Relaxed);
-                        let same = if last == packed {
-                            SAME.fetch_add(1, Ordering::Relaxed) + 1
-                        } else {
-                            SAME.store(0, Ordering::Relaxed);
-                            0
-                        };
-                        if last != packed {
-                            let before = BEFORE_HERE.swap(last, Ordering::Relaxed);
-                            if before == packed {
-                                BACK.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                BACK.store(0, Ordering::Relaxed);
-                            }
-                        }
-                        if BACK.load(Ordering::Relaxed) >= 4 {
+                        let Some(script) = this.movement_script.as_mut() else { return teleport_or_walk(this, dest, try_n) };
+                        let (same, undo, keep) = script.room_attempt(lvl, here, dest, _live_warp, || {
+                            no_move < 4 && !std::env::var("D2R_MOVE_TP_ROUTE").is_ok_and(|v| v.trim() == "0")
+                                && !std::env::var("D2R_MOVE_TP_ROUTE_MOVED").is_ok_and(|v| v.trim() == "0")
+                                && feed.route().0.is_some_and(|(to, points)| to == [dest.0, dest.1]
+                                    && crate::cast_script::route_hop(&points, here, crate::cast_script::TP_ROUTE_REACH).is_some())
+                        });
+                        if undo || keep {
                             let (msg, r) = teleport_or_walk(this, dest, try_n);
-                            return (format!("room hops undo each other: {msg}"), r);
+                            let reason = if undo { "room hops undo each other" } else { "room warp recovery" };
+                            return (format!("{reason}: {msg}"), r);
                         }
                         if let Some(rooms) = crate::room_route::plan_rooms() {
                             let h = (i32::from(here.0), i32::from(here.1));
@@ -7859,7 +7846,7 @@ impl Network {
                                     self.on_action(Action::OperateStash { object: key }))
                             } else {
                                 let dest_u = (pt[0].round().clamp(0., 65535.) as u16, pt[1].round().clamp(0., 65535.) as u16);
-                                let r = route_or_greedy(self, dest_u, tries);
+                                let r = route_or_greedy(self, dest_u, tries, true);
                                 self.again_now();
                                 r
                             }
@@ -7936,7 +7923,7 @@ impl Network {
                                         self.on_action(Action::OperateStash { object: key }))
                                 }
                                 (Some(dest), None) => {
-                                    let r = route_or_greedy(self, dest, tries);
+                                    let r = route_or_greedy(self, dest, tries, false);
                                     self.again_now();
                                     r
                                 }
@@ -8051,7 +8038,7 @@ impl Network {
                                 } else if tries >= 80 {
                                     (format!("BossNav chamber target={target} stopped at lvl={lvl} {here:?} after {tries} tries"), Ok(true))
                                 } else {
-                                    let r = if target == 37 { route_or_greedy(self, dpt, tries) } else { teleport_or_walk(self, dpt, tries) };
+                                    let r = if target == 37 { route_or_greedy(self, dpt, tries, false) } else { teleport_or_walk(self, dpt, tries) };
                                     self.again_now();
                                     r
                                 }
@@ -8256,31 +8243,33 @@ impl Network {
                         let by_record = target >= 2;
                         // A record target is owned by the portal binding (objects.txt OpenWarp / stairs: the Trap Door 74),
                         // so its offered keys and press go through `portals` like a user click; records come from 0x51.
-                        let (offered, live): (Vec<crate::stash_pick::ObjectKey>, Vec<(crate::stash_pick::ObjectKey, u16, u8, [f32; 2], bool)>) = if by_record {
-                            // Mode is not exposed by the portal binding; the 0x0E/0x51 log lines carry it (logged as 0 here).
-                            let picks = self.pointer.portals().pickables();
+                        use crate::portal_pick::ScriptObjectMode::Known;
+                        let door_row = |(key, rec, mode, pt, door)| (key, rec, Known(mode), pt, door);
+                        let (offered, live) = if by_record {
+                            let portals = self.pointer.portals();
+                            let picks = portals.pickables();
                             let mut offered: Vec<_> = picks.iter().map(|p| p.key).collect();
                             let mut rows: Vec<_> = picks.iter().filter_map(|p| {
                                 let rec = self.approach.object_record(p.key.guid)?;
-                                Some((p.key, rec, 0u8, p.subtile, false))
+                                Some((p.key, rec, portals.script_object_mode(p.key, rec), p.subtile, false))
                             }).collect();
                             // Also include operated objects owned by `door_pick` (e.g. Horadric Orifice rec 152).
                             if !rows.iter().any(|r| r.1 == target) {
                                 let door_picks: Vec<_> = self.pointer.doors_mut().pickables().map(|p| p.key).collect();
                                 let door_live = self.pointer.doors_mut().live();
                                 offered.extend(door_picks);
-                                rows.extend(door_live);
+                                rows.extend(door_live.into_iter().map(door_row));
                             }
                             (offered, rows)
                         } else {
-                            (self.pointer.doors_mut().pickables().map(|p| p.key).collect(), self.pointer.doors_mut().live())
+                            (self.pointer.doors_mut().pickables().map(|p| p.key).collect(), self.pointer.doors_mut().live().into_iter().map(door_row).collect())
                         };
                         if tries == 0 && by_record {
                             let rows: Vec<_> = live.iter().filter(|r| r.1 == target).map(|r| (r.0.guid, r.2, r.3, offered.contains(&r.0))).collect();
                             eprintln!("boss lvl={lvl} action={action} rec={target} hero={here:?}: live (guid, mode, at, offered) {rows:?}");
                         }
                         let cand = live.into_iter()
-                            .filter(|&(key, rec, mode, _, is_door)| if by_record { rec == target && offered.contains(&key) } else { is_door == want_door && mode == 0 })
+                            .filter(|&(key, rec, mode, _, is_door)| if by_record { rec == target && offered.contains(&key) } else { is_door == want_door && mode == Known(0) })
                             .min_by(|a, b| dist(a.3).total_cmp(&dist(b.3)));
                         match cand {
                             Some((key, rec, mode, pt, _)) => {
@@ -8291,7 +8280,7 @@ impl Network {
                                     if action == 12 {
                                         crate::portal_pick::set_script_hover(None);
                                         self.pointer.object_input.set_script(None);
-                                        (format!("BossNav press object rec={rec} guid={} mode={mode} at {pt:?} (d={d:.1})", key.guid),
+                                        (format!("BossNav press object rec={rec} guid={} mode={mode:?} at {pt:?} (d={d:.1})", key.guid),
                                             self.on_action(Action::OperateStash { object: key }))
                                     } else {
                                         if by_record {
@@ -8304,7 +8293,7 @@ impl Network {
                                             eprintln!("trapdoor hover {key:?}: own frame {} regions, region {own_r:?}; published frame {} regions, region {pub_r:?}",
                                                 own.regions.len(), publ.regions.len());
                                         }
-                                        (format!("BossNav hover object rec={rec} guid={} mode={mode} at {pt:?} (d={d:.1})", key.guid), Ok(true))
+                                        (format!("BossNav hover object rec={rec} guid={} mode={mode:?} at {pt:?} (d={d:.1})", key.guid), Ok(true))
                                     }
                                 } else {
                                     let dest = (pt[0].round().clamp(0., 65535.) as u16, pt[1].round().clamp(0., 65535.) as u16);
@@ -10915,7 +10904,7 @@ impl PlayNetwork {
                 let quests = net.quest_views.publish(world);
                 // The game's player roster for the Party screen (`crate::party_feed`); one Arc per roster change.
                 let party_view = net.party_views.publish(world);
-                let party_automap = net.wire.confirmed_automap_view(world_identity, world_level, party_view.as_deref());
+                let party_automap = net.wire.confirmed_automap_view(world_identity, hero_level, party_view.as_deref());
                 // Character sheet resistances (`crate::resistance_feed`): unknown until the join completes and every
                 // source is verified; in the key so a state or attribute change republishes.
                 world.resistance.set_charm_pages(crate::mods::player_pages_handle().pages());

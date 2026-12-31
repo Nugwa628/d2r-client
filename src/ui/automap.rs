@@ -446,7 +446,7 @@ impl Automap {
                 return;
             }
             let bound = snapshot.party_automap.as_ref().and_then(|view| {
-                party::bind_view(view, snapshot.world_identity?, snapshot.world_level?, snapshot.party.as_deref()?, generated::plan_levels())
+                party::bind_view(view, snapshot.world_identity?, snapshot.hero_level?, snapshot.party.as_deref()?, generated::plan_levels())
             });
             let store_show_party = store
                 .read()
@@ -611,22 +611,22 @@ impl Automap {
                 }
                 _ => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             };
-            let (mut icons, party_labels) = match (party_frame, snapshot.world_identity, snapshot.world_level, snapshot.party.as_deref()) {
+            let (mut icons, party_labels) = match (party_frame, snapshot.world_identity, snapshot.hero_level, snapshot.party.as_deref()) {
                 (Some(frame), Some(world), Some(level), Some(roster)) => {
                     let active = party::Scope { world, plan: levels, level, local_player: roster.local, roster_revision: roster.revision };
+                    // Across a seam the revealed rooms can span two levels. Check the level inferred
+                    // from room origins against the confirmed hero position, independent of prediction.
+                    let local_hd = snapshot.world_hero
+                        .filter(|hero| hero.world == world && hero.player == roster.local)
+                        .map(|hero| project([f32::from(hero.position.x), f32::from(hero.position.y)]));
+                    let visible = |remote, hd| l.map.contains_party_point(level, local_hd, snapshot.world_level, remote, hd);
                     if live_primary.is_empty() {
-                        (
-                            party::project(active, frame, roster, project, |level, hd| l.map.contains_party_point(level, hd)),
-                            party::project_labels(active, frame, roster, project, |level, hd| l.map.contains_party_point(level, hd)),
-                        )
+                        party::project(active, frame, roster, project, visible)
                     } else {
                         let mut merged: Vec<u32> = frame.primary_players.to_vec();
                         merged.extend_from_slice(&live_primary);
                         let dedup_frame = party::Frame { primary_players: &merged, ..*frame };
-                        (
-                            party::project(active, &dedup_frame, roster, project, |level, hd| l.map.contains_party_point(level, hd)),
-                            party::project_labels(active, &dedup_frame, roster, project, |level, hd| l.map.contains_party_point(level, hd)),
-                        )
+                        party::project(active, &dedup_frame, roster, project, visible)
                     }
                 }
                 _ => (Vec::new(), Vec::new()),

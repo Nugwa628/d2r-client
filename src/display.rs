@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use d2r_ui::options::store::{self, display as disp_opts, video};
-use winit::dpi::{PhysicalSize, Size};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::dpi::{PhysicalSize, Size};
 use winit::window::Window;
 
 /// Keeps the pointer's place in `cursor` while a loading screen or another screen owns the input: no event repeats it

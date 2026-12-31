@@ -524,14 +524,77 @@ fn revealed_act1_level(player: Position, revealed: &[RoomMessage], rooms: &[Room
 }
 
 #[cfg(d2r_world_host)]
-struct RoomCache {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RoomKey {
     root: PathBuf,
     seed: u32,
     difficulty: usize,
-    rooms: Vec<RoomRect>,
 }
 #[cfg(d2r_world_host)]
-static ACT1_ROOMS: std::sync::Mutex<Option<RoomCache>> = std::sync::Mutex::new(None);
+type RoomJob = std::thread::JoinHandle<Vec<RoomRect>>;
+
+#[cfg(d2r_world_host)]
+enum RoomLoad {
+    Ready(Vec<RoomRect>),
+    Running(RoomJob),
+}
+
+#[cfg(d2r_world_host)]
+#[derive(Default)]
+struct ActRooms {
+    cached: Option<(RoomKey, Vec<RoomRect>)>,
+    jobs: Vec<(RoomKey, RoomJob)>,
+}
+
+#[cfg(d2r_world_host)]
+impl ActRooms {
+    fn get(&self, key: &RoomKey) -> Option<&[RoomRect]> {
+        self.cached.as_ref().filter(|(k, _)| k == key).map(|(_, rooms)| rooms.as_slice())
+    }
+
+    fn request(&mut self, key: RoomKey, load: impl FnOnce(&RoomKey) -> Option<RoomLoad>) -> Option<&[RoomRect]> {
+        // A new seed can start while its predecessor retires. Keep both handles
+        // until completion, including when a quick return requests the old seed.
+        // A third distinct request retries on a later redraw instead of waiting.
+        for i in (0..self.jobs.len()).rev() {
+            if self.jobs[i].1.is_finished() {
+                let (done, job) = self.jobs.swap_remove(i);
+                let rooms = job.join().unwrap_or_default();
+                if done == key {
+                    self.cached = Some((done, rooms));
+                }
+            }
+        }
+        if self.get(&key).is_none() {
+            if self.jobs.len() >= 2 || self.jobs.iter().any(|(running, _)| running == &key) {
+                return None;
+            }
+            match load(&key)? {
+                RoomLoad::Ready(rooms) => self.cached = Some((key, rooms)),
+                RoomLoad::Running(job) => {
+                    self.jobs.push((key, job));
+                    return None;
+                }
+            }
+        }
+        self.cached.as_ref().map(|(_, rooms)| rooms.as_slice())
+    }
+}
+
+#[cfg(d2r_world_host)]
+static ACT1_ROOMS: std::sync::Mutex<ActRooms> = std::sync::Mutex::new(ActRooms { cached: None, jobs: Vec::new() });
+
+#[cfg(d2r_world_host)]
+fn drain_room_jobs(rooms: &std::sync::Mutex<ActRooms>, owner: std::thread::ThreadId, leaving: impl Fn() -> bool) {
+    // WorldClose falls back to the caller if its worker cannot start. In that case
+    // keep the handles for the next poll or drain, never wait on the redraw thread.
+    if std::thread::current().id() == owner { return; }
+    let jobs = std::mem::take(&mut rooms.lock().unwrap_or_else(|e| e.into_inner()).jobs);
+    for (_, job) in jobs {
+        // As for the world opener, only a native process exit can abandon a live job.
+        let _ = reap_opener(job, &leaving, OPENER_POLL);
+    }
+}
 
 /// The walk-out target of `level` from the Act I plan rooms and whether
 /// the player stands in one of its rooms (`cast_script::plan_walk_facts`). Resolves the rooms on this thread
@@ -540,13 +603,12 @@ static ACT1_ROOMS: std::sync::Mutex<Option<RoomCache>> = std::sync::Mutex::new(N
 pub(super) fn hand_level_target(snapshot: &crate::presentation::Snapshot, level: u16, player: [u16; 2]) -> Option<([u16; 2], bool)> {
     let identity = snapshot.world_identity.filter(|i| i.act == 0)?;
     let difficulty = snapshot.difficulty?;
-    let root = world_root();
+    let key = RoomKey { root: world_root(), seed: identity.seed, difficulty };
     let mut guard = ACT1_ROOMS.try_lock().ok()?;
-    if guard.as_ref().is_none_or(|c| c.seed != identity.seed || c.difficulty != difficulty || c.root != root) {
-        let rooms = d2r_render::world_host::client::connected_act1_room_rects(&root, identity.seed, difficulty).ok()?;
-        *guard = Some(RoomCache { root, seed: identity.seed, difficulty, rooms });
-    }
-    let (target, inside) = crate::cast_script::plan_walk_facts(&guard.as_ref()?.rooms, (player[0], player[1]), level)?;
+    let rooms = guard.request(key, |k| {
+        d2r_render::world_host::client::connected_act1_room_rects(&k.root, k.seed, k.difficulty).ok().map(RoomLoad::Ready)
+    })?;
+    let (target, inside) = crate::cast_script::plan_walk_facts(rooms, (player[0], player[1]), level)?;
     target.map(|(x, y)| ([x, y], inside))
 }
 
@@ -561,11 +623,8 @@ pub(super) fn cached_ground_room(snapshot: &crate::presentation::Snapshot, playe
     let difficulty = snapshot.difficulty?;
     if identity.act != 0 { return None; }
     let guard = ACT1_ROOMS.try_lock().ok()?;
-    let cache = guard.as_ref()?;
-    if cache.seed != identity.seed || cache.difficulty != difficulty || cache.root != world_root() {
-        return None;
-    }
-    let (level, [x, y, _, _]) = confirmed_act1_room(player, &snapshot.world_rooms, &cache.rooms)?;
+    let rooms = guard.get(&RoomKey { root: world_root(), seed: identity.seed, difficulty })?;
+    let (level, [x, y, _, _]) = confirmed_act1_room(player, &snapshot.world_rooms, rooms)?;
     Some((level.try_into().ok()?, [x.try_into().ok()?, y.try_into().ok()?]))
 }
 
@@ -576,49 +635,31 @@ pub(super) fn cached_ground_room(_: &crate::presentation::Snapshot, _: Position)
 
 #[cfg(d2r_world_host)]
 fn act1_revealed_level(identity: WorldIdentity, difficulty: usize, player: Position, revealed: &[RoomMessage]) -> Option<u16> {
-    type RoomJob = (PathBuf, u32, usize, std::thread::JoinHandle<Vec<RoomRect>>);
-    // The room rectangles (the installed generator's two level plans, 2-4 s) are resolved on their own
+    // The room rectangles (the installed generator's two level plans) are resolved on their own
     // thread; until they are, no level is confirmed and the window keeps drawing its loading frame.
     // D2R_CLIENT_ROOMS_THREAD=0: resolved on the window thread, as before.
-    static JOB: std::sync::Mutex<Option<RoomJob>> = std::sync::Mutex::new(None);
-    let resolve = |root: &std::path::Path, seed: u32, difficulty: usize| {
+    let resolve = |k: &RoomKey| {
         use d2r_render::world_host::client::connected_act1_room_rects;
-        connected_act1_room_rects(root, seed, difficulty).unwrap_or_else(|e| {
+        connected_act1_room_rects(&k.root, k.seed, k.difficulty).unwrap_or_else(|e| {
             eprintln!("d2r-client world: cannot resolve mixed Act I room reveals: {e}");
             Vec::new()
         })
     };
-    let root = world_root();
+    let key = RoomKey { root: world_root(), seed: identity.seed, difficulty };
     let mut cache = ACT1_ROOMS.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.as_ref().is_none_or(|c| c.seed != identity.seed || c.difficulty != difficulty || c.root != root) {
+    let rooms = cache.request(key, |k| {
         if std::env::var("D2R_CLIENT_ROOMS_THREAD").is_ok_and(|v| v == "0") {
-            let rooms = resolve(&root, identity.seed, difficulty);
-            *cache = Some(RoomCache { root, seed: identity.seed, difficulty, rooms });
-        } else {
-            let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
-            let same = |j: &RoomJob| j.0 == root && j.1 == identity.seed && j.2 == difficulty;
-            if job.as_ref().is_none_or(|j| !same(j)) {
-                let (r, seed) = (root.clone(), identity.seed);
-                let started = std::time::Instant::now();
-                let handle = crate::worker_stack::builder("act1 rooms")
-                    .spawn(move || {
-                        let rooms = resolve(&r, seed, difficulty);
-                        eprintln!("d2r-client world: Act I room rectangles resolved in {:.1} s on their thread ({} rooms)", started.elapsed().as_secs_f64(), rooms.len());
-                        rooms
-                    })
-                    .ok()?;
-                *job = Some((root, identity.seed, difficulty, handle));
-                return None;
-            }
-            if !job.as_ref().is_some_and(|j| j.3.is_finished()) {
-                return None;
-            }
-            let (root, seed, difficulty, handle) = job.take()?;
-            let rooms = handle.join().unwrap_or_default();
-            *cache = Some(RoomCache { root, seed, difficulty, rooms });
+            return Some(RoomLoad::Ready(resolve(k)));
         }
-    }
-    revealed_act1_level(player, revealed, &cache.as_ref()?.rooms)
+        let k = k.clone();
+        let started = std::time::Instant::now();
+        crate::worker_stack::builder("act1 rooms").spawn(move || {
+            let rooms = resolve(&k);
+            eprintln!("d2r-client world: Act I room rectangles resolved in {:.1} s on their thread ({} rooms)", started.elapsed().as_secs_f64(), rooms.len());
+            rooms
+        }).ok().map(RoomLoad::Running)
+    })?;
+    revealed_act1_level(player, revealed, rooms)
 }
 
 #[cfg(not(d2r_world_host))]
@@ -1004,6 +1045,7 @@ fn ensure_legacy_target<'a>(
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         }));
     }
@@ -1268,6 +1310,7 @@ impl AspectBlitter {
                     dimension: wgpu::TextureDimension::D2,
                     format: frame.format(),
                     usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 }));
             }
@@ -2497,6 +2540,7 @@ impl WorldSlot {
     #[cfg(d2r_world_host)]
     pub(super) fn drain_attachment(self) -> WorldClose {
         d2r_render::world_host::next_map_warm::clear();
+        let owner = std::thread::current().id();
         let (host, opener) = match self {
             Self::Open(WorldView { host, frame_presentation, legacy_target, .. }) => {
                 drop((frame_presentation, legacy_target));
@@ -2520,6 +2564,7 @@ impl WorldSlot {
             };
             let earlier = join_close();
             let closed = host.and_then(|host| host.map_or(Ok(()), |host| host.close_world()));
+            drain_room_jobs(&ACT1_ROOMS, owner, || EXIT_LEAVES_OPEN.load(std::sync::atomic::Ordering::SeqCst));
             let idle = attached_scene_idle().then_some(()).ok_or_else(|| "world plan still open after attachment drain".to_owned());
             earlier.and(closed).and(idle)
         })
@@ -3247,16 +3292,26 @@ impl Gfx {
             world
                 .legacy
                 .sync_overlay_poses(now, hero, predicted_hero, &world.last_other_players);
-            let legacy_overhead_roots = {
-                let slots = &mut world.unit_overlay_slots;
-                let tracker = world.legacy.overlay_tracker_mut();
-                if world.unit_overlay_lease.is_some() {
-                    slots.render_legacy(&overlay_commands, tracker, overlay_assignment);
-                }
-                super::overhead::staged_roots(overhead_rows, overlay_assignment, |owner| {
-                    tracker.overlay_pose(owner).map(|pose| pose.at)
-                })
-            };
+            if world.unit_overlay_lease.is_some() {
+                world.unit_overlay_slots.render_legacy(
+                    &overlay_commands,
+                    world.legacy.overlay_tracker_mut(),
+                    overlay_assignment,
+                );
+            }
+            let legacy_overhead_roots = super::overhead::staged_roots(
+                overhead_rows,
+                overlay_assignment,
+                |owner| {
+                    world.legacy.owner_subtile(
+                        now,
+                        owner,
+                        hero,
+                        predicted_hero,
+                        &world.last_other_players,
+                    )
+                },
+            );
             let camera_subtile = [focus[0] * 0.5, focus[1] * 0.5];
             let level_id = current_level.or_else(|| world.open.level.parse::<u16>().ok());
             let difficulty = super::legacy::parse_difficulty_index(&world.open.difficulty);
@@ -3665,6 +3720,72 @@ mod tests {
     use crate::world_pointer::{PointerProducer, PointerUnit, hover};
     use d2_gs::d2gs::{decode_world, Position};
     use d2_gs::monsters::ServerUnitId;
+
+    #[cfg(d2r_world_host)]
+    fn pending_rooms() -> (RoomLoad, std::sync::mpsc::Sender<Vec<RoomRect>>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = std::thread::spawn(move || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        (RoomLoad::Running(job), tx)
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_jobs_replacement_is_bounded_and_only_matching_results_are_published() {
+        let a = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let b = RoomKey { seed: 2, ..a.clone() };
+        let c = RoomKey { difficulty: 1, ..a.clone() };
+        let mut state = ActRooms::default();
+        let (first, tx_a) = pending_rooms();
+        let (next, tx_b) = pending_rooms();
+        assert!(state.request(a.clone(), |_| Some(first)).is_none());
+        assert!(state.request(a.clone(), |_| panic!("duplicate")).is_none());
+        assert!(state.request(b.clone(), |_| Some(next)).is_none());
+        assert!(state.request(a.clone(), |_| panic!("restarted pending first seed")).is_none());
+        assert!(state.request(c.clone(), |_| panic!("unbounded replacement")).is_none());
+        assert_eq!(state.jobs.len(), 2);
+
+        let current = vec![(1, [1, 2, 3, 4])];
+        tx_a.send(current.clone()).unwrap();
+        while !state.jobs[0].1.is_finished() { std::thread::yield_now(); }
+        assert_eq!(state.request(a.clone(), |_| panic!("lost matching job")), Some(current.as_slice()));
+        assert!(state.get(&b).is_none());
+        assert!(state.get(&c).is_none());
+        assert!(state.get(&RoomKey { root: "other".into(), ..a.clone() }).is_none());
+        tx_b.send(vec![(2, [9; 4])]).unwrap();
+        while !state.jobs[0].1.is_finished() { std::thread::yield_now(); }
+        assert_eq!(state.request(a.clone(), |_| panic!("lost cache")), Some(current.as_slice()));
+        assert!(state.jobs.is_empty(), "completed stale job reaped even on a cache hit");
+        assert!(state.request(c.clone(), |_| None).is_none(), "refused spawn must not return stale rooms");
+        assert_eq!(state.get(&a), Some(current.as_slice()));
+        assert!(state.request(c, |_| Some(RoomLoad::Ready(vec![]))).unwrap().is_empty());
+        assert!(state.get(&a).is_none());
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_jobs_drain_waits_only_off_owner_and_outside_cache_lock() {
+        let state = std::sync::Mutex::new(ActRooms::default());
+        let owner = std::thread::current().id();
+        let (load, tx) = pending_rooms();
+        let key = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        assert!(state.lock().unwrap().request(key, |_| Some(load)).is_none());
+        drain_room_jobs(&state, owner, || panic!("on-owner fallback cannot wait"));
+        assert_eq!(state.lock().unwrap().jobs.len(), 1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let released = std::cell::Cell::new(false);
+                drain_room_jobs(&state, owner, || {
+                    if !released.replace(true) {
+                        assert!(state.try_lock().unwrap().jobs.is_empty());
+                        tx.send(vec![]).unwrap();
+                    }
+                    false
+                });
+                assert!(released.get(), "drain polled its owned worker before returning");
+            }).join().unwrap();
+        });
+        assert!(state.lock().unwrap().jobs.is_empty());
+    }
 
     /// PERF.initial-load-shutdown: once the native close ends the process, a drain stops waiting for an open that is
     /// still loading and hands it back running; a finished open is still joined, and without the close the drain
@@ -4382,7 +4503,6 @@ mod tests {
         assert_eq!(hd.foreign_calls, 0);
         assert_eq!(legacy.foreign_calls, 0);
     }
-
     #[test]
     fn world_ui_mode_distinguishes_classic_active_from_hd_fallback() {
         use d2r_render::d2r_legacy::blit::LegacyAspectMode;

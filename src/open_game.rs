@@ -448,6 +448,12 @@ fn save_parents(path: &Path) -> io::Result<Vec<&Path>> {
 /// Check from the root down before creating any file. On Windows, hold
 /// each directory against replacement through both renames and any rollback.
 fn guard_save_path(path: &Path) -> io::Result<Vec<std::fs::File>> {
+    // macOS `/var`, `/tmp` and `/etc` are root symlinks. Pin `/private/...` so
+    // O_NOFOLLOW still rejects a symlink introduced below that prefix.
+    #[cfg(target_os = "macos")]
+    let rewritten = crate::unix_fs_compat::macos_system_prefix(path);
+    #[cfg(target_os = "macos")]
+    let path = rewritten.as_path();
     #[cfg(any(windows, unix))]
     let mut guards = Vec::new();
     #[cfg(not(any(windows, unix)))]

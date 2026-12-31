@@ -545,16 +545,26 @@ impl VendorPresenter {
         self.panel.block_input(blocked || self.opening_blocked);
         let action = self.panel.draw(u, layout, &frame, input);
         self.panel.block_input(blocked);
-        // carrying, or the drop's press and release: no store click buys
-        let carrying = self.server_cursor.is_some() || self.drop_blocks_buy(drop_sale.is_some(), u.input);
-        self.requests.extend(drop_sale);
-        let action = action.filter(|a| !(carrying && matches!(a, VendorAction::Buy { .. } | VendorAction::BuyAsk { .. })));
+        let action = self.store_click(action, drop_sale, u.input);
         if let Some((l, inv)) = inventory.filter(|_| cursor && !self.opening_blocked)
             && let Some((item_id, from)) = self.repair.hit(u, l, inv, !self.panel.is_blocked())
         {
             self.pick_repair_item(v, item_id, from);
         }
         action
+    }
+
+    fn store_click(
+        &mut self,
+        action: Option<VendorAction>,
+        sale: Option<Action>,
+        input: &d2r_ui::ui::Input,
+    ) -> Option<VendorAction> {
+        // Always record the press, even with a full cursor. The sale can clear it before release.
+        let dropping = self.drop_blocks_buy(sale.is_some(), input);
+        self.requests.extend(sale);
+        let blocked = dropping || self.server_cursor.is_some();
+        action.filter(|a| !(blocked && matches!(a, VendorAction::Buy { .. } | VendorAction::BuyAsk { .. })))
     }
 
     /// Whether this frame belongs to a drop sale's click, from its press through its release. Store clicks land on the
@@ -1139,6 +1149,34 @@ mod tests {
             v.trade_offer = Some(crate::presentation::VendorTradeOffer { actor, items: vec![(6, 8)], cursor: Some((40, 3)) });
             assert_eq!(p.drop_sale(&v, false), None, "no press");
             assert_eq!(p.drop_sale(&v, true), Some(Action::VendorSellCursor { actor, opened: 1, item_id: 40, spawn: 3 }), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn cursor_sale_acknowledged_before_release_does_not_buy_underneath() {
+        use d2r_ui::ui::Input;
+        let actor = crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(31), spawn: 2 };
+        let press = Input { down: true, pressed: true, ..Default::default() };
+        let release = Input { released: true, ..Default::default() };
+        for ask in [true, false] {
+            let buy = || Some(if ask {
+                VendorAction::BuyAsk { item_id: 6, tab: 3 }
+            } else {
+                VendorAction::Buy { item_id: 6, tab: 3 }
+            });
+            let (mut p, mut view) = shown();
+            view.trade_offer = Some(crate::presentation::VendorTradeOffer {
+                actor, items: vec![(6, 8)], cursor: Some((40, 3)),
+            });
+            p.set_server_cursor(Some(40));
+            let sale = p.drop_sale(&view, press.pressed);
+            assert_eq!(p.store_click(None, sale, &press), None);
+            assert_eq!(p.take_requests(), [Action::VendorSellCursor { actor, opened: 1, item_id: 40, spawn: 3 }]);
+            p.set_server_cursor(None);
+            assert_eq!(p.store_click(buy(), None, &release), None);
+            assert_eq!(p.store_click(None, None, &press), None);
+            assert_eq!(p.store_click(buy(), None, &release), buy());
+            assert!(p.take_requests().is_empty());
         }
     }
 

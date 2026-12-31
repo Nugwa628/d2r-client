@@ -156,7 +156,7 @@ impl Gpu {
         let texture = |label: &str, usage: wgpu::TextureUsages| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label), size, format, usage, mip_level_count: 1, sample_count: 1,
-                dimension: wgpu::TextureDimension::D2, view_formats: &[],
+                dimension: wgpu::TextureDimension::D2, texture_binding_view_dimension: None, view_formats: &[],
             })
         };
         let frame_usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
@@ -178,7 +178,7 @@ impl Gpu {
             vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some(if format.is_srgb() { "fs_linear" } else { "fs_encoded" }),
+                entry_point: Some(if format.has_srgb_suffix() { "fs_linear" } else { "fs_encoded" }),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),

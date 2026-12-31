@@ -154,6 +154,53 @@ struct Inst {
     quad: [f32; 4],
 }
 
+/// Static suppression and its cache key must follow exactly the instances
+/// admitted to the live draw. Optional atlas frames can be absent.
+struct ObjectDraws {
+    instances: Vec<Inst>,
+    replaces: [Option<u16>; OBJECT_SLOTS as usize],
+}
+
+impl ObjectDraws {
+    fn prepare(objects: &[ObjectIcon], atlas: &HashMap<u16, [f32; 4]>, capacity: u32) -> Self {
+        let limit = capacity.min(OBJECT_SLOTS) as usize;
+        let mut instances = Vec::with_capacity(objects.len().min(limit));
+        let mut replaces = [None; OBJECT_SLOTS as usize];
+        for object in objects {
+            if instances.len() == limit {
+                break;
+            }
+            if !object.plan_hd.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let Some(&src) = atlas.get(&object.cel) else { continue };
+            replaces[instances.len()] = object.replace_static;
+            instances.push(Inst { world: object.plan_hd, src, quad: [-32., -112., 64., 128.] });
+        }
+        Self { instances, replaces }
+    }
+
+    fn suppresses(&self, tile: [f32; 2], cel: u16) -> bool {
+        self.instances.iter().zip(&self.replaces).any(|(inst, old)| {
+            *old == Some(cel)
+                && (tile[0] * 10. - inst.world[0]).abs() <= 5.
+                && (tile[1] * 10. - inst.world[1]).abs() <= 5.
+        })
+    }
+
+    fn replacement_hash(&self, mut hash: u64) -> u64 {
+        for (inst, old) in self.instances.iter().zip(&self.replaces) {
+            if let Some(cel) = old {
+                // Rounding can alias points on opposite sides of the five-HD boundary.
+                for v in [u32::from(*cel), inst.world[0].to_bits(), inst.world[1].to_bits()] {
+                    hash = (hash ^ u64::from(v)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        hash
+    }
+}
+
 /// The built map and its GPU objects (after the background build finished).
 struct Ready {
     map: AutomapGrid,
@@ -237,13 +284,38 @@ enum Built {
     Ready(Ready),
 }
 
+// Keep the samples with the task. Joining or dropping a failed task also
+// retires its walk, and there is no queue to fill after an error.
+struct PendingMap {
+    task: std::thread::JoinHandle<Result<(Built, OverlayTables), String>>,
+    walk: PendingWalk,
+}
+
+#[derive(Default)]
+struct PendingWalk(Vec<[f32; 2]>);
+
+impl PendingWalk {
+    fn record(&mut self, hd: [f32; 2]) {
+        // Even a move inside one tile can mark a cell at the viewport edge.
+        // Reveal consumes those marks (and advances the seed) on a later move.
+        if hd.iter().all(|v| v.is_finite()) && self.0.last() != Some(&hd) {
+            self.0.push(hd);
+        }
+    }
+
+    fn replay(self, map: &AutomapGrid, reveal: &mut Reveal) -> usize {
+        let count = self.0.len();
+        for hd in self.0 {
+            reveal.update(map, hd);
+        }
+        count
+    }
+}
+
 pub struct Automap {
     ready: Option<Ready>,
     /// The CPU build (tables, plan cells and rooms) runs off the start path.
-    pending: Option<std::thread::JoinHandle<Result<(Built, Result<Terror, String>), String>>>,
-    /// HD positions at each tile change while the build runs; replayed in order on ready so
-    /// the reveal (and its rolls) is the same as with a synchronous build.
-    walked: Vec<[f32; 2]>,
+    pending: Option<PendingMap>,
     format: wgpu::TextureFormat,
     legacy: std::path::PathBuf,
     t0: std::time::Instant,
@@ -265,6 +337,7 @@ pub struct Automap {
     pub full_reveal: bool,
     /// The installed Terror Zone data (loaded with the map; None until the build is joined).
     terror: Option<Result<Terror, String>>,
+    party_layers: PartyLayers,
     /// The client's run-time option state (fade values, shift, size mode, visibility).
     options: Options,
     /// The stored settings were applied as the client's game-start init ([`Automap::seed_settings`]).
@@ -278,6 +351,63 @@ pub struct Automap {
     moved: bool,
 }
 
+/// Read the installed level table once for both overlay features. Missing names or
+/// groups must not disable layer checks, and an unknown layer must never mean layer zero.
+struct OverlayTables {
+    party_layers: PartyLayers,
+    terror: Result<Terror, String>,
+}
+
+impl OverlayTables {
+    fn load(read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Self {
+        let levels = read("data/global/excel/levels.txt");
+        let party_layers = levels.as_deref().map(PartyLayers::parse).unwrap_or_default();
+        let terror = levels.and_then(|bytes| Terror::load(&bytes, read));
+        Self { party_layers, terror }
+    }
+}
+
+#[derive(Default)]
+struct PartyLayers(HashMap<u16, (u8, u16)>);
+
+impl PartyLayers {
+    fn parse(bytes: &[u8]) -> Self {
+        let table = d2_tables::table::Table::parse("levels", bytes);
+        let mut layers = HashMap::new();
+        for row in &table.rows {
+            let Ok(id) = table.get(row, "Id").trim().parse::<u16>() else { continue };
+            let Ok(act) = table.get(row, "Act").trim().parse::<u8>() else { continue };
+            let Ok(layer) = table.get(row, "Layer").trim().parse::<u16>() else { continue };
+            if layers.insert(id, (act, layer)).is_some() {
+                return Self::default();
+            }
+        }
+        Self(layers)
+    }
+
+    fn allows(&self, map: &AutomapGrid, local: u16, local_hd: Option<[f32; 2]>, single: Option<u16>, remote: u16, remote_hd: [f32; 2]) -> bool {
+        use d2r_map::generation::automap::HD_PER_TILE;
+        let inside = |id, hd: [f32; 2]| {
+            let [x, z] = hd.map(|axis| (axis / HD_PER_TILE).floor() as i32);
+            hd.iter().all(|v| v.is_finite())
+                && map.room_at(x, z).is_some_and(|room| map.rooms[room as usize].level == i32::from(id))
+        };
+        if local == 0 || remote == 0 || single.is_some_and(|id| id != local) {
+            return false;
+        }
+        if local != remote {
+            let Some(&(act, layer)) = self.0.get(&local) else { return false };
+            if act != map.act || self.0.get(&remote) != Some(&(act, layer)) {
+                return false;
+            }
+        }
+        // A single-level feed already confirms the local room for same-level points.
+        // Otherwise both positions must resolve in this very plan using its shared origin.
+        ((single == Some(local) && local == remote) || local_hd.is_some_and(|hd| inside(local, hd)))
+            && inside(remote, remote_hd)
+    }
+}
+
 /// Only installed names and grouping data are needed. An offline schedule must never
 /// determine whether a connected game can show a level or zone.
 struct Terror {
@@ -286,9 +416,9 @@ struct Terror {
 }
 
 impl Terror {
-    fn load(read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Self, String> {
+    fn load(levels: &[u8], read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<Self, String> {
         let text = |b: Vec<u8>| String::from_utf8_lossy(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).into_owned();
-        let names = TerrorNames::from_tables(&read("data/global/excel/levels.txt")?, &read("data/global/excel/levelgroups.txt")?)?;
+        let names = TerrorNames::from_tables(levels, &read("data/global/excel/levelgroups.txt")?)?;
         let strings = string_table(&text(read("data/local/lng/strings/levels.json")?))?;
         Ok(Terror { names, strings })
     }
@@ -435,6 +565,372 @@ pub fn draw_terror_lines(u: &mut Ui<'_>, first: usize, lines: &[String]) -> usiz
 }
 
 #[cfg(test)]
+mod pending_walk_tests {
+    use super::*;
+    use d2r_map::generation::automap::{Cell, Room, KIND_FLOOR};
+
+    #[test]
+    fn keeps_subtile_changes_and_returns_but_skips_invalid_and_repeated_positions() {
+        let mut walk = PendingWalk::default();
+        let a = [840., 660.];
+        let b = [840.25, 660.];
+        for hd in [a, a, [f32::NAN, 1.], a, b, [0., f32::INFINITY], b, a] {
+            walk.record(hd);
+        }
+        assert_eq!(walk.0, [a, b, a]);
+    }
+
+    #[test]
+    fn pending_walk_retains_a_clipped_mark_across_a_level_round_trip() {
+        use d2r_map::generation::automap::KIND_WALL;
+        let cell = |tile, kind, n, a, b| Cell { tile, kind, n, cands: [a, b, 0, 0], lower: false };
+        let room = |level, rect, cells| Room { level, rect, cells, at_init: false, warp: 0 };
+        let map = AutomapGrid {
+            cells: vec![
+                cell([6., 7.], KIND_WALL, 2, 20, 38),
+                cell([7., 7.], KIND_WALL, 2, 20, 38),
+                cell([7., 1.], KIND_WALL, 2, 21, 39),
+                cell([6., 8.], KIND_WALL, 2, 21, 39),
+                cell([5., 8.], KIND_FLOOR, 1, 307, 0),
+                cell([9., 3.], KIND_WALL, 1, 21, 0),
+                cell([8., 4.], KIND_WALL, 1, 22, 0),
+            ],
+            rooms: vec![
+                room(27, [0, 0, 8, 8], 0..3),
+                room(27, [0, 8, 8, 8], 3..5),
+                room(28, [8, 0, 8, 8], 5..7),
+            ],
+            near: vec![vec![0, 1, 2]; 3],
+            level_rooms: vec![(27, vec![0, 1]), (28, vec![2])],
+            ..Default::default()
+        };
+        let start = [74., 74.];
+        let mut walk = PendingWalk::default();
+        for p in [start, [79., 74.], [81., 74.]] {
+            walk.record(p);
+        }
+        let mut r = Reveal::with_rule(&map, RevealRule::Screen);
+        assert_eq!(walk.replay(&map, &mut r), 3);
+        // The first room's walls precede the second room's floor. That
+        // singleton must take the third roll before its own room's wall.
+        assert_eq!(r.cell_order(), [0, 1, 4, 3, 5, 6]);
+        assert_eq!((r.chosen(1), r.chosen(3)), (20, 21));
+        // Cell 2 entered the right margin before the crossing, below the
+        // movement threshold. Only the two other-level cells were admitted.
+        assert!(r.is_drawn(2));
+        assert_eq!(r.chosen(2), UNCHOSEN);
+        // At the start position cell 2 is clipped again (x = 880). Its
+        // retained mark takes roll seven after both single-choice walls.
+        assert!(r.update(&map, start));
+        assert_eq!(r.cell_order(), [0, 1, 4, 3, 5, 6, 2]);
+        assert_eq!(r.chosen(2), 21);
+    }
+
+    #[test]
+    fn every_build_completion_point_matches_live_reveal_and_the_next_roll() {
+        // Two river tiles at the right edge enter the view for one frame.
+        // The next update is west of the start, with both already offscreen.
+        let map = AutomapGrid {
+            cells: [[86., 62.], [87., 63.], [77., 66.]].map(|tile| {
+                Cell { tile, cands: [6, 7, 8, 0], n: 3, kind: KIND_FLOOR, lower: false }
+            }).to_vec(),
+            rooms: vec![Room { rect: [76, 56, 16, 16], level: 2, cells: 0..3, at_init: false, warp: 0 }],
+            near: vec![vec![0]],
+            level_rooms: vec![(2, vec![0])],
+            ..Default::default()
+        };
+        let path = [[840., 660.], [842., 660.], [842., 660.], [832., 660.]];
+        let start = || Reveal::with_rule(&map, RevealRule::Screen);
+        let mut live = start();
+        for hd in path {
+            live.update(&map, hd);
+        }
+        assert_eq!(live.cell_order(), [0, 1]);
+        assert_eq!((live.chosen(0), live.chosen(1), live.chosen(2)), (6, 8, UNCHOSEN));
+        for split in 0..=path.len() {
+            let mut walk = PendingWalk::default();
+            for &hd in &path[..split] {
+                walk.record(hd);
+            }
+            let mut deferred = start();
+            walk.replay(&map, &mut deferred);
+            for &hd in &path[split..] {
+                deferred.update(&map, hd);
+            }
+            assert_eq!(deferred.generation, live.generation);
+            assert_eq!(deferred.cell_order(), live.cell_order());
+            for id in 0..3 {
+                assert_eq!(deferred.is_drawn(id), live.is_drawn(id));
+                assert_eq!(deferred.chosen(id), live.chosen(id));
+            }
+            // This westward step exposes the third tile. Without the two
+            // earlier rolls it would receive the first choice (6).
+            assert!(deferred.update(&map, [824., 660.]));
+            assert_eq!(deferred.chosen(2), 8);
+        }
+    }
+}
+
+#[cfg(test)]
+mod object_draw_tests {
+    use super::*;
+
+    #[test]
+    fn live_replacements_require_an_admitted_sprite_and_refresh_at_the_boundary() {
+        let atlas = HashMap::from([(311, [0.; 4]), (339, [1.; 4])]);
+        let shrine = ObjectIcon { plan_hd: [5., 0.], cel: 311, replace_static: Some(310) };
+        let missing = ObjectIcon { cel: 308, ..shrine };
+        let invalid = ObjectIcon { plan_hd: [f32::NAN, 0.], ..shrine };
+        let start = 123;
+        for draws in [
+            ObjectDraws::prepare(&[shrine], &atlas, 0),
+            ObjectDraws::prepare(&[missing, invalid], &atlas, OBJECT_SLOTS),
+            ObjectDraws::prepare(&[], &atlas, OBJECT_SLOTS),
+        ] {
+            assert!(draws.instances.is_empty());
+            assert!(!draws.suppresses([0., 0.], 310));
+            assert_eq!(draws.replacement_hash(start), start);
+        }
+        let inside = ObjectDraws::prepare(&[missing, invalid, shrine], &atlas, 1);
+        assert_eq!(inside.instances.len(), 1);
+        assert!(inside.suppresses([0., 0.], 310));
+        assert!(!inside.suppresses([0., 0.], 309));
+        let outside = ObjectDraws::prepare(&[ObjectIcon { plan_hd: [5.25, 0.], ..shrine }], &atlas, 1);
+        assert!(!outside.suppresses([0., 0.], 310));
+        assert_ne!(inside.replacement_hash(start), outside.replacement_hash(start));
+
+        let mut crowded = vec![ObjectIcon { cel: 339, replace_static: None, ..shrine }; OBJECT_SLOTS as usize];
+        crowded.push(shrine);
+        let overflow = ObjectDraws::prepare(&crowded, &atlas, OBJECT_SLOTS);
+        assert_eq!(overflow.instances.len(), OBJECT_SLOTS as usize);
+        assert!(!overflow.suppresses([0., 0.], 310));
+        assert_eq!(overflow.replacement_hash(start), start);
+        let admitted = ObjectDraws::prepare(&crowded[1..], &atlas, OBJECT_SLOTS);
+        assert!(admitted.suppresses([0., 0.], 310));
+        assert_eq!(admitted.replacement_hash(start), inside.replacement_hash(start));
+    }
+
+    #[test]
+    fn drawn_two_cell_room_keeps_both_three_way_rolls_on_revisit() {
+        use d2r_map::generation::automap::{Cell, Room, KIND_FLOOR, KIND_WALL};
+        for at_init in [false, true] {
+            // Store the wall first. The first two rolls are both even but differ modulo three.
+            let map = AutomapGrid {
+                cells: vec![
+                    Cell { tile: [2., 3.], cands: [60, 70, 71, 0], n: 3, kind: KIND_WALL, lower: false },
+                    Cell { tile: [3., 2.], cands: [6, 7, 8, 0], n: 3, kind: KIND_FLOOR, lower: false },
+                ],
+                rooms: vec![Room { rect: [0, 0, 8, 8], level: 1, cells: 0..2, at_init, warp: 0 }],
+                near: vec![vec![0]],
+                level_rooms: vec![(1, vec![0])],
+                ..Default::default()
+            };
+            let mut reveal = Reveal::with_rule(&map, RevealRule::Screen);
+            assert_eq!(reveal.update(&map, [30., 30.]), !at_init);
+            assert_eq!(reveal.cell_order(), &[1, 0]);
+            let expected = [([3., 2.], 6), ([2., 3.], 71)];
+            assert_eq!(reveal.drawn_cells_with_full_reveal(&map, None, false), expected);
+            assert!(!reveal.update(&map, [50., 30.]));
+            assert_eq!(reveal.drawn_cells_with_full_reveal(&map, Some(1), false), expected);
+            assert_eq!(reveal.drawn_cells_with_full_reveal(&map, None, false), expected);
+        }
+    }
+
+    #[test]
+    #[ignore = "installed automap sprites and DX12 under gpu_run"]
+    fn dx12_only_visible_live_sprites_replace_discovered_objects() {
+        use d2r_map::generation::automap::{Cell, Room, KIND_OBJECT};
+        d2r_assets::gamefiles::require();
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        // Keep the installed shrine sprite clear of the player arrow.
+        let grid = AutomapGrid {
+            cells: vec![Cell { tile: [12., 12.], cands: [310, 0, 0, 0], n: 1, kind: KIND_OBJECT, lower: false }],
+            cels: vec![310],
+            rooms: vec![Room { rect: [0, 0, 24, 24], level: 2, cells: 0..1, at_init: true, warp: 0 }],
+            near: vec![vec![0]],
+            level_rooms: vec![(2, vec![0])],
+            ..Default::default()
+        };
+        let mut map = Automap::from_map(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, grid, Path::new(""), Layout::Center).unwrap();
+        map.release_gpu();
+        map.party_slots = 1;
+        map.update(&device, &queue, [60., 0., 180.]);
+        let ready = map.ready.as_ref().unwrap();
+        assert_eq!(ready.object_slots, OBJECT_SLOTS);
+        assert!(ready.slots.contains_key(&310) && ready.slots.contains_key(&311));
+        let bg = vec![48; 960 * 540 * 4];
+        let render = |objects: &[ObjectIcon], expected| {
+            let rgba = d2r_ui::gpu::Renderer::composite_rgba_with(&device, &queue, &bg, 960, 540, |encoder, target| {
+                map.encode_with_party_and_objects(&queue, encoder, target, 960, 540, &[], objects);
+            }).unwrap();
+            assert_eq!(ready.written.get().1, expected);
+            rgba
+        };
+        let base = render(&[], 1);
+        let icon = ObjectIcon { plan_hd: [120., 120.], cel: 311, replace_static: Some(310) };
+        let active = render(&[icon], 0);
+        let changed = base.chunks_exact(4).zip(active.chunks_exact(4)).filter(|(a,b)| a != b).count();
+        assert!(changed > 0);
+        eprintln!("automap live replacement changed {changed} pixels");
+        // Missing frames must restore the exact static image, even directly after a live draw.
+        assert!(render(&[ObjectIcon { cel: u16::MAX, ..icon }], 1) == base);
+        let mut full = vec![ObjectIcon { plan_hd: [10000., 10000.], ..icon }; OBJECT_SLOTS as usize];
+        full.push(icon);
+        assert!(render(&full, 1) == base);
+        render(&[ObjectIcon { plan_hd: [125., 120.], ..icon }], 0);
+        render(&[ObjectIcon { plan_hd: [125.25, 120.], ..icon }], 1);
+        assert!(render(&[], 1) == base);
+    }
+
+    #[test]
+    fn installed_revealed_sewer_stairs_follow_live_mode_across_return() {
+        use d2r_map::generation::seed_pairing::UserSeed;
+        use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator};
+
+        let files = d2r_assets::gamefiles::require();
+        let mut read = |path: &str| files.read(path).map_err(|e| e.to_string());
+        let tables = AutomapTables::load(&mut read).unwrap();
+        let mut generator = SeedGenerator::open(files.mirror()).unwrap();
+        let plan = generator.level_plan(UserSeed::CommandLine(3), 0, 92, &PlanOptions::default()).unwrap().plan;
+        let stair = plan.preset_units.iter().find(|u| u.unit_type == 2 && u.objects_record == Some(366)).unwrap();
+        let tile = stair.subtile.map(|n| n as f32 / 5.);
+        let plan_hd = tile.map(|n| n * 10.);
+        let map = AutomapGrid::build(&tables, &plan, &[], &mut read).unwrap();
+        let mut reveal = Reveal::with_rule(&map, RevealRule::Screen);
+        reveal.update(&map, plan_hd);
+        assert!(reveal.current_room().is_some());
+        let base = tables.object_cel(366).unwrap();
+        assert_eq!(base, 223);
+        assert!(DYNAMIC_LANDMARK_CELS.contains(&base));
+        let sheet = read("data/hd/global/ui/automap/default02/tiles.sprite").unwrap();
+        let (header, pixels) = d2r_assets::sprite::frame_rgba(&sheet, 23).unwrap();
+        assert!(pixels.chunks_exact(4).any(|p| p[3] != 0));
+        let atlas = HashMap::from([(base, [1., 1., header.frame_width as f32, header.height as f32])]);
+        // Keep the explored map across deactivation, unload and reassignment.
+        for (mode, expected) in [(Some(0), 0), (Some(2), 1), (Some(0), 0), (Some(2), 1), (None, 0), (Some(2), 1)] {
+            let icon = mode.and_then(|m| crate::automap_marks::object_automap_cel(366, base, false, false, false, m))
+                .map(|(cel, replace_static)| ObjectIcon { plan_hd, cel, replace_static });
+            let draws = ObjectDraws::prepare(icon.as_slice(), &atlas, OBJECT_SLOTS);
+            for level in [None, Some(92)] {
+                let static_count = reveal.drawn_cells_with_full_reveal(&map, level, false).into_iter()
+                    .filter(|(t, cel)| *t == tile && *cel == base && !draws.suppresses(*t, *cel))
+                    .count();
+                assert_eq!(static_count + draws.instances.len(), expected, "mode={mode:?}, full level={level:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "automap_draw/neutral_tests.rs"]
+mod neutral_tests;
+
+#[cfg(test)]
+#[path = "automap_draw/wagon_tests.rs"]
+mod wagon_tests;
+
+#[cfg(test)]
+#[path = "automap_draw/stair_tests.rs"]
+mod stair_tests;
+
+#[cfg(test)]
+mod party_layer_tests {
+    use super::*;
+    use d2r_map::generation::automap::Room;
+    use d2r_ui::assets::{Files, GameReader};
+
+    fn adjacent(act: u8, left: i32, right: i32) -> AutomapGrid {
+        let room = |level, x| Room { level, rect: [x, 0, 8, 8], cells: 0..0, at_init: false, warp: 0 };
+        AutomapGrid { act, rooms: vec![room(left, 0), room(right, 8)], ..Default::default() }
+    }
+
+    #[test]
+    fn installed_party_points_share_the_generated_monastery_origin() {
+        use d2r_map::generation::seed_pairing::UserSeed;
+        use d2r_map::generation::seed_world::{PlanOptions, SeedGenerator};
+
+        let files = d2r_assets::gamefiles::require();
+        let mut generator = SeedGenerator::open(files.mirror()).unwrap();
+        let seed = UserSeed::CommandLine(2025993473);
+        let (ids, why) = generator.border_group(seed, 0, 26).unwrap();
+        assert_eq!(ids, [26, 27], "{why}");
+        let joined = generator.joined_plan(seed, 0, &ids, &PlanOptions::default()).unwrap();
+        let levels: Vec<_> = joined.levels.iter().map(|l| {
+            let [x, z] = l.offset_tiles;
+            let [w, h] = l.size_tiles;
+            (l.name.clone(), [x, z, w, h].map(i64::from))
+        }).collect();
+        let mut read = |path: &str| files.read(path).map_err(|e| e.to_string());
+        let tables = AutomapTables::load(&mut read).unwrap();
+        let map = AutomapGrid::build(&tables, &joined.plan, &levels, &mut read).unwrap();
+        let layers = OverlayTables::load(&mut read).party_layers;
+        let project_room = |id| {
+            let level = joined.levels.iter().find(|l| l.level == id).unwrap();
+            let room = map.rooms.iter().find(|r| r.level == id).unwrap();
+            let tile = [0, 1].map(|i| room.rect[i] + room.rect[2 + i] / 2);
+            // Construct act subtiles independently from each level's own act origin.
+            let subtiles = [0, 1].map(|i| {
+                let act_tile = level.origin_tiles[i] + (tile[i] - level.offset_tiles[i]);
+                f32::from(u16::try_from(act_tile * 5 + 2).unwrap())
+            });
+            let hd = super::super::plan_ground_hd(crate::world_feed::ground_hd(subtiles), joined.plan.origin_tiles);
+            assert_eq!(hd, tile.map(|v| (v * 10 + 4) as f32));
+            hd
+        };
+        let gate = project_room(26);
+        let cloister = project_room(27);
+        assert!(layers.allows(&map, 26, Some(gate), None, 27, cloister));
+        assert!(layers.allows(&map, 27, Some(cloister), None, 26, gate));
+        assert!(!layers.allows(&map, 26, Some(gate), None, 27, gate));
+    }
+
+    #[test]
+    fn installed_party_layers_match_joined_rooms_across_the_seam() {
+        let reader = GameReader::new().expect("installed files");
+        let layers = OverlayTables::load(&mut |path| reader.read(path)).party_layers;
+        // The two subtiles straddle the shared tile edge in the same act coordinate frame.
+        let project = |p| super::super::plan_ground_hd(crate::world_feed::ground_hd(p), [800, 1000]);
+        let left = project([4039., 5010.]);
+        let right = project([4040., 5010.]);
+        assert_eq!((left, right), ([78., 20.], [80., 20.]));
+        for (act, a, b) in [(0, 26, 27), (0, 27, 28), (0, 32, 33), (3, 107, 108)] {
+            let map = adjacent(act, i32::from(a), i32::from(b));
+            assert!(layers.allows(&map, a, Some(left), None, b, right));
+            assert!(layers.allows(&map, b, Some(right), Some(b), a, left));
+        }
+        let map = adjacent(0, 26, 27);
+        assert!(!layers.allows(&map, 26, None, None, 27, right));
+        assert!(!layers.allows(&map, 26, Some(left), Some(27), 27, right));
+        assert!(!layers.allows(&map, 26, Some(right), None, 27, right));
+        assert!(!layers.allows(&map, 26, Some(left), None, 27, left));
+        assert!(!layers.allows(&map, 26, Some(left), None, 28, right));
+        assert!(!layers.allows(&map, 26, Some(left), None, 27, [160., 20.]));
+        assert!(!layers.allows(&map, 26, Some(left), None, 27, [f32::NAN, 20.]));
+        assert!(!layers.allows(&adjacent(0, 26, 29), 26, Some(left), None, 29, right));
+        assert!(!layers.allows(&adjacent(1, 26, 27), 26, Some(left), None, 27, right));
+    }
+
+    #[test]
+    fn party_layers_distinguish_zero_from_missing_and_keep_the_same_level_path() {
+        let map = adjacent(0, 26, 27);
+        let left = [78., 20.];
+        let right = [80., 20.];
+        for bad in ["", "27\t0\t", "27\t0\tbad", "27\t1\t0", "27\t0\t0\n27\t0\t2"] {
+            let levels = format!("Id\tAct\tLayer\n26\t0\t0\n{bad}\n");
+            let layers = PartyLayers::parse(levels.as_bytes());
+            assert!(!layers.allows(&map, 26, Some(left), None, 27, right));
+            assert!(layers.allows(&map, 26, None, Some(26), 26, left));
+            assert!(!layers.allows(&map, 26, None, None, 26, left));
+            assert!(!layers.allows(&map, 26, None, Some(26), 26, right));
+        }
+    }
+}
+
+#[cfg(test)]
 mod terror_tests {
     use super::*;
     use d2r_ui::assets::{Files, GameReader};
@@ -442,7 +938,7 @@ mod terror_tests {
     #[test]
     fn tz_retail_group_escapes_and_localized_counts_are_not_literal_glyphs() {
         let reader = GameReader::new().expect("installed files");
-        let tables = Terror::load(&mut |path| reader.read(path)).unwrap();
+        let tables = OverlayTables::load(&mut |path| reader.read(path)).terror.unwrap();
         let assets = Assets::load(Box::new(reader)).unwrap();
         let hud = assets.layout(hud::HUD_WARNINGS);
         let fields = jsonc::fields(&hud, &assets.profile, "TerrorZoneInfoText").unwrap();
@@ -475,7 +971,7 @@ mod terror_tests {
     fn installed_names_group_in_wire_order_and_local_values_are_authoritative() {
         d2r_assets::gamefiles::require();
         let reader = GameReader::new().expect("installed files");
-        let tables = Terror::load(&mut |path| reader.read(path)).unwrap();
+        let tables = OverlayTables::load(&mut |path| reader.read(path)).terror.unwrap();
         let assets = Assets::load(Box::new(reader)).unwrap();
         let game = TerrorGame { active: vec![(34, 86), (2, 73), (35, 91), (65535, 80)] };
         let lines = |current, show| terror_hud(&game, current, show, Some(&tables), &assets.strings);
@@ -568,7 +1064,7 @@ impl Automap {
         let pending = crate::worker_stack::builder("automap")
             .spawn(move || {
                 let mut read = reader(&root);
-                let terror = Terror::load(&mut read);
+                let overlay = OverlayTables::load(&mut read);
                 let map = super::generated::with_plan(|plan| -> Result<_, String> {
                     let tables = AutomapTables::load(&mut read).map_err(|e| e.to_string())?;
                     AutomapGrid::build(&tables, plan, super::generated::plan_levels(), &mut read).map_err(|e| e.to_string())
@@ -576,7 +1072,7 @@ impl Automap {
                 .unwrap_or_else(|| Err("placement plan gone".into()))?;
                 // The atlas (sprite reads) and the GPU objects on this thread, not at the first frame.
                 let built = if ahead { Ready::with_map(&device, &queue, format, map, &mut read, party_slots).map(Built::Ready) } else { Ok(Built::Map(map)) };
-                built.map(|b| (b, terror))
+                built.map(|b| (b, overlay))
             })
             .map_err(|e| eprintln!("906 automap WARNING overlay map off: build thread: {e}"))
             .ok()?;
@@ -605,8 +1101,7 @@ impl Automap {
         let options = Options::new(settings, layout != Layout::Center, visible);
         Some(Self {
             ready: None,
-            pending: Some(pending),
-            walked: Vec::new(),
+            pending: Some(PendingMap { task: pending, walk: PendingWalk::default() }),
             format,
             legacy,
             t0,
@@ -621,6 +1116,7 @@ impl Automap {
             show_terror_zones,
             full_reveal: false,
             terror: None,
+            party_layers: PartyLayers::default(),
             options,
             seeded: false,
             shift_keys,
@@ -637,7 +1133,6 @@ impl Automap {
         Ok(Self {
             ready: Some(ready),
             pending: None,
-            walked: Vec::new(),
             format,
             legacy: legacy_root.to_path_buf(),
             t0: std::time::Instant::now(),
@@ -652,6 +1147,7 @@ impl Automap {
             show_terror_zones: true,
             full_reveal: false,
             terror: None,
+            party_layers: PartyLayers::default(),
             options: Options::new(new, layout != Layout::Center, true),
             seeded: true,
             shift_keys: false,
@@ -692,17 +1188,17 @@ impl Automap {
                 Err(e) => eprintln!("906 automap WARNING overlay map off after the device move: {e}"),
             }
         }
-        if !self.pending.as_ref().is_some_and(|h| h.is_finished()) {
+        if !self.pending.as_ref().is_some_and(|p| p.task.is_finished()) {
             return;
         }
-        let built = match self.pending.take().map(|h| h.join()) {
-            Some(Ok(r)) => r,
-            Some(Err(_)) => Err("build thread panicked".into()),
-            None => return,
+        let Some(PendingMap { task, walk }) = self.pending.take() else { return };
+        let built = match task.join() {
+            Ok(r) => r,
+            Err(_) => Err("build thread panicked".into()),
         };
-        let walked = std::mem::take(&mut self.walked);
-        let built = built.map(|(b, terror)| {
-            self.terror_loaded(terror);
+        let built = built.map(|(b, overlay)| {
+            self.party_layers = overlay.party_layers;
+            self.terror_loaded(overlay.terror);
             b
         });
         // A map built ahead (default) is ready as it is; else the former frame-thread path.
@@ -714,15 +1210,13 @@ impl Automap {
         }) {
             Ok(mut r) => {
                 let at_init = r.map.rooms.iter().filter(|x| x.at_init).count();
-                for &hd in &walked {
-                    r.reveal.update(&r.map, hd);
-                }
+                let samples = walk.replay(&r.map, &mut r.reveal);
                 println!(
-                    "906 automap overlay map ready: {} rooms ({} revealed at level init, {} after {} replayed tiles), {} cells, {} town pictures, {} cels in a {}x{} atlas, {} MAPTILE_HIDDEN tiles skipped (HYPOTHESIS), rooms near across levels: {}, {:.0} ms in the background",
+                    "906 automap overlay map ready: {} rooms ({} revealed at level init, {} after {} replayed positions), {} cells, {} town pictures, {} cels in a {}x{} atlas, {} MAPTILE_HIDDEN tiles skipped (HYPOTHESIS), rooms near across levels: {}, {:.0} ms in the background",
                     r.map.rooms.len(),
                     at_init,
                     r.reveal.order().len(),
-                    walked.len(),
+                    samples,
                     r.map.cells.len(),
                     r.towns.len(),
                     r.map.cels.len(),
@@ -852,7 +1346,7 @@ impl Ready {
         }
         drop(town);
         let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
-        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("1173 automap atlas"), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("1173 automap atlas"), size: extent, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
         queue.write_texture(tex.as_image_copy(), &px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: Some(size[1]) }, extent);
         drop(px); // file -> VRAM: no CPU copy kept
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("1173 automap"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
@@ -971,16 +1465,14 @@ impl Automap {
 
     /// Per frame: the player's HD position `[x, y, z]` (plan-local) reveals rooms (always, also
     /// while the map is hidden, as the game's automap fills while walking).
-    /// While the background build runs, the tiles walked are recorded and replayed on ready.
+    /// While the background build runs, distinct consecutive positions are replayed in order on ready.
     pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, player: [f32; 3]) {
         self.options();
-        let prev = self.player;
         self.player = [player[0], player[2]];
         self.finish(device, queue);
         let Some(r) = self.ready.as_mut() else {
-            let tile = |p: [f32; 2]| [(p[0] / 10.).floor(), (p[1] / 10.).floor()];
-            if self.player.iter().all(|v| v.is_finite()) && (self.walked.is_empty() || tile(prev) != tile(self.player)) {
-                self.walked.push(self.player);
+            if let Some(pending) = &mut self.pending {
+                pending.walk.record(self.player);
             }
             return;
         };
@@ -1112,15 +1604,10 @@ impl Automap {
         })
     }
 
-    /// Spatial sanity check after the caller has confirmed the point's level.
-    pub fn contains_party_point(&self, level: u16, plan_hd: [f32; 2]) -> bool {
-        use d2r_map::generation::automap::HD_PER_TILE;
-        if !plan_hd.iter().all(|v| v.is_finite()) {
-            return false;
-        }
+    /// Qualify a paired party point against the currently drawn plan.
+    pub fn contains_party_point(&self, local: u16, local_hd: Option<[f32; 2]>, single: Option<u16>, remote: u16, remote_hd: [f32; 2]) -> bool {
         let Some(r) = self.ready.as_ref() else { return false };
-        let [x, z] = plan_hd.map(|axis| (axis / HD_PER_TILE).floor() as i32);
-        r.map.room_at(x, z).is_some_and(|room| r.map.rooms[room as usize].level == i32::from(level))
+        self.party_layers.allows(&r.map, local, local_hd, single, remote, remote_hd)
     }
 
     /// The output pixel of a plan-local HD point as the cell shader places a
@@ -1219,13 +1706,8 @@ impl Automap {
         if self.full_reveal {
             repl_hash = (repl_hash ^ (cur_lvl.unwrap_or(-1) as u64)).wrapping_mul(0x100_0000_01b3);
         }
-        for o in objects {
-            if let Some(old) = o.replace_static {
-                for v in [u64::from(old), (o.plan_hd[0].round() as i32) as u64, (o.plan_hd[1].round() as i32) as u64] {
-                    repl_hash = (repl_hash ^ v).wrapping_mul(0x100_0000_01b3);
-                }
-            }
-        }
+        let objects = ObjectDraws::prepare(objects, &r.slots, r.object_slots);
+        repl_hash = objects.replacement_hash(repl_hash);
         let (mut n, mut cells, generation, written_repl) = r.written.get();
         if generation != r.reveal.generation || written_repl != repl_hash {
             let full_level = if self.full_reveal { cur_lvl } else { None };
@@ -1235,15 +1717,7 @@ impl Automap {
                 .drawn_cells_with_full_reveal(&r.map, full_level, full_all) // Classic layer order (floors, walls, objects), d2r-map note
                 .into_iter()
                 .filter(|(_, cel)| *cel != UNCHOSEN)
-                .filter(|(t, cel)| {
-                    let wx = t[0] * 10.;
-                    let wz = t[1] * 10.;
-                    !objects.iter().any(|o| {
-                        o.replace_static == Some(*cel)
-                            && (wx - o.plan_hd[0]).abs() <= 5.0
-                            && (wz - o.plan_hd[1]).abs() <= 5.0
-                    })
-                })
+                .filter(|(t, cel)| !objects.suppresses(*t, *cel))
                 .filter_map(|(t, cel)| r.slots.get(&cel).map(|s| Inst { world: [t[0] * 10., t[1] * 10.], src: *s, quad: [-32., -112., 64., 128.] }))
                 .collect();
             cells = inst.len() as u32;
@@ -1252,17 +1726,9 @@ impl Automap {
             n = inst.len() as u32;
             r.written.set((n, cells, r.reveal.generation, repl_hash));
         }
-        if r.object_slots != 0 && !objects.is_empty() {
-            let obj_insts: Vec<Inst> = objects.iter().filter_map(|o| {
-                if !o.plan_hd.iter().all(|v| v.is_finite()) {
-                    return None;
-                }
-                r.slots.get(&o.cel).map(|&src| Inst { world: o.plan_hd, src, quad: [-32., -112., 64., 128.] })
-            }).take(r.object_slots as usize).collect();
-            if !obj_insts.is_empty() {
-                queue.write_buffer(&r.instances, n as u64 * stride, bytemuck::cast_slice(&obj_insts));
-                n += obj_insts.len() as u32;
-            }
+        if !objects.instances.is_empty() {
+            queue.write_buffer(&r.instances, n as u64 * stride, bytemuck::cast_slice(&objects.instances));
+            n += objects.instances.len() as u32;
         }
         if r.party_slots != 0 && !party.is_empty() {
             let icons: Vec<Inst> = party.iter().filter_map(|icon| {
@@ -1320,7 +1786,7 @@ impl Automap {
             return Ok(rgba.to_vec());
         }
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("1173 automap composite"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+        let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("1173 automap composite"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
         queue.write_texture(tex.as_image_copy(), rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, size);
         let row = (w * 4).div_ceil(256) * 256;
         let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("1173 automap readback"), size: row as u64 * h as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });

@@ -313,10 +313,6 @@ fn check_fresh_entry(expected_build: &[u8; 5]) {
             assert_eq!(hero.colors, live[i].3);
             let slot = if c.slot == 10 { 6 } else { c.slot as u32 };
             let mut matching = hero.items.iter().filter(|item| item.slot == slot);
-            if c.slot == 10 && scene == "lobby" {
-                assert!(matching.next().is_none());
-                continue;
-            }
             let item = matching.next().unwrap();
             assert!(matching.next().is_none());
             assert_eq!(item.unit, expected[i]);

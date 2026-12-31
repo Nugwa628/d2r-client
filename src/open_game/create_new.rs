@@ -182,19 +182,32 @@ enum Phase {
     Published,
 }
 
-fn check_entries(directory: &Path, name: &str, file: &str, phase: Phase) -> Result<()> {
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
+fn read_entry_names(directory: &Path) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let filename = entry?.file_name();
+        let raw = filename.to_str().ok_or_else(|| io::Error::other("Unreadable save directory entry."))?;
+        names.push(raw.to_owned());
+    }
+    Ok(names)
+}
+
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
+fn check_entries(directory: &platform::Directory, name: &str, file: &str, phase: Phase) -> Result<()> {
     let conventional = format!("{}.d2s", name.to_lowercase());
     let published = phase == Phase::Published;
     let mut found = false;
-    for entry in fs::read_dir(directory).map_err(io_error)? {
-        let filename = entry.map_err(io_error)?.file_name();
-        let raw = filename.to_str().ok_or("Unreadable save directory entry.")?;
+    // Windows and macOS stage a named exclusive file. Linux keeps the staged
+    // bytes in an anonymous O_TMPFILE inode, so that name is not visible yet.
+    for raw in directory.entry_names().map_err(io_error)? {
         if published && raw == file {
             found = true;
             continue;
         }
         let folded = raw.trim_end_matches(['.', ' ']).to_lowercase();
-        if !published && folded == PENDING && !(cfg!(windows) && phase == Phase::Staged && raw == PENDING) {
+        let staged_here = cfg!(any(windows, target_os = "macos")) && phase == Phase::Staged && raw == PENDING;
+        if !published && folded == PENDING && !staged_here {
             return Err("A starter creation is already pending.".into());
         }
         if [file, &conventional].into_iter().any(|stem| {
@@ -227,7 +240,7 @@ fn read_back(file: &mut File, expected: &[u8], validate: &impl Fn(&[u8]) -> Resu
     validate(&actual)
 }
 
-#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+#[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos")))]
 fn create(
     _: &Path,
     _: Profile,
@@ -239,7 +252,7 @@ fn create(
     Err("Exclusive save publication is unavailable on this platform.".into())
 }
 
-#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
 fn create(
     directory: &Path,
     profile: Profile,
@@ -260,7 +273,7 @@ fn create(
     let path = directory.join(&file);
     let dir = platform::Directory::pin(directory).map_err(io_error)?;
     dir.check(&path).map_err(io_error)?;
-    check_entries(&dir.root, name, &file, Phase::Before)?;
+    check_entries(&dir, name, &file, Phase::Before)?;
     // Serialize creators in this directory before consulting the live roster.
     let mut stage = dir.stage().map_err(io_error)?;
     let rows = refresh()?;
@@ -282,12 +295,12 @@ fn create(
     let occupied: Vec<_> = rows.iter().map(|(n, _)| n.as_str()).collect();
     check_new_name(request.name, &occupied)?;
     dir.check(&path).map_err(io_error)?;
-    check_entries(&dir.root, name, &file, Phase::Staged)?;
+    check_entries(&dir, name, &file, Phase::Staged)?;
     stage.publish(&dir, &file).map_err(io_error)?;
 
     let confirm_file = || -> Result<()> {
         dir.check(&path).map_err(io_error)?;
-        check_entries(&dir.root, name, &file, Phase::Published)?;
+        check_entries(&dir, name, &file, Phase::Published)?;
         let mut saved = stage.reopen(&dir, &file).map_err(io_error)?;
         read_back(&mut saved, &bytes, &verify)
     };
@@ -372,6 +385,10 @@ mod platform {
 
         pub(super) fn check(&self, path: &Path) -> io::Result<()> {
             super::super::guard_save_path(path).map(drop)
+        }
+
+        pub(super) fn entry_names(&self) -> io::Result<Vec<String>> {
+            read_entry_names(&self.root)
         }
 
         pub(super) fn stage(&self) -> io::Result<Stage> {
@@ -520,6 +537,10 @@ mod platform {
             same(&self.handle, &Self::pin(parent)?.handle)
         }
 
+        pub(super) fn entry_names(&self) -> io::Result<Vec<String>> {
+            read_entry_names(&self.root)
+        }
+
         pub(super) fn stage(&self) -> io::Result<Stage> {
             self.handle.try_lock().map_err(io::Error::other)?;
             let file = OpenOptions::new()
@@ -569,10 +590,174 @@ mod platform {
     }
 }
 
+// Darwin has no O_TMPFILE. Stage with openat(O_CREAT | O_EXCL | O_NOFOLLOW) in the
+// pinned directory, then publish with renameatx_np(RENAME_EXCL) so an existing
+// destination is never replaced. Drop unlinks the exclusive temporary by descriptor.
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+
+    pub(super) struct Directory {
+        pub(super) root: PathBuf,
+        handle: File,
+    }
+
+    pub(super) struct Stage {
+        pub(super) file: File,
+        dir: File,
+        published: bool,
+    }
+
+    fn owned(fd: i32) -> io::Result<File> {
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(unsafe { File::from_raw_fd(fd) })
+        }
+    }
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| io::Error::other("Unsafe save directory."))
+    }
+
+    fn one_component(name: &str) -> io::Result<CString> {
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(io::Error::other("Unsafe save directory."));
+        }
+        c_name(OsStr::new(name))
+    }
+
+    fn open_root() -> io::Result<File> {
+        let root = CString::new("/").unwrap();
+        owned(unsafe { libc::open(root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })
+    }
+
+    fn open_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+        let name = c_name(name)?;
+        owned(unsafe {
+            libc::openat(parent.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        })
+    }
+
+    fn same(a: &File, b: &File) -> io::Result<()> {
+        let a = a.metadata()?;
+        let b = b.metadata()?;
+        if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+            return Err(io::Error::other("Save location changed."));
+        }
+        Ok(())
+    }
+
+    impl Directory {
+        pub(super) fn pin(path: &Path) -> io::Result<Self> {
+            let walked = crate::unix_fs_compat::macos_system_prefix(path);
+            if !walked.is_absolute()
+                || walked.components().any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+            {
+                return Err(io::Error::other("Unsafe save directory."));
+            }
+            let mut handle = open_root()?;
+            for part in walked.components() {
+                let Component::Normal(name) = part else { continue };
+                handle = open_dir(&handle, name)?;
+            }
+            Ok(Self { root: path.to_owned(), handle })
+        }
+
+        pub(super) fn check(&self, path: &Path) -> io::Result<()> {
+            let parent = path.parent().ok_or_else(|| io::Error::other("Missing save directory."))?;
+            if crate::unix_fs_compat::macos_system_prefix(parent) != crate::unix_fs_compat::macos_system_prefix(&self.root) {
+                return Err(io::Error::other("Save location changed."));
+            }
+            same(&self.handle, &Self::pin(parent)?.handle)
+        }
+
+        pub(super) fn stage(&self) -> io::Result<Stage> {
+            self.handle.try_lock().map_err(io::Error::other)?;
+            let name = one_component(PENDING)?;
+            let file = owned(unsafe {
+                libc::openat(
+                    self.handle.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600,
+                )
+            })?;
+            let dir = match owned(unsafe { libc::dup(self.handle.as_raw_fd()) }) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    unsafe { libc::unlinkat(self.handle.as_raw_fd(), name.as_ptr(), 0) };
+                    return Err(error);
+                }
+            };
+            let flags = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETFD) };
+            if flags >= 0 {
+                unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            }
+            Ok(Stage { file, dir, published: false })
+        }
+
+        pub(super) fn entry_names(&self) -> io::Result<Vec<String>> {
+            let path = crate::unix_fs_compat::fd_path(&self.handle)?;
+            let opened = File::open(&path)?;
+            same(&self.handle, &opened)?;
+            super::read_entry_names(&path)
+        }
+    }
+
+    impl Stage {
+        pub(super) fn publish(&mut self, dir: &Directory, leaf: &str) -> io::Result<()> {
+            let old = one_component(PENDING)?;
+            let new = one_component(leaf)?;
+            // SAFETY: both descriptors and terminated names stay live. RENAME_EXCL
+            // refuses an existing destination, including one created after the scan.
+            if unsafe {
+                libc::renameatx_np(self.dir.as_raw_fd(), old.as_ptr(), dir.handle.as_raw_fd(), new.as_ptr(), libc::RENAME_EXCL)
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.published = true;
+            Ok(())
+        }
+
+        pub(super) fn reopen(&self, dir: &Directory, leaf: &str) -> io::Result<File> {
+            let name = one_component(leaf)?;
+            let file = owned(unsafe {
+                libc::openat(dir.handle.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            })?;
+            let staged = self.file.metadata()?;
+            let published = file.metadata()?;
+            if (staged.dev(), staged.ino()) != (published.dev(), published.ino()) {
+                return Err(io::Error::other("Save location changed."));
+            }
+            dir.handle.sync_all()?;
+            Ok(file)
+        }
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            if self.published {
+                return;
+            }
+            if let Ok(name) = one_component(PENDING) {
+                unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) };
+            }
+        }
+    }
+
+}
+
 #[cfg(all(test, windows))]
 pub(crate) use tests::publish_synthetic;
 
-#[cfg(all(test, any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+#[cfg(all(test, any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos")))]
 mod tests {
     use super::*;
     use d2_gs::d2r::ALL_CAPABILITIES;

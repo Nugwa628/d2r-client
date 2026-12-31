@@ -709,7 +709,7 @@ fn depth_copy_target(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Bestiary stage depth copy"), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[],
     })
 }
 
@@ -1341,7 +1341,7 @@ fn read_level(dir: &Path, l: &LevelMeta) -> Result<LevelPixels, String> {
 pub(crate) fn upload_level(device: &wgpu::Device, queue: &wgpu::Queue, level: usize, pixels: &LevelPixels) -> LevelGpu {
     let (w, h) = pixels.extent;
     let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-    let tex = |label: &'static str, format: wgpu::TextureFormat| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+    let tex = |label: &'static str, format: wgpu::TextureFormat| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
     // the display output bytes are display encoded: an sRGB texture samples them linear, as the monster's
     // tone-mapped colour before the target's encoding
     let c = tex("bestiary stage colour", wgpu::TextureFormat::Rgba8UnormSrgb);

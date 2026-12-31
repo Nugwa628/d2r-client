@@ -163,6 +163,6 @@ fn texture(device: &wgpu::Device, label: &str, size: wgpu::Extent3d, format: wgp
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label), size, format, usage, mip_level_count: 1, sample_count: 1,
-        dimension: wgpu::TextureDimension::D2, view_formats: &[],
+        dimension: wgpu::TextureDimension::D2, texture_binding_view_dimension: None, view_formats: &[],
     })
 }

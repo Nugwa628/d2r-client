@@ -459,6 +459,8 @@ mod live {
         frame
     }
 
+    /// Live client bridge attached to `WorldView` so toggling `G` switches instantaneously
+    /// between 3D HD and classic 2D without dropping or reloading the 3D scene.
     pub struct LegacyClientBridge {
         view: Option<LegacyWorldView>,
         init_failed: bool,
@@ -583,6 +585,13 @@ mod live {
 
     fn supplier_key_of(key: ActorKey) -> u64 {
         (u64::from(key.spawn) << 32) | u64::from(key.id.0)
+    }
+
+    fn monster_subtile_at(m: &SyncedMonster, now: Instant) -> [f32; 2] {
+        m.path.as_ref().map_or(m.subtile, |p| {
+            let dt_ms = now.saturating_duration_since(m.path_synced_at).as_millis() as u64;
+            p.at(p.since_ms.saturating_add(dt_ms))
+        })
     }
 
     fn convert_rank(rank: MonsterRank) -> LegacyMonsterRank {
@@ -1220,6 +1229,34 @@ mod live {
             if self.pending_casts.len() > 64 {
                 self.pending_casts.remove(0);
             }
+        }
+
+        /// Resolves an overhead label owner's subtile root `[subtile_x, 0.0, subtile_y]` for classic 2D projection.
+        pub fn owner_subtile(
+            &self,
+            now: Instant,
+            owner: StagedOverlayOwner,
+            hero: Option<crate::connected_movement::ConfirmedHero>,
+            hero_subtile: Option<[f32; 2]>,
+            other_players: &[OtherPlayer],
+        ) -> Option<[f32; 3]> {
+            let pos = match owner {
+                StagedOverlayOwner::Local(id) => {
+                    let h = hero.filter(|h| h.player == id)?;
+                    hero_subtile.unwrap_or([f32::from(h.position.x), f32::from(h.position.y)])
+                }
+                StagedOverlayOwner::Other { id, generation } => {
+                    let p = other_players
+                        .iter()
+                        .find(|p| p.id == id && p.generation == generation)?;
+                    [p.ground_hd[0] * 0.5, p.ground_hd[1] * 0.5]
+                }
+                StagedOverlayOwner::Monster { id, spawn } => {
+                    let sk = (u64::from(spawn) << 32) | u64::from(id);
+                    monster_subtile_at(self.monsters.get(&sk)?, now)
+                }
+            };
+            Some([pos[0], 0.0, pos[1]])
         }
 
         /// Renders and presents one classic 2D frame onto `swap` and returns interactive [`FrameBounds`].
@@ -2322,5 +2359,51 @@ mod tests {
             let run = HeroMotion { mode: Locomotion::Run, rate: 1. };
             assert_eq!(see(&mut b, ms(t, 320), &player(OtherPlayerPose::Loco(run))), None);
         }
+    }
+    #[cfg(feature = "world")]
+    #[test]
+    fn project_overhead_points_handles_local_peer_object_and_offscreen_culling() {
+        use d2r_render::d2r_legacy::blit::LegacyAspectMode;
+        use d2r_render::d2r_legacy::renderer::LegacyViewport;
+        use d2r_render::world_host::legacy::{LegacyFrameOutput, LegacyUiViewport};
+
+        let vp = LegacyViewport::new(
+            (800, 600),
+            (1920, 1080),
+            LegacyAspectMode::Pillarbox4x3,
+            (154.0, 104.0),
+        );
+        let out = LegacyFrameOutput {
+            viewport: vp,
+            ui_viewport: LegacyUiViewport {
+                rect: [240.0, 0.0, 1440.0, 1080.0],
+                ref_size: [800.0, 600.0],
+                aspect: LegacyAspectMode::Pillarbox4x3,
+            },
+            unit_bounds: Vec::new(),
+            unit_name_anchors: Vec::new(),
+            object_bounds: Vec::new(),
+            object_roots: vec![(77, [960.0, 500.0]), (78, [2500.0, 500.0])],
+            stash_root: None,
+            item_bounds: Vec::new(),
+            player_bounds: vec![
+                (9, [920.0, 480.0, 80.0, 120.0]),
+                (10, [2100.0, 480.0, 80.0, 120.0]),
+            ],
+        };
+        let roots = vec![
+            (0, super::super::overhead::OverheadTarget::Local, [154.0, 0.0, 104.0]),
+            (1, super::super::overhead::OverheadTarget::OtherPlayer(9), [154.0, 0.0, 104.0]),
+            (2, super::super::overhead::OverheadTarget::OtherPlayer(10), [154.0, 0.0, 104.0]),
+            (3, super::super::overhead::OverheadTarget::Object(77), [f32::NAN; 3]),
+            (4, super::super::overhead::OverheadTarget::Object(78), [f32::NAN; 3]),
+        ];
+        let pts = live::project_overhead_points(&roots, &out, [1920, 1080]);
+        assert_eq!(pts.len(), 3, "local, onscreen peer, and onscreen object project; offscreen entries culled");
+        assert_eq!(pts[0].0, 0);
+        assert!((pts[0].1[0] - 960.0).abs() < 1e-2 && (pts[0].1[1] - 540.0).abs() < 1e-2);
+        assert_eq!(pts[1].0, 1);
+        assert!((pts[1].1[0] - 960.0).abs() < 1e-2 && (pts[1].1[1] - 540.0).abs() < 1e-2);
+        assert_eq!(pts[2], (3, [960.0, 500.0]));
     }
 }

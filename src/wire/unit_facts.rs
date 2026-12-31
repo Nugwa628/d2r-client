@@ -203,7 +203,7 @@ impl UnitFacts {
                 self.cof_loads += 1;
                 return (true, None);
             }
-            M::PartyAutomap(m) => {
+            M::PartyAutomap(m) if facts.world.party.member(m.unit_id).is_some() => {
                 self.party_positions.insert(m.unit_id, (m.x, m.y));
             }
             M::SkillTabBonus(m) => {
@@ -246,11 +246,11 @@ impl UnitFacts {
         self.party_positions.clear();
     }
 
-    /// 0x0A removes a client-side unit. The player's roster area survives, and its point must be refreshed.
+    /// View loss removes the unit, but 0x90 updates belong to the roster even while
+    /// the player is visible. Retire that point on area or roster changes instead.
     pub fn on_removed(&mut self, unit_type: u8, unit_id: u32) -> bool {
         self.warps.retain(|w| (w.unit_type, w.unit_id) != (unit_type, unit_id));
         if unit_type == 0 {
-            self.party_positions.remove(&unit_id);
             self.player_stats.retain(|&(id, _), _| id != unit_id);
             return self.remote_players.remove(&unit_id).is_some();
         }

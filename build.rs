@@ -14,13 +14,13 @@ fn main() {
 }
 
 /// `d2r_world_host`: the connected render host (feature `world`) runs on the platforms the engine's world host
-/// supports, Windows (DX12) and Linux (Vulkan). Source gates name this cfg instead of `all(windows, feature = "world")`.
+/// supports, Windows (DX12), Linux (Vulkan) and macOS (Metal). Source gates name this cfg instead of `all(windows, feature = "world")`.
 /// The Windows-only parts (diagnostics, Win32 window placement) keep `windows` in their own gates.
 fn world_host() {
     println!("cargo:rustc-check-cfg=cfg(d2r_world_host)");
     let world = std::env::var_os("CARGO_FEATURE_WORLD").is_some();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if world && (os == "windows" || os == "linux") {
+    if world && (os == "windows" || os == "linux" || os == "macos") {
         println!("cargo:rustc-cfg=d2r_world_host");
     }
 }

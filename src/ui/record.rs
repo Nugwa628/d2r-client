@@ -2058,6 +2058,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             let bytes = size[0] as u64 * size[1] as u64 * 3 / 2;

@@ -1391,6 +1391,14 @@ pub fn swing_sound_for_hit_class(hit_class: &str) -> Option<&'static str> {
     weapon_event_sound(u8::try_from(row).ok()?)
 }
 
+/// A remote durability update can retire the drawn item without rewriting its flags.
+/// Match the visible peer gear here. Local cast timing keeps its existing inputs.
+fn hidden_peer_arm(items: &crate::live_items::LiveItems, item: &crate::live_items::LiveItem) -> bool {
+    matches!(item.holder, crate::live_items::Holder::Unit { unit_type: 0, unit_id } if Some(unit_id) != items.player_id())
+        && crate::live_items::broken_equip_on()
+        && items.is_item_broken(item)
+}
+
 /// Whether `item` is a usable weapon in a hand of its holder (right or left arm, not being taken off,
 /// not deleted, broken or disabled).
 fn weapon_in_hand(items: &crate::live_items::LiveItems, item: &crate::live_items::LiveItem) -> Option<u8> {
@@ -1402,6 +1410,7 @@ fn weapon_in_hand(items: &crate::live_items::LiveItems, item: &crate::live_items
     }
     if matches!(item.last_action, ItemAction::Unequip | ItemAction::AutoUnequip)
         || item.flags.is_some_and(|flags| flags.has(ItemFlags::DELETED) || (flags.0 & (ItemFlags::BROKEN | ItemFlags::NO_EQUIP)) != 0)
+        || hidden_peer_arm(items, item)
     {
         return None;
     }
@@ -1980,6 +1989,7 @@ pub fn worn_arms(items: &crate::live_items::LiveItems, held: impl Fn(&crate::liv
         };
         if matches!(item.last_action, ItemAction::Unequip | ItemAction::AutoUnequip)
             || item.flags.is_some_and(|f| f.has(ItemFlags::DELETED) || f.0 & (ItemFlags::BROKEN | ItemFlags::NO_EQUIP) != 0)
+            || hidden_peer_arm(items, item)
         {
             continue;
         }
@@ -2430,6 +2440,54 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
         assert_eq!(weapon_event_sound(0x31), Some("weapon_punch_1"), "the low four bits");
         assert_eq!(weapon_event_sound(14), None);
         assert_eq!(WEAPON_RELEASE_SKILLS, &[0, 2, 140]);
+    }
+
+    #[test]
+    fn installed_remote_weapon_cues_follow_durability_without_changing_local_timing() {
+        use crate::live_items::{Holder, InstanceTail, LiveItems};
+        use crate::play::movement::others::worn_of;
+        use d2_gs::item_commands::{ItemGuid, ItemStat};
+        use d2_items::items::{ItemAction, ItemFlags, ItemTail, TailField, WireDurability};
+        use d2r_assets::item_catalog::ItemCatalog;
+
+        let files = d2r_assets::gamefiles::require();
+        let mut items = LiveItems::new(Some(std::sync::Arc::new(ItemCatalog::load(files, "enUS"))));
+        items.set_player(1);
+        let peer = Holder::Unit { unit_type: 0, unit_id: 22 };
+        let local = Holder::Unit { unit_type: 0, unit_id: 1 };
+        items.test_insert_equipped(10, peer, 4, "fla", ItemFlags(0), ItemAction::Equip, None);
+        items.test_insert_equipped(11, peer, 11, "sbw", ItemFlags(0), ItemAction::Equip, None);
+        items.test_insert_equipped(20, local, 4, "dgr", ItemFlags(0), ItemAction::Equip, None);
+        let mut flail = items.get(10).unwrap().clone();
+        flail.tail = InstanceTail::Decoded {
+            item_level: 1, sockets_filled: 0, stats: Default::default(),
+            tail: ItemTail { durability: TailField::Value(WireDurability { max: 30, current: Some(1) }), ..Default::default() },
+        };
+        items.insert_for_test(flail);
+
+        let local_timing = |items: &LiveItems| (hero_anim_context_for_class(items, Some(7), Some(100), 0, 0), hero_delay(items, Some(100), 0));
+        let peer_cues = |items: &LiveItems| (unit_weapon_rate(items, 22, 7).unwrap(), player_hit_class(items, Some(22)).unwrap());
+        let timing = local_timing(&items);
+        let armed = peer_cues(&items);
+        assert_eq!(armed.0.0, *b"1HS");
+        assert_ne!(armed.1, 1);
+        let durability = |value| ItemStat { item: ItemGuid(10), stat: 72, layer: 0, value };
+        items.apply_stat(&durability(0));
+        let broken = items.get(10).unwrap();
+        assert!(items.is_item_broken(broken));
+        assert!(!broken.flags.unwrap().has(ItemFlags::BROKEN), "peer stat update leaves the original flags intact");
+        assert_eq!(worn_of(&items, 22).is_empty(), crate::live_items::broken_equip_on());
+        let unarmed = ((*b"HTH", 0), 1);
+        assert_eq!(peer_cues(&items), if crate::live_items::broken_equip_on() { unarmed } else { armed });
+        items.apply_stat(&durability(1));
+        assert_eq!(peer_cues(&items), armed);
+        items.remove(10);
+        assert_eq!(peer_cues(&items), unarmed, "the alternate bow is inactive");
+        items.test_insert_equipped(11, peer, 5, "sbw", ItemFlags(0), ItemAction::WeaponSwitch, None);
+        assert_eq!(unit_weapon_rate(&items, 22, 7).unwrap().0, *b"BOW");
+        items.apply_tooltip_broken(20, 1, true);
+        assert!(items.is_item_broken(items.get(20).unwrap()));
+        assert_eq!(local_timing(&items), timing);
     }
 
     /// The first weapon equipped is primary (default `weapsel` and `weapsel` 3 at frame 0). Removing it

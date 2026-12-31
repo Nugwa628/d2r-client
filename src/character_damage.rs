@@ -1147,7 +1147,8 @@ pub fn damage_range(
         let mut poison_count = total(POISON_COUNT)?;
         if poison_count <= 0 {
             let mut count = 0i32;
-            for layer in [base, states] {
+            let sets = set_bonuses(held, items, &|id| id == POISONMAXDAM)?;
+            for layer in [base, states, &sets] {
                 if sum(layer, POISONMAXDAM).unwrap_or(0) > 0 {
                     count += 1;
                 }

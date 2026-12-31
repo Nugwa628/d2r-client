@@ -135,10 +135,8 @@ fn live_frames_reach_their_consumers() {
     }
     assert_eq!(wire.take_equip_rechecks(), rechecks);
     assert!(wire.take_equip_rechecks().is_empty(), "taken once");
-    // 0x90 gives roster positions; the fixture's 0x7F frames are pet frames (player byte 0), so no roster area.
-    for f in server_frames().iter().filter(|f| f[0] == 0x90) {
-        assert!(wire.units.party_positions.contains_key(&u32::from_le_bytes([f[1], f[2], f[3], f[4]])));
-    }
+    // An empty roster must not retain coordinates for unknown GUIDs.
+    assert!(wire.units.party_positions.is_empty());
     let player_7f = server_frames().iter().filter(|f| f[0] == 0x7F && f[1] != 0).count();
     if player_7f == 0 {
         assert!(wire.units.party_areas.is_empty());
@@ -576,4 +574,27 @@ fn wire_live_trade_replay() {
         "141976 end GameExit",
     ];
     assert_eq!(trace, expected);
+}
+
+#[test]
+fn live_automap_updates_require_a_roster_member() {
+    use d2_gs::party_roster::{PlayerJoin, RosterPacket};
+
+    let frames = of(0x90);
+    assert!(!frames.is_empty());
+    for frame in frames {
+        let mut world = ClientWorld::new("Sage");
+        let mut wire = Wire::new();
+        let word = |at: usize| u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
+        let player = word(1);
+        feed(&mut wire, &world, std::slice::from_ref(&frame));
+        assert!(wire.units.party_positions.is_empty());
+        world.apply(&WorldEvent::Roster(RosterPacket::Join(PlayerJoin {
+            player, class: 1, name: b"Ally".to_vec(), level: 12, party: 3, unknown_1c: 0,
+            party_flags: 0, guild_flags: 0, guild_tag: Vec::new(), guild_name: Vec::new(),
+        })));
+        assert!(wire.units.party_positions.is_empty());
+        feed(&mut wire, &world, std::slice::from_ref(&frame));
+        assert_eq!(wire.units.party_positions[&player], (word(5), word(9)));
+    }
 }

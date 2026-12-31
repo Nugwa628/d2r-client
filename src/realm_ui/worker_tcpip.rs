@@ -1366,7 +1366,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "x86_64"), target_os = "macos"))]
     #[test]
     fn native_upload_binds_birth_and_mode_but_uses_current_progress() {
         offline_roster::create_scan::Roots::with_test_snapshot(true, |root, _, _| {

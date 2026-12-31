@@ -581,9 +581,9 @@ fn load_with(dir: &Path, mods: &ModDefaults) -> Result<Settings, String> {
         }
         result => result.map_err(|e| e.to_string())?,
     };
-    #[cfg(target_os = "linux")]
-    let pinned_dir = PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(guards.last().unwrap())));
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
+    let pinned_dir = crate::unix_fs_compat::fd_path(guards.last().unwrap()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     let dir = pinned_dir.as_path();
     // Loading remains read-only. Pin both existing files simultaneously against
     // writes and replacement. Recheck absent names and the writer marker while
@@ -635,9 +635,9 @@ fn save_in(dir: &Path, settings: &Settings) -> Result<(), String> {
     validate_alternates(&settings.profiles)?;
     let display_dir = dir;
     let guards = pin(dir, true).map_err(|e| e.to_string())?;
-    #[cfg(target_os = "linux")]
-    let pinned_dir = PathBuf::from(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(guards.last().unwrap())));
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
+    let pinned_dir = crate::unix_fs_compat::fd_path(guards.last().unwrap()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
     let dir = pinned_dir.as_path();
     #[cfg(windows)]
     let _writer = writer(dir)?;
@@ -781,11 +781,13 @@ mod handle {
     use std::os::unix::ffi::OsStrExt;
 
     fn name_of(file: &File) -> io::Result<PathBuf> {
-        let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-        if path.as_os_str().as_bytes().ends_with(b" (deleted)") {
-            return Err(io::Error::new(ErrorKind::NotFound, "The loot file was already removed"));
-        }
-        Ok(path)
+        crate::unix_fs_compat::fd_path(file).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                io::Error::new(ErrorKind::NotFound, "The loot file was already removed")
+            } else {
+                e
+            }
+        })
     }
 
     // `name` refers to the inode `file` holds.
@@ -824,18 +826,15 @@ mod handle {
             }
             let cdst = std::ffi::CString::new(dst_leaf.as_bytes())
                 .map_err(|_| io::Error::other("Invalid loot settings path"))?;
-            let moved = unsafe {
-                libc::renameat2(dir_fd, csrc.as_ptr(), dir_fd, cdst.as_ptr(), libc::RENAME_NOREPLACE)
-            };
-            if moved != 0 {
-                let error = io::Error::last_os_error();
-                return Err(match error.raw_os_error() {
-                    Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => io::Error::other(
-                        "The loot settings folder's filesystem cannot rename without replacing",
-                    ),
-                    _ => error,
-                });
-            }
+            crate::unix_fs_compat::rename_noreplace(dir_fd, &csrc, dir_fd, &cdst).map_err(|error| {
+                if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP))
+                    || error.to_string().contains("cannot rename without replacing")
+                {
+                    io::Error::other("The loot settings folder's filesystem cannot rename without replacing")
+                } else {
+                    error
+                }
+            })?;
             return Ok(());
         }
         if !is_same(file, &old)? {
@@ -844,20 +843,15 @@ mod handle {
         let from = std::ffi::CString::new(old.as_os_str().as_bytes()).map_err(io::Error::other)?;
         let to = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::other("Invalid loot settings path"))?;
-        // SAFETY: two NUL-terminated absolute paths that outlive the call; RENAME_NOREPLACE never overwrites `to`.
-        let moved = unsafe {
-            libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
-        };
-        if moved != 0 {
-            let error = io::Error::last_os_error();
-            return Err(match error.raw_os_error() {
-                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP) => io::Error::other(
-                    "The loot settings folder's filesystem cannot rename without replacing",
-                ),
-                _ => error,
-            });
-        }
-        Ok(())
+        crate::unix_fs_compat::rename_noreplace(libc::AT_FDCWD, &from, libc::AT_FDCWD, &to).map_err(|error| {
+            if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP))
+                || error.to_string().contains("cannot rename without replacing")
+            {
+                io::Error::other("The loot settings folder's filesystem cannot rename without replacing")
+            } else {
+                error
+            }
+        })
     }
 
     fn pinned_dir_fd(dir: &Path) -> Option<libc::c_int> {

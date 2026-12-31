@@ -4571,6 +4571,7 @@ impl BestiaryView {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             }));
         }
@@ -4600,7 +4601,7 @@ impl BestiaryView {
         let (Some(tg), Some(comp)) = (self.targets.as_ref(), self.composite.as_mut()) else { return };
         let displayed = enhanced.or(d.displayed.as_ref());
 
-        let srgb = if format.is_srgb() { 1. } else { 0. };
+        let srgb = if format.has_srgb_suffix() { 1. } else { 0. };
         let lg = d.stage.filter(|_| displayed.is_none()).and_then(|sd| {
             let g = if sd.level == usize::MAX { self.orbit.as_ref()?.shown.as_ref().map(|(_, texture)| texture) } else { self.stage.gpu().filter(|g| g.level == sd.level) };
             g.map(|g| (sd, g))
@@ -6751,7 +6752,7 @@ impl Composite {
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("bestiary composite"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         // 1x1 stand-ins for the stage textures
         let one = wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 };
-        let dummy_tex = |label: &'static str, format: wgpu::TextureFormat| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: one, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] });
+        let dummy_tex = |label: &'static str, format: wgpu::TextureFormat| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size: one, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] });
         let dummy = [dummy_tex("bestiary no stage colour", wgpu::TextureFormat::Rgba8UnormSrgb), dummy_tex("bestiary no stage depth", wgpu::TextureFormat::R16Float)];
         let dummy_v = [dummy[0].create_view(&Default::default()), dummy[1].create_view(&Default::default())];
         // the seed pass: stage depth -> the unit's depth target (depth only)
@@ -6831,7 +6832,7 @@ impl Targets {
 
     fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
         let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        let tex = |label: &'static str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] });
+        let tex = |label: &'static str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| device.create_texture(&wgpu::TextureDescriptor { label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, texture_binding_view_dimension: None, view_formats: &[] });
         let hdr_format = d2r_render::formats::hdr_format();
         let normal_format = d2r_render::formats::scene_normal_format();
         let hdr = [

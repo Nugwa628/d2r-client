@@ -508,7 +508,6 @@ mod tests {
         assert_eq!(parse_line("/fps", roster), Ok(ChatLine::Client("/fps".into())));
         assert_eq!(parse_line("/nopickup", roster), Ok(ChatLine::Client("/nopickup".into())));
     }
-
     #[test]
     fn global_chat_commands_route_to_realm_without_breaking_existing_commands() {
         for (input, expected) in [

@@ -260,6 +260,14 @@ pub fn on_key(q: &mut QuickCast, enabled: bool, vk: u16, action: Option<Action>,
         .map(|s| Action::SelectSkill { side: s.side, skill: s.skill, source: s.source, weapon_set, owner })
 }
 
+/// [`on_key`] behind the modal gate: a blocked quick cast sends nothing, but the open picker's hotkey bind still goes out.
+pub fn on_key_gated(q: &mut QuickCast, enabled: bool, blocked: bool, vk: u16, action: Option<Action>, snapshot: &Snapshot) -> Option<Action> {
+    if enabled && blocked && !matches!(action, Some(Action::BindHotkey { .. })) {
+        return None;
+    }
+    on_key(q, enabled, vk, action, snapshot)
+}
+
 /// The restore select as the window's action (needs the snapshot's weapon set).
 pub fn restore_action(s: Select, snapshot: &Snapshot) -> Option<Action> {
     Some(Action::SelectSkill { side: s.side, skill: s.skill, source: s.source, weapon_set: snapshot.weapon_set?, owner: snapshot.hud.skill_owner })
@@ -268,6 +276,22 @@ pub fn restore_action(s: Select, snapshot: &Snapshot) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_open_pickers_hotkey_bind_passes_the_quick_cast_gate() {
+        use crate::presentation::WeaponSet;
+        let snapshot = Snapshot::default();
+        let bind = Action::BindHotkey { slot: 2, side: SkillSide::Right, skill: 48, source: None };
+        let select = Action::SelectSkill { side: SkillSide::Right, skill: 48, source: None, weapon_set: WeaponSet::One, owner: None };
+        let mut q = QuickCast::default();
+        // The open picker is itself one of the reasons the gate reports blocked.
+        for enabled in [false, true] {
+            assert_eq!(on_key_gated(&mut q, enabled, true, 0x44, Some(bind), &snapshot), Some(bind));
+        }
+        assert_eq!(on_key_gated(&mut q, true, true, 0x44, Some(select), &snapshot), None, "a blocked quick cast sends nothing");
+        assert!(!q.active());
+        assert_eq!(on_key_gated(&mut q, false, true, 0x44, Some(select), &snapshot), Some(select), "with Quick Cast off the key selects as before");
+    }
 
     #[test]
     fn quick_cast_ignores_os_key_repeat_while_held() {
