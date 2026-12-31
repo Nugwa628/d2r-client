@@ -180,6 +180,10 @@ The gate runs its GPU legs through a host GPU runner (the `gpu_run` setting, `D2
 The client builds on d2r-engine; its README and `CREDITS.md` thank the research foundations of the engine
 (map, model, particle, archive and shader work).
 
+### Classic Warlock
+
+Special thanks to **Legbreak** ([CaptainLegbreak](https://github.com/CaptainLegbreak)) for the Warlock / Reign of the Warlock backport reference work ([Iblis-2R](https://github.com/CaptainLegbreak/Iblis-2R) / [Iblis-2R-Debug](https://github.com/CaptainLegbreak/Iblis-2R-Debug)) that the classic Warlock work builds on. `Iblis-2R` and `Iblis-2R-Debug` are used strictly as a read-only reference for Reign of the Warlock rules, formulas, timing, and UI behavior; no Iblis-2R code is included.
+
 ## Licence
 
 Copyright (C) 2026 the d2r-client contributors
