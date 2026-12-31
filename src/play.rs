@@ -841,6 +841,15 @@ fn warlock_skill(session: SkillSession, rules: Option<&SkillRequirementsTable>, 
 }
 
 #[cfg(feature = "world")]
+fn local_cast_skill_level(guard: &crate::casts::CastGuard, world: &ClientWorld, session: SkillSession, skill: u16) -> Option<u8> {
+    if matches!(skill, 392 | 401) {
+        warlock_effect_level(guard, world, session, skill)
+    } else {
+        crate::casts::exact_level(&world.skills, skill)
+    }
+}
+
+#[cfg(feature = "world")]
 fn warlock_effect_level(guard: &crate::casts::CastGuard, world: &ClientWorld, session: SkillSession, skill: u16) -> Option<u8> {
     if !session.allows_class(Some(7)) {
         return None;
@@ -4658,11 +4667,7 @@ impl Network {
         // and blade counts depend on it.
         #[cfg(feature = "world")]
         {
-            let level = if planned.skill == 392 {
-                warlock_effect_level(&self.casts, world, SkillSession::current(), planned.skill)
-            } else {
-                crate::casts::exact_level(&world.skills, planned.skill)
-            };
+            let level = local_cast_skill_level(&self.casts, world, SkillSession::current(), planned.skill);
             d2r_render::world_frame::note_local_skill_level(u32::from(planned.skill), level);
         }
         // Echoing Strike (388) calc5 scales projectile count from Mirrored Blades (392) hard points.

@@ -177,6 +177,24 @@ fn chain_cloud_uses_confirmed_equipment_when_the_list_has_only_hard_points() {
 
 #[cfg(feature = "world")]
 #[test]
+fn apocalypse_local_cast_uses_confirmed_equipment_before_explicit_bonus_update() {
+    const APOCALYPSE: u16 = 401;
+    let (mut world, _, _, _) = setup_as(7, APOCALYPSE);
+    receive(&mut world, &SkillPacket::List {
+        unit_id: PLAYER,
+        entries: vec![SkillEntry { skill: APOCALYPSE, hard: 5 }],
+    }.encode());
+    equip(&mut world, true);
+    let mut guard = CastGuard::new(None);
+    guard.set_effective_levels(crate::skill_ui_bonus::levels(&world).ranks);
+    assert_eq!(local_cast_skill_level(&guard, &world, native(), APOCALYPSE), Some(7));
+    assert_eq!(local_cast_skill_level(&guard, &world, SkillSession::new(false, ALL_CAPABILITIES), APOCALYPSE), None);
+    update(&mut world, APOCALYPSE, 5, 3);
+    assert_eq!(local_cast_skill_level(&guard, &world, native(), APOCALYPSE), Some(8));
+}
+
+#[cfg(feature = "world")]
+#[test]
 fn chain_cloud_reads_current_passive_rank_only_in_a_warlock_session() {
     let (mut world, _, _, _) = setup_as(7, CHAINS);
     update(&mut world, CHAINS, 1, 0);
