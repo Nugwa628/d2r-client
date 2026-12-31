@@ -8628,6 +8628,96 @@ sorceress {sorc:?}");
         }
 
         #[test]
+        #[ignore = "requires installed Miasma Chains missile and audio data"]
+        fn installed_chain_maker_playout_and_shared_link_ends() {
+            let _serial = serial();
+            d2r_assets::gamefiles::require();
+            let mut a = Audio::open(Kind::Pull).unwrap();
+            assert!(a.oneshot && a.travel3d && !a.async_load);
+            const MAKER: &str = "miasmachainsmaker";
+            const LINK: &str = "miasmachains";
+            let origin = [4., 1., 6.];
+            a.listener = origin;
+            a.scope = VoiceScope::Gameplay;
+            let start = a.time;
+            let delay = 0.125_f32;
+            let due = start + f64::from(delay);
+            let one_frame = 1.0_f32 / 25.0;
+            // Two casts in one drain and one classic slot share each row's voice.
+            // Only the links will receive visual lifecycle events.
+            for _ in 0..2 {
+                for (missile, program, life_s) in [(MAKER, "", one_frame), (LINK, "test link", 1.0)] {
+                    api::push_life(api::LifeEvent {
+                        skill: 399, missile: missile.into(), program: program.into(),
+                        after_cast_s: delay, life_s, world: origin, live_end: false,
+                    });
+                }
+            }
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (2, 2));
+            assert!(a.travels.iter().all(|t| t.units == 2 && t.anchor == origin && t.table.is_none()));
+            assert!(a.pending.iter().all(|(when, t)| *when == due && matches!(t, Then::Start { .. })));
+            a.time = due - 0.001;
+            a.host_cast_missiles(true);
+            assert!(a.travels.iter().all(|t| t.voice.is_none()));
+            assert!(a.mixer.lock().unwrap().pull(128).unwrap().iter().all(|&s| s == 0.0));
+
+            // First drain after the scheduled release. The mixer sample clock is
+            // held still during the host steps so natural EOF cannot hide a stop.
+            let issued = due + 0.016;
+            a.time = issued;
+            let edge = |id, kind| event(id, LINK, kind);
+            let live = |id| api::LiveMissile { id, missile: LINK.into(), world: [4., 1., 10.] };
+            api::publish_missiles(vec![edge(10, Spawn), edge(11, Spawn)], vec![live(10), live(11)]);
+            a.host_cast_missiles(true);
+            let maker = a.travels.iter().find(|t| t.missile == MAKER).unwrap();
+            let link = a.travels.iter().find(|t| t.missile == LINK).unwrap();
+            assert!(maker.serials.is_empty() && !a.missile_pos.contains_key(&maker.id));
+            assert_eq!(link.serials, [10, 11]);
+            assert_eq!(a.missile_pos[&link.id], live(10).world);
+            let shot = maker.voice.unwrap();
+            let beam = link.voice.unwrap();
+            assert_ne!(shot, beam);
+            assert!(a.pending.iter().any(|(at, t)| {
+                *at == issued + f64::from(one_frame) && matches!(t, Then::Stop { voice, .. } if *voice == shot)
+            }));
+            {
+                let m = a.mixer.lock().unwrap();
+                assert_eq!(m.looped(shot), Some(false));
+                assert_eq!(m.looped(beam), Some(true));
+                assert!(m.joinable(shot) && m.joinable(beam));
+            }
+
+            // The one-frame timer runs from dispatch, even if the intended
+            // release plus one frame has already elapsed on the next host tick.
+            a.time = issued + 0.032;
+            api::publish_missiles(vec![edge(11, End)], vec![live(10)]);
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (2, 2));
+            assert_eq!(a.travels.iter().find(|t| t.missile == LINK).unwrap().serials, [10]);
+            assert!(a.mixer.lock().unwrap().joinable(beam));
+            a.time = issued + 0.041;
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (1, 1));
+            assert_eq!(a.travels[0].voice, Some(beam));
+            assert!(a.mixer.lock().unwrap().joinable(shot), "maker must not fade at its Range");
+            a.time = issued + 0.064;
+            api::publish_missiles(vec![edge(10, End)], vec![]);
+            a.host_cast_missiles(true);
+            assert_eq!(a.cast_voices(), (0, 0));
+            {
+                let m = a.mixer.lock().unwrap();
+                assert!(m.joinable(shot) && !m.joinable(beam));
+            }
+            let history = HISTORY.lock().unwrap().clone();
+            assert_eq!(history.len(), 2, "{history:?}");
+            for row in [MAKER, LINK] {
+                let label = format!("skill 399 {row} TravelSound");
+                assert!(history.iter().any(|(t, what, ..)| *t == issued && *what == label), "{history:?}");
+            }
+        }
+
+        #[test]
         fn same_tick_spawn_tracks_the_right_flight_until_its_own_end() {
             let _serial = serial();
             d2r_assets::gamefiles::require();

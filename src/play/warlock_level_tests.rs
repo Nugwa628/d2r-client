@@ -139,6 +139,58 @@ fn plan(
     guard.plan(&facts, CastHand::Right, CastAim::Point { x: 182, y: 200 }, false).map(|_| ())
 }
 
+#[cfg(feature = "world")]
+fn observed_level(world: &ClientWorld, session: SkillSession, id: u16) -> Option<u8> {
+    let mut guard = CastGuard::new(None);
+    guard.set_effective_levels(crate::skill_ui_bonus::levels(world).ranks);
+    warlock_effect_level(&guard, world, session, id)
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn chain_cloud_uses_confirmed_equipment_when_the_list_has_only_hard_points() {
+    const MIRROR: u16 = 392;
+    let (mut world, _, _, _) = setup_as(7, CHAINS);
+    receive(&mut world, &SkillPacket::List {
+        unit_id: PLAYER,
+        entries: vec![
+            SkillEntry { skill: CHAINS, hard: 1 },
+            SkillEntry { skill: ENTROPY, hard: 8 },
+            SkillEntry { skill: MIRROR, hard: 4 },
+        ],
+    }.encode());
+    // The existing fixture grants +2 all skills. Ignore its unrelated item-owned charges.
+    equip(&mut world, true);
+    let effective = crate::skill_ui_bonus::levels(&world);
+    assert_eq!(effective.ranks.get(&ENTROPY), Some(&10));
+    assert_eq!(effective.ranks.get(&MIRROR), Some(&6));
+    assert_eq!(observed_level(&world, native(), MIRROR), Some(6));
+    let hard = world.skills.skill(MIRROR).unwrap();
+    assert!(matches!(hard.hard, d2_gs::skill_packets::HardRank::Known(4)));
+    assert_eq!(observed_level(&world, SkillSession::new(false, ALL_CAPABILITIES), ENTROPY), None);
+    let initial = observed_level(&world, native(), ENTROPY);
+    // A current explicit report takes precedence over a computed bonus.
+    update(&mut world, ENTROPY, 8, 1);
+    assert_eq!(observed_level(&world, native(), ENTROPY), Some(9));
+    assert_eq!(initial, Some(10));
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn chain_cloud_reads_current_passive_rank_only_in_a_warlock_session() {
+    let (mut world, _, _, _) = setup_as(7, CHAINS);
+    update(&mut world, CHAINS, 1, 0);
+    assert_eq!(observed_level(&world, native(), ENTROPY), None);
+    update(&mut world, ENTROPY, 8, 2);
+    assert_eq!(observed_level(&world, native(), ENTROPY), Some(10));
+    assert_eq!(observed_level(&world, SkillSession::new(false, ALL_CAPABILITIES), ENTROPY), None);
+    assert_eq!(observed_level(&world, SkillSession::new(true, ALL_CAPABILITIES & !CAP_WARLOCK), ENTROPY), None);
+    world.skills.mark_bonus_stale();
+    assert_eq!(observed_level(&world, native(), ENTROPY), None);
+    update(&mut world, ENTROPY, 4, 1);
+    assert_eq!(observed_level(&world, native(), ENTROPY), Some(5));
+}
+
 #[test]
 fn zero_and_bonus_only_ranks_do_not_unlock_passive_points() {
     let (mut world, rules, uses, mut guard) = setup();

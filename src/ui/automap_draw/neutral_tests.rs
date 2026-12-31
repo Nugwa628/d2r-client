@@ -94,6 +94,80 @@ fn paired() -> (Wire, ClientWorld) {
     (wire, world)
 }
 
+#[test]
+fn own_corpse_survives_room_loss_and_reappears_after_act_reset_before_hero_position() {
+    use crate::play::movement::MovementLane;
+    use d2_gs::movement::ServerMotion;
+
+    let assign = |id, x| WorldEvent::PlayerAssigned {
+        id,
+        class: 1,
+        name: b"Local".to_vec(),
+        position: Position { x, y: 5010 },
+    };
+    let link = |owner, corpse, player_message, assign| {
+        WorldEvent::Motion(ServerMotion::Corpse {
+            owner,
+            corpse,
+            player_message,
+            assign,
+        })
+    };
+    let remove = |unit_id| {
+        let raw = ServerMessage::RemoveUnit(s2c::RemoveUnit { unit_type: 0, unit_id }).encode();
+        decode_world_typed(&raw).unwrap().unwrap().0
+    };
+    // Two sessions use distinct local and body IDs. A saved body may be linked before its reveal.
+    for (local, body) in [(1, 5), (3, 9)] {
+        let mut world = ClientWorld::new("Local");
+        let mut lane = MovementLane::new(None, false, false);
+        let mut party_views = party_feed::PartyViews::default();
+        let mut check = |now, event: WorldEvent, has_position, visible| {
+            world.apply(&event);
+            lane.observe_with_spin(&event, world.position, world.player_id, now, None);
+            assert_eq!(world.player_id, Some(local));
+            assert_eq!(world.position.is_some(), has_position);
+            let view = lane.players.publish_with_world(&world, false);
+            let roster = party_views.publish(&world);
+            assert_eq!(roster.as_ref().map(|r| r.local), Some(local));
+            let hero = world.position.map(|_| local);
+            for (id, party) in [(hero, roster.as_deref()), (None, None)] {
+                let (icons, primary) = party::live_other_icons_with_show(&view, 20., id, party, false, project);
+                let labels = party::own_corpse_plan_labels(&view, 20., id, party, "Fallback", project);
+                assert!(primary.is_empty());
+                if visible {
+                    assert_eq!(icons.len(), 1);
+                    assert_eq!((icons[0].plan_hd, icons[0].frame), ([30., 20.], party::FRAME_CORPSE));
+                    assert_eq!(labels, [([30., 20.], "Local".to_owned())]);
+                } else {
+                    assert!(icons.is_empty() && labels.is_empty());
+                }
+            }
+        };
+        check(0, assign(local, 4040), true, false);
+        check(1, link(local, body, false, true), true, false);
+        check(2, assign(body, 4015), true, true);
+        check(3, link(local, body, true, false), true, true);
+        check(4, remove(body), true, true);
+        check(5, WorldEvent::UnloadComplete, false, false);
+        check(
+            6,
+            WorldEvent::ActLoaded {
+                act: 0,
+                area: 1,
+                seed: 7,
+            },
+            false,
+            false,
+        );
+        check(7, assign(body, 4015), false, true);
+        check(8, link(local, body, true, false), false, true);
+        check(9, assign(local, 4040), true, true);
+        check(10, remove(body), true, true);
+        check(11, link(PEER, body, false, false), true, false);
+    }
+}
+
 fn live_peer() -> std::sync::Arc<OthersView> {
     let mut tracker = OthersTracker::default();
     let assigned = WorldEvent::PlayerAssigned {
@@ -260,6 +334,81 @@ fn dead_peer_in_view_cannot_restore_an_old_party_cross_or_name() {
         assert!(fallback(&wire, &roster, 27, &ids, visible).is_empty(),
             "a tracked player must suppress the roster point, even when the live marker is hidden");
     }
+}
+
+#[test]
+fn corpse_pickup_retires_marker_before_room_removal() {
+    use d2_gs::movement::ServerMotion;
+
+    let mut world = ClientWorld::new("Local");
+    let mut tracker = OthersTracker::default();
+    let mut receive = |message: ServerMessage, now| {
+        let raw = message.encode();
+        let (event, n) = decode_world_typed(&raw).unwrap().unwrap();
+        assert_eq!(n, raw.len());
+        world.apply(&event);
+        assert_eq!(world.player_id, Some(LOCAL));
+        tracker.observe(&event, world.player_id, false, &|_| None, now);
+        tracker.publish_with_world(&world, false)
+    };
+    let assign = |unit_id, x| {
+        ServerMessage::CreatePlayer(s2c::CreatePlayer {
+            unit_id,
+            class_id: 1,
+            name: b"Local".to_vec(),
+            x,
+            y: 5010,
+        })
+    };
+    let body = |corpse, player_message, assign| {
+        ServerMessage::Motion(ServerMotion::Corpse {
+            player_message,
+            assign,
+            owner: LOCAL,
+            corpse,
+        })
+    };
+    let markers = |view: &OthersView| {
+        let (icons, primary) = party::live_other_icons_with_show(view, 10., Some(LOCAL), None, false, project);
+        assert!(primary.is_empty());
+        let points: Vec<_> = icons.iter().map(|icon| (icon.plan_hd, icon.frame)).collect();
+        let labels = party::own_corpse_plan_labels(view, 10., Some(LOCAL), None, "Fallback", project);
+        (points, labels)
+    };
+
+    receive(assign(LOCAL, 4040), 0);
+    receive(assign(5, 4015), 1);
+    receive(body(5, true, false), 2); // 0x74 reveals an older body.
+    receive(assign(7, 4020), 3);
+    let before = receive(body(7, true, true), 4);
+    let first = ([30., 20.], party::FRAME_CORPSE);
+    let second = ([40., 20.], party::FRAME_CORPSE);
+    let name = |point| (point, "Local".to_owned());
+    assert_eq!(
+        markers(&before),
+        (vec![first, second], vec![name(first.0), name(second.0)])
+    );
+
+    // A receive batch can end after the pickup unlink and before the room removes the actor.
+    let picked = receive(body(5, false, false), 5);
+    assert!(
+        picked
+            .units
+            .iter()
+            .any(|(u, _)| u.id == 5 && u.corpse_of == Some(LOCAL))
+    );
+    assert_eq!(picked.own_corpses.iter().map(|c| c.0).collect::<Vec<_>>(), [7]);
+    let remaining = (vec![second], vec![name(second.0)]);
+    assert_eq!(markers(&picked), remaining);
+    let removed = receive(
+        ServerMessage::RemoveUnit(s2c::RemoveUnit {
+            unit_type: 0,
+            unit_id: 5,
+        }),
+        6,
+    );
+    assert!(removed.units.iter().all(|(u, _)| u.id != 5));
+    assert_eq!(markers(&removed), remaining);
 }
 
 #[test]

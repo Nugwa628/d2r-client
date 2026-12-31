@@ -1943,7 +1943,10 @@ pub fn play_do(
         .unwrap_or(8);
     let d = rows.do_frame(skill, tick);
     for p in &d.play {
-        sounds.play_resolved_after(p, d.tick);
+        let local_ward = skill == 387 && class == Some(7)
+            && row.dosound.as_deref() == Some(p.as_str())
+            && warlock_caps(crate::ruleset::negotiated_caps());
+        sounds.play_scoped_after(p, d.tick, local_ward);
     }
 }
 

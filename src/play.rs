@@ -840,6 +840,20 @@ fn warlock_skill(session: SkillSession, rules: Option<&SkillRequirementsTable>, 
     session.allows_class(Some(7)) && rules.and_then(|r| r.get(skill).ok()).is_some_and(|r| r.class == Some(7))
 }
 
+#[cfg(feature = "world")]
+fn warlock_effect_level(guard: &crate::casts::CastGuard, world: &ClientWorld, session: SkillSession, skill: u16) -> Option<u8> {
+    if !session.allows_class(Some(7)) {
+        return None;
+    }
+    let state = world.skills.skill(skill)?;
+    if matches!(&state.bonus, Bonus::Unreported)
+        && let Some(level) = guard.planned_level(skill)
+    {
+        return Some(level);
+    }
+    crate::casts::exact_level(&world.skills, skill)
+}
+
 /// Only a current 0x21 can veto an equipped grant. A zero hard rank in 0x94 or a stale
 /// bonus still allows the item fallback. Stat 204 has its own source and rank.
 fn own_grant_allowed(world: &ClientWorld, rules: Option<&SkillRequirementsTable>, session: SkillSession, skill: u16) -> bool {
@@ -1027,6 +1041,130 @@ fn connected_skills_snapshot(
 #[cfg(test)]
 pub(crate) fn starter_snapshot(world: &ClientWorld) -> (crate::world::PlayerHud, Option<presentation::SkillsView>) {
     connected_skills_snapshot(world, None)
+}
+
+#[cfg(feature = "world")]
+fn retire_overlays_before_event(
+    event: &WorldEvent,
+    world: &ClientWorld,
+    players: &movement::others::OthersTracker,
+    mut queue: impl FnMut(crate::wire::unit_overlay_visual::OverlayCommand),
+) {
+    use crate::wire::unit_overlay_visual::{OverlayCommand, overlay_recipient};
+    // Movement drops the old generation before the state store emits Clear.
+    // Capture it now so a held overlay cannot be offered to the next scene.
+    let mut retire = |unit| {
+        if let Some(owner) = overlay_recipient(unit, world, |id| players.units.get(&id).map(|p| p.generation)) {
+            queue(OverlayCommand::Retire(owner));
+        }
+    };
+    match event {
+        WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) => retire((unit.unit_type, unit.id.0)),
+        WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player }) if Some(*player) != world.player_id => {
+            retire((0, *player));
+        }
+        WorldEvent::UnloadComplete | WorldEvent::ActLoaded { .. } => {
+            for &id in players.units.keys() {
+                retire((0, id));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(all(test, feature = "world"))]
+#[test]
+fn peer_overlay_holds_retire_before_departure_and_act_reduction() {
+    use crate::wire::unit_overlay_visual::{HeldSet, OverlayCommand, OverlayRecipient, StateHolds, state_commands};
+    use d2_gs::d2gs::decode_world_typed;
+    use d2_gs::d2gs_messages::{ServerMessage, s2c};
+
+    d2r_assets::gamefiles::require();
+    let assign = |unit_id, name: &[u8]| ServerMessage::CreatePlayer(s2c::CreatePlayer {
+        unit_id, name: name.to_vec(), class_id: 1, x: 180, y: 200,
+    }).encode();
+    let act = [0x03, 1, 1, 0, 0, 0, 40, 0, 0, 0, 0, 0];
+    let mut remaining = Vec::new();
+    for boundary in [&[0x0a, 0, 2, 0, 0, 0][..], &[0x5c, 2, 0, 0, 0], &[0x05], &act] {
+        let mut world = ClientWorld::new("Sage");
+        let mut lane = movement::MovementLane::new(None, false, false);
+        let mut wire = crate::wire::Wire::new();
+        let mut order = StateHolds::default();
+        let mut held = HeldSet::default();
+        let mut receive = |bytes: &[u8]| {
+            let (event, used) = decode_world_typed(bytes).unwrap().unwrap();
+            assert_eq!(used, bytes.len());
+            wire.before_world(&world, &event);
+            let mut retired = Vec::new();
+            retire_overlays_before_event(&event, &world, &lane.players, |command| {
+                held.apply(&command);
+                retired.push(command);
+            });
+            world.apply(&event);
+            lane.observe(&event, world.position, world.player_id, 10);
+            let _ = wire.play_step(&mut world, &event, bytes, 10, &lane);
+            let cues = wire.take_state_overlays_with_chronicle(&world, lane.players.units.iter().map(|(&id, p)| (id, p.generation)), |_| 0);
+            for cue in cues {
+                let commands = state_commands(&cue, &world, |id| lane.players.units.get(&id).map(|u| u.generation));
+                for command in order.admit(10, &cue, commands, None) {
+                    held.apply(&command);
+                }
+            }
+            (held.commands(), retired)
+        };
+        receive(&assign(1, b"Sage"));
+        let peer = |id| assign(id, if id == 2 { b"West" } else { b"East" });
+        let mut before = Vec::new();
+        for id in [2, 3] {
+            receive(&peer(id));
+            assert!(receive(&peer(id)).1.is_empty(), "a duplicate assignment is not a removal");
+            receive(&ServerMessage::UnitStat(s2c::UnitStat { unit_id: id, stat: 68, value: 100 }).encode());
+            before = receive(&[0xa7, 0, id as u8, 0, 0, 0, 21]).0;
+        }
+        assert_eq!(before.len(), 2, "each peer received the installed stun hold");
+        assert_eq!(receive(&[0x0a, 1, 2, 0, 0, 0]).0, before);
+        assert_eq!(receive(&[0x1b, 0xff, 0]).0, before);
+        let (after, retired) = receive(boundary);
+        let target = |id| OverlayCommand::Retire(OverlayRecipient::OtherPlayer { id, generation: 2 });
+        let correct = if matches!(boundary[0], 0x0a | 0x5c) {
+            after == [before[1]] && retired == [target(2)]
+        } else {
+            after.is_empty() && retired == [target(2), target(3)]
+        };
+        if !correct {
+            remaining.push((boundary[0], after.len(), retired));
+        }
+        if boundary[0] == 0x05 {
+            let (after_load, _) = receive(&act);
+            if !after_load.is_empty() {
+                remaining.push((0x03, after_load.len(), Vec::new()));
+            }
+        }
+    }
+    assert!(remaining.is_empty(), "stale held overlays or wrong retirements: {remaining:?}");
+}
+
+/// Check after each reduction so a revive in the same batch cannot mask a death.
+/// A repeated 0x59 or a saved corpse keeps the same skill owner. Removal and
+/// roster departure also keep that owner in the HUD, but end the actor's actions.
+fn retires_local_actions(
+    event: &WorldEvent,
+    world: &ClientWorld,
+    previous_owner: Option<crate::world::SkillOwner>,
+    before: movement::LifeState,
+    after: movement::LifeState,
+) -> bool {
+    if previous_owner != world.hud.skill_owner || (before == movement::LifeState::Alive && after != before) {
+        return true;
+    }
+    match event {
+        WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) => {
+            unit.unit_type == 0 && Some(unit.id.0) == world.player_id
+        }
+        WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player }) => Some(*player) == world.player_id,
+        WorldEvent::UnloadComplete | WorldEvent::Motion(d2_gs::movement::ServerMotion::Terminated) => true,
+        _ => false,
+    }
 }
 
 fn selection_owner_is_current(world: &ClientWorld, owner: Option<crate::world::SkillOwner>) -> bool {
@@ -4519,7 +4657,14 @@ impl Network {
         // Record the confirmed level for every local cast. Ring speed (do func 25) and arrow, bolt
         // and blade counts depend on it.
         #[cfg(feature = "world")]
-        d2r_render::world_frame::note_local_skill_level(u32::from(planned.skill), crate::casts::exact_level(&world.skills, planned.skill));
+        {
+            let level = if planned.skill == 392 {
+                warlock_effect_level(&self.casts, world, SkillSession::current(), planned.skill)
+            } else {
+                crate::casts::exact_level(&world.skills, planned.skill)
+            };
+            d2r_render::world_frame::note_local_skill_level(u32::from(planned.skill), level);
+        }
         // Echoing Strike (388) calc5 scales projectile count from Mirrored Blades (392) hard points.
         #[cfg(feature = "world")]
         if planned.skill == 388 {
@@ -4527,7 +4672,13 @@ impl Network {
                 d2_gs::skill_packets::HardRank::Known(r) => Some(r),
                 _ => None,
             });
-            d2r_render::world_frame::note_local_skill_level(392, mb_hard);
+            d2r_render::world_frame::note_echo_synergy(mb_hard);
+        }
+        // Enhanced Entropy is passive. Its effective level sets the cloud
+        // duration and never arrives as a separate local cast.
+        #[cfg(feature = "world")]
+        if planned.skill == 399 {
+            d2r_render::world_frame::note_local_skill_level(397, warlock_effect_level(&self.casts, world, SkillSession::current(), 397));
         }
         // Pass the typed target so Enchant swirls appear on the selected mercenary or ally.
         #[cfg(feature = "world")]
@@ -9099,6 +9250,9 @@ impl Network {
         }
         let life_before = self.movement.life;
         self.movement.observe_with_spin(event, self.world.position, self.world.player_id, now, spin_point);
+        if retires_local_actions(event, &self.world, previous_skill_owner, life_before, self.movement.life) {
+            self.sounds.retire_local_actions();
+        }
         trace_combat_input(event, self.world.player_id, now);
         self.world.monsters.trace_firebolt_contact(event, |s| self.world.resistance.send_width(s), now);
         impact_sounds::observe(&mut self.sounds, &self.world.monsters, self.world.position, event); // Monster impact sounds
@@ -10335,13 +10489,9 @@ impl PlayNetwork {
                         }
                         net.wire.before_world(&net.world, &event); // Checks before the apply (0x37)
                             #[cfg(feature = "world")]
-                            if let WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) = &event
-                                && let Some(owner) = crate::wire::unit_overlay_visual::overlay_recipient(
-                                    (unit.unit_type, unit.id.0), &net.world, |id| net.movement.players.units.get(&id).map(|p| p.generation),
-                                )
-                            {
-                                net.pointer.queue_unit_overlay(crate::wire::unit_overlay_visual::OverlayCommand::Retire(owner));
-                            }
+                            retire_overlays_before_event(&event, &net.world, &net.movement.players, |command| {
+                                net.pointer.queue_unit_overlay(command);
+                            });
                             net.on_event(&event)?;
                             mod_packets_bridge::observe_world_event(&event);
                             remote_wards.advance(&net.world, &net.movement.players, Some(&event), net.now_ms(), &mut net.sounds);
@@ -11935,6 +12085,46 @@ mod bind_hotkey_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn local_action_lifetime_follows_confirmed_life_and_assignment() {
+    use d2_gs::d2gs::Position;
+    use d2_gs::monsters::{MonsterPacket, ServerUnitId, UnitRef};
+    use d2_gs::movement::ServerMotion;
+    use d2_gs::party_roster::RosterPacket;
+
+    let mut world = ClientWorld::new("Sage");
+    let mut lane = movement::MovementLane::new(None, false, false);
+    let position = Position { x: 120, y: 180 };
+    let assign = |id, class| WorldEvent::PlayerAssigned { id, class, name: b"Sage".to_vec(), position };
+    let remove = |unit_type, id| WorldEvent::Monster(MonsterPacket::Removed { unit: UnitRef { unit_type, id: ServerUnitId(id) } });
+    world.apply(&assign(7, 1));
+    let mut reduce = |event: WorldEvent| {
+        let owner = world.hud.skill_owner;
+        let before = lane.life;
+        world.apply(&event);
+        lane.observe(&event, world.position, world.player_id, 100);
+        retires_local_actions(&event, &world, owner, before, lane.life)
+    };
+    assert!(!reduce(assign(7, 1)), "assignment replay");
+    assert!(!reduce(assign(8, 1)), "saved corpse");
+    assert!(!reduce(remove(1, 7)), "monster with the same id");
+    assert!(!reduce(remove(0, 8)));
+    assert!(!reduce(WorldEvent::Roster(RosterPacket::Left { player: 8 })));
+    assert!(reduce(assign(7, 2)), "replacement owner");
+    assert!(!reduce(assign(7, 2)));
+    let vitals = |life| WorldEvent::Vitals { life, mana: 10, stamina: 10, position };
+    assert!(!reduce(vitals(50)));
+    assert!(reduce(vitals(0)), "death before the next audio tick");
+    assert!(!reduce(WorldEvent::Motion(ServerMotion::Corpse { player_message: false, assign: true, owner: 7, corpse: 9 })));
+    assert!(!reduce(vitals(50)), "revival");
+    assert!(reduce(vitals(0)), "next life");
+    assert!(reduce(WorldEvent::Roster(RosterPacket::Left { player: 7 })));
+    assert!(reduce(remove(0, 7)));
+    assert!(reduce(WorldEvent::UnloadComplete));
+    assert!(reduce(WorldEvent::Motion(ServerMotion::Terminated)));
 }
 
 #[cfg(test)]

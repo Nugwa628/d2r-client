@@ -98,6 +98,12 @@ pub(super) fn bind_view<'a>(
     Some((scope, points))
 }
 
+// Pickup (0x8E) retires the marker before room removal (0x0A) retires the actor.
+// The current act's marker list also survives ordinary room unloads.
+fn active_own_corpse(others: &OthersView, local: Option<u32>, owner: u32, id: u32) -> bool {
+    local == Some(owner) && others.own_corpses.iter().any(|(corpse, _, _)| *corpse == id)
+}
+
 /// Automap icons for live in-view other players and the local player's own corpse from
 /// `OthersView`. Returns `(icons, primary_player_ids)` so out-of-view `party_automap` does not draw a duplicate cross.
 #[cfg(test)]
@@ -131,7 +137,7 @@ pub(super) fn live_other_icons_with_show(
     let mut seen_corpses = Vec::new();
     for (unit, _) in &others.units {
         let frame = if let Some(owner) = unit.corpse_of {
-            if local == Some(owner) {
+            if active_own_corpse(others, local, owner, unit.id) {
                 seen_corpses.push(unit.id);
                 FRAME_CORPSE
             } else {
@@ -249,7 +255,7 @@ pub(super) fn own_corpse_plan_labels(
     let mut seen_corpses = Vec::new();
     for (unit, _) in &others.units {
         let Some(owner) = unit.corpse_of else { continue };
-        if local != Some(owner) {
+        if !active_own_corpse(others, local, owner, unit.id) {
             continue;
         }
         seen_corpses.push(unit.id);

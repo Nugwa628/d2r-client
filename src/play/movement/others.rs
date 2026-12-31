@@ -90,6 +90,9 @@ pub struct OtherUnit {
     // Whether the cast still owns the stationary pose. The last cast stays available
     // to the slow-frame latch even after a later path replaces it in the same millisecond.
     holds_cast: bool,
+    // Preserve the last cast for readers of its serial, but never replay a
+    // short cast from an earlier life when a slow frame first sees the unit.
+    cast_this_life: bool,
 }
 
 /// The current confirmed sample for a unit resolved by its type and ID.
@@ -119,6 +122,8 @@ struct PendingUnitMove {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OtherCast {
     pub skill: u32,
+    /// Effective level carried by this exact player cast.
+    pub level: u8,
     /// Counts the unit's casts (a new value plays the clip again).
     pub serial: u32,
     /// Lane ms of the packet.
@@ -260,6 +265,17 @@ impl OtherUnit {
         [f32::from(p.x), f32::from(p.y)]
     }
 
+    fn enter_death(&mut self, life: OtherLife) {
+        self.life = life;
+        self.holds_cast = false;
+        self.cast_this_life = false;
+        if self.class == 7 && self.cast.is_some_and(|cast| cast.skill == 382) {
+            self.cast = None;
+        } else if let Some(cast) = &mut self.cast {
+            cast.target_unit = None;
+        }
+    }
+
     fn replace_path(&mut self, path: PredictedPath) {
         self.path = path;
         self.holds_cast = false;
@@ -393,8 +409,8 @@ impl OthersTracker {
 
     fn mode(unit: &mut OtherUnit, code: u8, now: u64) {
         match PlayerMessage::of(code) {
-            PlayerMessage::Death if unit.life == OtherLife::Alive => unit.life = OtherLife::Dying(now),
-            PlayerMessage::Dead => unit.life = OtherLife::Dead,
+            PlayerMessage::Death if unit.life == OtherLife::Alive => unit.enter_death(OtherLife::Dying(now)),
+            PlayerMessage::Dead => unit.enter_death(OtherLife::Dead),
             PlayerMessage::Walk | PlayerMessage::Run | PlayerMessage::Neutral if unit.corpse_of.is_none() => unit.life = OtherLife::Alive,
             _ => {}
         }
@@ -410,7 +426,8 @@ impl OthersTracker {
     fn observe_event(&mut self, event: &WorldEvent, player: Option<u32>, in_town: bool, velocity: &dyn Fn(u8) -> Option<ClassVelocity>, now: u64) {
         match event {
             WorldEvent::ActLoaded { .. } | WorldEvent::UnloadComplete => {
-                if !self.units.is_empty() || !self.own_corpses.is_empty() {
+                if !self.units.is_empty() || !self.own_corpses.is_empty() || !self.worn_cache.is_empty() {
+                    self.worn_cache.clear();
                     self.units.clear();
                     self.own_corpses.clear();
                     self.bump();
@@ -429,6 +446,7 @@ impl OthersTracker {
                 };
                 // A known player's name with a new id: that player's corpse (module note).
                 let owner = local.or_else(|| self.units.values().find(|u| u.id != *id && u.corpse_of.is_none() && u.name.eq_ignore_ascii_case(&name)).map(|u| u.id));
+                self.worn_cache.remove(id);
                 let generation = {
                     let g = self.generations.entry(*id).or_insert(0);
                     *g += 1;
@@ -454,6 +472,7 @@ impl OthersTracker {
                     item_speed: if owner.is_some() { ItemSpeed::default() } else { item_speed },
                     cast: None,
                     holds_cast: false,
+                    cast_this_life: false,
                 };
                 if local.is_some() {
                     self.own_corpses.insert(*id, (at, unit.name.clone()));
@@ -465,12 +484,22 @@ impl OthersTracker {
                 if unit.unit_type == 0 && self.units.remove(&unit.id.0).is_some() {
                     self.bump();
                 }
-                let mut stopped = false;
-                for u in self.units.values_mut().filter(|u| u.unit_move.is_some_and(|b| b.target == *unit)) {
-                    Self::place(u, u.at(now as f64), now);
-                    stopped = true;
+                let mut changed = false;
+                for u in self.units.values_mut() {
+                    if u.unit_move.is_some_and(|b| b.target == *unit) {
+                        Self::place(u, u.at(now as f64), now);
+                        changed = true;
+                    }
+                    // A unit cast can precede its target's position. A replacement
+                    // with the same ID cannot supply that missing aim.
+                    if let Some(cast) = u.cast.as_mut()
+                        && cast.target_unit == Some((unit.unit_type, unit.id.0))
+                    {
+                        cast.target_unit = None;
+                        changed = true;
+                    }
                 }
-                if stopped {
+                if changed {
                     self.bump();
                 }
             }
@@ -487,7 +516,7 @@ impl OthersTracker {
                     }
                     if u.corpse_of != Some(*owner) {
                         u.corpse_of = Some(*owner);
-                        u.life = OtherLife::Dead;
+                        u.enter_death(OtherLife::Dead);
                         Self::place(u, pos, now);
                         self.bump();
                     }
@@ -575,7 +604,7 @@ impl OthersTracker {
             }
             WorldEvent::Cast(CastPacket::UnitHit { unit_type: 0, unit_id, life: 0, .. }) => {
                 if let Some(u) = self.units.get_mut(unit_id).filter(|u| u.corpse_of.is_none() && u.life == OtherLife::Alive) {
-                    u.life = OtherLife::Dying(now);
+                    u.enter_death(OtherLife::Dying(now));
                     u.unit_move = None;
                     u.travel = None;
                     self.bump();
@@ -589,11 +618,11 @@ impl OthersTracker {
                     _ => None,
                 };
                 let unit = target.is_none().then_some((*target_type, *target_id));
-                self.cast(*unit_id, u32::from(*skill), target, unit, now);
+                self.cast(*unit_id, u32::from(*skill), *level, target, unit, now);
             }
             WorldEvent::Cast(CastPacket::AtPoint { queued: false, unit_type: 0, unit_id, skill, level, x, y, item_effect: 0 }) => {
                 d2r_render::shapeshift::note_cast_level(*unit_id, *skill, *level);
-                self.cast(*unit_id, *skill, Some([f32::from(*x), f32::from(*y)]), None, now);
+                self.cast(*unit_id, *skill, *level, Some([f32::from(*x), f32::from(*y)]), None, now);
             }
             WorldEvent::Position { unit_type: 0, id, position } => {
                 if let Some(u) = self.units.get_mut(id) {
@@ -630,7 +659,8 @@ impl OthersTracker {
                 }
             }
             WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player }) => {
-                if self.units.remove(player).is_some() {
+                let cached = self.worn_cache.remove(player).is_some();
+                if self.units.remove(player).is_some() || cached {
                     self.bump();
                 }
             }
@@ -699,7 +729,7 @@ impl OthersTracker {
     }
 
     /// A cast of unit `id` (module note of [`OtherCast`]): the unit stops at its drawn point and casts.
-    fn cast(&mut self, id: u32, skill: u32, target: Option<[f32; 2]>, target_unit: Option<(u8, u32)>, now: u64) {
+    fn cast(&mut self, id: u32, skill: u32, level: u8, target: Option<[f32; 2]>, target_unit: Option<(u8, u32)>, now: u64) {
         let Some(u) = self.units.get_mut(&id).filter(|u| u.corpse_of.is_none() && u.life == OtherLife::Alive) else { return };
         let serial = {
             let s = self.cast_serials.entry(id).or_insert(0);
@@ -708,7 +738,8 @@ impl OthersTracker {
         };
         Self::place(u, u.path.at(now as f64), now);
         u.holds_cast = true;
-        u.cast = Some(OtherCast { skill, serial, at_ms: now, target, target_unit });
+        u.cast_this_life = true;
+        u.cast = Some(OtherCast { skill, level, serial, at_ms: now, target, target_unit });
         self.bump();
     }
 
@@ -798,7 +829,10 @@ impl OthersTracker {
         let mut units = Vec::with_capacity(self.units.len());
         for u in self.units.values() {
             let worn = worn_of(items, u.id);
-            if !worn.is_empty() {
+            // The fallback belongs only to a temporarily absent owner.
+            if worn.is_empty() {
+                self.worn_cache.remove(&u.id);
+            } else {
                 self.worn_cache.insert(u.id, worn.clone());
             }
             units.push((u.clone(), worn));
@@ -980,7 +1014,7 @@ impl OthersView {
             .zip(&self.units)
             .map(|((id, generation, class, at, pose, worn, corpse_of), (u, _))| {
                 // clientmove cast latch: a new cast serial is this frame's pose even if the unit moved on since
-                let pose = match (pose, u.cast) {
+                let pose = match (pose, u.cast.filter(|_| u.cast_this_life)) {
                     (OtherPose::Travel(_) | OtherPose::Standing, Some(c)) if sampled.get(&id) != Some(&c.serial) && now_ms - (c.at_ms as f64) <= CAST_LATCH_MS => OtherPose::Cast(c),
                     (pose, _) => pose,
                 };
@@ -1005,6 +1039,7 @@ impl OthersView {
                     OtherPose::Cast(c) => OtherPlayerPose::Cast {
                         skill: c.skill,
                         serial: c.serial,
+                        level: (c.level != 0).then_some(c.level),
                         target_hd: c.target.map(crate::world_feed::ground_hd),
                         stand: HeroMotion { mode: engine(standing), rate: 1. },
                         rates,

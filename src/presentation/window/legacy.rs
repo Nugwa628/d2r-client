@@ -2292,7 +2292,7 @@ mod tests {
             assert_eq!(hero(&mut b, ms(t, 1900), M::Neutral), (M::Neutral, None));
             // Another player spins for as long as it has the Whirlwind state.
             let stand = HeroMotion { mode: Locomotion::Neutral, rate: 1. };
-            let pose = OtherPlayerPose::Cast { skill: 151, serial: 1, target_hd: None, stand, rates: None };
+            let pose = OtherPlayerPose::Cast { level: None, skill: 151, serial: 1, target_hd: None, stand, rates: None };
             let p = [OtherPlayer { id: 9, generation: 1, class: 0, ground_hd: [300., 200.], pose, worn: Vec::new(), corpse_of: None }];
             let mut b = LegacyClientBridge::default();
             let mut peer = |now, states: &[((u8, u32), Vec<u16>)]| {
@@ -2330,7 +2330,7 @@ mod tests {
         fn other_players_play_the_mode_and_rate_of_their_skill() {
             let stand = HeroMotion { mode: Locomotion::Neutral, rate: 1. };
             let player = |pose| OtherPlayer { id: 9, generation: 1, class: 0, ground_hd: [300., 200.], pose, worn: Vec::new(), corpse_of: None };
-            let casting = |skill, serial, rates| player(OtherPlayerPose::Cast { skill, serial, target_hd: None, stand, rates });
+            let casting = |skill, serial, rates| player(OtherPlayerPose::Cast { level: None, skill, serial, target_hd: None, stand, rates });
             let see = |b: &mut LegacyClientBridge, now, p: &OtherPlayer| {
                 let p = std::slice::from_ref(p);
                 // The overlay sync sees a cast first, as in a real frame.

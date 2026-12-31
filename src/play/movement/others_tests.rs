@@ -9,6 +9,157 @@ fn sorc(_: u8) -> Option<ClassVelocity> {
     Some(SORC)
 }
 
+#[cfg(feature = "world")]
+#[test]
+fn bind_demon_pending_aim_ends_with_the_target_assignment() {
+    use d2_gs::monsters::{MonsterPacket, UNIT_MONSTER};
+    use d2r_render::world_frame::OtherPlayerPose;
+
+    let mut t = OthersTracker::default();
+    let observe =
+        |t: &mut OthersTracker, event, ms| t.observe(&event, Some(8), false, &|_| None, ms);
+    for (id, name) in [(8, "Local"), (9, "Other")] {
+        observe(
+            &mut t,
+            WorldEvent::PlayerAssigned {
+                id,
+                name: name.as_bytes().to_vec(),
+                class: 7,
+                position: at(12, 36),
+            },
+            0,
+        );
+    }
+    let bind = |unit_id, queued| {
+        WorldEvent::Cast(CastPacket::OnUnit {
+            queued,
+            unit_type: 0,
+            unit_id,
+            skill: 382,
+            level: 1,
+            target_type: UNIT_MONSTER,
+            target_id: 77,
+            item_effect: 0,
+        })
+    };
+    let remove = |unit_type, id| {
+        WorldEvent::Monster(MonsterPacket::Removed {
+            unit: UnitRef {
+                unit_type,
+                id: ServerUnitId(id),
+            },
+        })
+    };
+    let start = std::time::Instant::now();
+    let items = LiveItems::new(None);
+    let sample = |t: &mut OthersTracker, ms| {
+        let v = t.publish(&items, false);
+        let players = v.players(start, start + std::time::Duration::from_millis(ms));
+        assert_eq!(players.len(), 1);
+        assert_eq!((players[0].id, players[0].class), (9, 7));
+        players[0].pose
+    };
+    observe(&mut t, bind(8, false), 1);
+    observe(&mut t, bind(9, true), 2);
+    assert!(matches!(sample(&mut t, 3), OtherPlayerPose::Loco(_)));
+
+    observe(&mut t, bind(9, false), 4);
+    t.resolve_cast_targets(&|_, _| None);
+    assert_eq!(
+        t.units[&9].cast.unwrap().target_unit,
+        Some((UNIT_MONSTER, 77))
+    );
+    observe(&mut t, remove(0, 77), 5);
+    observe(&mut t, remove(UNIT_MONSTER, 78), 6);
+    assert_eq!(
+        t.units[&9].cast.unwrap().target_unit,
+        Some((UNIT_MONSTER, 77))
+    );
+    observe(&mut t, remove(UNIT_MONSTER, 77), 7);
+    let replacement = [18., 34.];
+    let lookup = |kind, id| (kind == UNIT_MONSTER && id == 77).then_some(replacement);
+    t.resolve_cast_targets(&lookup);
+    assert!(
+        matches!(
+            sample(&mut t, 8),
+            OtherPlayerPose::Cast {
+                skill: 382,
+                serial: 1,
+                target_hd: None,
+                ..
+            }
+        ),
+        "an old Bind Demon cast acquired a removed target's replacement"
+    );
+    assert_eq!(t.units[&9].cast.unwrap().target_unit, None);
+
+    // A new cast may use that ID. Removing it later cannot rewrite an observed aim.
+    observe(&mut t, bind(9, false), 9);
+    t.resolve_cast_targets(&lookup);
+    observe(&mut t, remove(UNIT_MONSTER, 77), 10);
+    t.resolve_cast_targets(&|_, _| Some([20., 38.]));
+    assert!(matches!(sample(&mut t, 11), OtherPlayerPose::Cast {
+        skill: 382, serial: 2, target_hd: Some(p), ..
+    } if p==crate::world_feed::ground_hd(replacement)));
+    observe(
+        &mut t,
+        WorldEvent::Position {
+            unit_type: 0,
+            id: 9,
+            position: at(12, 36),
+        },
+        12,
+    );
+    assert!(matches!(sample(&mut t, 13), OtherPlayerPose::Loco(_)));
+    observe(&mut t, remove(0, 9), 14);
+    observe(&mut t, bind(9, false), 15);
+    assert!(t.publish(&items, false).at(16.).is_empty());
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn peer_abyss_and_chains_missing_aim_is_distinct_from_a_cast_point() {
+    use d2_gs::monsters::{MonsterPacket, UNIT_MONSTER};
+    use d2r_render::world_frame::OtherPlayerPose;
+
+    for skill in [399, 402] {
+        let mut t = OthersTracker::default();
+        let observe = |t: &mut OthersTracker, event, ms| {
+            t.observe(&event, Some(8), false, &|_| None, ms);
+        };
+        observe(&mut t, WorldEvent::PlayerAssigned {
+            id: 9, name: b"Other".to_vec(), class: 7, position: at(12, 36),
+        }, 0);
+        let cast = || WorldEvent::Cast(CastPacket::OnUnit {
+            queued: false, unit_type: 0, unit_id: 9, skill, level: 1,
+            target_type: UNIT_MONSTER, target_id: 77, item_effect: 0,
+        });
+        let start = std::time::Instant::now();
+        let items = crate::live_items::LiveItems::new(None);
+        let pose = |t: &mut OthersTracker, ms| {
+            let frame = t.publish(&items, false);
+            let players = frame.players(start, start + std::time::Duration::from_millis(ms));
+            assert_eq!(players.len(), 1);
+            let OtherPlayerPose::Cast { skill: observed, serial, target_hd, .. } = players[0].pose
+                else { panic!("missing cast pose") };
+            assert_eq!(observed, u32::from(skill));
+            (serial, target_hd)
+        };
+        observe(&mut t, cast(), 1);
+        t.resolve_cast_targets(&|_, _| None);
+        assert_eq!(pose(&mut t, 2), (1, None));
+        observe(&mut t, WorldEvent::Monster(MonsterPacket::Removed {
+            unit: UnitRef { unit_type: UNIT_MONSTER, id: ServerUnitId(77) },
+        }), 3);
+        let lookup = |kind, id| (kind == UNIT_MONSTER && id == 77).then_some([17., 38.]);
+        t.resolve_cast_targets(&lookup);
+        assert_eq!(pose(&mut t, 4), (1, None));
+        observe(&mut t, cast(), 5);
+        t.resolve_cast_targets(&lookup);
+        assert_eq!(pose(&mut t, 6), (2, Some(crate::world_feed::ground_hd([17., 38.]))));
+    }
+}
+
 fn at(x: u16, y: u16) -> Position {
     Position { x, y }
 }
@@ -159,6 +310,121 @@ fn paths_travel_at_the_class_speed_and_stop_at_the_server_target() {
     assert_eq!((t.units[&2].path.from, t.units[&2].path.to, t.units[&2].travel), ([50., 60.], [50., 60.], None));
     t.observe(&WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit: d2_gs::monsters::UnitRef { unit_type: 0, id: d2_gs::monsters::ServerUnitId(2) } }), Some(me), true, &sorc, 2700);
     assert!(t.units.is_empty());
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn bind_demon_unsampled_cast_cannot_survive_the_casters_death() {
+    use d2_gs::monsters::UNIT_MONSTER;
+    use d2r_render::world_frame::OtherPlayerPose;
+
+    let mode = |hit_class| CastPacket::PlayerHit {
+        unit_type: 0, unit_id: 9, hit_class, x: 100, y: 120, hit_type: 0,
+        life: if hit_class == 7 { 100 } else { 0 },
+    };
+    let bind = || CastPacket::OnUnit {
+        queued: false, unit_type: 0, unit_id: 9, skill: 382, level: 1,
+        target_type: UNIT_MONSTER, target_id: 77, item_effect: 0,
+    };
+    let start = std::time::Instant::now();
+    let items = crate::live_items::LiveItems::new(None);
+    let sample = |t: &mut OthersTracker, ms| {
+        let v = t.publish(&items, false);
+        let players = v.players(start, start + std::time::Duration::from_millis(ms));
+        assert_eq!(players.len(), 1);
+        players[0].pose
+    };
+    let lookup = |kind, id| (kind == UNIT_MONSTER && id == 77).then_some([103., 121.]);
+    let observe = |t: &mut OthersTracker, packet, ms| {
+        t.observe(&WorldEvent::Cast(packet), Some(8), false, &sorc, ms);
+    };
+    for edge in [
+        mode(8), mode(9),
+        CastPacket::UnitHit { unit_type: 0, unit_id: 9, message: 0, hit_class: 0, life: 0 },
+    ] {
+        let mut t = OthersTracker::default();
+        t.observe(&WorldEvent::PlayerAssigned {
+            id: 9, name: b"Peer".to_vec(), class: 7, position: at(100, 120),
+        }, Some(8), false, &sorc, 0);
+        observe(&mut t, bind(), 10);
+        t.resolve_cast_targets(&|_, _| None);
+        observe(&mut t, edge, 100);
+        assert!(matches!(sample(&mut t, 110), OtherPlayerPose::Death | OtherPlayerPose::Dead));
+
+        // A position now available cannot belong to a pending cast from the previous life.
+        t.resolve_cast_targets(&lookup);
+        observe(&mut t, mode(7), 1200);
+        assert!(matches!(sample(&mut t, 1201), OtherPlayerPose::Loco(_)),
+                "pre-death Bind Demon was replayed on the live peer");
+        assert!(t.units[&9].cast.is_none());
+
+        // Preserve the short-cast latch when only a neutral stop follows a new cast.
+        observe(&mut t, bind(), 1300);
+        t.resolve_cast_targets(&lookup);
+        observe(&mut t, mode(7), 1300);
+        assert!(matches!(sample(&mut t, 1400), OtherPlayerPose::Cast {
+            skill: 382, serial: 2, target_hd: Some(p), ..
+        } if p == crate::world_feed::ground_hd([103., 121.])));
+        assert!(matches!(sample(&mut t, 1401), OtherPlayerPose::Loco(_)));
+    }
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn peer_cast_history_outlives_the_pose_and_pending_aim() {
+    use d2_gs::monsters::UNIT_MONSTER;
+    use d2r_render::world_frame::OtherPlayerPose;
+
+    let start = std::time::Instant::now();
+    let items = crate::live_items::LiveItems::new(None);
+    let sample = |t: &mut OthersTracker, ms| {
+        t.publish(&items, false).players(start, start + std::time::Duration::from_millis(ms))[0].pose
+    };
+    let observe = |t: &mut OthersTracker, packet, ms| {
+        t.observe(&WorldEvent::Cast(packet), Some(8), false, &sorc, ms);
+    };
+    let neutral = || CastPacket::PlayerHit {
+        unit_type: 0, unit_id: 9, hit_class: 7, x: 100, y: 120, hit_type: 0, life: 100,
+    };
+    for (class, skill) in [(7, 390u16), (7, 399), (7, 402), (1, 36)] {
+        for pending in [false, true] {
+            let mut t = OthersTracker::default();
+            t.observe(&WorldEvent::PlayerAssigned {
+                id: 9, name: b"Peer".to_vec(), class, position: at(100, 120),
+            }, Some(8), false, &sorc, 0);
+            let point = |queued| CastPacket::AtPoint {
+                queued, unit_type: 0, unit_id: 9, skill: u32::from(skill), level: 1,
+                x: 103, y: 121, item_effect: 0,
+            };
+            let cast = if pending {
+                CastPacket::OnUnit {
+                    queued: false, unit_type: 0, unit_id: 9, skill, level: 1,
+                    target_type: UNIT_MONSTER, target_id: 77, item_effect: 0,
+                }
+            } else {
+                point(false)
+            };
+            observe(&mut t, cast, 10);
+            // No frame sampled this serial before death.
+            observe(&mut t, CastPacket::UnitHit {
+                unit_type: 0, unit_id: 9, message: 0, hit_class: 0, life: 0,
+            }, 100);
+            assert!(matches!(sample(&mut t, 110), OtherPlayerPose::Death));
+            observe(&mut t, point(true), 120);
+            t.resolve_cast_targets(&|_, _| panic!("sampled a previous life's pending aim"));
+            observe(&mut t, neutral(), 1200);
+            t.resolve_cast_targets(&|_, _| panic!("rebound a previous life's pending aim"));
+            let history = t.units[&9].cast.unwrap();
+            assert_eq!((history.serial, history.skill), (1, u32::from(skill)));
+            assert_eq!(history.target, (!pending).then_some([103., 121.]));
+            assert!(history.target_unit.is_none());
+            assert!(matches!(sample(&mut t, 1201), OtherPlayerPose::Loco(_)), "replayed skill {skill}");
+            observe(&mut t, point(false), 1300);
+            observe(&mut t, neutral(), 1300);
+            assert!(matches!(sample(&mut t, 1400), OtherPlayerPose::Cast { serial: 2, .. }));
+            assert!(matches!(sample(&mut t, 1401), OtherPlayerPose::Loco(_)));
+        }
+    }
 }
 
 #[test]
@@ -336,6 +602,135 @@ fn other_players_casts_stop_the_unit_and_hold_the_cast_pose() {
     t.observe(&hit, Some(1), false, &sorc, 61_000);
     t.observe(&at_point(36, false), Some(1), false, &sorc, 61_100);
     assert_eq!(t.units[&2].cast.unwrap().serial, 4);
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn mirrored_blades_level_stays_with_its_peer_assignment_and_cast() {
+    use d2r_render::world_frame::OtherPlayerPose;
+    let mut t = OthersTracker::default();
+    let observe = |t: &mut OthersTracker, event, ms| t.observe(&event, Some(8), false, &|_| None, ms);
+    let assign = || WorldEvent::PlayerAssigned {
+        id: 9, name: b"Peer".to_vec(), class: 7, position: at(12, 36),
+    };
+    let packet = |cast: CastPacket| {
+        let bytes = cast.encode();
+        let (parsed, used) = d2_gs::skill_casts::parse_cast(&bytes).unwrap();
+        assert_eq!(used, bytes.len());
+        WorldEvent::Cast(parsed)
+    };
+    let point = |queued, level| packet(CastPacket::AtPoint {
+        queued, unit_type: 0, unit_id: 9, skill: 392, level, x: 40, y: 36, item_effect: 0,
+    });
+    let items = crate::live_items::LiveItems::new(None);
+    let start = std::time::Instant::now();
+    let cast = |view: &OthersView| {
+        let drawn = view.players(start, start + std::time::Duration::from_millis(80));
+        let [peer] = drawn.as_slice() else { panic!("expected one peer") };
+        assert_eq!(peer.id, 9);
+        match peer.pose {
+            OtherPlayerPose::Cast { skill: 392, serial, level, .. } => Some((peer.generation, serial, level)),
+            _ => None,
+        }
+    };
+    observe(&mut t, assign(), 0);
+    observe(&mut t, point(false, 5), 10);
+    let first = t.publish(&items, false);
+    observe(&mut t, point(true, 20), 20);
+    assert_eq!(cast(&t.publish(&items, false)), Some((1, 1, Some(5))));
+    observe(&mut t, packet(CastPacket::OnUnit {
+        queued: false, unit_type: 0, unit_id: 9, skill: 392, level: 15,
+        target_type: 1, target_id: 77, item_effect: 0,
+    }), 30);
+    t.resolve_cast_targets(&|kind, id| (kind == 1 && id == 77).then_some([14., 40.]));
+    assert_eq!(cast(&t.publish(&items, false)), Some((1, 2, Some(15))));
+    assert_eq!(cast(&first), Some((1, 1, Some(5))));
+    observe(&mut t, assign(), 40);
+    assert_eq!(cast(&t.publish(&items, false)), None);
+    observe(&mut t, point(false, 0), 50);
+    assert_eq!(cast(&t.publish(&items, false)), Some((2, 3, None)));
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn echo_peer_point_and_unit_pose_preserve_owner() {
+    use d2r_render::world_frame::OtherPlayerPose;
+    let mut t = OthersTracker::default();
+    let observe =
+        |t: &mut OthersTracker, event, ms| t.observe(&event, Some(8), false, &|_| None, ms);
+    observe(
+        &mut t,
+        WorldEvent::PlayerAssigned {
+            id: 8,
+            name: b"Local".to_vec(),
+            class: 7,
+            position: at(40, 36),
+        },
+        0,
+    );
+    observe(
+        &mut t,
+        WorldEvent::PlayerAssigned {
+            id: 9,
+            name: b"Other".to_vec(),
+            class: 7,
+            position: at(12, 36),
+        },
+        0,
+    );
+    t.local_point = Some([40., 36.]);
+    let start = std::time::Instant::now();
+    let items = crate::live_items::LiveItems::new(None);
+    let sample = |t: &mut OthersTracker, ms| {
+        let v = t.publish(&items, false);
+        let players = v.players(start, start + std::time::Duration::from_millis(ms));
+        assert_eq!(players.len(), 1);
+        assert_eq!((players[0].id, players[0].class), (9, 7));
+        players[0].pose
+    };
+    let point = |unit_id, queued| {
+        WorldEvent::Cast(CastPacket::AtPoint {
+            queued,
+            unit_type: 0,
+            unit_id,
+            skill: 388,
+            level: 1,
+            x: 40,
+            y: 36,
+            item_effect: 0,
+        })
+    };
+    observe(&mut t, point(9, true), 10);
+    observe(&mut t, point(8, false), 20);
+    assert!(matches!(sample(&mut t, 21), OtherPlayerPose::Loco(_)));
+    observe(&mut t, point(9, false), 30);
+    let OtherPlayerPose::Cast {
+        skill: 388,
+        serial: 1,
+        target_hd: Some(target),
+        ..
+    } = sample(&mut t, 31)
+    else {
+        panic!("missing Echoing Strike point pose")
+    };
+    assert_eq!(target, crate::world_feed::ground_hd([40., 36.]));
+    observe(
+        &mut t,
+        WorldEvent::Cast(CastPacket::OnUnit {
+            queued: false,
+            unit_type: 0,
+            unit_id: 9,
+            skill: 388,
+            level: 1,
+            target_type: 0,
+            target_id: 8,
+            item_effect: 0,
+        }),
+        40,
+    );
+    assert!(
+        matches!(sample(&mut t,41),OtherPlayerPose::Cast{skill:388,serial:2,target_hd:Some(p),..} if p==target)
+    );
 }
 
 #[cfg(feature = "world")]
@@ -521,6 +916,38 @@ fn worn_of_filters_auto_unequip_and_decoy_resolves_stored_owner_for_local_and_re
     let d_local = view.decoys.iter().find(|d| d.monster_id == 502).expect("local decoy via 0x7A fallback");
     assert_eq!(d_local.owner_id, Some(10));
     assert_eq!(d_local.worn, vec![("cap".into(), "head".into()), ("sbw".into(), "rarm".into())]);
+
+    // A cached outfit is useful while the same owner's actor is temporarily
+    // absent. A new assignment or a departure ends that fallback.
+    let decoy = |t: &mut OthersTracker, world: &ClientWorld| {
+        t.publish_with_world(world, false).decoys.iter().find(|d| d.monster_id == 501).unwrap().worn.clone()
+    };
+    let hide = decode_world_typed(&[0x0a, 0, 22, 0, 0, 0]).unwrap().unwrap().0;
+    let reveal = WorldEvent::PlayerAssigned {
+        id: 22, name: b"PartyAma".to_vec(), class: 0, position: at(60, 60),
+    };
+    tracker.observe(&hide, Some(10), false, &sorc, 10);
+    world.items.remove(4);
+    assert_eq!(decoy(&mut tracker, &world), d_remote.worn);
+    tracker.observe(&reveal, Some(10), false, &sorc, 20);
+    assert!(decoy(&mut tracker, &world).is_empty());
+    let equip = |world: &mut ClientWorld| world.items.test_insert_equipped(
+        4, Holder::Unit { unit_type: 0, unit_id: 22 }, 4, "jav", ItemFlags(0), ItemAction::Equip, None,
+    );
+    equip(&mut world);
+    assert_eq!(decoy(&mut tracker, &world), d_remote.worn);
+    world.items.remove(4);
+    assert!(decoy(&mut tracker, &world).is_empty(), "visible owner unequipped");
+    for boundary in [WorldEvent::Roster(RosterPacket::Left { player: 22 }), WorldEvent::UnloadComplete] {
+        tracker.observe(&reveal, Some(10), false, &sorc, 30);
+        equip(&mut world);
+        assert_eq!(decoy(&mut tracker, &world), d_remote.worn);
+        tracker.observe(&hide, Some(10), false, &sorc, 40);
+        world.items.remove(4);
+        assert_eq!(decoy(&mut tracker, &world), d_remote.worn);
+        tracker.observe(&boundary, Some(10), false, &sorc, 50);
+        assert!(decoy(&mut tracker, &world).is_empty());
+    }
 }
 
 /// Recorded live `uber22` resends corpse 2 at 107849 as `0x59.. 0x74 00` (a body
@@ -827,6 +1254,33 @@ mod peer_attack_wire {
     }
 
     #[test]
+    fn returning_peer_without_equipment_starts_with_empty_hands_and_unknown_states() {
+        let baseline = [0xaa, 0, 2, 0, 0, 0, 8, 0xff];
+        for boundary in [&[0x0a, 0, 2, 0, 0, 0][..], &[0x5c, 2, 0, 0, 0]] {
+            let mut s = Session::new();
+            s.receive(3, &baseline);
+            let before = s.peer(4);
+            assert_eq!(before.worn, [("ssd".to_owned(), "rarm".to_owned())]);
+            assert!(s.world.resistance.unit_states_known(2));
+            s.receive(5, &[0x1b, 0xff, 0]);
+            assert_eq!(s.peer(6).generation, before.generation);
+            assert!(s.world.resistance.unit_states_known(2));
+            s.receive(7, boundary);
+            assert!(s.frame(8).is_empty());
+            s.receive(9, &assign(2, b"Peer", 100));
+            let stale = s.world.resistance.unit_states_known(2);
+            // The new reveal contains no equipment between placement and its full state list.
+            s.receive(10, &baseline);
+            let after = s.peer(11);
+            assert_ne!(after.generation, before.generation);
+            assert!(s.world.resistance.unit_states_known(2));
+            assert_eq!((after.worn, stale), (Vec::new(), false), "boundary {boundary:?}");
+            s.receive(12, &weapon(ItemAction::Equip, 42, b"hax ", true));
+            assert_eq!(s.peer(13).worn, [("hax".to_owned(), "rarm".to_owned())]);
+        }
+    }
+
+    #[test]
     fn stationary_attack_serial_survives_observer_item_receipts() {
         let mut s = Session::new();
         s.receive(20, &TARGET);
@@ -861,6 +1315,27 @@ mod peer_attack_wire {
         attack(&s.peer(6021), 3);
         s.receive(6022, &[0x05]);
         assert!(s.frame(6023).is_empty());
+    }
+
+    #[test]
+    fn act_travel_retires_peer_equipment_but_keeps_local_gear() {
+        let mut s = Session::new();
+        let mut local = weapon(ItemAction::Equip, 42, b"hax ", true);
+        local[9..13].copy_from_slice(&1u32.to_le_bytes());
+        s.receive(3, &local);
+        let before = s.peer(4);
+        assert_eq!(before.worn, [("ssd".to_owned(), "rarm".to_owned())]);
+        let owner = s.world.hud.skill_owner;
+        s.receive(5, &[0x05]);
+        s.receive(6, &[0x03, 1, 1, 0, 0, 0, 40, 0, 0, 0, 0, 0]);
+        assert!(s.frame(7).is_empty());
+        s.receive(8, &assign(2, b"Peer", 100));
+        s.receive(9, &[0xaa, 0, 2, 0, 0, 0, 8, 0xff]);
+        let after = s.peer(10);
+        assert_ne!(after.generation, before.generation);
+        assert_eq!(s.world.hud.skill_owner, owner);
+        assert!(s.world.items.get(42).is_some());
+        assert!(after.worn.is_empty(), "{:?}", after.worn);
     }
 
     #[test]

@@ -1684,6 +1684,11 @@ impl CastGuard {
         Self { costs, ..Self::default() }
     }
 
+    /// The same rank snapshot used for this cast's cost calculation.
+    pub fn planned_level(&self, skill: u16) -> Option<u8> {
+        self.effective_levels.get(&skill).and_then(|&v| u8::try_from(v).ok())
+    }
+
     /// Update computed effective levels before planning a cast.
     pub fn set_effective_levels(&mut self, levels: std::collections::BTreeMap<u16, u16>) {
         self.effective_levels = levels;

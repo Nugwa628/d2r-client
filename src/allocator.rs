@@ -265,6 +265,47 @@ unsafe impl GlobalAlloc for Switch {
 mod tests {
     use super::*;
 
+    // The short-lived loader leaves a live small page behind. A forced
+    // collection adopts it alongside the receiver's next larger size class.
+    // Only read the receiver's table, never dereference a cached page.
+    #[test]
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    fn small_pages_stay_consistent_after_loader_exit() {
+        isolated("small_pages_stay_consistent_after_loader_exit", || {
+            use rusty_alloc::{alloc, init};
+            // SAFETY: this is the current thread's initialized heap. No references
+            // to its fields are held across allocation, collection or thread exit.
+            let (matches, installed) = unsafe {
+                let owner = init::heap_box();
+                assert!(!owner.is_null());
+                let existing = alloc::heap_malloc(owner, 48);
+                assert!(!existing.is_null());
+                let adopted = std::thread::spawn(|| {
+                    let loader = init::heap_box();
+                    assert!(!loader.is_null());
+                    let p = alloc::heap_malloc(loader, 32);
+                    assert!(!p.is_null());
+                    p as usize
+                }).join().unwrap() as *mut u8;
+                alloc::collect(true);
+                let heap = (*owner).heap.get();
+                let page = rusty_alloc::segment::page_of(rusty_alloc::segment::segment_of(adopted), adopted);
+                let installed = (*heap).pages[4].first == page && !(*heap).pages[6].first.is_null();
+                let matches = [3usize, 4, 5, 6].map(|words| {
+                    let bin = rusty_alloc::bins::bin(words * 8);
+                    (*heap).direct[words] == (*heap).pages[bin].first
+                });
+                // Each live block is released once, after its owning thread
+                // has either joined or finished sampling its local queues.
+                alloc::free(adopted);
+                alloc::free(existing);
+                (matches, installed)
+            };
+            assert!(installed, "expected both live size classes after adoption");
+            assert_eq!(matches, [true; 4], "small allocations must select the queue front");
+        });
+    }
+
     fn w(s: &str) -> &'static [u16] {
         Vec::leak(s.encode_utf16().collect())
     }

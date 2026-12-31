@@ -552,6 +552,10 @@ impl ResistanceFeed {
         }
     }
 
+    pub(crate) fn retire_local_states(&mut self) {
+        self.player_replaced |= self.states.take().is_some();
+    }
+
     /// 0x59 named the local player (the world's confirmed identity). Its states start unknown until its 0xAA.
     pub fn player_assigned(&mut self, unit_id: u32) {
         self.revision += 1;
@@ -627,6 +631,12 @@ impl ResistanceFeed {
             }
         }
         self.others_revision += 1;
+    }
+
+    pub(crate) fn forget_peer(&mut self, id: u32) {
+        if self.others_states.remove(&id).is_some() {
+            self.others_revision += 1;
+        }
     }
 
     /// The summed state stats (`(stat, value)`, param 0 and every param) of another player unit; empty while its
@@ -2476,6 +2486,60 @@ MaxLvl	99	99
             .damages;
         assert!(with[0].is_some() && with[1].is_some(), "expected exact Glacial Spike and Frozen Orb ranges, got {with:?}");
         assert!(with[0].unwrap()[0] > 0 && with[1].unwrap()[0] > 0);
+    }
+
+    #[test]
+    #[ignore = "installed character, item and skill tables"]
+    fn installed_warlock_sheet_keeps_unresolved_handlers_distinct_from_spells() {
+        use d2r_ui::{assets::{Files, GameReader}, character_panel::attack::AttackTable};
+        let reader = GameReader::new().unwrap();
+        let read = |p: &str| String::from_utf8_lossy(&reader.read(p).unwrap()).into_owned();
+        let isc = read(ITEMSTATCOST);
+        let source = read(crate::skill_requirements::SKILLS);
+        let descriptions = read(character_damage::SKILLDESC);
+        let table = AttackTable::parse(&source, &descriptions).unwrap();
+        let mut rules = DamageRules::parse(&isc, &read("data/global/excel/weapons.txt")).unwrap();
+        rules.add_skills(&source, &descriptions).unwrap();
+        let handlers: Vec<_> = table.skills.iter()
+            .filter(|(_, row)| matches!(row.descdam, 27 | 28))
+            .map(|(&id, row)| (id, row.descdam)).collect();
+        assert_eq!(handlers, [(388, 28), (395, 27), (398, 27), (399, 27), (402, 27)]);
+        let mut feed = ResistanceFeed::parse(&isc).unwrap();
+        feed.items = ItemRules::parse(&isc, |_| None);
+        feed.hidden = Some(HiddenPassives::default());
+        let items = LiveItems::new(None);
+        let attrs = BTreeMap::from([(0, 100), (2, 100), (12, 99)]);
+        let mut skills = LocalSkills::new();
+        skills.set_player(7, 7);
+        feed.player_assigned(7);
+        feed.act_loaded();
+        feed.on_state_message(&all_states(7, &[]));
+        skills.on_packet(&SkillPacket::List {
+            unit_id: 7,
+            entries: handlers.iter().map(|&(skill, _)| SkillEntry { skill, hard: 10 }).collect(),
+        });
+        for &(skill, handler) in &handlers {
+            assert_eq!(rules.skills[&skill].descdam, i32::from(handler));
+            assert!(character_damage::descdam5_synergy_ids(&rules, skill).is_none());
+            let ui = table.get(skill).unwrap();
+            assert_eq!(ui.damage_row(), None);
+            assert_eq!(ui.rating_row(), Some(skill == 388));
+        }
+        feed.damage_rules = Some(rules);
+        for bonus in [0, 23] {
+            for &(skill, handler) in &handlers {
+                skills.on_packet(&SkillPacket::Update {
+                    unit_type: PLAYER, unit_id: 7, skill, hard: 10, bonus, remove: false,
+                });
+                let level = 10 + u16::from(bonus);
+                assert_eq!(skills.skill(skill).unwrap().effective(), Effective::Exact(level));
+                let ranges = |pair| feed.character_hands(&attrs, &items, Some(7), &skills, pair, Some(true)).damages;
+                let [left, control] = ranges([Some(skill), Some(0)]);
+                let [other, right] = ranges([Some(0), Some(skill)]);
+                assert!(control.is_some() && control == other, "ordinary attack control");
+                assert_eq!((left, right), (None, None), "skill {skill} handler {handler} level {level}");
+            }
+        }
     }
 
     /// Lifting an equipped weapon onto the cursor (`Place::Cursor`) immediately excludes it

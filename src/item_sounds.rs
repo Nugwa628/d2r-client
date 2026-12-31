@@ -656,6 +656,7 @@ impl ItemSounds {
     /// pickup pairs, the voice repeat gate and the per-item drop gate start empty, so a reused unit or item GUID in
     /// the new area meets no stale record. Playing voices finish; the pending command stays with its sequencer.
     pub fn world_reset(&mut self) {
+        self.retire_local_actions();
         self.trade_cancel();
         self.pickups.clear();
         self.walkover_gold.clear();
@@ -1449,6 +1450,16 @@ impl ItemSounds {
 
     /// [`Self::play_resolved`] after `ticks` classic frames (the delay clock of [`Self::tick`]); 0 starts now.
     pub fn play_resolved_after(&mut self, sound: &str, ticks: u32) {
+        self.play_scoped_after(sound, ticks, false);
+    }
+
+    pub fn retire_local_actions(&mut self) {
+        if let Some(player) = &mut self.player {
+            player.retire_local_actions();
+        }
+    }
+
+    pub(crate) fn play_scoped_after(&mut self, sound: &str, ticks: u32, local_action: bool) {
         if ticks == 0 {
             return self.play_resolved(sound);
         }
@@ -1456,7 +1467,7 @@ impl ItemSounds {
         self.resolved.push(format!("{sound}+{ticks}"));
         let Some(p) = &mut self.player else { return };
         let cue = d2r_audio::items::ItemCue { sound: sound.to_owned(), at: d2r_audio::items::CueAt::Ui, delay_ticks: ticks };
-        let played = p.schedule(vec![cue]);
+        let played = if local_action { p.schedule_local_action(cue) } else { p.schedule(vec![cue]) };
         self.report(played);
     }
 
@@ -7935,3 +7946,46 @@ mod bow_dispatch;
 
 #[cfg(all(test, windows, feature = "world"))]
 mod waypoint_listener;
+
+#[cfg(all(test, windows, feature = "world"))]
+#[test]
+#[ignore = "installed data and a dedicated native test process"]
+fn local_ward_retires_only_the_pending_cast_at_world_reset() {
+    use crate::cast_sounds::{AnimData, CastSounds, play_do};
+    use d2r_audio::items::DROP_TICK_HZ;
+
+    // Keep the process-wide profile out of unrelated tests.
+    let case = "item_sounds::local_ward_retires_only_the_pending_cast_at_world_reset";
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert!(args.iter().any(|a| a == "--exact") && args.iter().any(|a| a == case));
+    crate::ruleset::apply_startup_args(&mut vec!["realm".into(), "--d2r".into()]).unwrap();
+    d2r_assets::gamefiles::require();
+    crate::ruleset::bind_installed_profile().unwrap();
+    let caps = crate::ruleset::d2r_profile().capabilities;
+    crate::ruleset::set_negotiated_caps(caps);
+    assert_ne!(caps & d2_gs::d2r::CAP_WARLOCK, 0);
+    let ward = CastSounds::installed().unwrap().row(387).unwrap();
+    let action = ward.dosound.as_deref().unwrap();
+    assert_ne!(Some(action), ward.stsound.as_deref());
+    let ticks = AnimData::installed().unwrap().player_action_ticks(7, "SC", "HTH", 100).unwrap();
+    assert!(ticks > 0);
+    let (mut sounds, _mixer) = whirlwind_fixture::memory_audio();
+    play_do(&mut sounds, Some(7), 387, None);
+    let player = sounds.player.as_mut().unwrap();
+    assert_eq!(player.queued(), 1);
+    assert!(player.advance(f64::from(ticks - 1) / DROP_TICK_HZ).is_empty());
+    let released = player.advance(1.0 / DROP_TICK_HZ);
+    assert!(matches!(released.as_slice(), [Played::Started { sound, .. }] if sound == action), "{released:?}");
+    assert_eq!(player.queued(), 0);
+
+    // Independent overlays can use the same row. Only the cast belongs to the old life.
+    play_do(&mut sounds, Some(7), 387, None);
+    sounds.play_resolved_after(action, ticks + 1);
+    assert_eq!(sounds.player.as_ref().unwrap().queued(), 2);
+    sounds.world_reset();
+    let player = sounds.player.as_mut().unwrap();
+    assert_eq!(player.queued(), 1, "the unreleased cast crossed the reset");
+    assert!(player.advance(f64::from(ticks) / DROP_TICK_HZ).is_empty());
+    assert_eq!(player.advance(1.0 / DROP_TICK_HZ).len(), 1);
+    assert!(player.advance(1.).is_empty());
+}

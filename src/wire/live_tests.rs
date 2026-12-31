@@ -182,7 +182,13 @@ fn live_frames_reach_their_consumers() {
     assert_eq!(wire.quests.available(0), Some(1));
     assert!(wire.units.player_unit.is_some());
     assert!(!wire.units.warps.is_empty() || !server_frames().iter().any(|f| f[0] == 0x09));
-    assert!(wire.units.player_stats.contains_key(&(2, 0x0C)), "{:?}", wire.units.player_stats);
+    // The fixture is ordered by opcode. Its 0x5C retires the player whose 0x20 stats arrived earlier.
+    assert!(!wire.units.player_stats.keys().any(|&(id, _)| id == 2));
+    let mut stats = Wire::default();
+    feed(&mut stats, &world, &of(0x20));
+    assert_eq!(stats.units.player_stats, BTreeMap::from([((2, 0x43), 0), ((2, 0x44), 0), ((2, 0x0C), 0)]));
+    feed(&mut stats, &world, &of(0x5C));
+    assert!(stats.units.player_stats.is_empty(), "the departing peer's stats must retire");
     // In fixture order the last end wins. A bad-waypoint save (0xB4) follows 0x06.
     use super::unit_facts::SessionEnd;
     let end = match of(0xB4).last() {

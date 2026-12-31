@@ -49,13 +49,13 @@ bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "96e7a2
 sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-pki-types = "1"
-d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "b8c10ad2af448b71de37b11e7df14d6666d6a962" }
-d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "b8c10ad2af448b71de37b11e7df14d6666d6a962" }
-d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "b8c10ad2af448b71de37b11e7df14d6666d6a962", features = ["device"] }
-d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "b8c10ad2af448b71de37b11e7df14d6666d6a962", features = ["gpu"] }
+d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "ba6055b76534101f9fc4fb7a3e84c8709ee54fc4" }
+d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "ba6055b76534101f9fc4fb7a3e84c8709ee54fc4" }
+d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "ba6055b76534101f9fc4fb7a3e84c8709ee54fc4", features = ["device"] }
+d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "ba6055b76534101f9fc4fb7a3e84c8709ee54fc4", features = ["gpu"] }
 # cinema: the Cinematics menu with VP8 movie playback and the Credits roll
-d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "b8c10ad2af448b71de37b11e7df14d6666d6a962", features = ["gpu", "device"] }
-d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "b8c10ad2af448b71de37b11e7df14d6666d6a962" } # The client module root (Bestiary catalogue)
+d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "ba6055b76534101f9fc4fb7a3e84c8709ee54fc4", features = ["gpu", "device"] }
+d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "ba6055b76534101f9fc4fb7a3e84c8709ee54fc4" } # The client module root (Bestiary catalogue)
 wgpu.workspace = true
 winit = "=0.30.13"
 pollster = "=0.4.0"
@@ -65,9 +65,9 @@ serde_json = "=1.0.154"
 # (serde_json only; the server direction stays in that tool).
 d2r-stage-scene = { path = "tools/d2r-stage-server/scene" }
 # monsters step 6: the engine world frame host (`WorldScene`, Windows), only with the feature `world`.
-d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "b8c10ad2af448b71de37b11e7df14d6666d6a962", features = ["map-viewer"], optional = true }
+d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "ba6055b76534101f9fc4fb7a3e84c8709ee54fc4", features = ["map-viewer"], optional = true }
 # client UI: the viewer's automap tables and reveal (`ui::automap`), world only (d2r-render already builds it).
-d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "b8c10ad2af448b71de37b11e7df14d6666d6a962", optional = true }
+d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "ba6055b76534101f9fc4fb7a3e84c8709ee54fc4", optional = true }
 # sorceress: PNG frames of the presented world for the unattended cast run (`cast_script`), world only.
 png = { version = "=0.18.1", optional = true }
 # cinema: the Bestiary render view (the d2r-es viewer's `bestiary_view`) on the world host's scene, world only.
@@ -136,7 +136,7 @@ primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d4
 # after rusty_alloc's FLS exit hook ran (std >= 1.98 runs thread_local! destructors from a later FLS slot) is torn down by
 # a second, final hook in .CRT$XLY instead of staying with the dead thread.
 # The edit is now the src/init.rs of the upstream fix commit (fork branch fix/thread-exit-heap-leak).
-rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "91567967d349808ababad4165b46fd09dfe8b673" }
+rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "222ecd6b39b00195f931338d57ab9e701b1fa1d6" }
 
 # Profiles: Cargo reads them only from the root of the workspace being built, so client builds use these and not
 # the engine workspace's. Release is Cargo's default (opt-level 3, 16 codegen units, crate-local ThinLTO) and stays

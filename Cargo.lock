@@ -3555,7 +3555,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "rusty_alloc"
 version = "2.7.0"
-source = "git+https://github.com/5andr0/rusty_alloc?rev=91567967d349808ababad4165b46fd09dfe8b673#91567967d349808ababad4165b46fd09dfe8b673"
+source = "git+https://github.com/5andr0/rusty_alloc?rev=222ecd6b39b00195f931338d57ab9e701b1fa1d6#222ecd6b39b00195f931338d57ab9e701b1fa1d6"
 dependencies = [
  "libc",
  "portable-atomic",

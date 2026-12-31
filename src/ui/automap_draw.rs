@@ -45,6 +45,9 @@
 //! arrow keys do not move the map. The arrow keys are not consumed (HOST POLICY: the skill bar's
 //! Up / Down keep working while the map is shown).
 use d2r_map::generation::automap::{dc6_frame, town_files, Fade, FadeOpacity, AutomapGrid, Options, Reveal, RevealRule, Settings, AutomapTables, TerrorNames, TownCel, MAX_CEL, UNCHOSEN};
+use d2r_map::generation::automap::PlanLevels;
+use d2r_map::generation::window_producer::{PieceProvider, PlanPieces};
+use std::sync::Arc;
 use std::collections::HashMap;
 use d2r_ui::{assets::Assets, draw::Rect, hud, jsonc, style::style_of, ui::Ui};
 pub use crate::server_caps::TerrorGame;
@@ -1040,6 +1043,72 @@ mod terror_tests {
     }
 }
 
+/// The world host can close or replace its plan while a worker is loading tables.
+/// Share only the immutable plan pieces and their matching level rectangles.
+struct GridSource<'a> {
+    pieces: Arc<PlanPieces>,
+    levels: PlanLevels<'a>,
+}
+
+impl<'a> GridSource<'a> {
+    fn capture(provider: &PieceProvider, levels: PlanLevels<'a>) -> Option<Self> {
+        let PieceProvider::Plan(pieces) = provider else { return None };
+        Some(Self { pieces: Arc::clone(pieces), levels })
+    }
+
+    fn build(self, read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> Result<AutomapGrid, String> {
+        let tables = AutomapTables::load(&mut *read).map_err(|e| e.to_string())?;
+        AutomapGrid::build(&tables, &self.pieces.plan, self.levels, read).map_err(|e| e.to_string())
+    }
+}
+
+fn current_grid_source() -> Option<GridSource<'static>> {
+    // The host publishes the level list before the engine and clears the engine
+    // first on close. Hold its read guard through both reads, never through IO.
+    let engine = d2r_render::world_host::plan_engines::ENGINE.read().unwrap_or_else(|p| p.into_inner());
+    GridSource::capture(&engine.as_ref()?.inputs().pieces, super::generated::plan_levels())
+}
+
+#[test]
+fn pending_grid_keeps_the_requested_plan_and_level_rectangles() {
+    // The plan's fallback level is 2. Only the captured level rectangle
+    // places this room in level 3 after its provider has gone away.
+    let empty = vec![0_u32; 81];
+    let mut floor = empty.clone();
+    floor[0] = 1;
+    let pieces = Arc::new(PlanPieces {
+        plan: serde_json::from_value(serde_json::json!({
+            "act": 0, "level": 2, "seed": 0, "sizeCells": [1, 1],
+            "pieces": [], "presetUnits": [], "levelPoints": [],
+            "wild": {"cells": [], "substitutions": [], "pathStarts": [], "roomFlags": [], "units": [],
+                "rooms": [{"x": 0, "y": 0, "initSeed": 0, "postThemeSeed": [0, 0],
+                    "themeMask": 0, "shrineTheme": 0, "floor": floor, "wall": empty, "tileType": empty}]}
+        })).unwrap(),
+        layout: serde_json::Value::Null,
+        layout_sha256: String::new(),
+        tiles: [8, 8],
+    });
+    let shared = Arc::downgrade(&pieces);
+    let levels = [("West".to_owned(), [0, 0, 8, 8])];
+    let source = GridSource::capture(&PieceProvider::Plan(pieces), &levels).unwrap();
+    assert_eq!(shared.strong_count(), 1);
+    let grid = source.build(&mut |path| {
+        let text = match path {
+            "data/global/excel/automap.txt" => "LevelName|TileName|Style|StartSequence|EndSequence|Cel1|Cel2|Cel3|Cel4\n1 Wilderness|fl|-1|-1|-1|20|-1|-1|-1",
+            "data/global/excel/levels.txt" => "Id|LevelType|DrlgType|LevelName\n3|2|3|West",
+            "data/global/excel/objects.txt" => "Class|Name|AutoMap",
+            "data/global/excel/lvlprest.txt" => "Name|Def",
+            "data/global/excel/objpreset.txt" => "Act|Index|ObjectClass",
+            _ => return Err(format!("unexpected read of {path}")),
+        };
+        Ok(text.replace('|', "\t").into_bytes())
+    }).unwrap();
+    assert!(shared.upgrade().is_none());
+    assert_eq!(grid.rooms.len(), 1);
+    assert_eq!(grid.rooms[0].level, 3);
+    assert_eq!(grid.cels, [20]);
+}
+
 impl Automap {
     /// Builds the plan's automap and its atlas; None when the feature is off or no plan runs.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, legacy_root: &Path) -> Option<Self> {
@@ -1052,10 +1121,10 @@ impl Automap {
             println!("906 automap OFF (D2R_AUTOMAP=0)");
             return None;
         }
-        if super::generated::with_plan(|_| ()).is_none() {
+        let Some(source) = current_grid_source() else {
             println!("906 automap: no placement plan running; overlay map off");
             return None;
-        }
+        };
         let t0 = std::time::Instant::now();
         let legacy = legacy_root.to_path_buf();
         let root = legacy.clone();
@@ -1065,11 +1134,7 @@ impl Automap {
             .spawn(move || {
                 let mut read = reader(&root);
                 let overlay = OverlayTables::load(&mut read);
-                let map = super::generated::with_plan(|plan| -> Result<_, String> {
-                    let tables = AutomapTables::load(&mut read).map_err(|e| e.to_string())?;
-                    AutomapGrid::build(&tables, plan, super::generated::plan_levels(), &mut read).map_err(|e| e.to_string())
-                })
-                .unwrap_or_else(|| Err("placement plan gone".into()))?;
+                let map = source.build(&mut read)?;
                 // The atlas (sprite reads) and the GPU objects on this thread, not at the first frame.
                 let built = if ahead { Ready::with_map(&device, &queue, format, map, &mut read, party_slots).map(Built::Ready) } else { Ok(Built::Map(map)) };
                 built.map(|b| (b, overlay))

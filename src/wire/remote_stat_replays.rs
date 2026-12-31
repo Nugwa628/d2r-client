@@ -15,6 +15,48 @@ fn unhex(h: &str) -> Vec<u8> {
 }
 
 #[test]
+fn departed_peer_fade_and_stats_do_not_follow_the_next_reveal() {
+    use d2_gs::d2gs::decode_world_typed;
+    use d2_gs::d2gs_messages::s2c;
+    let stat = |stat, value| ServerMessage::UnitStat(s2c::UnitStat { unit_id: 2, stat, value }).encode();
+    let fade = [0xa7, 0, 2, 0, 0, 0, 159];
+    let mut world = ClientWorld::new("Sage");
+    world.player_id = Some(1);
+    let facts = Facts { world: &world, now_ms: 0 };
+    let receive = |wire: &mut Wire, bytes: &[u8]| {
+        let (event, used) = decode_world_typed(bytes).unwrap().unwrap();
+        assert_eq!(used, bytes.len());
+        wire.on_world(&event, bytes, &facts);
+    };
+    for boundary in [
+        &[0x5c, 2, 0, 0, 0][..], &[0x05], &[0x03, 1, 1, 0, 0, 0, 40, 0, 0, 0, 0, 0], &[0x0a, 0, 2, 0, 0, 0],
+    ] {
+        let mut wire = Wire::new();
+        receive(&mut wire, &stat(68, 120));
+        receive(&mut wire, &stat(6, 100));
+        receive(&mut wire, &fade);
+        receive(&mut wire, &[0x0a, 1, 2, 0, 0, 0]);
+        receive(&mut wire, &[0x1b, 0xff, 0]);
+        let before = wire.publish();
+        assert_eq!(before.unit_states, [((0, 2), vec![159])]);
+        assert_eq!(before.remote_players[0].1.attack_rate, Some(120));
+        receive(&mut wire, boundary);
+        let after = wire.publish();
+        assert!(after.revision > before.revision && after.remote_players.is_empty(), "{boundary:?}");
+        assert!(after.unit_states.is_empty());
+        assert!(wire.take_life_restored().is_empty());
+        // Until the next 0x20, this numeric ID cannot authorize a player state.
+        receive(&mut wire, &fade);
+        assert!(wire.publish().unit_states.is_empty());
+        receive(&mut wire, &stat(68, 100));
+        receive(&mut wire, &[0xaa, 0, 2, 0, 0, 0, 8, 0xff]);
+        assert!(wire.publish().unit_states.is_empty());
+        receive(&mut wire, &fade);
+        assert_eq!(wire.publish().unit_states, [((0, 2), vec![159])]);
+    }
+}
+
+#[test]
 fn wire_live_remote_player_stats_through_the_client() {
     let world = ClientWorld::new("CapDuo");
     let facts = Facts { world: &world, now_ms: 0 };

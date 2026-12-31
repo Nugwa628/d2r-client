@@ -375,6 +375,31 @@ mod tests {
     }
 
     #[test]
+    fn installed_chain_maker_and_abyss_travel_sound_contracts() {
+        use d2r_assets::item_catalog::CatalogFiles;
+        use d2r_audio::tables::{Bank, MISSILES_TXT, Tsv};
+        let files = d2r_assets::gamefiles::require();
+        let read = |path: &str| CatalogFiles::read(files, path);
+        let bank = Bank::load(&read).unwrap();
+        let rows = Tsv::parse(&read(MISSILES_TXT).unwrap());
+        for id in ["711", "712", "709", "715"] {
+            let row = rows.rows.iter().find(|r| rows.get(r, "*ID") == id).unwrap();
+            let cue = rows.get(row, "TravelSound");
+            assert!(rows.get(row, "HitSound").is_empty());
+            let g = bank.resolve(cue).unwrap();
+            for member in &bank.rows[g.base..g.base + g.count] {
+                assert!(member.volume_max > 0 && member.paths().iter().any(|p| files.contains(p)));
+                println!("{id} {cue} looping={}", member.looped);
+                match id {
+                    "711" => assert!(!member.looped, "a maker loop is bounded by the maker lifetime"),
+                    "712" => assert!(member.looped),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
     fn chaos_hits_installed_state_groups_and_miasma_lifetime_contracts() {
         use d2r_assets::item_catalog::CatalogFiles;
         use d2r_audio::tables::{Bank, MISSILES_TXT, Tsv};

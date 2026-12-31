@@ -252,6 +252,7 @@ impl UnitFacts {
         self.warps.retain(|w| (w.unit_type, w.unit_id) != (unit_type, unit_id));
         if unit_type == 0 {
             self.player_stats.retain(|&(id, _), _| id != unit_id);
+            self.life_restored.retain(|&id| id != unit_id);
             return self.remote_players.remove(&unit_id).is_some();
         }
         false

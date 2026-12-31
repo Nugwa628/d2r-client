@@ -213,6 +213,9 @@ pub struct ClientWorld {
     tiger_overlay: Option<tiger_overlay::TigerOverlayObserver>,
     character: String,
     pub player_id: Option<u32>,
+    // Only observed foreign assignments can supply a departing peer's equipment.
+    // Saved bodies share the local name and also use unit type zero.
+    visible_peers: std::collections::BTreeSet<u32>,
     pub position: Option<d2_gs::d2gs::Position>,
     /// Last complete 0x18 for this local placement, including potion rates, offsets and padding.
     pub(crate) vitals18: Option<d2_gs::d2gs_messages::s2c::VitalsPrediction>,
@@ -535,6 +538,24 @@ mod tests {
     }
 
     #[test]
+    fn replacement_class_waits_for_its_own_state_list() {
+        let mut world = ClientWorld::new("Sage");
+        let assign = |class| WorldEvent::PlayerAssigned {
+            id: 3, class, name: b"Sage".to_vec(), position: Position { x: 180, y: 200 },
+        };
+        let baseline = WorldEvent::UnitState(vec![0xaa, 0, 3, 0, 0, 0, 8, 0xff]);
+        world.apply(&assign(3));
+        world.apply(&baseline);
+        world.apply(&WorldEvent::UnitState(vec![0xa7, 0, 3, 0, 0, 0, 16]));
+        world.apply(&assign(3));
+        assert_eq!(world.resistance.player_state(16), Some(true));
+        world.apply(&assign(7));
+        assert_eq!(world.resistance.player_state(16), None);
+        world.apply(&baseline);
+        assert_eq!(world.resistance.player_state(16), Some(false));
+    }
+
+    #[test]
     fn wire_s2c21_retires_only_the_confirmed_permanent_hand() {
         use d2_gs::skill_packets::SkillPacket;
 
@@ -618,6 +639,46 @@ mod tests {
         assert_eq!(world.hud.max_stamina, Some(80));
         world.apply(&update(stat::STAT_POINTS, 1));
         assert_eq!(world.hud.attributes.get(&u16::from(stat::STAT_POINTS)), Some(&1));
+    }
+
+    #[test]
+    fn local_class_replacement_retires_attributes_and_hammer_confirmation() {
+        let mut world = ClientWorld::new("Sage");
+        let assign = |id, class| WorldEvent::PlayerAssigned {
+            id, class, name: b"sAgE".to_vec(), position: Position { x: 180, y: 200 },
+        };
+        let attribute = |id, raw| WorldEvent::Attribute { id, raw };
+        let gain = d2_gs::d2gs::decode_world_typed(&[0x1b, 0xff, 0]).unwrap().unwrap().0;
+        world.apply(&attribute(0, 25));
+        world.apply(&assign(3, 3));
+        for (id, raw) in [(4, 3), (5, 2), (7, 100 << 8), (9, 60 << 8), (11, 80 << 8), (12, 12), (13, 500)] {
+            world.apply(&attribute(id, raw));
+        }
+        world.apply(&WorldEvent::SkillSelected {
+            unit_type: 0, id: 3, hand: 1, skill: crate::character_damage::BLESSED_HAMMER, source: u32::MAX,
+        });
+        let owner = world.hud.skill_owner;
+        world.apply(&WorldEvent::UnloadComplete);
+        world.apply(&assign(3, 3));
+        world.apply(&assign(4, 3));
+        world.apply(&gain);
+        assert_eq!(world.hud.skill_owner, owner);
+        assert_eq!(world.sheet_hammer_hands, [true, false]);
+        assert_eq!(world.hud.attributes[&0], 25);
+        assert_eq!(world.hud.attributes[&4], 3);
+        assert_eq!(world.hud.attributes[&13], 755);
+
+        // A replay can replace a hero in place. The next join gain belongs
+        // to the replacement, even before its first absolute XP stat.
+        world.apply(&assign(3, 7));
+        assert_ne!(world.hud.skill_owner, owner);
+        assert_eq!(world.hud.own_hand_ids(), [None; 2]);
+        let retired = (world.hud.attributes.clone(), world.sheet_hammer_hands,
+            world.hud.max_life, world.hud.max_mana, world.hud.max_stamina, world.hud.stamina_q8);
+        world.apply(&gain);
+        world.apply(&attribute(13, 1000));
+        assert_eq!((retired, world.hud.attributes[&13]),
+            ((Default::default(), [false; 2], None, None, None, [None; 2]), 1255));
     }
 
     #[test]
@@ -1165,6 +1226,7 @@ impl ClientWorld {
         Self {
             character: character.to_owned(),
             player_id: None,
+            visible_peers: Default::default(),
             vitals18: None,
             position: None,
             skills: d2_gs::skill_packets::LocalSkills::new(),
@@ -1341,6 +1403,20 @@ impl ClientWorld {
         true
     }
 
+    fn forget_peer(&mut self, id: u32) {
+        if self.visible_peers.remove(&id) {
+            self.items.retire_peer_equipment(id);
+        }
+        self.resistance.forget_peer(id);
+    }
+
+    fn forget_visible_peers(&mut self) {
+        for id in std::mem::take(&mut self.visible_peers) {
+            self.items.retire_peer_equipment(id);
+            self.resistance.forget_peer(id);
+        }
+    }
+
     pub fn apply(&mut self, event: &WorldEvent) {
         match event {
             WorldEvent::Skill(packet) => {
@@ -1413,8 +1489,12 @@ impl ClientWorld {
             }
             WorldEvent::Monster(packet) => {
                 if let d2_gs::monsters::MonsterPacket::Removed { unit } = packet {
-                    if unit.unit_type == 0 && self.player_id == Some(unit.id.0) {
-                        self.resistance.bind_tiger_assignment(None);
+                    if unit.unit_type == 0 {
+                        if self.player_id == Some(unit.id.0) {
+                            self.resistance.bind_tiger_assignment(None);
+                        } else {
+                            self.forget_peer(unit.id.0);
+                        }
                     }
                     if unit.unit_type == 4 {
                         self.items.remove(unit.id.0);
@@ -1476,11 +1556,18 @@ impl ClientWorld {
                 self.pets.apply(packet);
                 self.ally_life.apply(packet); // A party member's 0x7F life
             }
+            // The body can be revealed without its owner. Both fresh and
+            // existing bodies use 0x74, independently of the 0x8E pickup.
+            WorldEvent::Motion(d2_gs::movement::ServerMotion::Corpse { player_message: true, corpse, .. }) => {
+                self.visible_peers.remove(corpse);
+            }
             WorldEvent::Roster(packet) => {
                 if let d2_gs::party_roster::RosterPacket::Left { player } = packet {
                     self.ally_life.remove(*player);
                     if self.player_id == Some(*player) {
                         self.resistance.bind_tiger_assignment(None);
+                    } else {
+                        self.forget_peer(*player);
                     }
                 }
                 self.party.apply(packet);
@@ -1488,6 +1575,7 @@ impl ClientWorld {
             WorldEvent::Room(room) => self.area.on_room(room),
             WorldEvent::UnloadComplete => {
                 self.resistance.tiger_unload();
+                self.forget_visible_peers();
                 self.vitals18 = None;
                 self.hud.clear_potion_previews();
                 self.position = None;
@@ -1506,6 +1594,7 @@ impl ClientWorld {
                 self.position = None;
                 if self.monsters.act().is_some() {
                     self.pets.retire_aim_assignments();
+                    self.forget_visible_peers();
                 }
                 self.monsters.reset_act(*act);
                 self.stash_object.reset_act();
@@ -1541,26 +1630,26 @@ impl ClientWorld {
                     .unwrap_or(name.len());
                 // The first local player id lasts for the game. A later 0x59 with the same name and
                 // a different id can be a corpse after rejoining. Keep the original player, skill owner and HUD.
+                let local_name = name[..end].eq_ignore_ascii_case(self.character.as_bytes());
                 let own_corpse = self.player_id.is_some_and(|first| first != *id);
-                if own_corpse && name[..end].eq_ignore_ascii_case(self.character.as_bytes()) {
+                if local_name {
+                    self.visible_peers.remove(id);
+                } else if self.player_id != Some(*id) {
+                    self.visible_peers.insert(*id);
+                }
+                if own_corpse && local_name {
                     eprintln!("world: 0x59 unit {id} with the local name is the local player's corpse (the player stays unit {:?})", self.player_id);
-                } else if name[..end].eq_ignore_ascii_case(self.character.as_bytes()) {
-                    if self.player_id.is_some_and(|previous| previous != *id) {
-                        self.hud.attributes.retain(|&id, _| id > u16::from(d2_gs::ui_commands::stat::STAT_POINTS));
-                    }
+                } else if local_name {
                     if self.player_id != Some(*id) || self.hud.class != Some(*class) {
                         self.vitals18 = None;
                         self.hud.clear_potion_previews();
                         let previous = self.hud.skill_owner;
                         if previous.is_some() {
-                            self.hud.life = None;
-                            self.hud.mana = None;
-                            self.hud.stamina = None;
-                            self.hud.stamina_q8[0] = None;
+                            // Keep pre-assignment join stats only for the first owner.
+                            self.hud = PlayerHud { character_name: self.character.clone(), ..Default::default() };
                             self.skills = d2_gs::skill_packets::LocalSkills::new();
                             self.levitation_removed = false;
                             self.hotkeys.reset();
-                            self.hud.attributes.remove(&5);
                             self.items.retire_local_inventory();
                         }
                         self.hud.skill_owner = Some(SkillOwner {
@@ -1572,9 +1661,8 @@ impl ClientWorld {
                         self.hand_join_complete = false;
                         if previous.is_some() {
                             self.pending_exp_gain = 0;
+                            self.resistance.retire_local_states();
                         }
-                    }
-                    if self.player_id != Some(*id) {
                         self.sheet_hammer_hands = [false; 2];
                     }
                     self.player_id = Some(*id);

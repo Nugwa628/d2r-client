@@ -1961,6 +1961,25 @@ impl LiveItems {
         Some(ItemFlags(bits))
     }
 
+    /// A returning peer sends only current equipment. Retire the prior worn
+    /// roots and their descendants without ending another unit's socket list.
+    pub(crate) fn retire_peer_equipment(&mut self, id: u32) {
+        if self.player_id == Some(id) {
+            return;
+        }
+        let peer = Holder::Unit { unit_type: UNIT_PLAYER, unit_id: id };
+        let gone: Vec<_> = self.items.values()
+            .filter(|item| item.holder == peer && matches!(item.place, Place::Equipped(_)))
+            .map(|item| item.id)
+            .collect();
+        if self.socket_refresh.as_ref().is_some_and(|r| gone.contains(&r.parent)) {
+            self.socket_refresh = None;
+        }
+        for item in gone {
+            self.remove_unit(item);
+        }
+    }
+
     /// A new act: ground and vendor items are gone; the character's items stay.
     pub fn reset_ground(&mut self) {
         self.close_socket_refresh();
@@ -3719,6 +3738,81 @@ Nameless\t1\thax\t
         assert!(!l.is_local_bag_cursor_removal(&refresh));
         l.apply(&refresh);
         assert_eq!((l.get(40).unwrap().spawn, l.get(40).unwrap().place), (spawn, Place::Bag { x: 2, y: 1 }));
+    }
+
+    #[test]
+    fn visibility_loss_retires_only_peer_worn_roots_and_their_socket_children() {
+        use d2_gs::d2gs::{Position, WorldEvent, decode_world_typed};
+        let assign = |id, name: &[u8]| WorldEvent::PlayerAssigned {
+            id, class: 1, name: name.to_vec(), position: Position { x: 180, y: 200 },
+        };
+        let event = |bytes: &[u8]| decode_world_typed(bytes).unwrap().unwrap().0;
+        let head = |id, owner| WorldEvent::Item(owned(ItemAction::Equip, id, owner,
+            bits(F | ItemFlags::SOCKETED, ItemMode::Equip, equip(BodyLoc::Head), code(b"cap "))));
+        let filler = |parent| WorldEvent::Item(owned(ItemAction::ItemInSocket, parent + 1, (UNIT_ITEM, parent),
+            bits(F | ItemFlags::COMPACT_SAVE, ItemMode::Socketed, stored(0, 0, None), code(b"r01 "))));
+        let act = event(&[0x03, 1, 1, 0, 0, 0, 40, 0, 0, 0, 0, 0]);
+        for (index, boundary) in [
+            event(&[0x0a, 0, 2, 0, 0, 0]), event(&[0x5c, 2, 0, 0, 0]), event(&[0x05]), act,
+        ].into_iter().enumerate() {
+            let mut world = crate::world::ClientWorld::new("Sage");
+            world.items = live();
+            world.apply(&event(&[0x03, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0]));
+            world.apply(&assign(ME, b"Sage"));
+            world.apply(&assign(2, b"Peer"));
+            world.apply(&assign(3, b"sAgE"));
+            world.apply(&event(&[0xaa, 0, 2, 0, 0, 0, 8, 0xff]));
+            assert!(world.resistance.unit_states_known(2));
+            // The hireling shares the peer's numeric ID. Body 3 is a local saved corpse.
+            for (id, owner) in [(10, (0, ME)), (20, (0, 2)), (30, (0, 3)), (40, (1, 2))] {
+                world.apply(&head(id, owner));
+                world.apply(&filler(id));
+                assert_eq!(world.items.socketed(id)[0].id, id + 1);
+            }
+            bag_item(&mut world.items, 50, b"hp1 ", 1, 0);
+            world.apply(&event(&[0x0a, 1, 2, 0, 0, 0]));
+            world.apply(&event(&[0x0a, 0, 3, 0, 0, 0]));
+            assert!(world.items.get(20).is_some());
+            assert!(world.resistance.unit_states_known(2));
+            let (parent, owner) = if index < 2 { (10, ME) } else { (20, 2) };
+            world.apply(&head(parent, (0, owner)));
+            assert!(!world.items.socket_children_current(parent));
+            let first = world.items.get(11).unwrap().spawn;
+            world.apply(&boundary);
+            for id in [10, 11, 30, 31, 40, 41, 50] {
+                assert!(world.items.get(id).is_some(), "boundary {index} erased {id}");
+            }
+            assert!(world.items.get(20).is_none() && world.items.get(21).is_none());
+            assert!(!world.items.socket_index.contains_key(&21));
+            assert!(world.items.socket_children_current(20));
+            assert!(!world.resistance.unit_states_known(2));
+            if index < 2 {
+                assert!(!world.items.socket_children_current(10));
+                world.apply(&filler(10));
+                assert!(world.items.socket_children_current(10));
+                assert_eq!(world.items.get(11).unwrap().spawn, first);
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_body_reveal_preserves_equipment_across_visibility_loss() {
+        use d2_gs::d2gs::{Position, WorldEvent, decode_world_typed};
+        let event = |bytes: &[u8]| decode_world_typed(bytes).unwrap().unwrap().0;
+        for fresh in [0, 1] {
+            let mut world = crate::world::ClientWorld::new("Sage");
+            world.items = live();
+            for (id, name) in [(ME, b"Sage"), (3, b"Peer")] {
+                world.apply(&WorldEvent::PlayerAssigned {
+                    id, class: 1, name: name.to_vec(), position: Position { x: 180, y: 200 },
+                });
+            }
+            world.apply(&event(&[0x74, fresh, 2, 0, 0, 0, 3, 0, 0, 0]));
+            world.apply(&WorldEvent::Item(owned(ItemAction::Equip, 10, (0, 3),
+                bits(F, ItemMode::Equip, equip(BodyLoc::Head), code(b"cap ")))));
+            world.apply(&event(&[0x0a, 0, 3, 0, 0, 0]));
+            assert!(world.items.get(10).is_some());
+        }
     }
 
     #[test]
