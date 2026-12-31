@@ -184,6 +184,17 @@ fn format_region_rtts(rtts: &BTreeMap<String, u16>) -> String {
     out
 }
 
+/// The region probe's own timeout plus scheduling slack.
+const AUTO_REGION_RTT_WAIT: Duration = Duration::from_millis(900);
+
+/// True when Auto has at least two official regions to rank and one of them has no RTT yet.
+fn auto_choice_lacks_rtts(catalog: &[ms::RegionBucket], rtts: &BTreeMap<String, u16>) -> bool {
+    let mut probeable = catalog
+        .iter()
+        .filter(|b| b.tier == ms::REGION_TIER_OFFICIAL && !b.player_hosted && !b.probe_addrs.is_empty());
+    probeable.clone().count() >= 2 && probeable.any(|b| !rtts.contains_key(&b.region_id))
+}
+
 fn best_region_rtt(rtts: &BTreeMap<String, u16>) -> Option<(&str, u16)> {
     rtts.iter()
         .min_by(|(id_a, ms_a), (id_b, ms_b)| (ms_a, id_a).cmp(&(ms_b, id_b)))
@@ -1716,39 +1727,47 @@ impl Realm {
                 self.region_prober.set_targets(targets);
             }
         }
-        if let Some(mut measured) = self.region_prober.poll() {
-            if !self.last_catalog.is_empty() {
-                measured.retain(|id, _| self.last_catalog.iter().any(|b| &b.region_id == id));
-            }
-            let prev_empty = self.region_rtts.is_empty();
-            let prev_best = best_region_rtt(&self.region_rtts).map(|(id, _)| id.to_owned());
-            let changed = measured != self.region_rtts;
-            self.region_rtts = measured;
-            if changed {
-                let next_best = best_region_rtt(&self.region_rtts);
-                let msg = match next_best {
-                    Some((id, ms)) => format!(
-                        "region rtt probe: measured={} best={} rtt_ms={ms}",
-                        self.region_rtts.len(),
-                        id
-                    ),
-                    None => format!("region rtt probe: measured={}", self.region_rtts.len()),
-                };
-                let best_changed = prev_empty
-                    || next_best.map(|(id, _)| id) != prev_best.as_deref();
-                if best_changed {
-                    diag::emit_stderr(diag::Category::Net, diag::Level::Info, &msg);
-                } else {
-                    diag::record(diag::Category::Net, diag::Level::Info, &msg);
-                }
-                net_log!(
-                    "region rtt probe measured={} rtts=[{}]",
-                    self.region_rtts.len(),
-                    format_region_rtts(&self.region_rtts)
-                );
-            }
+        if let Some(measured) = self.region_prober.poll() {
+            self.apply_region_rtts(measured);
         }
         self.maybe_register_alt_reach_addr(false);
+    }
+
+    fn apply_region_rtts(&mut self, mut measured: BTreeMap<String, u16>) {
+        if !self.last_catalog.is_empty() {
+            measured.retain(|id, _| self.last_catalog.iter().any(|b| &b.region_id == id));
+        }
+        // A pass with no answer at all ranks nothing, so the last ranking stands.
+        if measured.is_empty() && !self.region_rtts.is_empty() {
+            return;
+        }
+        let prev_empty = self.region_rtts.is_empty();
+        let prev_best = best_region_rtt(&self.region_rtts).map(|(id, _)| id.to_owned());
+        let changed = measured != self.region_rtts;
+        self.region_rtts = measured;
+        if changed {
+            let next_best = best_region_rtt(&self.region_rtts);
+            let msg = match next_best {
+                Some((id, ms)) => format!(
+                    "region rtt probe: measured={} best={} rtt_ms={ms}",
+                    self.region_rtts.len(),
+                    id
+                ),
+                None => format!("region rtt probe: measured={}", self.region_rtts.len()),
+            };
+            let best_changed = prev_empty
+                || next_best.map(|(id, _)| id) != prev_best.as_deref();
+            if best_changed {
+                diag::emit_stderr(diag::Category::Net, diag::Level::Info, &msg);
+            } else {
+                diag::record(diag::Category::Net, diag::Level::Info, &msg);
+            }
+            net_log!(
+                "region rtt probe measured={} rtts=[{}]",
+                self.region_rtts.len(),
+                format_region_rtts(&self.region_rtts)
+            );
+        }
     }
 
     fn maybe_register_alt_reach_addr(&mut self, refresh_if_stale: bool) {
@@ -1799,6 +1818,18 @@ impl Realm {
             return Ok(());
         }
         let (preferred_region, allow_community) = sanitize_region_preference(region, &self.last_catalog);
+        let Some(mcp) = self.mcp.as_ref() else {
+            return Ok(());
+        };
+        if !mcp.is_quic() || mcp.state() != McpState::CharacterChosen {
+            return Ok(());
+        }
+        if preferred_region.is_none()
+            && auto_choice_lacks_rtts(&self.last_catalog, &self.region_rtts)
+            && let Some(measured) = self.region_prober.wait_for_result(AUTO_REGION_RTT_WAIT)
+        {
+            self.apply_region_rtts(measured);
+        }
         let client_rtts: Vec<(String, u16)> = self
             .region_rtts
             .iter()
@@ -1809,9 +1840,6 @@ impl Realm {
         let Some(mcp) = self.mcp.as_mut() else {
             return Ok(());
         };
-        if !mcp.is_quic() || mcp.state() != McpState::CharacterChosen {
-            return Ok(());
-        }
         if self.last_catalog.is_empty() && preferred_region.is_none() && client_rtts.is_empty() {
             return Ok(());
         }
@@ -2374,6 +2402,10 @@ impl Realm {
             return Ok(None);
         }
         self.send_create_game_preference_if_quic(region)?;
+        // The preference may have waited for the region probe; a cancel sent meanwhile stops the create here.
+        if !matches!(create_input(rx, later), CreateInput::Continue) {
+            return Ok(None);
+        }
         if let Some(enabled) = zones {
             return self.create_zones(new, enabled, rx, tx, later);
         }

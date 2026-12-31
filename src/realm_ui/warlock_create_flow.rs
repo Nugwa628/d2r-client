@@ -19,6 +19,16 @@ const CLASS: u8 = 7;
 const LIMIT: usize = 15;
 const SCOPE: &str = "native/warlock/create";
 
+fn version_dropdown_id() -> d2r_ui::ui::Id {
+    id(&[SCOPE, "GameVersionDropdown"])
+}
+
+fn clear_version_dropdown(ui: &mut Ui<'_>) {
+    if ui.st.open_dropdown == Some(version_dropdown_id()) {
+        ui.st.open_dropdown = None;
+    }
+}
+
 /// Implement only for a connected local writer and a create-new-only save service.
 /// Readiness queries must use cached state. On the worker, recheck the profile and
 /// roster, reserve the folded name, generate and verify the image, then publish to
@@ -140,11 +150,16 @@ impl Flow {
         keys: &[TextKey],
     ) -> Step {
         if ui.pointer_blocked() || !has_form(layouts) {
+            clear_version_dropdown(ui);
             return self.close(ctx, Step::Back);
         }
-        self.frame(ctx, creator, keys, |view, name, enabled| {
+        let step = self.frame(ctx, creator, keys, |view, name, enabled| {
             draw_widgets(ui, layouts, view, name, enabled)
-        })
+        });
+        if !matches!(step, Step::Editing(_)) {
+            clear_version_dropdown(ui);
+        }
+        step
     }
 
     fn edit(&mut self, keys: &[TextKey]) {
@@ -249,7 +264,14 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
     let mut click = Click::None;
     let labels = &view.labels;
     let max_class = max_class_for_edition(view.profile, view.edition).unwrap_or(CLASS);
-    walk(ui, &layouts.create, at, &hidden, |ui, _, node| {
+    let editions = offered_editions(view.profile);
+    let dropdown_enabled = editions.len() > 1;
+    if !dropdown_enabled {
+        clear_version_dropdown(ui);
+    }
+    let version_dropdown_open =
+        !ui.pointer_blocked() && dropdown_enabled && ui.st.open_dropdown == Some(version_dropdown_id());
+    let mut widget = |ui: &mut Ui<'_>, node: &tree::Node| {
         if node.kind == "HDCharacterSelectorWidget" {
             if let Some(class) = CLASS_KEYS.iter().position(|&key| key == node.name) {
                 let area = tree::rect(ui, node, at);
@@ -290,11 +312,10 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
                 name.draw(ui, area, &style, true, style.color, &[]);
             }
             "GameVersionDropdown" => {
-                let editions = offered_editions(view.profile);
                 let items: Vec<String> =
                     editions.iter().map(|&edition| labels.edition_labels[usize::from(edition - 1)].to_owned()).collect();
                 let mut index = editions.iter().position(|&edition| edition == view.edition).unwrap_or(0);
-                if tree::dropdown(ui, SCOPE, node, at, &mut index, &items, true)
+                if tree::dropdown(ui, SCOPE, node, at, &mut index, &items, dropdown_enabled)
                     && let Some(&next) = editions.get(index)
                     && next != view.edition
                 {
@@ -314,6 +335,14 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
             _ => return false,
         }
         true
+    };
+    walk(ui, &layouts.create, at, &hidden, |ui, _, node| {
+        // the open list is drawn over widgets walked before it; the dropdown itself must not be wrapped
+        if version_dropdown_open && node.name != "GameVersionDropdown" {
+            ui.with_pointer_blocked(true, |ui| widget(ui, node))
+        } else {
+            widget(ui, node)
+        }
     });
     click
 }
@@ -708,6 +737,260 @@ mod tests {
                 (PROFILE, "Natalya".to_owned(), 6, 2),
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires installed native character layouts, fonts and strings (D2R_GAME_FILES)"]
+    fn installed_open_version_list_does_not_click_through() {
+        use d2r_ui::{
+            assets::{Assets, GameReader},
+            frontend::dropdown_list::{list_rect, row_rect},
+            text::Fonts,
+            ui::{Input, UiState},
+        };
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let layouts = Layouts::load(&assets).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let f = Fixture::offline();
+        let ctx = Context {
+            native: Some(PROFILE),
+            select: &f.select,
+            busy: false,
+            rows: &[],
+            strings: &assets.strings,
+        };
+        let mut local = Local::connected();
+        let mut flow = Flow::default();
+        assert!(flow.open(&ctx, Some(&local)));
+        assert_eq!(frame(&mut flow, &ctx, &mut local, &[], Click::Select(4)), Step::Editing(Some(4)));
+        let (field, druid) = {
+            let mut measure = UiState::default();
+            let input = Input::default();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut measure, 1280, 720);
+            let rect = |name| tree::rect(&ui, layouts.create.get(name).unwrap(), [0.; 2]);
+            (rect("GameVersionDropdown"), rect("Druid"))
+        };
+        let rows = offered_editions(PROFILE).len();
+        let expansion = row_rect(field, 1, rows, true).center();
+        assert!(druid.contains(expansion), "the Expansion row {expansion:?} lies over Druid {druid:?}");
+        let did = id(&[SCOPE, "GameVersionDropdown"]);
+        let mut state = UiState::default();
+        let mut run = |flow: &mut Flow, state: &mut UiState, cursor: [f32; 2], press: bool| {
+            let mut sounds = Vec::new();
+            let mut step = Step::Back;
+            for down in [true, false] {
+                let input = Input {
+                    cursor,
+                    down: press && down,
+                    pressed: press && down,
+                    released: press && !down,
+                    dt: 1. / 60.,
+                    ..Default::default()
+                };
+                let mut ui = Ui::new(&assets, &mut fonts, &input, state, 1280, 720);
+                step = flow.draw_form(&mut ui, &layouts, &ctx, Some(&mut local), &[]);
+                sounds.extend(ui.sounds.iter().cloned());
+                let _ = ui.finish();
+            }
+            (step, sounds)
+        };
+
+        run(&mut flow, &mut state, field.center(), true);
+        assert_eq!(state.open_dropdown, Some(did));
+        let (step, sounds) = run(&mut flow, &mut state, expansion, true);
+        assert_eq!((step, sounds), (Step::Editing(Some(4)), Vec::<String>::new()));
+        assert_eq!(state.open_dropdown, None);
+        assert_eq!(flow.dialog.update(&ctx, Action::Refresh).map(|v| v.edition), Some(2));
+
+        run(&mut flow, &mut state, field.center(), true);
+        run(&mut flow, &mut state, expansion, false);
+        assert_ne!(state.hovered, Some(id(&[SCOPE, "Druid"])), "a row must not hover the area below");
+        run(&mut flow, &mut state, field.center(), true);
+        run(&mut flow, &mut state, field.center(), true);
+        assert_eq!(run(&mut flow, &mut state, field.center(), true).0, Step::Editing(Some(4)));
+        assert_eq!(state.open_dropdown, None);
+
+        let list = list_rect(field, rows, true);
+        let outside = [[0.1, 0.1], [0.9, 0.1], [0.1, 0.5], [0.9, 0.5], [0.5, 0.1]]
+            .map(|[fx, fy]| [druid.x + druid.w * fx, druid.y + druid.h * fy])
+            .into_iter()
+            .find(|&p| !list.contains(p) && !field.contains(p))
+            .expect("a Druid point outside the list");
+        run(&mut flow, &mut state, field.center(), true);
+        let (step, sounds) = run(&mut flow, &mut state, outside, true);
+        assert_eq!((step, sounds), (Step::Editing(Some(4)), Vec::<String>::new()));
+        assert_eq!(state.open_dropdown, None);
+
+        // The release frame consumes the click, so the step of that frame carries the new class.
+        let (step, sounds) = run(&mut flow, &mut state, outside, true);
+        assert_eq!(step, Step::Editing(Some(5)));
+        assert_eq!(sounds, ["cursor_barbarian_deselect_hd", "cursor_druid_select_hd"]);
+
+        // Escape clears an open dropdown so reopening the form does not keep it open or block Druid.
+        run(&mut flow, &mut state, field.center(), true);
+        assert_eq!(state.open_dropdown, Some(did));
+        drop(run);
+        {
+            let input = Input { dt: 1. / 60., ..Default::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1280, 720);
+            assert_eq!(flow.draw_form(&mut ui, &layouts, &ctx, Some(&mut local), &[TextKey::Escape]), Step::Back);
+            let _ = ui.finish();
+        }
+        assert_eq!(state.open_dropdown, None);
+        assert!(flow.open(&ctx, Some(&local)));
+        let mut step = Step::Back;
+        for down in [true, false] {
+            let input = Input {
+                cursor: outside,
+                down,
+                pressed: down,
+                released: !down,
+                dt: 1. / 60.,
+                ..Default::default()
+            };
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1280, 720);
+            step = flow.draw_form(&mut ui, &layouts, &ctx, Some(&mut local), &[]);
+            let _ = ui.finish();
+        }
+        assert_eq!(step, Step::Editing(Some(5)));
+    }
+
+    #[test]
+    fn version_dropdown_clears_on_escape_blocked_missing_and_single_edition() {
+        use d2r_ui::{
+            assets::{Assets, GameReader},
+            frontend::tree::Tree,
+            jsonc::Profile as JsonProfile,
+            text::Fonts,
+            ui::{Input, UiState},
+        };
+        if !matches!(d2r_assets::gamefiles::init_from_env(), Ok(Some(_))) {
+            eprintln!("skipped: {} is not set", d2r_assets::gamefiles::ENV);
+            return;
+        }
+        let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let layouts = Layouts::load(&assets).unwrap();
+        let empty = || Tree::from_value("empty.json", &serde_json::json!({}), &JsonProfile::default());
+        let missing_layouts = Layouts {
+            select: empty(),
+            menu: empty(),
+            ribbon: empty(),
+            delete: empty(),
+            confirm: empty(),
+            play_difficulty: empty(),
+            create: empty(),
+            lobby: empty(),
+            create_game: empty(),
+            join_game: empty(),
+            queue: empty(),
+            join_modal: empty(),
+            chat: empty(),
+            friends: empty(),
+            add_friend: empty(),
+            context_menu: empty(),
+            ladder: empty(),
+            tcpip: None,
+        };
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let did = version_dropdown_id();
+
+        let f = Fixture::offline();
+        let ctx = Context {
+            native: Some(PROFILE),
+            select: &f.select,
+            busy: false,
+            rows: &[],
+            strings: &assets.strings,
+        };
+        let mut local = Local::connected();
+        let mut flow = Flow::default();
+        let mut state = UiState::default();
+        let input = Input { dt: 1. / 60., ..Default::default() };
+
+        // 1. Escape exits and clears open_dropdown; reopening does not retain stale dropdown state.
+        assert!(flow.open(&ctx, Some(&local)));
+        state.open_dropdown = Some(did);
+        {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1280, 720);
+            assert_eq!(flow.draw_form(&mut ui, &layouts, &ctx, Some(&mut local), &[TextKey::Escape]), Step::Back);
+            let _ = ui.finish();
+        }
+        assert_eq!(state.open_dropdown, None);
+        assert!(flow.open(&ctx, Some(&local)));
+        {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1280, 720);
+            assert_eq!(flow.draw_form(&mut ui, &layouts, &ctx, Some(&mut local), &[]), Step::Editing(None));
+            let _ = ui.finish();
+        }
+        assert_eq!(state.open_dropdown, None);
+
+        // 2. Pointer-blocked draw_form exits and clears open_dropdown.
+        assert!(flow.open(&ctx, Some(&local)));
+        state.open_dropdown = Some(did);
+        {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1280, 720);
+            let step = ui.with_pointer_blocked(true, |ui| flow.draw_form(ui, &layouts, &ctx, Some(&mut local), &[]));
+            assert_eq!(step, Step::Back);
+            let _ = ui.finish();
+        }
+        assert_eq!(state.open_dropdown, None);
+
+        // 3. Missing form layout exits and clears open_dropdown.
+        assert!(flow.open(&ctx, Some(&local)));
+        state.open_dropdown = Some(did);
+        {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1280, 720);
+            assert_eq!(flow.draw_form(&mut ui, &missing_layouts, &ctx, Some(&mut local), &[]), Step::Back);
+            let _ = ui.finish();
+        }
+        assert_eq!(state.open_dropdown, None);
+
+        // 4. Single-edition profile (<2 editions) clears stale open_dropdown, disables opening it, and keeps Druid clickable.
+        let extended = PROFILE.with_data_profile(d2_tables::DataProfile::D2r34Extended);
+        crate::ruleset::override_rotw_for_thread(Some(false));
+        assert_eq!(offered_editions(extended).len(), 1);
+        let mut ext_ctx = Context {
+            native: Some(extended),
+            select: &f.select,
+            busy: false,
+            rows: &[],
+            strings: &assets.strings,
+        };
+        let mut ext_local = Local { writer: Some(extended), ..Local::connected() };
+        let field = {
+            let mut measure = UiState::default();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut measure, 1280, 720);
+            tree::rect(&ui, layouts.create.get("GameVersionDropdown").unwrap(), [0.; 2])
+        };
+        assert!(flow.open(&ext_ctx, Some(&ext_local)));
+        state.open_dropdown = Some(did);
+        {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1280, 720);
+            let step = flow.draw_form(&mut ui, &layouts, &ext_ctx, Some(&mut ext_local), &[]);
+            assert!(matches!(step, Step::Editing(_)), "{step:?}");
+            let _ = ui.finish();
+        }
+        assert_eq!(state.open_dropdown, None);
+        // Clicking the disabled single-edition dropdown must not reopen it.
+        for down in [true, false] {
+            let click_dd = Input {
+                cursor: field.center(),
+                down,
+                pressed: down,
+                released: !down,
+                dt: 1. / 60.,
+                ..Default::default()
+            };
+            let mut ui = Ui::new(&assets, &mut fonts, &click_dd, &mut state, 1280, 720);
+            let step = flow.draw_form(&mut ui, &layouts, &ext_ctx, Some(&mut ext_local), &[]);
+            assert!(matches!(step, Step::Editing(_)), "{step:?}");
+            let _ = ui.finish();
+        }
+        assert_eq!(state.open_dropdown, None);
+        ext_ctx.native = Some(PROFILE);
+        let _ = ext_ctx;
+        crate::ruleset::override_rotw_for_thread(None);
     }
 
     #[test]

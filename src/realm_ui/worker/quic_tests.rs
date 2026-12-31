@@ -1735,3 +1735,157 @@ fn phase_two_gateway_without_d2rc_times_out_cleanly_without_sending_alt_reach_ad
     assert!(!has_alt, "gateway without D2RC must never receive 0xE5 AltReachAddr");
     drop(realm);
 }
+
+fn official_bucket(region_id: &str, probe_addrs: Vec<SocketAddr>) -> msrv::RegionBucket {
+    msrv::RegionBucket {
+        region_id: region_id.into(),
+        label: region_id.into(),
+        tier: msrv::REGION_TIER_OFFICIAL,
+        player_hosted: false,
+        host_name: String::new(),
+        probe_addrs,
+        active_games: 0,
+        free_seats: 16,
+    }
+}
+
+fn realm_in_lobby(catalog: Vec<msrv::RegionBucket>, join: (SocketAddr, [u8; 32])) -> (Gateway, Realm) {
+    let gateway = spawn_gateway_with(Script {
+        join_endpoint: Some((vec![join.0], join.1)),
+        regions: Some(RegionScript { catalog, push_catalog_on_startup: true, ..RegionScript::default() }),
+        ..Script::default()
+    });
+    let (config, _client) = client_config(&gateway);
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let mut realm =
+        Realm::connect_with_config(config, "quic-realm", "loopacc", "loopback-only".into(), false, false, None, &rx, &tx)
+            .expect("connect");
+    let characters = realm.characters().expect("characters");
+    realm.send(&tx, characters);
+    let mut later = Vec::new();
+    assert!(realm.handle(Cmd::ChooseCharacter("PleaseWork".into()), &rx, &tx, &mut later).expect("choose").is_none());
+    (gateway, realm)
+}
+
+fn create_lobby_game(realm: &mut Realm, name: &str, preferred_region: Option<&str>) -> JoinedGame {
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let request = NewGameRequest {
+        name: name.into(),
+        password: String::new(),
+        description: String::new(),
+        difficulty: 0,
+        max_players: 8,
+        level_difference: 0xff,
+        preferred_region: preferred_region.map(Into::into),
+        allow_community: false,
+    };
+    let reply = realm.handle(Cmd::CreateGame(request), &rx, &tx, &mut Vec::new()).expect("create game");
+    let Some(Reply::Joined(joined)) = reply else {
+        panic!("expected Joined: {reply:?}");
+    };
+    let _ = take_quic_target(joined.generation);
+    joined
+}
+
+fn sent_rtts(gateway: &Gateway) -> Vec<Vec<String>> {
+    gateway
+        .region_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RegionMcpEvent::CreateGamePreference { client_rtts, .. } => {
+                Some(client_rtts.iter().map(|(id, _)| id.clone()).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn auto_create_right_after_catalog_waits_for_the_initial_region_probe() {
+    let (ping_ep, ping_addr, ping_fp) = ping_node();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let catalog = vec![
+        official_bucket("aa-dead", vec![silent.local_addr().unwrap()]),
+        official_bucket("us-east", vec![ping_addr]),
+    ];
+    let (gateway, mut realm) = realm_in_lobby(catalog, (ping_addr, ping_fp));
+    assert!(realm.region_rtts.is_empty(), "the probe pass must still be in flight");
+    create_lobby_game(&mut realm, "QuickAuto", None);
+    assert_eq!(sent_rtts(&gateway), [["us-east"]]);
+    drop(realm);
+    ping_ep.close();
+}
+
+#[test]
+fn auto_create_after_a_game_that_interrupted_the_first_probe_waits_for_rtts() {
+    let (ping_ep, ping_addr, ping_fp) = ping_node();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let catalog = vec![
+        official_bucket("aa-dead", vec![silent.local_addr().unwrap()]),
+        official_bucket("us-east", vec![ping_addr]),
+    ];
+    let (gateway, mut realm) = realm_in_lobby(catalog, (ping_addr, ping_fp));
+    let first = create_lobby_game(&mut realm, "Explicit", Some("us-east"));
+    assert!(realm.region_rtts.is_empty(), "explicit region must not wait for the probe");
+    let (tx, _replies) = std::sync::mpsc::channel();
+    let (_cmds, rx) = std::sync::mpsc::channel();
+    let returned = realm.game_ended(first.generation, None, &rx, &tx, &mut Vec::new()).expect("return");
+    assert!(matches!(returned, Reply::GameReturned(_)), "{returned:?}");
+    create_lobby_game(&mut realm, "ReCreate", None);
+    assert_eq!(sent_rtts(&gateway), [vec![], vec!["us-east".to_string()]]);
+    drop(realm);
+    ping_ep.close();
+}
+
+#[test]
+fn region_preference_wait_is_bounded_and_skipped_when_it_cannot_help() {
+    let (ping_ep, ping_addr, ping_fp) = ping_node();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let auto = || RegionPreference { preferred_region: None, allow_community: false };
+    let timed = |realm: &mut Realm, region| {
+        let started = std::time::Instant::now();
+        realm.send_create_game_preference_if_quic(region).expect("preference");
+        started.elapsed()
+    };
+
+    let two_silent = vec![official_bucket("aa-dead", vec![silent_addr]), official_bucket("bb-dead", vec![silent_addr])];
+    let (_gateway, mut realm) = realm_in_lobby(two_silent.clone(), (ping_addr, ping_fp));
+    let first = timed(&mut realm, auto());
+    assert!(first < Duration::from_millis(1500), "silent probes must stay bounded: {first:?}");
+    let settled = timed(&mut realm, auto());
+    assert!(settled < Duration::from_millis(200), "a finished pass must not be waited for again: {settled:?}");
+
+    let (_gateway, mut realm) = realm_in_lobby(two_silent, (ping_addr, ping_fp));
+    let explicit = timed(&mut realm, RegionPreference { preferred_region: Some("bb-dead".into()), allow_community: false });
+    assert!(explicit < Duration::from_millis(200), "explicit region waited: {explicit:?}");
+
+    let single = vec![official_bucket("aa-dead", vec![silent_addr]), official_bucket("no-probe", Vec::new())];
+    let (_gateway, mut realm) = realm_in_lobby(single, (ping_addr, ping_fp));
+    let elapsed = timed(&mut realm, auto());
+    assert!(elapsed < Duration::from_millis(200), "single probeable region waited: {elapsed:?}");
+    drop(realm);
+    ping_ep.close();
+}
+
+#[test]
+fn a_probe_pass_with_no_answers_keeps_the_previous_rtts() {
+    let (ping_ep, ping_addr, ping_fp) = ping_node();
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let catalog = vec![official_bucket("aa-dead", vec![silent_addr]), official_bucket("bb-dead", vec![silent_addr])];
+    let (_gateway, mut realm) = realm_in_lobby(catalog, (ping_addr, ping_fp));
+    realm.region_rtts.insert("bb-dead".into(), 7);
+    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        realm.idle_pump().expect("idle pump");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(realm.region_rtts.get("bb-dead"), Some(&7));
+    drop(realm);
+    ping_ep.close();
+}
