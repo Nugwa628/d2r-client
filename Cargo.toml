@@ -49,13 +49,13 @@ bnet-crypt-vm = { git = "https://github.com/5andr0/bnet-crypt-vm", rev = "96e7a2
 sha2 = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-pki-types = "1"
-d2r-assets = { git = "https://github.com/5andr0/d2r-engine", rev = "de471c526bd56c5e5ce1f0ff5ee0514dc673122c" }
-d2r-game = { git = "https://github.com/5andr0/d2r-engine", rev = "de471c526bd56c5e5ce1f0ff5ee0514dc673122c" }
-d2r-audio = { git = "https://github.com/5andr0/d2r-engine", rev = "de471c526bd56c5e5ce1f0ff5ee0514dc673122c", features = ["device"] }
-d2r-ui = { git = "https://github.com/5andr0/d2r-engine", rev = "de471c526bd56c5e5ce1f0ff5ee0514dc673122c", features = ["gpu"] }
+d2r-assets = { git = "https://github.com/Nugwa628/d2r-engine", rev = "922fdeac9614ca9a547b36cf2aab8aa471dbf3f6" }
+d2r-game = { git = "https://github.com/Nugwa628/d2r-engine", rev = "922fdeac9614ca9a547b36cf2aab8aa471dbf3f6" }
+d2r-audio = { git = "https://github.com/Nugwa628/d2r-engine", rev = "922fdeac9614ca9a547b36cf2aab8aa471dbf3f6", features = ["device"] }
+d2r-ui = { git = "https://github.com/Nugwa628/d2r-engine", rev = "922fdeac9614ca9a547b36cf2aab8aa471dbf3f6", features = ["gpu"] }
 # cinema: the Cinematics menu with VP8 movie playback and the Credits roll
-d2r-cinema = { git = "https://github.com/5andr0/d2r-engine", rev = "de471c526bd56c5e5ce1f0ff5ee0514dc673122c", features = ["gpu", "device"] }
-d2r-modules = { git = "https://github.com/5andr0/d2r-engine", rev = "de471c526bd56c5e5ce1f0ff5ee0514dc673122c" } # The client module root (Bestiary catalogue)
+d2r-cinema = { git = "https://github.com/Nugwa628/d2r-engine", rev = "922fdeac9614ca9a547b36cf2aab8aa471dbf3f6", features = ["gpu", "device"] }
+d2r-modules = { git = "https://github.com/Nugwa628/d2r-engine", rev = "922fdeac9614ca9a547b36cf2aab8aa471dbf3f6" } # The client module root (Bestiary catalogue)
 wgpu.workspace = true
 winit = "=0.30.13"
 pollster = "=0.4.0"
@@ -65,9 +65,9 @@ serde_json = "=1.0.154"
 # (serde_json only; the server direction stays in that tool).
 d2r-stage-scene = { path = "tools/d2r-stage-server/scene" }
 # monsters step 6: the engine world frame host (`WorldScene`, Windows), only with the feature `world`.
-d2r-render = { git = "https://github.com/5andr0/d2r-engine", rev = "de471c526bd56c5e5ce1f0ff5ee0514dc673122c", features = ["map-viewer"], optional = true }
+d2r-render = { git = "https://github.com/Nugwa628/d2r-engine", rev = "922fdeac9614ca9a547b36cf2aab8aa471dbf3f6", features = ["map-viewer"], optional = true }
 # client UI: the viewer's automap tables and reveal (`ui::automap`), world only (d2r-render already builds it).
-d2r-map = { git = "https://github.com/5andr0/d2r-engine", rev = "de471c526bd56c5e5ce1f0ff5ee0514dc673122c", optional = true }
+d2r-map = { git = "https://github.com/Nugwa628/d2r-engine", rev = "922fdeac9614ca9a547b36cf2aab8aa471dbf3f6", optional = true }
 # sorceress: PNG frames of the presented world for the unattended cast run (`cast_script`), world only.
 png = { version = "=0.18.1", optional = true }
 # cinema: the Bestiary render view (the d2r-es viewer's `bestiary_view`) on the world host's scene, world only.

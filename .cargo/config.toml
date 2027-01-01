@@ -13,7 +13,7 @@ rustdocflags = ["-C", "target-feature=+crt-static"]
 # d2/ layout: build the sibling d2r-engine checkout instead of the pinned git revision. Cargo.lock is
 # resolved this way, so this repository needs ../d2r-engine. One line per d2r-engine workspace crate.
 # (Kept here, not in d2/.cargo/config.toml: a [patch] there reaches every workspace below d2/.)
-[patch."https://github.com/5andr0/d2r-engine"]
+[patch."https://github.com/Nugwa628/d2r-engine"]
 d2r-assets = { path = "../d2r-engine/crates/d2r-assets" }
 d2r-animation = { path = "../d2r-engine/crates/d2r-animation" }
 d2r-motion = { path = "../d2r-engine/crates/d2r-motion" }
