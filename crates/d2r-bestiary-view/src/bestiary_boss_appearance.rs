@@ -120,7 +120,7 @@ impl Appearance {
             return Ok(None);
         };
         let pose = material_pose(actor, idle)?;
-        if !pose.meshes.iter().flat_map(|mesh| &mesh.groups).any(|group| group.maps.get("MaskTexture").is_some_and(|path| !path.is_empty())) {
+        if !pose.meshes.iter().flat_map(|mesh| mesh.groups.iter()).any(|group| group.maps.get("MaskTexture").is_some_and(|path| !path.is_empty())) {
             return Ok(None);
         }
         let encounter = Encounter::SourceVariant(selector);
@@ -234,7 +234,7 @@ impl Appearance {
         let mut masked_groups = Vec::new();
         let mut unmasked_groups = Vec::new();
         for (mesh_index, mesh) in pose.meshes.iter().enumerate() {
-            for group in &mesh.groups {
+            for group in mesh.groups.iter() {
                 let draw = (mesh_index, group.first_index);
                 if let Some(path) = group.maps.get("MaskTexture").filter(|path| !path.is_empty()) {
                     paths.insert(path);
@@ -275,7 +275,7 @@ fn swatches(
     let order: Vec<(u8, u8)> = choices().map(|selector| (selector, raw_faces(selector))).collect();
     let groups = swatch::group_choices(&order, rows, selector_fx)?;
     let mut pairs = BTreeSet::new();
-    for group in pose.meshes.iter().flat_map(|mesh| &mesh.groups) {
+    for group in pose.meshes.iter().flat_map(|mesh| mesh.groups.iter()) {
         let Some(mask) = group.maps.get("MaskTexture").filter(|path| !path.is_empty()) else { continue };
         let albedo = group.maps.get("AlbedoTexture").filter(|path| !path.is_empty())
             .ok_or_else(|| format!("masked material group with {mask} has no AlbedoTexture"))?;

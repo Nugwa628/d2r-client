@@ -2023,9 +2023,9 @@ impl Audio {
                                 m.stop(v);
                             }
                         }
-                        Emitter { e: e.clone(), deadline: None, voice: None, dist: f32::INFINITY, slot: None }
+                        Emitter { e: e.clone(), deadline: None, voice: None, dist: f32::INFINITY, slot: None, reject_px: None }
                     }
-                    None => Emitter { e: e.clone(), deadline: None, voice: None, dist: f32::INFINITY, slot: None },
+                    None => Emitter { e: e.clone(), deadline: None, voice: None, dist: f32::INFINITY, slot: None, reject_px: None },
                 };
                 next.insert(e.key.clone(), st);
             }
@@ -2078,8 +2078,16 @@ impl Audio {
             if s.voice.is_none() {
                 s.slot = None;
             }
-            // approval-fixes 1211: the source rejection, 3.5 x the class minimum without the maxaudibledistance cap.
-            let Some(reject_px) = self.emitter_row(&s.e.audio_id, &f).map(|r| d2r_audio::spatial::reject_distance(r.min)) else { continue };
+            let reject = match s.reject_px {
+                Some(r) => r,
+                None => *s.reject_px.insert(self.emitter_row(&s.e.audio_id, &f).map(|r| d2r_audio::spatial::reject_distance(r.min))),
+            };
+            let Some(reject_px) = reject else { continue };
+            if s.voice.is_none() && self.scope != VoiceScope::Cinematic && emitter_far(s.e.position, listener, reject_px) {
+                s.dist = f32::INFINITY;
+                s.deadline = None;
+                continue;
+            }
             let relative = if self.scope == VoiceScope::Cinematic {
                 cinematic::emitter_relative(s.e.position, listener)
             } else {
@@ -5030,7 +5038,6 @@ impl Audio {
         self.host_cast_missiles(level.is_some());
         self.host_unit_cues(level.is_some());
         self.place_update();
-        self.host_pump();
         self.scope = scope;
         self.area_play = false;
         if let Ok(mut m) = cost::lock(&self.mixer) {
@@ -6139,6 +6146,12 @@ struct Emitter {
     dist: f32,
     /// pool: the emitter pool slot of the voice.
     slot: Option<usize>,
+    /// Cached rejection distance; `Some(None)` means the row never sounds.
+    reject_px: Option<Option<f32>>,
+}
+
+fn emitter_far(emitter: [f32; 3], listener: [f32; 3], reject_px: f32) -> bool {
+    t::relative_plane_hd(emitter, listener).is_ok_and(|[x, y, z]| (x * x + y * y + z * z).sqrt() > reject_px)
 }
 
 /// Rank emitters by sounds.txt `Priority`, minimum falloff distance in pixels and
@@ -11475,6 +11488,42 @@ sorceress {sorc:?}");
             assert!(ui.audition.is_none());
             assert!(ui.skill_selection.is_none());
             assert!(ui.skills.is_empty());
+        }
+    }
+
+    #[test]
+    fn far_emitters_match_rejected_set() {
+        let f = t::Falloffs {
+            minimum: vec![100.0, 200.0, 400.0, 750.0],
+            rolloff: 1.0,
+            listener: [0.0, 280.0, 0.0],
+            max_audible_distance: 2500.0,
+            hd_emitter_fade_in_ticks: 50,
+            hd_emitter_fade_out_ticks: 13,
+        };
+        let listener = [10_000.0f32, 0.0, 10_200.0];
+        let mut places = Vec::new();
+        for x in -100..=100 {
+            for z in -100..=100 {
+                places.push([listener[0] + x as f32 * 3.5, 1.0, listener[2] + z as f32 * 3.5]);
+            }
+        }
+        places.push([f32::NAN, 0.0, 0.0]);
+        let full = |at: [f32; 3]| t::voice_matrix_hd(at, listener, &f, 0, 0, 2).ok().map_or(f32::INFINITY, |(_, [x, y, z], _)| (x * x + y * y + z * z).sqrt());
+        for min in &f.minimum {
+            let reject = d2r_audio::spatial::reject_distance(*min);
+            let (mut far, mut near) = (0, 0);
+            for at in &places {
+                let rejected = full(*at) > reject;
+                if emitter_far(*at, listener, reject) {
+                    assert!(rejected, "{at:?} at {reject}: culled although audible");
+                    far += 1;
+                } else {
+                    assert!(!rejected || full(*at).is_infinite(), "{at:?} at {reject}: far but not culled");
+                    near += 1;
+                }
+            }
+            assert!(far > 0 && near > 0, "both kinds at {reject}: {far} far, {near} near");
         }
     }
 }

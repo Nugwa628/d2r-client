@@ -3551,7 +3551,8 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _: Wake) {
+        if crate::gpu_loss::ending(event_loop) { return; }
         #[cfg(d2r_world_host)]
         if let Some(mut host) = self.embedded.take() {
             host.wake(self);
@@ -3560,6 +3561,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if crate::gpu_loss::ending(event_loop) { return; }
         #[cfg(d2r_world_host)]
         if self.poll_witness_close(event_loop) || self.poll_gateway_stage(event_loop) { return; }
         self.pump();
@@ -3617,6 +3619,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if crate::gpu_loss::ending(event_loop) { return; }
         #[cfg(d2r_world_host)]
         if let Some(mut host) = self.embedded.take() {
             if !host.owns(id) {

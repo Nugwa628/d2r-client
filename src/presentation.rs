@@ -1680,6 +1680,23 @@ impl Shared {
     }
 }
 
+static SESSION: Mutex<std::sync::Weak<Shared>> = Mutex::new(std::sync::Weak::new());
+
+pub fn leave_game(limit: std::time::Duration) -> Option<bool> {
+    let shared = lock(&SESSION).upgrade().filter(|s| !s.ended())?;
+    Some(leave_shared(&shared, limit))
+}
+
+fn leave_shared(shared: &Shared, limit: std::time::Duration) -> bool {
+    // Avoids locking the window proxy, which the window thread may still hold.
+    shared.closed.store(true, Ordering::Release);
+    let end = std::time::Instant::now() + limit;
+    while !shared.ended() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    shared.ended()
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1902,6 +1919,7 @@ fn channel_with_ground_input(connected: bool) -> (Publisher, Presenter, Actions)
         ended: AtomicBool::new(false),
         end_reason: Mutex::new(None),
     });
+    *lock(&SESSION) = Arc::downgrade(&shared);
     let (tx, rx) = mpsc::channel();
     (Publisher { link: Arc::new(Link { shared: shared.clone() }) }, Presenter { shared, actions: ActionSender(tx) }, Actions { rx, ground })
 }
@@ -2389,6 +2407,21 @@ mod tests {
         };
         let combined: Vec<(u16, i64)> = gemword.socket_tooltip_stats().unwrap().stats.iter().map(|s| (s.id, s.value)).collect();
         assert_eq!(combined, [(24, 2), (24, 2), (24, 9)]);
+    }
+
+    #[test]
+    fn leaving_from_another_thread_waits_for_network_loop_bounded() {
+        let (publisher, presenter, _actions) = channel();
+        let shared = presenter.shared.clone();
+        assert!(!leave_shared(&shared, std::time::Duration::from_millis(20)));
+        let network = std::thread::spawn(move || {
+            let _end = publisher.end_first();
+            while !publisher.is_closed() {
+                std::thread::yield_now();
+            }
+        });
+        assert!(leave_shared(&shared, std::time::Duration::from_secs(20)));
+        network.join().unwrap();
     }
 
     #[test]

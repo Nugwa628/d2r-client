@@ -118,6 +118,7 @@ pub mod skill_ui_live; // Skill point and weapon swap verbs of the headless live
 pub mod save_path;
 #[cfg(windows)]
 pub mod stablepath; // The client runs through one junction path (driver pipeline cache)
+pub mod gpu_loss;
 pub mod skill_ui_bonus; // Presentation-only skill levels at join (skill stats of the confirmed items)
 /// The presentation snapshot, its tables and panels; presentation.rs declares the library part of the window.
 pub mod presentation;

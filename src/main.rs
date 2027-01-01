@@ -73,10 +73,14 @@ use d2_gs::d2gs::{Command, GameLogon, Position, SkillHand, WorldEvent};
 mod switch_env;
 
 fn main() {
+    if gpu_loss::notice_run() {
+        return;
+    }
     // SAFETY: this is the first operation, before any worker, option export or relaunch.
     unsafe { switch_env::initialize() };
     let _output = diag::async_output::AtExit; // Also when the main thread unwinds
     let result = run();
+    gpu_loss::hold();
     // The render hosts have returned. Reap persistent workers before prompting or exiting.
     #[cfg(feature = "world")]
     d2r_render::pretrans::shutdown();
@@ -629,6 +633,13 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     unsafe {
         d2r_render::world_host::client::WorldScene::process_caches()
     };
+    #[cfg(d2r_world_host)]
+    {
+        gpu_loss::watch();
+        if let Some(line) = d2r_render::dred::arm(&d2r_render::dred::default_dir()) {
+            println!("{line}");
+        }
+    }
     // The class-independent item effects (Fallen torch flame) run from the engine in this hostless
     // world scene (no ES dependency). D2R_CLIENT_ITEM_FX=0 keeps the torch model without its flame.
     #[cfg(feature = "world")]

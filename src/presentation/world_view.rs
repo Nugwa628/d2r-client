@@ -158,6 +158,29 @@ pub struct FrameBounds {
     pub overhead_points: Vec<(usize, [f32; 2])>,
 }
 
+// Refines conservative GPU-posed object boxes to exact CPU-posed screen rects when cursor/selection needs them.
+pub fn exact_objects(
+    objects: &mut Vec<(u64, [f32; 4])>,
+    offered: impl Fn(u64) -> bool,
+    classic: impl Fn(u64) -> bool,
+    cursors: &[[f32; 2]],
+    all: bool,
+    exact: impl Fn(u64) -> Option<Option<[f32; 4]>>,
+) {
+    objects.retain_mut(|(key, r)| {
+        let near = || cursors.iter().any(|c| Rect::new(r[0], r[1], r[2], r[3]).contains(*c));
+        if !offered(*key) || !(all || classic(*key) || near()) {
+            return true;
+        }
+        match exact(*key) {
+            Some(Some(own)) => *r = own,
+            Some(None) => return false,
+            None => {}
+        }
+        true
+    });
+}
+
 /// The client instance key of an engine supplier key (`server_key`). `None` for a key no server unit gives
 /// (the external bit or above, or a spawn of 2^30 and above).
 pub fn actor_of_supplier(key: u64) -> Option<ActorKey> {
@@ -250,6 +273,28 @@ mod tests {
     use d2_gs::d2gs::Position;
 
     const KEY: ActorKey = ActorKey { id: ServerUnitId(0x1122_3344), spawn: 7 };
+
+    #[test]
+    fn only_potentially_visible_box_is_refined() {
+        let (large, own) = ([100., 100., 200., 200.], [150., 150., 50., 50.]);
+        let asked = std::cell::RefCell::new(vec![]);
+        let run = |cursor: [f32; 2], classic: u64, all: bool, answer: Option<Option<[f32; 4]>>| {
+            asked.borrow_mut().clear();
+            let mut objects = vec![(1, large), (2, large), (3, [900., 0., 10., 10.])];
+            exact_objects(&mut objects, |k| k != 2, |k| k == classic, &[cursor], all, |k| {
+                asked.borrow_mut().push(k);
+                answer
+            });
+            (objects, asked.borrow().clone())
+        };
+        let same = vec![(1, large), (2, large), (3, [900., 0., 10., 10.])];
+        assert_eq!(run([5., 5.], 0, false, Some(Some(own))), (same.clone(), vec![]), "pointer elsewhere");
+        assert_eq!(run([110., 110.], 0, false, Some(Some(own))), (vec![(1, own), same[1], same[2]], vec![1]));
+        assert_eq!(run([110., 110.], 0, false, None), (same.clone(), vec![1]), "already exact");
+        assert_eq!(run([110., 110.], 0, false, Some(None)), (same[1..].to_vec(), vec![1]), "off-screen");
+        assert_eq!(run([5., 5.], 3, false, None).1, vec![3]);
+        assert_eq!(run([5., 5.], 0, true, None).1, vec![1, 3]);
+    }
 
     #[test]
     fn supplier_keys_round_trip_and_refuse_foreign_ranges() {

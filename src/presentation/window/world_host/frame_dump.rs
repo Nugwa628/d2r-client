@@ -56,6 +56,11 @@ pub(in crate::presentation::window) fn dump_pending() -> bool {
     DUMPS.with_borrow(|d| d.pending.is_some())
 }
 
+/// True when a frame dump is queued for this frame and direct-to-swapchain final pass must be bypassed.
+pub(super) fn due() -> bool {
+    DUMPS.with_borrow(|d| !d.want.is_empty())
+}
+
 /// True when a non-`-ui` world frame dump is queued for the current frame.
 pub(super) fn wants_world_dump() -> bool {
     DUMPS.with_borrow(|d| {

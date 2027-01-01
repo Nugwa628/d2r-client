@@ -75,7 +75,7 @@ impl Audio {
             }
         };
         self.cinematic.emitters = scene.emitters.iter().cloned().map(|e| {
-            (e.key.clone(), Emitter { e, deadline: None, voice: None, dist: f32::INFINITY, slot: None })
+            (e.key.clone(), Emitter { e, deadline: None, voice: None, dist: f32::INFINITY, slot: None, reject_px: None })
         }).collect();
         println!(
             "906 cinematic audio enter Act {act} frame {} sample {sample}: {} soundenviron.txt line {}, listener {:?}, bed {}, event {} ({} counter units), {} placed emitters",

@@ -5588,6 +5588,16 @@ impl App {
         let walk_plane = |pixel, hero| g.walk_plane_target(pixel, [w, h], hero);
         #[cfg(not(feature = "world"))]
         let walk_plane = |_, _| None;
+        #[cfg(feature = "world")]
+        let mut world_bounds = world_bounds;
+        #[cfg(feature = "world")]
+        if let Some((bounds, pointer)) = world_bounds.as_mut().zip(ui.snapshot.world_pointer.as_deref()) {
+            let at: Vec<[f32; 2]> = std::iter::once(ui.cursor)
+                .chain(ui.mouse_presses.iter().map(|p| p.cursor))
+                .map(|c| super::world_view::frame_cursor(c, [s.width, s.height], [w, h]))
+                .collect();
+            g.exact_objects(bounds, pointer, &at);
+        }
         // Renderer's terrain ray and posed unit hit test use the same projection as the presented world.
         #[cfg(feature = "world")]
         let terrain_at = |pixel| g.ground_cast_target(pixel, [w, h]);
@@ -15533,6 +15543,7 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _: Wake) {
+        if crate::gpu_loss::ending(event_loop) { return; }
         if self.shared.ended() {
             event_loop.exit();
             return;
@@ -15541,11 +15552,13 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if crate::gpu_loss::ending(event_loop) { return; }
         let flow = self.presentation_deadline(event_loop).map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
         event_loop.set_control_flow(flow);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if crate::gpu_loss::ending(event_loop) { return; }
         #[cfg(feature = "world")]
         if self.gfx.as_ref().is_none_or(|g| g.window.id() != _id) && let Some(ui) = &mut self.ui {
             ui.fury_display = None;

@@ -3531,7 +3531,7 @@ impl BestiaryView {
             let unmasked_first = appearance.filter(|variant| !variant.unmasked_groups.is_empty()).map(|_| first.clone());
             let mut pose = l.set.pose(clip, t).map_err(|x| format!("pose: {x:?}"))?;
             if !emissive_on {
-                for group in pose.meshes.iter_mut().flat_map(|mesh| &mut mesh.groups) {
+                for group in pose.meshes.iter_mut().flat_map(|mesh| std::sync::Arc::make_mut(&mut mesh.groups)) {
                     group.block[3] = 0;
                 }
             }

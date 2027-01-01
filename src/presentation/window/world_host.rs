@@ -2830,6 +2830,31 @@ impl Gfx {
         Some(Position { x, y })
     }
 
+    pub(super) fn exact_objects(
+        &self,
+        bounds: &mut FrameBounds,
+        pointer: &crate::world_pointer::PointerSnapshot,
+        cursors: &[[f32; 2]],
+    ) {
+        let WorldSlot::Open(world) = &self.world else { return };
+        if world.legacy_active {
+            return;
+        }
+        let to = [self.config.width, self.config.height];
+        let one = |key| move |k: crate::stash_pick::ObjectKey| k.supplier_key() == Some(key);
+        super::super::world_view::exact_objects(
+            &mut bounds.objects,
+            |key| pointer.objects.iter().any(|o| one(key)(o.key)),
+            |key| pointer.classic_select.iter().any(|c| one(key)(c.key)),
+            cursors,
+            super::hand::active(),
+            |key| {
+                let own = world.host.exact_object_box(key)?;
+                Some(own.map(|r| map_scene_rect_to_swap(r, world.extent, to)))
+            },
+        );
+    }
+
     pub(super) fn external_cursor_hits(&self, pixel: [f32; 2], extent: [u32; 2]) -> Option<Vec<crate::monster_view::ActorKey>> {
         let WorldSlot::Open(world) = &self.world else { return None };
         if world.legacy_active {
@@ -3594,6 +3619,7 @@ impl Gfx {
         });
         let mut travel = None;
         let world_frame_span = d2r_assets::hitch::span("engine world frame");
+        let direct = (!frame_dump::due()).then(d2r_render::final_direct::allow);
         let result = world.host.frame_with_warcry_recipients(&mut |device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture| {
             // Deferred acquire: acquire the swapchain texture only after world CPU prep and scene recording
             // have finished, right before copying/blitting the finished scene into the swap image.
@@ -3603,6 +3629,7 @@ impl Gfx {
                     aspect_blitter.release_cached();
                     frame_presentation.present(device, queue, encoder, texture, swap)
                 } else {
+                    d2r_render::final_direct::settle(encoder);
                     aspect_blitter.present(device, queue, encoder, texture, swap)
                 };
                 if let Some(route) = route {
@@ -3614,6 +3641,7 @@ impl Gfx {
             }
             frame_dump::record(device, encoder, texture); // Cast script frames
         }, overlays_active.then_some(&mut update), warcry, overlays_active.then_some(&mut travel));
+        drop(direct);
         drop(world_frame_span);
         if !world.host.end_open() {
             frame_dump::finish();

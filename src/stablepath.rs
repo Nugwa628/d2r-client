@@ -22,7 +22,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-const CHILD: &str = "D2R_STABLE_CHILD";
+pub(crate) const CHILD: &str = "D2R_STABLE_CHILD";
 const ORIGINAL: &str = "D2R_STABLE_ORIGINAL_EXE";
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -244,6 +244,10 @@ pub fn enter() {
         .env(CHILD, "1")
         .env(ORIGINAL, original);
     match run_bound(command) {
+        Ok(code) if crate::gpu_loss::notice(code).is_some() => {
+            crate::gpu_loss::show(code);
+            std::process::exit(1)
+        }
         Ok(code) => std::process::exit(code),
         Err(e) => eprintln!("d2r-client stablepath: running in place ({} did not start: {e})", program.display()),
     }
