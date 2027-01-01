@@ -1241,9 +1241,9 @@ fn weapon_card_level_dx12() {
         let cursor = point_rect(ui, Point::Bag(id)).unwrap().center();
         ui.cursor_moved(cursor.map(f64::from));
         for (level, maximum) in [Some(80), Some(41), None].into_iter().zip(maxima) {
-            snapshot.hud.attributes.remove(&model::stat::LEVEL);
+            snapshot.hud.attributes.remove(&u16::from(model::stat::LEVEL));
             if let Some(n) = level {
-                snapshot.hud.attributes.insert(model::stat::LEVEL, n);
+                snapshot.hud.attributes.insert(u16::from(model::stat::LEVEL), n);
             }
             publisher.publish(snapshot.clone());
             app.ui.as_mut().unwrap().accept_snapshot(app.shared.take_latest().unwrap());

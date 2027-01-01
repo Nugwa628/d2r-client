@@ -1668,6 +1668,7 @@ impl Frontend {
                 ui.st.open_dropdown = None;
             }
             let play = self.play_character(name).map(|(_, max)| max);
+            let eligible = self.play_zone_mask(name);
             match play {
                 Some(max) if !escape || region_dropdown_open => {
                     let dropdown_open_before = show_regions && ui.st.open_dropdown == Some(play_region_id);
@@ -1681,8 +1682,8 @@ impl Frontend {
                     if show_regions {
                         self.sync_region_change_from_dropdown(false, prev_play_region);
                     }
-                    if let Some(eligible) = self.play_zone_mask(name) {
-                        terror_choice::draw(ui, l, eligible, &mut self.terror_zones);
+                    if let Some(eligible) = eligible {
+                        terror_choice::draw(ui, l, eligible, &mut self.terror_zones, show_regions);
                     }
                     let dropdown_open_after = show_regions && ui.st.open_dropdown == Some(play_region_id);
                     let chosen = clicked.or_else(|| {

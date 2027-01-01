@@ -410,8 +410,9 @@ fn opening_stage_revokes_even_an_identical_zone_receipt_or_lost_channel() {
         if replace {
             assert!(f.private_play.is_none() && f.outbox.is_empty());
         } else {
+            // realm_choice keeps atomic PlayPrivateZones while forcing Terror Zones off.
             assert!(matches!(f.outbox.as_slice(),
-                [Cmd::PlayPrivateZones { difficulty: 1, terror_zones: true, .. }]));
+                [Cmd::PlayPrivateZones { difficulty: 1, terror_zones: false, .. }]));
         }
     }
 
@@ -809,7 +810,8 @@ fn opening_stage_rechecks_roster_and_zone_boundaries() {
         }]));
         let mut f = waiting(f);
         adopted(&mut f);
-        assert!(matches!(f.outbox.as_slice(), [Cmd::HostTcpip { difficulty: 1, terror_zones, .. }] if *terror_zones == preference));
+        // creator_terror_zones forces Terror Zones off.
+        assert!(matches!(f.outbox.as_slice(), [Cmd::HostTcpip { difficulty: 1, terror_zones: false, .. }]));
     }
 }
 

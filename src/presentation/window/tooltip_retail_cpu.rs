@@ -403,7 +403,7 @@ fn weapon_card_level_follows_hireling_equipment_membership() {
     let scaled = equipped(sword(41, &[(218, 20)]));
     let plain = equipped(sword(42, &[]));
     let mut snapshot = scene(vec![]);
-    snapshot.hud.attributes.insert(model::stat::LEVEL, 80);
+    snapshot.hud.attributes.insert(u16::from(model::stat::LEVEL), 80);
     snapshot.hireling = Some(Arc::new(crate::presentation::HirelingView {
         unit: 100,
         monster_class: Some(561),
@@ -447,7 +447,7 @@ fn weapon_card_level_follows_hireling_equipment_membership() {
 
     // Move the same id to the bag. The replacement needs no level.
     let mut bag = scene(vec![(sword(41, &[(218, 20)]), At::Bag(2, 0))]);
-    bag.hud.attributes.insert(model::stat::LEVEL, 80);
+    bag.hud.attributes.insert(u16::from(model::stat::LEVEL), 80);
     bag.hireling = snapshot.hireling;
     Arc::make_mut(bag.hireling.as_mut().unwrap()).equipment = vec![plain];
     publisher.publish(bag);

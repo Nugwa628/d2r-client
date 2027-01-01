@@ -4078,8 +4078,9 @@ mod tests {
     fn surface_recovery_preserves_settled_native_and_packet_sizes() {
         let start = std::time::Instant::now();
         let ms = |n| start + std::time::Duration::from_millis(n);
-        let open = [1680, 945];
-        for (native, packet) in [([3840, 2160], Some([3840, 2160])), ([1692, 952], None)] {
+        // Runtime extents clamp to 19:9 without quantization: 2560x945 clamps to 1995x945 (same packet, new native).
+        let open = [1995, 945];
+        for (native, packet) in [([3840, 2160], Some([3840, 2160])), ([2560, 945], None)] {
             let mut seen = Some((start, native));
             let (mut window, mut want) = (None, None);
             for at in [499, 500] {

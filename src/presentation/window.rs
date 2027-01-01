@@ -18744,6 +18744,13 @@ fn hover_facts<'a>(item: &'a super::ItemView, tables: &Tables, difficulty: Optio
     hover_facts_inner(item, tables, difficulty, item_stat_lines::StatViewer::default(), false)
 }
 
+#[cfg(test)]
+fn hover_facts_with_level<'a>(
+    item: &'a super::ItemView, tables: &Tables, difficulty: Option<usize>, level: Option<u32>,
+) -> ItemFacts<'a> {
+    hover_facts_inner(item, tables, difficulty, item_stat_lines::StatViewer { level, ..Default::default() }, false)
+}
+
 fn hover_facts_with_viewer<'a>(
     item: &'a super::ItemView, tables: &Tables, difficulty: Option<usize>, viewer: item_stat_lines::StatViewer<'_>,
 ) -> ItemFacts<'a> {
