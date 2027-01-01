@@ -151,9 +151,9 @@ pub(crate) fn greeting_set(class: u16) -> Option<GreetingSet> {
         0x9b | 0xaf => set!(@nogreet 23, "warriv"),
         0x200 => set!(@nogreet 24, "anya"),
         0x203 => set!(@nogreet 25, "qualkehk"),
-        0x202 => set!(@nogreet 26, "malah"),
-        0x201 => set!(@nogreet 27, "larzuk"),
-        0x1ff => set!(@nogreet 28, "nihlathak"),
+        0x201 => set!(@nogreet 26, "malah"),
+        0x1ff => set!(@nogreet 27, "larzuk"),
+        0x202 => set!(@nogreet 28, "nihlathak"),
         _ => return None,
     })
 }
@@ -490,6 +490,42 @@ mod tests {
             assert_eq!(Greeting { class, mode: 2 }.sound_row(), Some(ret), "class {class} mode 2");
             assert_eq!(click_greeting_row(class), Some(normal), "click class {class}");
         }
+    }
+
+    #[test]
+    fn act_five_click_and_dialogue_keep_the_assigned_speaker() {
+        for (class, entry, speaker) in [
+            (511, 27, "larzuk"), (512, 24, "anya"), (513, 26, "malah"),
+            (514, 28, "nihlathak"), (515, 25, "qualkehk"),
+        ] {
+            let set = greeting_set(class).unwrap();
+            assert_eq!(set.entry, entry, "class {class}");
+            let choose = |mode, cycle, inactive| select_greeting(
+                class, mode, cycle, None, |_| true, |n| if n == 2 && inactive { 0 } else { 1 },
+            ).unwrap();
+            for mode in [0, 1] {
+                for (cycle, time) in [(1, 1), (2, 2), (3, 2), (4, 3)] {
+                    assert_eq!(choose(mode, cycle, false), format!("{speaker}_greeting_time_{time}"));
+                }
+            }
+            assert_eq!(choose(0, 1, true), format!("{speaker}_greeting_inactive_1"));
+            assert_eq!(choose(2, 1, false), format!("{speaker}_greeting_return"));
+        }
+    }
+
+    /// Every NPC's click greetings and return greeting are the same person's.
+    #[test]
+    fn click_greetings_are_the_npcs_own_voice() {
+        let voice = |row: &str| row.split("_greeting").next().unwrap().to_owned();
+        for class in GREETING_CLASSES {
+            let set = greeting_set(class).unwrap();
+            let own = voice(greeting_sound_for_class(class, 2).unwrap());
+            for row in set.greeting.into_iter().chain(set.inactive).chain(set.time.into_iter().flatten()) {
+                assert_eq!(voice(row), own, "class {class}: {row}");
+            }
+        }
+        let time = |class| greeting_set(class).unwrap().time.unwrap()[1];
+        assert_eq!([511, 513, 514].map(time), ["larzuk_greeting_time_2", "malah_greeting_time_2", "nihlathak_greeting_time_2"]);
     }
 
     #[test]

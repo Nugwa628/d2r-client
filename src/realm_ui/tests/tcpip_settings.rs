@@ -148,3 +148,39 @@ fn invalid_edits_keep_the_last_choice_and_invalid_document_values_use_defaults()
         }
     );
 }
+
+#[test]
+fn opening_stage_host_rechecks_live_settings_before_send() {
+    for case in ["unchanged", "public", "port", "unreadable"] {
+        let dir = ConfigDir::new();
+        let settings = dir.load();
+        let mut f = Frontend::tcpip_from_settings(&settings);
+        f.reply(Reply::Characters(vec![(row("Hero").0, 1)]));
+        f.stage_entry(true, true);
+        f.on_select(SelectEvent::Play(0));
+        f.resolve_play_difficulty(Some(1));
+        assert!(f.stage_choice.is_some());
+        f.stage_entry(false, false);
+        f.choice_frame_ready = true;
+        match case {
+            "public" => assert!(settings.write().unwrap().set(PUBLIC_ID, json!(true))),
+            "port" => assert!(settings.write().unwrap().set(PORT_ID, json!(4100))),
+            "unreadable" => {
+                let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = settings.write().unwrap();
+                    panic!("simulated settings writer failure");
+                }));
+                assert!(poisoned.is_err() && settings.read().is_err());
+            }
+            _ => {}
+        }
+        f.sync_tcpip(&settings);
+        f.flush_stage_choice();
+        assert!(f.stage_choice.is_none());
+        if case == "unchanged" {
+            assert!(matches!(f.outbox.as_slice(), [Cmd::HostTcpip { public: false, port: 4000, difficulty: 1, .. }]));
+        } else {
+            assert!(f.outbox.is_empty() && f.private_play.is_none(), "{case}");
+        }
+    }
+}

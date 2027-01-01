@@ -23,8 +23,6 @@ pub enum QuestVoice {
 }
 
 static PENDING: Mutex<Option<QuestVoice>> = Mutex::new(None);
-/// The replay voice now playing (one ItemSounds per client).
-static VOICE: Mutex<Option<(String, u64)>> = Mutex::new(None);
 
 /// Ask the network thread to start or stop the replay voice (the latest request wins).
 pub fn request(cmd: QuestVoice) {
@@ -40,7 +38,12 @@ fn take() -> Option<QuestVoice> {
 impl ItemSounds {
     /// Called on every network pass; plays the latest replay request.
     pub fn quest_voice(&mut self) {
-        let Some(cmd) = take() else { return };
+        if let Some(cmd) = take() {
+            self.handle_quest_voice(cmd);
+        }
+    }
+
+    pub(super) fn handle_quest_voice(&mut self, cmd: QuestVoice) {
         self.quest_voice_stop();
         if let QuestVoice::Start { key, stem } = cmd {
             if !super::npc_talk::npc_speech_audio() {
@@ -76,16 +79,14 @@ impl ItemSounds {
             Some(v) => {
                 let status = if admitted { "started" } else { "deferred" };
                 eprintln!("d2r-client quest dialogue: {key} voice {row} {status}");
-                if let Ok(mut g) = VOICE.lock() {
-                    *g = Some((key.to_owned(), v));
-                }
+                self.quest_replay = Some((key.to_owned(), v));
             }
             None => self.say(format!("quest dialogue {key}: {row} did not start: no voice")),
         }
     }
 
     pub(crate) fn quest_voice_stop(&mut self) {
-        let Some((key, voice)) = VOICE.lock().ok().and_then(|mut g| g.take()) else { return };
+        let Some((key, voice)) = self.quest_replay.take() else { return };
         let Some(mixer) = self.mixer.clone() else { return };
         let Ok(mut m) = mixer.lock() else { return };
         if m.playing(voice) {
@@ -97,6 +98,6 @@ impl ItemSounds {
 
 /// Whether the replay voice of `key` still plays (the live driver's check).
 pub fn playing(sounds: &ItemSounds, key: &str) -> bool {
-    let Some((k, voice)) = VOICE.lock().ok().and_then(|g| g.clone()) else { return false };
-    k == key && sounds.mixer.as_ref().and_then(|m| m.lock().ok()).is_some_and(|m| m.playing(voice))
+    let Some((k, voice)) = sounds.quest_replay.as_ref() else { return false };
+    k == key && sounds.mixer.as_ref().and_then(|m| m.lock().ok()).is_some_and(|m| m.playing(*voice))
 }

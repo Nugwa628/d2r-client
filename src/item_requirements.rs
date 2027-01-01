@@ -793,7 +793,7 @@ impl Lines {
 
     /// Sets the tooltip's requirement fields (`None` for every line not shown).
     fn fill(&self, facts: &mut ItemFacts<'_>) {
-        facts.required_level = self.level.shown();
+        facts.required_level = self.level.shown().filter(|r| r.value > 1);
         facts.required_strength = self.strength.shown();
         facts.required_dexterity = self.dexterity.shown();
         facts.class_only = match self.class {
@@ -2482,6 +2482,16 @@ mod tests {
         let mut other = ItemFacts::default();
         view.fill(ID + 1, &mut other);
         assert_eq!(other.required_level, None, "no entry: nothing set");
+    }
+
+    #[test]
+    fn a_required_level_of_one_has_no_line() {
+        let level = |value| {
+            let mut facts = ItemFacts::default();
+            Lines { level: shown(value, Some(true)), ..Lines::unknown(Unknown::NoCode) }.fill(&mut facts);
+            facts.required_level.map(|r| r.value)
+        };
+        assert_eq!([1, 2].map(level), [None, Some(2)]);
     }
 
     #[test]

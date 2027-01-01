@@ -142,6 +142,7 @@ fn installed_retail_bodies_hints_ring_sprite_and_cycle() {
     let rules = ItemRules::load(w.files);
     let worlds = worlds();
     let (mut bodies, mut hints) = (0, 0);
+    let (mut boundary_rows, mut boundary_hints) = (0, 0);
     for case in cases().into_iter().filter(|c| !c.rows.is_empty()) {
         let (mut app, _publisher, actions) = open_inventory(publish(w, &worlds[case.world], &rules));
         let ui = app.ui.as_mut().unwrap();
@@ -177,8 +178,13 @@ fn installed_retail_bodies_hints_ring_sprite_and_cycle() {
                 })
                 .collect();
             assert_eq!(card.hints.iter().map(|s| visible(s)).collect::<Vec<_>>(), expected, "{} card {i}", case.name);
-            bodies += rows.len();
-            hints += keys.len();
+            if matches!(case.point, Point::Bag(201 | 202)) {
+                boundary_rows += rows.len();
+                boundary_hints += keys.len();
+            } else {
+                bodies += rows.len();
+                hints += keys.len();
+            }
         }
         if let Point::Bag(24) = case.point {
             assert_eq!(ui.panel.hovered_item(), Some(24));
@@ -193,6 +199,7 @@ fn installed_retail_bodies_hints_ring_sprite_and_cycle() {
         }
     }
     assert_eq!((bodies, hints), (156, 35), "numbered cases 07 through 16");
+    assert_eq!((boundary_rows, boundary_hints), (20, 4), "level requirement cases 18 and 19");
 }
 
 #[test]
@@ -381,4 +388,75 @@ fn installed_item_level_stash_equipped_and_belt() {
         let cursor = point_rect(app.ui.as_mut().unwrap(), point).unwrap().center();
         check_panel_level(&mut app, cursor, title, index, level);
     }
+}
+
+#[test]
+fn weapon_card_level_follows_hireling_equipment_membership() {
+    let w = Witness::get();
+    let rules = ItemRules::load(w.files);
+    let scene = |items| publish(w, &World { items, strength: 200, stash: false }, &rules);
+    let sword = |id, stats: &'static [(u16, i64)]| Spec { durability: (50, 50), stats, ..spec(id, b"7gd ") };
+    let equipped = |spec| {
+        let view = scene(vec![(spec, At::Equip(RIGHT_ARM))]);
+        view.inventory.unwrap().items[0].clone()
+    };
+    let scaled = equipped(sword(41, &[(218, 20)]));
+    let plain = equipped(sword(42, &[]));
+    let mut snapshot = scene(vec![]);
+    snapshot.hud.attributes.insert(model::stat::LEVEL, 80);
+    snapshot.hireling = Some(Arc::new(crate::presentation::HirelingView {
+        unit: 100,
+        monster_class: Some(561),
+        life_percent: Some(100),
+        level: Some(41),
+        equipment: vec![scaled],
+        ..Default::default()
+    }));
+    let (mut app, publisher, _actions) = open_inventory(snapshot.clone());
+    app.ui.as_mut().unwrap().toggle_hireling();
+    let _ = frame(&mut app);
+    let ui = app.ui.as_mut().unwrap();
+    let hireling = &ui.hireling;
+    let mut cursor = None;
+    let _ = ui.overlay.custom(&d2r_ui::ui::Input::default(), WIDTH, HEIGHT, |u| {
+        cursor = hireling.slot_centres(u).into_iter().find(|c| c.0 == RIGHT_ARM).map(|c| c.1);
+    });
+    ui.cursor_moved(cursor.unwrap().map(f64::from));
+
+    let check = |app: &mut App, expected: &[&str]| {
+        let _ = frame(app);
+        let _ = frame(app);
+        let [card] = app.ui.as_ref().unwrap().quick.drawn.as_slice() else { panic!("expected one sword card") };
+        let mut damage: Vec<_> = card.body.iter().map(|s| visible(s))
+            .filter(|s| s.starts_with("One-Hand Damage:") || s.starts_with("Two-Hand Damage:")).collect();
+        damage.sort_unstable();
+        assert_eq!(damage, expected, "{:?}", card.body);
+    };
+    // Keep the pointer over the same slot while the published level changes.
+    for (level, expected) in [
+        (Some(41), &["One-Hand Damage: 25 to 167", "Two-Hand Damage: 58 to 217"][..]),
+        (Some(60), &["One-Hand Damage: 25 to 215", "Two-Hand Damage: 58 to 265"][..]),
+        (None, &[][..]),
+    ] {
+        Arc::make_mut(snapshot.hireling.as_mut().unwrap()).level = level;
+        publisher.publish(snapshot.clone());
+        app.ui.as_mut().unwrap().accept_snapshot(app.shared.take_latest().unwrap());
+        check(&mut app, expected);
+        assert_eq!(app.ui.as_ref().unwrap().hireling.hovered_item(), Some(41));
+    }
+
+    // Move the same id to the bag. The replacement needs no level.
+    let mut bag = scene(vec![(sword(41, &[(218, 20)]), At::Bag(2, 0))]);
+    bag.hud.attributes.insert(model::stat::LEVEL, 80);
+    bag.hireling = snapshot.hireling;
+    Arc::make_mut(bag.hireling.as_mut().unwrap()).equipment = vec![plain];
+    publisher.publish(bag);
+    app.ui.as_mut().unwrap().accept_snapshot(app.shared.take_latest().unwrap());
+    check(&mut app, &["One-Hand Damage: 25 to 65", "Two-Hand Damage: 58 to 115"]);
+    let ui = app.ui.as_mut().unwrap();
+    assert_eq!(ui.hireling.hovered_item(), Some(42));
+    let cursor = point_rect(ui, Point::Bag(41)).unwrap().center();
+    ui.cursor_moved(cursor.map(f64::from));
+    check(&mut app, &["One-Hand Damage: 25 to 265", "Two-Hand Damage: 58 to 315"]);
+    assert_eq!(app.ui.as_ref().unwrap().panel.hovered_item(), Some(41));
 }

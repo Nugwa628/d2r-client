@@ -606,6 +606,36 @@ fn other_players_casts_stop_the_unit_and_hold_the_cast_pose() {
 
 #[cfg(feature = "world")]
 #[test]
+fn mirrored_peer_can_publish_before_its_monster_point() {
+    use d2r_render::world_frame::OtherPlayerPose;
+    let mut t = OthersTracker::default();
+    let observe = |t: &mut OthersTracker, event, ms| t.observe(&event, Some(8), false, &|_| None, ms);
+    observe(&mut t, WorldEvent::PlayerAssigned {
+        id: 9, name: b"Peer".to_vec(), class: 7, position: at(12, 36),
+    }, 0);
+    observe(&mut t, WorldEvent::Cast(CastPacket::OnUnit {
+        queued: false, unit_type: 0, unit_id: 9, skill: 392, level: 15,
+        target_type: 1, target_id: 77, item_effect: 0,
+    }), 10);
+    let items = crate::live_items::LiveItems::new(None);
+    let start = std::time::Instant::now();
+    let aim = |t: &mut OthersTracker, ms| {
+        let view = t.publish(&items, false);
+        let players = view.players(start, start + std::time::Duration::from_millis(ms));
+        let [peer] = players.as_slice() else { panic!("expected one peer") };
+        assert_eq!((peer.id, peer.generation), (9, 1));
+        let OtherPlayerPose::Cast { skill: 392, serial: 1, level: Some(15), target_hd, .. } = peer.pose
+            else { panic!("lost cast identity") };
+        target_hd
+    };
+    t.resolve_cast_targets(&|_, _| None);
+    assert_eq!(aim(&mut t, 20), None);
+    t.resolve_cast_targets(&|kind, id| (kind == 1 && id == 77).then_some([14., 40.]));
+    assert_eq!(aim(&mut t, 60), Some(crate::world_feed::ground_hd([14., 40.])));
+}
+
+#[cfg(feature = "world")]
+#[test]
 fn mirrored_blades_level_stays_with_its_peer_assignment_and_cast() {
     use d2r_render::world_frame::OtherPlayerPose;
     let mut t = OthersTracker::default();

@@ -429,9 +429,26 @@ fn overlapping_npc_talk_and_quest_voice_replace_each_other_and_world_reset_stops
 
     // 2. Starting a Quest Speech / Quest Log replay stops the active NPC Talk voice cleanly.
     let stem = key.to_ascii_lowercase();
-    super::quest_voice::request(super::quest_voice::QuestVoice::Start { key: "quest_intro".into(), stem: stem.clone() });
-    s.quest_voice();
+    s.handle_quest_voice(super::quest_voice::QuestVoice::Start { key: "quest_intro".into(), stem: stem.clone() });
     assert!(!mixer.lock().unwrap().playing(talk_voice), "quest voice must stop earlier NPC Talk voice");
+    assert!(super::quest_voice::playing(&s, "quest_intro"));
+
+    // Teardown of another sound host must not take this mixer's voice.
+    let mut other = ItemSounds::silent("other world");
+    other.world_reset();
+    assert!(super::quest_voice::playing(&s, "quest_intro"), "another host lost the active replay");
+
+    // A service effect does not own the active replay, even when its audio is unavailable.
+    let at = d2_gs::d2gs::Position { x: 100, y: 100 };
+    let world = super::npc_service::tests::world_with_akara(AKARA, 148, at, at, 1);
+    let before = s.resolved_sounds().len();
+    // Model an unavailable service player explicitly. The dialogue fixture
+    // returns WAVE bytes for every path and cannot supply spatial settings.
+    // Keep the mixer and the active replay attached throughout the event.
+    let dialogue = s.player.take().unwrap();
+    assert!(s.npc_service_event(1, AKARA, 10, &world));
+    s.player = Some(dialogue);
+    assert_eq!(&s.resolved_sounds()[before..], ["npc_heal"]);
     assert!(super::quest_voice::playing(&s, "quest_intro"));
 
     // 3. Starting a new NPC Talk line stops the active Quest Voice cleanly.
@@ -443,10 +460,11 @@ fn overlapping_npc_talk_and_quest_voice_replace_each_other_and_world_reset_stops
     assert!(mixer.lock().unwrap().playing(gossip_voice));
 
     // 4. Starting Quest Voice again and resetting the world (act load / leave game) stops all speech cleanly.
-    super::quest_voice::request(super::quest_voice::QuestVoice::Start { key: "quest_act_change".into(), stem });
-    s.quest_voice();
+    s.handle_quest_voice(super::quest_voice::QuestVoice::Start { key: "quest_act_change".into(), stem });
     assert!(super::quest_voice::playing(&s, "quest_act_change"));
+    let replay = s.quest_replay.as_ref().unwrap().1;
     s.world_reset();
+    assert!(!mixer.lock().unwrap().playing(replay));
     assert!(!super::quest_voice::playing(&s, "quest_act_change"), "world_reset must stop active quest voice");
     assert!(!mixer.lock().unwrap().playing(gossip_voice));
 }

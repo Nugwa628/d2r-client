@@ -556,6 +556,14 @@ impl StageState {
         }
     }
 
+    pub(super) fn opening(&self) -> bool {
+        matches!(self.slot, Slot::Opening(_))
+    }
+
+    pub(super) fn can_resume_choice(&self) -> bool {
+        self.receipt.is_none() && matches!(&self.slot, Slot::Open { opened, .. } if opened.fault.is_none())
+    }
+
     pub fn is_open(&self) -> bool {
         matches!(self.slot, Slot::Open { .. })
     }
@@ -1074,6 +1082,24 @@ mod headless_tests {
         assert_eq!(result.unwrap_err(), "device lost; render input: clip; drain failed; plan open");
         assert!(finish_headless(Some("device lost".into()), None, || Ok(()), || Ok(())).is_err());
         assert!(finish_headless(None, Some("render input: clip".into()), || Ok(()), || Ok(())).is_err());
+    }
+
+    #[test]
+    fn opening_stage_terminal_results_never_allow_resume() {
+        for failure in [Some(OpenFailure::BeforeHost("refused".into())),
+                        Some(OpenFailure::Unverified("device".into())), None] {
+            let mut stage = StageState::new();
+            stage.slot = Slot::Opening(std::thread::spawn(move || {
+                Err(failure.expect("simulated open panic"))
+            }));
+            assert!(stage.opening() && !stage.can_resume_choice());
+            while stage.opening() {
+                assert!(!stage.poll());
+                std::thread::yield_now();
+            }
+            assert!(matches!(stage.slot, Slot::Failed | Slot::Unverified(_)));
+            assert!(!stage.can_resume_choice());
+        }
     }
 
     #[test]

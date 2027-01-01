@@ -140,7 +140,7 @@ impl Recipients {
         }
         let live = self.live(world, movement);
         if !self.warlock.is_empty() {
-            self.warlock.retain(|owner| warlock::enabled() && live.warlock(owner.unit().1) == Some(owner));
+            self.warlock.retain_live(world, |owner| warlock::enabled() && live.warlock(owner.unit().1) == Some(owner));
         }
         self.active
             .retain_current(|owner| live.recipient(owner.unit()) == Some(owner));
@@ -155,7 +155,7 @@ impl Recipients {
     ) {
         if self.scope == Scope::Open && warlock::enabled() {
             let owner = self.live(world, movement).warlock(success.owner_id);
-            self.warlock.success(success, owner);
+            self.warlock.success(success, owner, world);
         }
     }
 

@@ -869,6 +869,20 @@ impl InventoryActions {
             WorldEvent::Item(packet) => {
                 use d2_items::items::{InvPage, ItemAction, ItemLocation, ItemMode, ITEM_OWNED};
 
+                if LiveItems::removed_body_stack(packet) {
+                    // Only retire the matching worn placement after LiveItems accepted
+                    // the removal. Never treat a depleted stack as a lift or a use.
+                    let id = ItemGuid(packet.item_id);
+                    if packet.owner.is_some_and(|o| o.unit_type == 0 && Some(o.unit_id) == items.player_id())
+                        && items.get(packet.item_id).is_none()
+                        && let Some(ItemLocation::Stored { body_loc, .. }) = packet.item.location
+                        && let Some(loc) = d2_gs::item_commands::BodyLoc::from_raw(u32::from(body_loc.raw()))
+                        && self.guard.equipped(loc) == Some(id)
+                    {
+                        let _ = self.guard.on_unit_removed(id);
+                    }
+                    return Step::default();
+                }
                 // A full deposit reports the previous bag cell in cursor mode.
                 // Keep short, foreign and stale copies out of the lift trackers.
                 if packet.opcode == ITEM_OWNED
@@ -3772,6 +3786,192 @@ mod cursor_place_tests {
         }
         fn place(&mut self, item_id: u32, to: Location, equip: &dyn Fn(u32) -> Result<(), EquipRefusal>) -> Result<Step, Rejected> {
             self.actions.on_action(&Action::PlaceCursorItem { item_id, to }, &self.items, None, 0, equip)
+        }
+    }
+
+    mod depleted_stack {
+        use super::*;
+        use crate::world::ClientWorld;
+
+        const WORN: u32 = 61;
+        const RESERVE: u32 = 62;
+
+        struct Replay {
+            world: ClientWorld,
+            actions: InventoryActions,
+        }
+
+        impl Replay {
+            fn new() -> Self {
+                let mut world = ClientWorld::new("Ash");
+                world.items = LiveItems::new(Some(catalog()));
+                world.apply(&WorldEvent::PlayerAssigned {
+                    id: ME, class: 0, name: b"Ash".to_vec(), position: Position { x: 100, y: 100 },
+                });
+                world.items.set_bag_size([10, 4]);
+                let mut actions = InventoryActions::new();
+                actions.set_player(world.player_id.unwrap());
+                let mut replay = Self { world, actions };
+                replay.observe(packet(0x9c, ItemAction::PutInContainer, AXE, b"hax ", ItemMode::Stored, stored(0, 0, Some(InvPage::Inventory))));
+                replay
+            }
+
+            fn dispatch(&mut self, packet: ItemPacket) -> Step {
+                let event = WorldEvent::Item(packet);
+                self.world.apply(&event);
+                self.actions.on_world_event(&event, &self.world.items, 10)
+            }
+
+            fn observe(&mut self, packet: ItemPacket) {
+                assert_eq!(self.dispatch(packet), Step::default());
+            }
+
+            fn cursors(&self) -> (Option<u32>, Cursor) {
+                (self.world.items.cursor().map(|item| item.id), self.actions.cursor())
+            }
+
+            fn click_axe(&mut self) -> Result<(), Rejected> {
+                let items = &self.world.items;
+                let birth = BagBirth::read(ME, items.get(AXE).unwrap()).unwrap();
+                let pick = ItemCommand::PickUpStoredItem { item: ItemGuid(AXE) };
+                assert_eq!(self.actions.on_bag_click(birth, items, 10)?.send, Some(pick));
+                self.actions.bag_pickup_written(pick);
+                Ok(())
+            }
+
+            fn confirm_axe(&mut self) {
+                assert_eq!(self.actions.guard().pending(), Some(ItemCommand::PickUpStoredItem { item: ItemGuid(AXE) }));
+                let step = self.dispatch(packet(0x9d, ItemAction::RemoveFromContainer, AXE, b"hax ", ItemMode::OnCursor,
+                    stored(0, 0, Some(InvPage::Inventory))));
+                assert_eq!(step.report.map(|r| r.ended), Some(Ended::Done));
+                assert_eq!(self.cursors(), (Some(AXE), Cursor::Holding(ItemGuid(AXE))));
+            }
+        }
+
+        fn marked(mut packet: ItemPacket) -> ItemPacket {
+            packet.item.flags = Some(ItemFlags(ItemFlags::IDENTIFIED | ItemFlags::ITEM | 0x20));
+            packet
+        }
+
+        fn quiver(action: ItemAction, id: u32, mode: ItemMode) -> ItemPacket {
+            packet(0x9d, action, id, b"aqv ", mode, body(WireLoc::LeftArm))
+        }
+
+        #[test]
+        fn reload_leaves_the_next_bag_click_free() {
+            let mut r = Replay::new();
+            r.observe(quiver(ItemAction::Equip, WORN, ItemMode::Equip));
+            r.observe(packet(0x9c, ItemAction::PutInContainer, RESERVE, b"aqv ", ItemMode::Stored, stored(3, 0, Some(InvPage::Inventory))));
+            assert_eq!(r.actions.guard().equipped(BodyLoc::LeftArm), Some(ItemGuid(WORN)));
+            assert_eq!(r.world.items.get(WORN).unwrap().place, Place::Equipped(5));
+
+            r.observe(marked(quiver(ItemAction::Unequip, WORN, ItemMode::OnCursor)));
+            let before_reload = r.cursors();
+            r.observe(quiver(ItemAction::Unknown14, RESERVE, ItemMode::Equip));
+            assert_eq!(r.actions.guard().equipped(BodyLoc::LeftArm), Some(ItemGuid(RESERVE)));
+            assert_eq!(r.world.items.get(RESERVE).unwrap().place, Place::Equipped(5));
+            let empty = (None, Cursor::Empty);
+            let after_reload = r.cursors();
+            let click = r.click_axe();
+            assert_eq!((before_reload, after_reload, click), (empty, empty, Ok(())));
+            assert!(r.world.items.get(WORN).is_none());
+            assert_eq!(r.actions.guard().placement(ItemGuid(WORN)), None);
+            r.confirm_axe();
+        }
+
+        #[test]
+        fn thrown_stack_removal_does_not_finish_a_pending_pickup() {
+            let mut r = Replay::new();
+            let hand = |action, id, mode| packet(0x9d, action, id, b"jav ", mode, body(WireLoc::RightArm));
+            r.observe(hand(ItemAction::Equip, WORN, ItemMode::Equip));
+            r.click_axe().unwrap();
+            r.observe(marked(hand(ItemAction::Unequip, WORN, ItemMode::OnCursor)));
+            r.observe(hand(ItemAction::Unknown14, RESERVE, ItemMode::Equip));
+            assert_eq!(r.world.items.get(RESERVE).unwrap().place, Place::Equipped(4));
+            assert_eq!(r.actions.guard().equipped(BodyLoc::RightArm), Some(ItemGuid(RESERVE)));
+            assert_eq!(r.cursors(), (None, Cursor::Empty));
+            r.confirm_axe();
+        }
+
+        #[test]
+        fn observing_another_archer_keeps_our_hand_and_pickup() {
+            let mut r = Replay::new();
+            let peer = |action, id, mode| {
+                let mut p = quiver(action, id, mode);
+                p.owner = Some(ItemOwner { unit_type: 0, unit_id: ME + 1 });
+                p
+            };
+            r.observe(quiver(ItemAction::Equip, WORN, ItemMode::Equip));
+            r.observe(peer(ItemAction::Equip, 71, ItemMode::Equip));
+            r.click_axe().unwrap();
+            r.observe(marked(peer(ItemAction::Unequip, 71, ItemMode::OnCursor)));
+            assert_eq!(r.cursors(), (None, Cursor::Empty));
+            r.observe(peer(ItemAction::Unknown14, 72, ItemMode::Equip));
+            assert!(!r.world.items.is_local(r.world.items.get(72).unwrap()));
+            assert_eq!(r.world.items.get(WORN).unwrap().place, Place::Equipped(5));
+            assert_eq!(r.actions.guard().equipped(BodyLoc::LeftArm), Some(ItemGuid(WORN)));
+            assert_eq!(r.cursors(), (None, Cursor::Empty));
+            r.confirm_axe();
+        }
+
+        #[test]
+        fn ordinary_unequip_lifts_the_item() {
+            let mut r = Replay::new();
+            r.observe(quiver(ItemAction::Equip, WORN, ItemMode::Equip));
+            r.observe(quiver(ItemAction::Unequip, WORN, ItemMode::OnCursor));
+            assert_eq!(r.cursors(), (Some(WORN), Cursor::Holding(ItemGuid(WORN))));
+        }
+
+        #[test]
+        fn world_unequip_does_not_imply_owned_removal() {
+            let mut r = Replay::new();
+            r.observe(quiver(ItemAction::Equip, WORN, ItemMode::Equip));
+            r.observe(marked(packet(0x9c, ItemAction::Unequip, WORN, b"aqv ", ItemMode::OnCursor, body(WireLoc::LeftArm))));
+            assert_eq!(r.cursors(), (Some(WORN), Cursor::Holding(ItemGuid(WORN))));
+        }
+
+        #[test]
+        fn stale_removal_cannot_delete_a_different_owner_slot_or_base() {
+            let mut r = Replay::new();
+            r.observe(quiver(ItemAction::Equip, WORN, ItemMode::Equip));
+            for case in 0..5 {
+                let mut stale = marked(quiver(ItemAction::Unequip, WORN, ItemMode::OnCursor));
+                match case {
+                    0 => stale.owner.as_mut().unwrap().unit_id += 1,
+                    1 => stale.item.location = Some(body(WireLoc::RightArm)),
+                    2 => stale.item.base = Some(ItemBase::Code(WireCode(*b"jav "))),
+                    3 => stale.item.location = None,
+                    _ => stale.owner = None,
+                }
+                r.observe(stale);
+                assert_eq!(r.world.items.get(WORN).unwrap().place, Place::Equipped(5));
+                assert_eq!(r.actions.guard().equipped(BodyLoc::LeftArm), Some(ItemGuid(WORN)));
+                assert_eq!(r.cursors(), (None, Cursor::Empty));
+            }
+        }
+
+        #[test]
+        fn depletion_without_a_spare_retires_once() {
+            let mut r = Replay::new();
+            r.observe(quiver(ItemAction::Equip, WORN, ItemMode::Equip));
+            for _ in 0..2 {
+                r.observe(marked(quiver(ItemAction::Unequip, WORN, ItemMode::OnCursor)));
+                assert!(r.world.items.get(WORN).is_none());
+                assert_eq!(r.actions.guard().equipped(BodyLoc::LeftArm), None);
+                assert_eq!(r.cursors(), (None, Cursor::Empty));
+            }
+            r.click_axe().unwrap();
+            r.confirm_axe();
+        }
+
+        #[test]
+        fn quantity_bit_on_a_stat_update_keeps_the_quiver() {
+            let mut r = Replay::new();
+            r.observe(quiver(ItemAction::Equip, WORN, ItemMode::Equip));
+            r.observe(marked(quiver(ItemAction::UpdateStats, WORN, ItemMode::Equip)));
+            assert_eq!(r.world.items.get(WORN).unwrap().place, Place::Equipped(5));
+            assert_eq!(r.actions.guard().equipped(BodyLoc::LeftArm), Some(ItemGuid(WORN)));
+            assert_eq!(r.cursors(), (None, Cursor::Empty));
         }
     }
 

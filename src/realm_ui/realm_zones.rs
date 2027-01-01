@@ -23,6 +23,7 @@ impl State {
 
 impl Frontend {
     pub(super) fn clear_realm_zones(&mut self) {
+        self.cancel_stage_choice();
         if self.realm_zones.bound() && matches!(self.private_play, Some(PrivatePlay::Picking(_))) {
             // Don't silently downgrade an open choice to ordinary Play.
             self.private_play = None;

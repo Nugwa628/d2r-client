@@ -299,6 +299,8 @@ pub struct Snapshot {
     /// The local player's worn items (items.txt code, body location; `play::movement::others::worn_of`,
     /// presentation only); None: no connected player.
     pub local_worn: Option<Vec<(String, String)>>,
+    /// LiveItems revision sampled together with local_worn.
+    pub local_worn_revision: u64,
     /// The drawn players' worn colour inputs (`crate::worn_colour`, presentation only);
     /// None: no connected session.
     pub worn_colours: Option<Arc<crate::worn_colour::WornColours>>,
@@ -2064,6 +2066,7 @@ pub fn offline_snapshot() -> Snapshot {
         // The offline preview has no other players.
         others: None,
         local_worn: None, // The offline preview wears nothing
+        local_worn_revision: 0,
         worn_colours: None,
         target,
         // The ui-commands rule applied to the sample values.

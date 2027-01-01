@@ -1060,3 +1060,33 @@ fn a_stash_close_written_before_the_walk_frees_it_and_one_written_after_leaves_i
     assert_eq!(walked_first.written(), before, "walk first: the open stash holds it");
     walked_first.expect(&close);
 }
+
+#[cfg(all(windows, feature = "world"))]
+#[test]
+#[ignore = "installed game files and isolated localhost"]
+fn town_heal_reaches_the_connected_service_handler() {
+    use d2_gs::area_state::RoomMessage;
+    use d2_gs::monsters::{Life128, MonsterAssign, MonsterClassId, MonsterPacket, ServerUnitId};
+
+    d2r_assets::gamefiles::require();
+    let mut world = join("Rowan", 1);
+    world.apply(&WorldEvent::Room(RoomMessage { added: true, tile_x: 36, tile_y: 40, level: 1 }));
+    world.apply(&WorldEvent::Monster(MonsterPacket::Assign(MonsterAssign {
+        id: ServerUnitId(42),
+        class: MonsterClassId(148),
+        position: Position { x: 182, y: 201 },
+        life: Life128(128),
+        bits: Vec::new(),
+    })));
+    use crate::item_sounds::whirlwind_fixture::{memory_audio, voices_of};
+    let mut observer = StarterNetwork::connect_before_load(world);
+    let (sounds, mixer) = memory_audio();
+    observer.net.sounds = sounds;
+    // No menu, local stat change or overlay accompanies the visible healer's event.
+    observer.pickup_receive(&[0x2c, 1, 42, 0, 0, 0, 10, 0]);
+    let voices = voices_of(&observer.net.sounds, "npc_heal");
+    assert_eq!(voices.len(), 1);
+    assert!(mixer.lock().unwrap().playing(voices[0]));
+    observer.pickup_receive(&[0x2c, 1, 43, 0, 0, 0, 10, 0]);
+    assert_eq!(voices_of(&observer.net.sounds, "npc_heal"), voices);
+}

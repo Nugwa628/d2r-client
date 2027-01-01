@@ -1342,8 +1342,54 @@ impl AspectBlitter {
     }
 }
 
+use crate::casts::{EchoSource, EchoTicket};
+
+struct WaitingEcho {
+    ticket: Box<EchoTicket>,
+    cast: crate::casts::PresentedCast,
+}
+
+impl WaitingEcho {
+    /// Play can send after the window reads its snapshot but before it drains
+    /// casts. Even a ready actor may still match the old snapshot in that gap.
+    fn poll(
+        pending: &mut Option<Self>,
+        sent: Option<Self>,
+        source: Option<EchoSource>,
+        revision: u64,
+        moving: bool,
+        ready: bool,
+        now: std::time::Instant,
+    ) -> Option<crate::casts::PresentedCast> {
+        let first = sent.is_some();
+        let event = sent.or(pending.take())?;
+        let ticket = &event.ticket;
+        let drawn = source?;
+        let expected = &ticket.source;
+        if now.saturating_duration_since(ticket.sent) >= std::time::Duration::from_millis(crate::casts::HELD_FALLBACK_MS)
+            || drawn.assignment != expected.assignment || drawn.placement != expected.placement
+            || drawn.hero != expected.hero
+        {
+            return None;
+        }
+        let stationary = !moving && !ticket.moving;
+        if revision >= ticket.revision {
+            if drawn.hands != expected.hands {
+                return None;
+            }
+            if ready && (first || stationary) {
+                return Some(event.cast);
+            }
+        }
+        if stationary {
+            *pending = Some(event);
+        }
+        None
+    }
+}
 /// An open engine world and its one-time logs.
 pub(super) struct WorldView {
+    waiting_echo: Option<WaitingEcho>,
     unit_overlay_lease: Option<crate::world_feed::UnitOverlayLease>,
     warcry_world: Option<crate::world_feed::UnitOverlayWorld>,
     unit_overlay_slots: OverlaySlotRouter,
@@ -1858,6 +1904,21 @@ const EXTENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(500)
 /// Alt+Enter without a loading screen. Off, the opt-in reopen rule above sees the sizes instead.
 const LIVE_RESIZE_ENV: &str = "D2R_LIVE_RESIZE";
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResizeController {
+    Live,
+    WaitingForSurface,
+    Reopen,
+}
+
+fn resize_controller(live: bool, surface_ready: bool) -> ResizeController {
+    match (live, surface_ready) {
+        (false, _) => ResizeController::Reopen,
+        (true, false) => ResizeController::WaitingForSurface,
+        (true, true) => ResizeController::Live,
+    }
+}
+
 fn live_resize_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var(LIVE_RESIZE_ENV).is_ok_and(|v| v.trim() == "0"))
@@ -1880,28 +1941,46 @@ fn live_want_rule(
     super::runtime_render_extent(size).filter(|extent| *extent != open)
 }
 
+/// Keep the native window size even when quantization leaves the packet unchanged.
+fn settle_live_resize(
+    controller: ResizeController,
+    seen: &mut Option<(std::time::Instant, [u32; 2])>,
+    window: &mut Option<[u32; 2]>,
+    want: &mut Option<[u32; 2]>,
+    open: [u32; 2],
+    now: std::time::Instant,
+) -> bool {
+    if controller != ResizeController::Live {
+        return false;
+    }
+    if let Some((at, size)) = *seen
+        && now.saturating_duration_since(at) >= EXTENT_SETTLE
+    {
+        *window = Some(size);
+    }
+    *want = live_want_rule(seen, *want, open, now);
+    true
+}
+
 /// Drives `WorldFrameHost::resize_output` once per frame (the viewer's WM1
 /// controller, `map-viewer/window_resize.rs`). The host prepares the targets on a worker, reconfigures this
 /// surface through the closure on a quiet queue and swaps them; a committed extent becomes the swap-chain config
-/// and the view's extent. Returns true when the surface was reconfigured.
-fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 2])>, now: std::time::Instant) -> bool {
+/// and the view's extent. Returns true after any configuration attempt, even if restoration failed.
+fn live_resize(controller: ResizeController, g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 2])>, now: std::time::Instant) -> bool {
     use d2r_render::world_frame::ResizeOutput as Out;
-    let super::Gfx { surface, config, world, window, window_state, device, .. } = g;
+    let super::Gfx { surface, config, world, window, window_state, device, surface_ready, .. } = g;
     let WorldSlot::Open(v) = world else { return false };
     if v.unshowable {
         return false;
     }
+    if !settle_live_resize(controller, seen, &mut v.live_window, &mut v.live_want, v.extent, now) {
+        return false;
+    }
     let fixed = fixed_extent_override();
     let max_dim = device.limits().max_texture_dimension_2d;
-    if let Some((at, size)) = *seen
-        && now.saturating_duration_since(at) >= EXTENT_SETTLE
-    {
-        v.live_window = Some(size);
-    }
-    v.live_want = live_want_rule(seen, v.live_want, v.extent, now);
     let old = config.clone();
     let mut configured_swap = [old.width, old.height];
-    let mut surface_reconfigured = false;
+    let mut attempted = false;
     let target_window = v.live_window.unwrap_or_else(|| {
         let s = window_state.inner_size();
         [s.width, s.height]
@@ -1910,12 +1989,15 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
         let swap_ext = swapchain_extent_for(target_window, extent, max_dim, fixed);
         let mut next = old.clone();
         (next.width, next.height) = (swap_ext[0], swap_ext[1]);
-        if crate::surface::configure(surface, device, &next) || crate::surface::configure(surface, device, &next) {
+        attempted = true;
+        if super::replace_surface(
+            surface_ready,
+            || crate::surface::configure(surface, device, &next) || crate::surface::configure(surface, device, &next),
+            || crate::surface::configure(surface, device, &old),
+        ) {
             configured_swap = swap_ext;
-            surface_reconfigured = true;
             return Ok(());
         }
-        crate::surface::configure(surface, device, &old);
         Err(format!("the window surface was not configured at {swap_ext:?}"))
     });
     match out {
@@ -1926,8 +2008,12 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
             v.open.extent = extent;
             v.aspect_blitter.release_cached();
             v.live_want = None;
-            v.live_window = None;
-            surface_reconfigured
+            // An internal scale change can commit without touching the swap chain.
+            // Keep the native window request until its aspect ratio is reconciled.
+            if attempted {
+                v.live_window = None;
+            }
+            attempted
         }
         Out::Pending => {
             window.request_redraw();
@@ -1936,7 +2022,7 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
         Out::Rejected(_) => {
             v.live_want = None;
             v.live_window = None;
-            false
+            attempted
         }
         Out::Unsupported | Out::Idle => {
             // Reconcile native swapchain size when the window changed without changing the render extent.
@@ -1945,10 +2031,14 @@ fn live_resize(g: &mut super::Gfx, seen: &mut Option<(std::time::Instant, [u32; 
                 if desired_swap != [config.width, config.height] && crate::surface::extent_valid(desired_swap[0], desired_swap[1]) {
                     let mut next = config.clone();
                     (next.width, next.height) = (desired_swap[0], desired_swap[1]);
-                    if crate::surface::configure(surface, device, &next) {
+                    if super::replace_surface(
+                        surface_ready,
+                        || crate::surface::configure(surface, device, &next),
+                        || crate::surface::configure(surface, device, &old),
+                    ) {
                         (config.width, config.height) = (desired_swap[0], desired_swap[1]);
-                        return true;
                     }
+                    return true;
                 }
             }
             false
@@ -2029,13 +2119,16 @@ impl App {
             self.extent_resize = None;
         }
         // The live resize of the open world's targets and swap chain (default on).
-        if live_resize_on() && live_resize(g, &mut self.extent_resize, std::time::Instant::now()) {
+        // Both controllers consume the same settled event. Leave it queued while
+        // live resize waits for the current swap chain to recover.
+        let controller = resize_controller(live_resize_on(), g.surface_ready);
+        if live_resize(controller, g, &mut self.extent_resize, std::time::Instant::now()) {
             self.surface_healthy = false;
         }
         // Alt+Enter to a 4K fullscreen (or any lasting resize) reopens the world at the
         // window's new packet extent, through the level change's close and open (loading frame).
         let extent_reopen = match &g.world {
-            WorldSlot::Open(v) if wanted.is_some() => {
+            WorldSlot::Open(v) if controller == ResizeController::Reopen && wanted.is_some() => {
                 extent_reopen(&mut self.extent_resize, v.extent, std::time::Instant::now()).map(|e| (e, v.extent, v.identity))
             }
             _ => None,
@@ -2277,7 +2370,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new(), anomaly_frames: 0, anomaly_area: None, portal_missing_checks: Default::default(), portal_anomalies_logged: Default::default(), area_missing_logged: false, area_withheld_logged: false, next_map_hint: Default::default() };
+        let world = WorldView { waiting_echo: None, object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new(), anomaly_frames: 0, anomaly_area: None, portal_missing_checks: Default::default(), portal_anomalies_logged: Default::default(), area_missing_logged: false, area_withheld_logged: false, next_map_hint: Default::default() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(mut gfx) => {
                 gfx.window_state.sync_occluded(self.occluded);
@@ -2919,7 +3012,7 @@ impl Gfx {
         match surface_parts {
             Ok((surface, device, queue, config, renderer, device_epoch)) => {
                 let window_state = crate::display::CachedWindowState::from_window(&window);
-                Ok(Self { window, window_state, surface, device, queue, config, renderer, device_epoch, world: WorldSlot::Open(world) })
+                Ok(Self { window, window_state, surface, device, queue, config, surface_ready: true, renderer, device_epoch, world: WorldSlot::Open(world) })
             }
             Err(error) => Err((error, world)),
         }
@@ -3001,8 +3094,16 @@ impl Gfx {
         owner: Option<crate::world::SkillOwner>,
         alive: bool,
         placement: Option<u64>,
+        worn: Option<&[(String, String)]>,
+        worn_revision: u64,
+        moving: bool,
     ) {
-        let Some(feed) = feed else { return };
+        let Some(feed) = feed else {
+            if let WorldSlot::Open(world) = &mut self.world {
+                world.waiting_echo = None;
+            }
+            return;
+        };
         // No open world (closed for a reopen, failed, loading): the cast script waits; nothing is presented.
         let WorldSlot::Open(world) = &mut self.world else {
             feed.set_ready(false);
@@ -3049,15 +3150,38 @@ impl Gfx {
         if let Some(class) = class {
             world.host.player_class(class);
         }
+        let identity = world.identity;
+        let echo_source = || {
+            let hero = hero.filter(|h| alive && h.class == 7 && h.world == identity)?;
+            let assignment = owner?.generation_for(hero.player)?;
+            let hands = EchoSource::hands(worn?);
+            Some(EchoSource { hero, assignment, placement: placement?, hands })
+        };
+        // Query this frame's requested hands directly. set_local_worn and actor
+        // sampling run after this feed, so the resident look alone can be stale.
+        let ready = |host: &dyn GroundWorldHost| match (hero, worn) {
+            (Some(h), Some(items)) if h.class == 7 => host.local_action_hands_ready(h.player, h.class, items),
+            _ => true,
+        };
+        if events.is_empty() && world.waiting_echo.is_some() {
+            if let Some(c) = WaitingEcho::poll(&mut world.waiting_echo, None, echo_source(), worn_revision, moving, ready(&*world.host), std::time::Instant::now()) {
+                let cast = d2r_render::world_frame::PlayerCast { skill: c.skill, target_xz: crate::world_feed::ground_hd(c.target_subtile) };
+                if let Err(e) = world.host.player_cast_with_owner(cast, c.faster_cast_rate, c.held_fire_bolt, None, None) {
+                    eprintln!("d2r-client world: cast not presented ({e})");
+                }
+            }
+        }
         for event in events {
-            let (c, spin) = match event {
-                CastEvent::Cast(c, Some((write, original))) => {
+            // A newer command or scope/pose edge supersedes the pending presentation.
+            world.waiting_echo = None;
+            let (c, spin, echo) = match event {
+                CastEvent::Cast(c, Some((write, original)), _) => {
                     if Some(write.owner) != scope || original.is_some() && original != world.host.fitted_whirlwind() {
                         continue;
                     }
-                    (c, original.map(|r| (write, r)))
+                    (c, original.map(|r| (write, r)), None)
                 }
-                CastEvent::Cast(c, None) => (c, None),
+                CastEvent::Cast(c, None, echo) => (c, None, echo),
                 CastEvent::Scope(next) => {
                     scope = next.filter(live);
                     world.host.set_whirlwind_owner(scope);
@@ -3078,6 +3202,17 @@ impl Gfx {
                         1,
                         super::legacy::cast_rates(c.faster_cast_rate, d2r_render::attack::local_attack_rate()),
                     );
+                }
+            }
+            // The legacy bridge records the send once. Only the HD presentation
+            // can wait, and only while the original local handoff is pending.
+            if c.skill == 388 && spin.is_none() {
+                let Some(ticket) = echo else { continue };
+                let sent = WaitingEcho { ticket, cast: c };
+                if WaitingEcho::poll(&mut world.waiting_echo, Some(sent), echo_source(), worn_revision,
+                    moving, ready(&*world.host), std::time::Instant::now()).is_none()
+                {
+                    continue;
                 }
             }
             let war_cry = c.local_war_cry
@@ -3712,6 +3847,71 @@ mod tests {
         RUNTIME_MIN_DIM, runtime_render_extent,
     };
     use crate::monster_view::ActorKey;
+
+    #[test]
+    fn echo_wait_preserves_the_sent_cast_only_for_the_same_placement_and_hands() {
+        let hero = crate::connected_movement::ConfirmedHero {
+            world: WorldIdentity { act: 0, area: 2, seed: 17 },
+            player: 1, class: 7, position: Position { x: 5666, y: 5605 },
+        };
+        let source = EchoSource { hero, assignment: 4, placement: 7, hands: vec![("fla".into(), "rarm".into()), ("uit".into(), "larm".into())] };
+        let cast = crate::casts::PresentedCast {
+            skill: 388, target_subtile: [5670., 5607.], faster_cast_rate: Some(155), held_fire_bolt: false, local_war_cry: None,
+        };
+        let now = std::time::Instant::now();
+        let limit = now + std::time::Duration::from_millis(crate::casts::HELD_FALLBACK_MS);
+        let sent = |moving| WaitingEcho {
+            ticket: Box::new(EchoTicket { source: source.clone(), revision: 12, sent: now, moving }),
+            cast,
+        };
+        let mut pending = None;
+        let poll = WaitingEcho::poll;
+        let drawn = || Some(source.clone());
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, true, now), Some(cast));
+        assert!(pending.is_none());
+
+        // Both the actor and the last UI snapshot still agree on the dagger.
+        let dagger = EchoSource { hands: vec![("7dg".into(), "rarm".into())], ..source.clone() };
+        assert_eq!(poll(&mut pending, Some(sent(false)), Some(dagger.clone()), 11, false, true, now), None);
+        assert!(pending.is_some());
+        assert_eq!(poll(&mut pending, None, drawn(), 12, false, false, now), None);
+        assert_eq!(poll(&mut pending, None, drawn(), 13, false, true, now), Some(cast));
+        assert_eq!(poll(&mut pending, None, drawn(), 13, false, true, now), None);
+
+        // A later swap before the first drain cannot rebind the send.
+        assert_eq!(poll(&mut pending, Some(sent(false)), Some(dagger.clone()), 13, false, true, now), None);
+        assert!(pending.is_none());
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, true, limit), None);
+        assert!(pending.is_none());
+        let latest = limit - std::time::Duration::from_millis(1);
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, false, latest), None);
+        assert!(pending.is_some());
+        assert_eq!(poll(&mut pending, None, drawn(), 12, false, true, limit), None);
+        assert!(pending.is_none());
+
+        // Movement allows an immediate matching cast only.
+        assert_eq!(poll(&mut pending, Some(sent(true)), drawn(), 12, true, true, now), Some(cast));
+        assert_eq!(poll(&mut pending, Some(sent(true)), drawn(), 12, false, false, now), None);
+        assert!(pending.is_none());
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, false, now), None);
+        assert_eq!(poll(&mut pending, None, drawn(), 12, true, true, now), None);
+        assert!(pending.is_none());
+
+        for next in [
+            None,
+            Some(EchoSource { assignment: 5, ..source.clone() }),
+            Some(EchoSource { placement: 8, ..source.clone() }),
+            Some(EchoSource { hero: crate::connected_movement::ConfirmedHero { position: Position { x: 5667, y: 5605 }, ..hero }, ..source.clone() }),
+            Some(dagger),
+        ] {
+            assert_eq!(poll(&mut pending, Some(sent(false)), next.clone(), 12, false, true, now), None);
+            assert!(pending.is_none());
+            assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, false, now), None);
+            assert!(pending.is_some());
+            assert_eq!(poll(&mut pending, None, next, 12, false, true, now), None);
+            assert!(pending.is_none());
+        }
+    }
     use crate::npc_pick::TownNpcList;
     use crate::presentation::Snapshot;
     use crate::presentation::world_view::frame_picks;
@@ -3874,6 +4074,33 @@ mod tests {
         assert!(!hidden_door_mode(2, opened, Some((2, 3))));
     }
 
+    #[test]
+    fn surface_recovery_preserves_settled_native_and_packet_sizes() {
+        let start = std::time::Instant::now();
+        let ms = |n| start + std::time::Duration::from_millis(n);
+        let open = [1680, 945];
+        for (native, packet) in [([3840, 2160], Some([3840, 2160])), ([1692, 952], None)] {
+            let mut seen = Some((start, native));
+            let (mut window, mut want) = (None, None);
+            for at in [499, 500] {
+                let owner = resize_controller(true, false);
+                assert_eq!(owner, ResizeController::WaitingForSurface);
+                assert!(!settle_live_resize(owner, &mut seen, &mut window, &mut want, open, ms(at)));
+                assert_eq!((seen, window, want), (Some((start, native)), None, None));
+            }
+            let owner = resize_controller(true, true);
+            assert!(settle_live_resize(owner, &mut seen, &mut window, &mut want, open, ms(501)));
+            assert_eq!((seen, window.take(), want.take()), (None, Some(native), packet));
+            assert!(settle_live_resize(owner, &mut seen, &mut window, &mut want, open, ms(502)));
+            assert_eq!((window, want), (None, None));
+        }
+        let mut seen = Some((start, [3840, 2160]));
+        assert_eq!(resize_controller(false, true), ResizeController::Reopen);
+        assert_eq!(extent_reopen_rule(&mut seen, open, ms(500), true), Some([3840, 2160]));
+    }
+
+    /// Alt+Enter from a 1680x945 window to a 3840x2160 fullscreen reopens at 3840x2160 once
+    /// the size held 500 ms; a drag's passing size, the same packet extent, or a size too small waits or stays.
     #[test]
     fn a_lasting_resize_to_4k_reopens_the_world_at_the_native_extent() {
         let t0 = std::time::Instant::now();

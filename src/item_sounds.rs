@@ -340,6 +340,8 @@ pub struct ItemSounds {
     instances: HashMap<String, Vec<u64>>,
     /// The said NPC Talk line and its voice (`npc_talk`).
     talk: npc_talk::TalkVoice,
+    /// Voice IDs belong to this player and mixer, including during world teardown.
+    quest_replay: Option<(String, u64)>,
     /// Nonlocal NPC service voice scoped to the confirmed service actor (`npc_service`).
     npc_service: npc_service::NpcServiceVoice,
     /// Deduplicates `cursor_identify_item` when a Cain Identify send
@@ -420,6 +422,7 @@ impl ItemSounds {
             mixer: None,
             instances: HashMap::new(),
             talk: npc_talk::TalkVoice::default(),
+            quest_replay: None,
             npc_service: npc_service::NpcServiceVoice::default(),
             last_cain_identify: None,
             last_npc_heal: None,
@@ -3417,6 +3420,14 @@ mod tests {
             let normal = crate::wire::greeting::greeting_sound_for_class(class, 0)
                 .unwrap_or_else(|| panic!("missing mode 0 greeting for NPC class {class}"));
             greeting_cues.push((normal, class));
+            if (511..=515).contains(&class) {
+                let set = crate::wire::greeting::greeting_set(class).unwrap();
+                greeting_cues.push((set.inactive.unwrap(), class));
+                for row in set.time.unwrap() {
+                    greeting_cues.push((row, class));
+                }
+                greeting_cues.push((crate::wire::greeting::greeting_sound_for_class(class, 2).unwrap(), class));
+            }
         }
         let read: Reader = Box::new(move |path| files.read(path).map_err(|e| e.0));
         let caps = ItemPlayer::voice_caps(&*read).unwrap();

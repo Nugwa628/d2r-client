@@ -1267,11 +1267,37 @@ impl LiveItems {
             && matches!(packet.item.location, Some(ItemLocation::Stored { page: Some(InvPage::Inventory), .. }))
     }
 
+    /// A depleted body stack is reported in cursor mode before the replacement
+    /// arrives. Bit 0x20 has other meanings outside this owned Unequip action.
+    pub(crate) fn removed_body_stack(packet: &ItemPacket) -> bool {
+        packet.opcode == d2_items::items::ITEM_OWNED
+            && packet.action == ItemAction::Unequip
+            && packet.item.flags.is_some_and(|flags| flags.has(ItemFlags::REMOVED_FROM_CONTAINER))
+            && packet.item.mode == Some(ItemMode::OnCursor)
+    }
+
     /// Applies one decoded 0x9C/0x9D packet.
     pub fn apply(&mut self, packet: &ItemPacket) {
         let id = packet.item_id;
         let flags = packet.item.flags;
         use cmd::{ItemEvent, UseRemoval};
+        if Self::removed_body_stack(packet) {
+            // A late or incomplete copy cannot remove a new holder of the same id.
+            if let Some(owner) = packet.owner
+                && owner.unit_type == UNIT_PLAYER && !owner.is_none()
+                && let Some(ItemLocation::Stored { body_loc, .. }) = packet.item.location
+                && let Some(ItemBase::Code(code)) = &packet.item.base
+                && let Some(base) = ItemCode::from_wire(&code.0)
+                && let Some(item) = self.items.get(&id)
+                && item.place == Place::Equipped(body_loc.raw())
+                && item.code.as_ref() == Some(&base)
+                && (item.holder == Holder::Unit { unit_type: UNIT_PLAYER, unit_id: owner.unit_id }
+                    || (item.holder == Holder::Own && self.player_id == Some(owner.unit_id)))
+            {
+                self.remove(id);
+            }
+            return;
+        }
         let bag_reply = packet.opcode == d2_items::items::ITEM_OWNED && packet.action == ItemAction::RemoveFromContainer;
         let belt_reply = packet.opcode == d2_items::items::ITEM_WORLD && packet.action == ItemAction::RemoveFromBelt;
         if bag_reply || belt_reply {

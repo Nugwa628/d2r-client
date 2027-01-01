@@ -29,6 +29,27 @@ impl Drop for Feed {
     }
 }
 
+// E2 can retain a removed monster's coordinates for other skills. Blood Boil
+// is attached only to a still-live summon, never the cached point or a reused id.
+fn boil_target(world: &ClientWorld, owner: u32, target: u64) -> bool {
+    let Some((id, spawn)) = d2r_render::world_frame::server_unit(target) else {
+        return false;
+    };
+    let Some(unit) = world.monsters.get(d2_gs::monsters::ServerUnitId(id)) else {
+        return false;
+    };
+    let class = unit.class.class.0;
+    unit.spawn == spawn
+        && unit.alive()
+        && matches!(class, 742..=744)
+        // The confirmation may precede the pet assignment. A current assignment
+        // must agree with the confirmed caster and the monster on screen.
+        && (world.pets.assignment(id).is_none()
+            || world.pets.entries().iter().any(|pet| {
+                pet.pet == id && pet.owner == owner && pet.pet_type == 20 && pet.monster_class == class
+            }))
+}
+
 impl Feed {
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty()
@@ -40,8 +61,21 @@ impl Feed {
     }
 
     pub(crate) fn retain(&mut self, current: impl Fn(Recipient) -> bool) {
+        self.retain_commands(|event| current(event.owner));
+    }
+
+    pub(crate) fn retain_live(&mut self, world: &ClientWorld, current: impl Fn(Recipient) -> bool) {
+        self.retain_commands(|event| {
+            current(event.owner) && match event.action {
+                WarlockAction::BloodBoil { target } => boil_target(world, event.owner.unit().1, target),
+                _ => true,
+            }
+        });
+    }
+
+    fn retain_commands(&mut self, current: impl Fn(&WarlockCommand) -> bool) {
         self.pending.retain(|event| {
-            if !current(event.owner) {
+            if !current(event) {
                 event.take();
                 return false;
             }
@@ -67,12 +101,12 @@ impl Feed {
         self.pending.push(WarlockCommand::new(owner, action, received));
     }
 
-    pub(crate) fn success(&mut self, success: WarlockSuccess, owner: Option<Recipient>) {
+    pub(crate) fn success(&mut self, success: WarlockSuccess, owner: Option<Recipient>, world: &ClientWorld) {
         if success.serial <= self.last_success {
             return;
         }
         self.last_success = success.serial;
-        if success.skill_id != 382 || success.target_id == u32::MAX || success.target_position.is_none() {
+        if success.target_id == u32::MAX || success.target_position.is_none() {
             return;
         }
         let Some(owner) = owner.filter(|o| o.unit() == (0, success.owner_id)) else {
@@ -84,7 +118,12 @@ impl Feed {
         else {
             return;
         };
-        self.push(owner, WarlockAction::BindOpened { target }, success.received);
+        let action = match success.skill_id {
+            380 if boil_target(world, success.owner_id, target) => WarlockAction::BloodBoil { target },
+            382 => WarlockAction::BindOpened { target },
+            _ => return,
+        };
+        self.push(owner, action, success.received);
     }
 
     pub(crate) fn state(&mut self, message: &StateMessage, owner: Recipient, world: &ClientWorld) {
@@ -192,6 +231,7 @@ mod tests {
 
     #[test]
     fn native_warlock_success_is_session_scoped_and_spawn_specific() {
+        let world = ClientWorld::new("Test");
         let mut feed = Feed::default();
         for invalid in [
             WarlockSuccess {
@@ -219,13 +259,13 @@ mod tests {
                 ..success(6)
             },
         ] {
-            feed.success(invalid, Some(ME));
+            feed.success(invalid, Some(ME), &world);
         }
-        feed.success(success(7), None);
-        feed.success(success(7), Some(ME));
+        feed.success(success(7), None, &world);
+        feed.success(success(7), Some(ME), &world);
         assert!(feed.is_empty());
-        feed.success(success(9), Some(ME));
-        feed.success(success(9), Some(ME));
+        feed.success(success(9), Some(ME), &world);
+        feed.success(success(9), Some(ME), &world);
         let snapshot = feed.snapshot(|_| true);
         assert_eq!(snapshot.len(), 1);
         assert_eq!(
@@ -238,9 +278,9 @@ mod tests {
         assert!(snapshot[0].take());
         assert!(!other_frame[0].take());
         feed.clear();
-        feed.success(success(8), Some(ME));
+        feed.success(success(8), Some(ME), &world);
         assert!(feed.is_empty());
-        feed.success(success(10), Some(ME));
+        feed.success(success(10), Some(ME), &world);
         let stale = feed.snapshot(|_| true);
         feed.retain(|_| false);
         assert!(!stale[0].take());
@@ -289,6 +329,7 @@ mod tests {
 
     #[test]
     fn native_warlock_full_application_queue_never_displaces_a_holder() {
+        let world = ClientWorld::new("Test");
         let mut feed = Feed::default();
         for id in 10..266 {
             let owner = Recipient::OtherPlayer { id, generation: 1 };
@@ -296,7 +337,7 @@ mod tests {
         }
         let queued = feed.snapshot(|_| true);
         assert_eq!(queued.len(), 256);
-        feed.success(success(1), Some(ME));
+        feed.success(success(1), Some(ME), &world);
         assert_eq!(feed.snapshot(|_| true), queued);
         feed.clear();
         assert!(queued.iter().all(|e| !e.take()));
@@ -315,11 +356,11 @@ mod tests {
                 assert!(layers.iter().all(|e| e.take()));
             }
             // No accepting frame while unrelated one-shot commands accumulate.
-            feed.success(success(1), Some(ME));
+            feed.success(success(1), Some(ME), &world);
             let oldest = feed.snapshot(|o| o == ME);
             for serial in 2..=257 {
                 feed.retain(|_| true);
-                feed.success(success(serial), Some(ME));
+                feed.success(success(serial), Some(ME), &world);
             }
             assert_eq!(feed.snapshot(|_| true).len(), 256);
             assert!(!oldest[0].take());
@@ -391,7 +432,7 @@ mod tests {
             state: 208,
             stats: vec![],
         };
-        feed.success(WarlockSuccess { skill_id: 381, ..success(1) }, Some(ME));
+        feed.success(WarlockSuccess { skill_id: 381, ..success(1) }, Some(ME), &world);
         feed.state(&apply(1, 22), Recipient::Monster { id: 22, spawn: 3 }, &world);
         feed.state(&baseline(8, &[208]), ME, &world);
         assert!(feed.is_empty());
@@ -402,7 +443,7 @@ mod tests {
         assert_eq!(claims.len(), 2);
         assert!(claims.iter().all(|c| c.action == WarlockAction::ConsumeApplied));
         assert!(claims[0].take());
-        feed.success(WarlockSuccess { skill_id: 381, target_spawn: None, ..success(2) }, Some(ME));
+        feed.success(WarlockSuccess { skill_id: 381, target_spawn: None, ..success(2) }, Some(ME), &world);
         feed.state(&apply(0, 8), ME, &world);
         assert_eq!(feed.snapshot(|_| true), claims);
 
@@ -540,7 +581,7 @@ mod tests {
             assert!(feed.is_empty());
 
             feed.state(&set, next, &world);
-            feed.success(success(1), Some(next));
+            feed.success(success(1), Some(next), &world);
             let current = feed.snapshot(|_| true);
             feed.state(&baseline(8, &[]), old, &world);
             feed.state(&baseline(9, &[]), next, &world);

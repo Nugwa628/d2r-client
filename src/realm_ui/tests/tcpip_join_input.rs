@@ -42,6 +42,50 @@ fn panel(front: &Frontend) -> (&JoinState, &str) {
     (&panel.state, panel.input.text())
 }
 
+fn refused_join() -> Frontend {
+    use crate::realm_ui::{JoinEvent, SelectEvent};
+
+    let mut front = Frontend::tcpip(false, tcpip::DEFAULT_PORT);
+    front.reply(Reply::Characters(vec![row("First"), row("Second")]));
+    front.tcpip_address = "127.0.0.1:4100".into();
+    front.on_select(SelectEvent::Join(1));
+    front.on_tcpip_join(JoinEvent::Join("127.0.0.1:4100".into()));
+    assert!(matches!(front.outbox.pop(), Some(Cmd::JoinTcpip { .. })));
+    assert_eq!(panel(&front).0, &JoinState::Wait);
+    front.reply_with_input(Reply::Error("refused".into()), &mut Vec::new(), &mut Default::default());
+    assert_eq!(panel(&front).0, &JoinState::Failed("refused".into()));
+    front
+}
+
+#[test]
+fn refused_join_requires_fresh_enter_to_dismiss() {
+    let mut front = refused_join();
+    let mut keys = Vec::new();
+    front.queue_key(&mut keys, Some(TextKey::Enter), None, true);
+    assert!(keys.is_empty());
+    front.queue_key(&mut keys, Some(TextKey::Enter), None, false);
+    assert_eq!(keys, [TextKey::Enter]);
+}
+
+#[test]
+fn retained_address_requires_fresh_enter_but_allows_edit_repeats() {
+    use TextKey::{Backspace, Char, Enter, Escape, Left, Right};
+
+    let mut front = refused_join();
+    // Model the panel's acknowledgement independently of the Failed key filter.
+    front.tcpip_join.as_mut().unwrap().0.state = JoinState::Entry;
+    let mut keys = Vec::new();
+    front.queue_key(&mut keys, Some(Enter), None, true);
+    assert!(keys.is_empty());
+    front.queue_key(&mut keys, None, Some("nMh"), true);
+    for key in [Left, Right, Backspace] {
+        front.queue_key(&mut keys, Some(key), None, true);
+    }
+    front.queue_key(&mut keys, Some(Escape), None, false);
+    front.queue_key(&mut keys, Some(Enter), None, false);
+    assert_eq!(keys, [Char('n'), Char('M'), Char('h'), Left, Right, Backspace, Escape, Enter]);
+}
+
 #[test]
 #[ignore = "requires installed D2R CASC assets for the realm UI"]
 fn visible_join_panel_round_trip() {
@@ -112,8 +156,20 @@ fn visible_join_panel_round_trip() {
         front.reply(Reply::Error("Unable to connect".into()));
         assert_eq!(panel(&front).0, &JoinState::Failed("Unable to connect".into()));
         assert!(front.private_play.is_none() && front.notice.is_none() && front.join_wait.is_none());
-        frame(&mut draw, &mut front, &idle, &[Enter]);
+        let mut pending = Vec::new();
+        front.queue_key(&mut pending, Some(Enter), None, true);
+        frame(&mut draw, &mut front, &idle, &pending);
+        assert_eq!(panel(&front), (&JoinState::Failed("Unable to connect".into()), "127.0.0.1:4100"));
+        assert!(front.outbox.is_empty());
+        pending.clear();
+        front.queue_key(&mut pending, Some(Enter), None, false);
+        frame(&mut draw, &mut front, &idle, &pending);
         assert_eq!(panel(&front), (&JoinState::Entry, "127.0.0.1:4100"));
+        pending.clear();
+        front.queue_key(&mut pending, Some(Enter), None, true);
+        frame(&mut draw, &mut front, &idle, &pending);
+        assert_eq!(panel(&front), (&JoinState::Entry, "127.0.0.1:4100"));
+        assert!(front.outbox.is_empty() && front.private_play.is_none());
 
         // A typed address that is not one fails in the panel without a request.
         let mut keys = vec![Backspace; "127.0.0.1:4100".len()];
@@ -135,7 +191,9 @@ fn visible_join_panel_round_trip() {
 
         // Enter joins again and the joined reply closes the panel for the game.
         click(&mut draw, &mut front, &idle, join);
-        frame(&mut draw, &mut front, &idle, &[Enter]);
+        pending.clear();
+        front.queue_key(&mut pending, Some(Enter), None, false);
+        frame(&mut draw, &mut front, &idle, &pending);
         assert!(matches!(front.outbox.as_slice(), [Cmd::JoinTcpip { address, .. }] if address == "127.0.0.1:4100"));
         front.outbox.clear();
         front.reply(joined_fixture(GameTicket {

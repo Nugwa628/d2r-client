@@ -368,9 +368,9 @@ impl Live {
         sync_diag_flags_with(&mut self.diag_logs.perf_log, &mut self.diag_logs.network_log, perf, net, set_perf, set_net);
     }
 
-    /// The window rows (module note), before the frame's swap image is acquired. Returns whether the surface was
-    /// reconfigured.
-    pub fn window_rows(&mut self, o: &mut Overlay, window: &winit::window::Window, surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &mut wgpu::SurfaceConfiguration) -> bool {
+    /// The window rows (module note), before the frame's swap image is acquired. Returns whether the caller
+    /// must apply the requested presentation mode before acquiring a frame.
+    pub fn window_rows(&mut self, o: &mut Overlay, window: &winit::window::Window, device: &wgpu::Device, config: &mut wgpu::SurfaceConfiguration) -> bool {
         self.frames += 1;
         if !enabled() {
             return false;
@@ -384,10 +384,7 @@ impl Live {
             vsync,
             present_mode_overridden(),
             config.present_mode,
-            |mode| {
-                config.present_mode = mode;
-                crate::surface::configure(surface, device, config);
-            },
+            |mode| config.present_mode = mode,
         );
         let dx12 = *self.dx12_backend.get_or_insert_with(|| device.adapter_info().backend == wgpu::Backend::Dx12);
         let live_ok = dx12 || window.is_resizable();

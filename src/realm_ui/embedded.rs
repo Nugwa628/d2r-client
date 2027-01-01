@@ -1046,7 +1046,10 @@ fn draw_loading(app: &mut App, game: WitnessGame) {
     if !gfx.ready() {
         return;
     }
-    let frame = match gfx.surface.get_current_texture() {
+    // A previous resize can have discarded the swap chain. This last loading
+    // image is optional and the realm surface is retired immediately afterwards.
+    let (acquired, _) = crate::surface::acquire_named(&gfx.surface, &gfx.device);
+    let frame = match acquired {
         wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
         _ => return,
     };

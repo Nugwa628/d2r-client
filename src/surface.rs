@@ -1,14 +1,9 @@
-//! A surface reconfiguration that survives a submit on another thread.
-//!
-//! `Surface::configure` waits for the GPU to finish its work and then requires an empty queue. A loader thread that
-//! submits in that moment (uploads, effect pipelines) makes it fail with "Failed to wait for GPU to come idle before
-//! reconfiguring the Surface". The error went to the device's uncaptured-error handler, whose events are sticky:
-//! every later world frame failed, the loading screen never ended and the frame watchdog closed the client after
-//! 120 s. A failed configuration leaves the old one in place, so retry the call.
+//! Keep validation failures inside the configure scope. A failed platform swap-chain
+//! replacement can leave the surface without a presentation. Callers must check
+//! the result before acquiring, even after an earlier successful configuration.
 
-/// The text of the one error that is retried (wgpu-core `ConfigureSurfaceError::GpuWaitTimeout`).
 const RACE: &str = "come idle before reconfiguring";
-/// HOST POLICY: how long the retries may take in all before the earlier configuration is kept.
+/// HOST POLICY: maximum time to keep retrying validation errors.
 const BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Returns true when a surface configuration has non-zero width and height.
@@ -17,8 +12,7 @@ pub fn extent_valid(width: u32, height: u32) -> bool {
     width > 0 && height > 0
 }
 
-/// Configures `surface`; true when the configuration is in place. A failure for any other reason reaches the
-/// device's error handler as before. Skips configuration safely when the extent is `0x0` (minimized).
+/// Every attempt uses the same validation scope policy, including the last one.
 pub fn configure(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> bool {
     #[cfg(d2r_world_host)]
     d2r_render::world_host::frame_end::wait();
@@ -26,48 +20,28 @@ pub fn configure(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wg
         return false;
     }
     let begun = std::time::Instant::now();
+    retry_configuration(|| configure_once(surface, device, config), || begun.elapsed(), std::thread::sleep, retry_any_on())
+}
+
+fn retry_configuration(
+    mut attempt: impl FnMut() -> Result<(), String>,
+    elapsed: impl Fn() -> std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+    retry_any: bool,
+) -> bool {
     let mut tries = 0u32;
     loop {
         tries += 1;
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        surface.configure(device, config);
-        match pollster::block_on(scope.pop()) {
-            None => {
-                if tries > 1 {
-                    println!("d2r-client surface: configured at try {tries} after {:.0} ms (a loader thread submitted during the earlier tries)", begun.elapsed().as_secs_f64() * 1e3);
-                }
-                return true;
-            }
-            Some(e) if e.to_string().contains(RACE) => {
-                if begun.elapsed() >= BUDGET {
-                    println!("d2r-client surface: not configured after {tries} tries in {:.1} s (loader threads keep submitting); the earlier configuration stays, the next frame asks again", begun.elapsed().as_secs_f64());
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Some(e) if retry_any_on() => {
-                // Any other configure error was made once more outside the scope and not named. wgpu-core
-                // drops the surface's earlier presentation before the platform swap chain is made (and when an
-                // acquired frame is still alive), so a failure there leaves the surface unconfigured, and the next
-                // `get_current_texture` returns `Validation`.
-                // The error is now named (first and last try) and retried within the same budget; only the last try goes
-                // outside the scope, as before. `D2R_SURFACE_RETRY_ANY=0`: the earlier single retry.
-                let text = e.to_string();
-                if tries == 1 || begun.elapsed() >= BUDGET {
-                    eprintln!("d2r-client surface pfcrash: configure try {tries} failed ({:.0} ms): {}", begun.elapsed().as_secs_f64() * 1e3, text.replace('\n', " | "));
-                }
-                if begun.elapsed() >= BUDGET {
-                    surface.configure(device, config);
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(4));
-            }
-            Some(_) => {
-                // Not the submit race: made once more outside the scope, so the device's handler sees it as before.
-                surface.configure(device, config);
-                return false;
-            }
+        let Err(error) = attempt() else { return true };
+        let race = error.contains(RACE);
+        let stop = elapsed() >= BUDGET || (!race && !retry_any);
+        if tries == 1 || stop {
+            eprintln!("d2r-client surface: configure try {tries} failed: {error}");
         }
+        if stop {
+            return false;
+        }
+        sleep(std::time::Duration::from_millis(if race { 1 } else { 4 }));
     }
 }
 
@@ -83,6 +57,25 @@ fn retry_any_for(v: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod behavior_tests {
+    #[test]
+    fn configure_exhaustion_never_makes_an_extra_attempt() {
+        use std::time::Duration;
+        for (retry_any, error, expected) in [(true, "Invalid surface", 2), (false, "Invalid surface", 1), (false, super::RACE, 2)] {
+            let time = std::cell::Cell::new(Duration::ZERO);
+            let mut attempts = 0;
+            assert!(!super::retry_configuration(
+                || { attempts += 1; Err(error.into()) },
+                || time.get(),
+                |_| time.set(super::BUDGET),
+                retry_any,
+            ));
+            assert_eq!(attempts, expected);
+        }
+        let mut results = [Err("Invalid surface".to_owned()), Ok(())].into_iter();
+        assert!(super::retry_configuration(|| results.next().unwrap(), || Duration::ZERO, |_| {}, true));
+        assert_eq!(results.len(), 0);
+    }
+
     #[test]
     fn retry_any_switch() {
         assert!(super::retry_any_for(None));
@@ -239,6 +232,21 @@ pub fn configure_once(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config
     }
 }
 
+/// Lost and Outdated invalidate the current image even after a successful probe.
+/// When recovery is off there must be no new configure/redraw cycle.
+pub fn begin_loss<'a>(
+    ready: &mut bool,
+    loss: &'a mut Option<SurfaceLoss>,
+    now: std::time::Instant,
+    recover: bool,
+) -> Result<&'a mut SurfaceLoss, String> {
+    *ready = false;
+    if !recover {
+        return Err("surface lost or outdated with recovery disabled".into());
+    }
+    Ok(loss.get_or_insert_with(|| SurfaceLoss::new(now)))
+}
+
 /// A window surface that cannot be drawn to. Reconfiguration tries back off from 100 ms, doubling to
 /// 2 s (HOST POLICY); every distinct error text is named once (at most 8).
 #[derive(Debug)]
@@ -383,6 +391,21 @@ mod loss_tests {
     }
 
     #[test]
+    fn disabled_recovery_stops_even_after_a_successful_configuration() {
+        let start = Instant::now();
+        let mut loss = None;
+        for _ in 0..2 {
+            let mut ready = true;
+            assert!(super::begin_loss(&mut ready, &mut loss, start, false).is_err());
+            assert!(!ready && loss.is_none());
+        }
+        let mut ready = true;
+        let active = super::begin_loss(&mut ready, &mut loss, start, true).unwrap();
+        assert_eq!(active.failed(start), Duration::from_millis(100));
+        assert!(!ready);
+    }
+
+    #[test]
     fn surface_loss_backs_off_to_two_seconds_and_names_each_error_once() {
         let t0 = Instant::now();
         let mut loss = SurfaceLoss::new(t0);
@@ -422,4 +445,65 @@ mod loss_tests {
         assert!(dump.contains("SURFACE surface_loss begin"), "{dump}");
         assert!(dump.contains("SURFACE surface_loss recovered after 250ms tries=1"), "{dump}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "isolated window event loop and DX12 device"]
+fn failed_surface_configuration_keeps_validation_scoped() {
+    use winit::application::ApplicationHandler;
+    use winit::dpi::PhysicalSize;
+    use winit::event::WindowEvent;
+    use winit::event_loop::{ActiveEventLoop, EventLoop};
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    use winit::window::{Window, WindowId};
+
+    #[derive(Default)]
+    struct Probe {
+        errors: Vec<String>,
+        recovered: usize,
+    }
+    impl ApplicationHandler for Probe {
+        fn resumed(&mut self, events: &ActiveEventLoop) {
+            let window = events.create_window(
+                Window::default_attributes().with_visible(false).with_inner_size(PhysicalSize::new(320, 240)),
+            ).unwrap();
+            let instance = wgpu::Instance::new(crate::presentation::ui_instance_descriptor());
+            let surface = instance.create_surface(&window).unwrap();
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })).unwrap();
+            assert_eq!(adapter.get_info().backend, wgpu::Backend::Dx12);
+            let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+            let mut config = surface.get_default_config(&adapter, 320, 240).unwrap();
+            for width in [320, 480] {
+                // Refuse the initial setup, then a later resize. The outer scope catches
+                // any configure call that escaped the normal validation handler.
+                config.width = device.limits().max_texture_dimension_2d + 1;
+                let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                assert!(!configure(&surface, &device, &config));
+                if let Some(error) = pollster::block_on(guard.pop()) {
+                    self.errors.push(error.to_string());
+                }
+                config.width = width;
+                assert!(configure(&surface, &device, &config));
+                let (frame, error) = acquire_named(&surface, &device);
+                assert!(error.is_none(), "{error:?}");
+                match frame {
+                    wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                        assert_eq!(frame.texture.width(), width);
+                        self.recovered += 1;
+                    }
+                    _ => panic!("no frame after successful surface configuration"),
+                }
+            }
+            events.exit();
+        }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+    }
+    let mut probe = Probe::default();
+    EventLoop::builder().with_any_thread(true).build().unwrap().run_app(&mut probe).unwrap();
+    assert_eq!(probe.recovered, 2);
+    assert!(probe.errors.is_empty(), "configuration errors escaped the scope: {:?}", probe.errors);
 }

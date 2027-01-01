@@ -243,6 +243,76 @@ fn retained_merc_and_authored_bag_match_staged_insight_rows() {
 }
 
 #[test]
+fn weapon_card_level_uses_current_context_and_raw_classic_rates() {
+    let w = Witness::get();
+    let item = authored_weapon(w, b"8hx ", 2, ItemFlags::IDENTIFIED, &[(17, 200), (18, 200), (218, 20)], true);
+    let crate::presentation::HoverField::Value(lists) = &item.hover.stats else { panic!("missing lists") };
+    assert!(lists.complete);
+    assert_eq!(lists.base.iter().map(|s| (s.id, s.value)).collect::<Vec<_>>(), [(17, 200), (18, 200), (218, 20)]);
+    let at = |level| super::hover_facts_with_level(&item, &w.tables, None, level).two_hand_damage;
+    assert_eq!(at(None), None);
+    assert_eq!(at(Some(0)), None);
+    assert_eq!(at(Some(80)), Some((99, 365)));
+    assert_eq!(at(Some(41)), Some((99, 267)));
+    assert_eq!(at(None), None);
+    assert_eq!(item.hover.weapon_damage, WeaponDamage::default());
+}
+
+#[test]
+fn weapon_card_level_rounds_sources_separately_and_lifts_last() {
+    use crate::presentation::{HoverField, HoverSocketProperties, HoverSocketPropertySource, HoverStat};
+    let w = Witness::get();
+    let mut item = authored_weapon(w, b"hax ", 2, ItemFlags::IDENTIFIED, &[(21, 20), (218, 8)], true);
+    let at = |item: &ItemView, level| super::hover_facts_with_level(item, &w.tables, None, Some(level)).one_hand_damage;
+    assert_eq!(at(&item, 10), Some((23, 24)));
+    assert_eq!(at(&item, 30), Some((23, 36)));
+    item.hover.socket_properties = HoverField::Unknown;
+    assert_eq!(at(&item, 30), None);
+
+    let mut bow = authored_weapon(w, b"8hx ", 2, ItemFlags::IDENTIFIED, &[(17, 10), (18, 10), (24, 4), (218, 1), (219, 10)], true);
+    let stat = |id, value| HoverStat { id, param: 0, value };
+    let jewel = |rate| HoverField::Value(vec![HoverSocketProperties {
+        id: 101, source: HoverSocketPropertySource::JewelBase, stats: vec![stat(17, 4), stat(18, 4), stat(218, rate)],
+    }]);
+    bow.hover.socket_properties = jewel(1);
+    let shown = |item: &ItemView| super::hover_facts_with_level(item, &w.tables, None, Some(7)).two_hand_damage;
+    // 55 + 4 flat + floor(55 * 14 / 100) + (2 * 7 >> 3) + floor(55 * 8 / 100).
+    assert_eq!(shown(&bow), Some((37, 71)));
+    bow.hover.socket_properties = jewel(i64::MAX);
+    assert_eq!(shown(&bow), None);
+}
+
+#[test]
+fn weapon_card_level_marks_only_the_raised_maximum() {
+    let w = Witness::get();
+    let item = authored_weapon(w, b"hax ", 2, ItemFlags::IDENTIFIED, &[(218, 1)], true);
+    let at = |level| super::hover_facts_with_level(&item, &w.tables, None, Some(level));
+    assert_eq!(at(7).one_hand_enhanced, [false, false]);
+    assert_eq!(at(8).one_hand_enhanced, [false, true]);
+    assert_eq!(at(8).one_hand_damage, Some((3, 7)));
+}
+
+#[test]
+fn weapon_card_level_scales_each_mode_and_rejects_time_modifiers() {
+    let w = Witness::get();
+    let at = |item: &ItemView| {
+        let facts = super::hover_facts_with_level(item, &w.tables, None, Some(80));
+        (facts.one_hand_damage, facts.two_hand_damage, facts.throw_damage)
+    };
+    let sword = authored_weapon(w, b"7gd ", 2, ItemFlags::IDENTIFIED, &[(218, 20)], true);
+    assert_eq!(at(&sword), (Some((25, 265)), Some((58, 315)), None));
+    let knife = authored_weapon(w, b"tkf ", 2, ItemFlags::IDENTIFIED | ItemFlags::ETHEREAL, &[(219, 10)], true);
+    assert_eq!(at(&knife), (Some((3, 8)), None, Some((6, 26))));
+    for id in [272, 273] {
+        let timed = authored_weapon(w, b"hax ", 2, ItemFlags::IDENTIFIED, &[(218, 20), (id, 1)], true);
+        let crate::presentation::HoverField::Value(lists) = &timed.hover.stats else { panic!("missing stats") };
+        assert!(lists.complete);
+        assert_eq!(lists.base.iter().map(|s| (s.id, s.value)).collect::<Vec<_>>(), [(218, 20), (id, 1)]);
+        assert_eq!(at(&timed), (None, None, None));
+    }
+}
+
+#[test]
 fn unresolved_damage_inputs_withhold_the_header() {
     let w = Witness::get();
     let incomplete = authored_weapon(w, b"hax ", 2, ItemFlags::IDENTIFIED, &[(21, 3)], false);

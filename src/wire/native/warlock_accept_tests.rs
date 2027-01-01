@@ -103,7 +103,7 @@ fn warlock_accept_pet_updates_precede_success_and_roster_follows() {
     let mut feed = Feed::default();
     let me = Recipient::Local { id: 8, assignment: 1 };
     let peer = Recipient::OtherPlayer { id: 9, generation: 1 };
-    feed.success(receive(&mut wire, &mut world, &ENGORGE).unwrap(), Some(me));
+    feed.success(receive(&mut wire, &mut world, &ENGORGE).unwrap(), Some(me), &world);
     assert!(feed.is_empty());
 
     // Consume can send repeated pet removals before E2. Only a separate player
@@ -118,7 +118,7 @@ fn warlock_accept_pet_updates_precede_success_and_roster_follows() {
     assert!(!wire.publish_current().native.warlock_state.contains_key(&8));
     let consumed = receive(&mut wire, &mut world, &CONSUME).unwrap();
     assert_eq!((consumed.target_id, consumed.target_spawn), (22, None));
-    feed.success(consumed, Some(me));
+    feed.success(consumed, Some(me), &world);
     assert!(feed.is_empty());
     let state = StateMessage::On {
         unit_type: 0,
@@ -144,7 +144,7 @@ fn warlock_accept_pet_updates_precede_success_and_roster_follows() {
     let bound = receive(&mut wire, &mut world, &bytes[..boundary]).unwrap();
     assert_eq!(bound.target_spawn, Some(spawn));
     assert_eq!(bound.target_position, Some(Position { x: 121, y: 133 }));
-    feed.success(bound, Some(peer));
+    feed.success(bound, Some(peer), &world);
     assert_eq!(receive(&mut wire, &mut world, &bytes[boundary..]), None);
     assert!(wire.publish_current().native.warlock_state[&9].minions[0].bound);
     assert_eq!(receive(&mut wire, &mut world, &BIND), None);
@@ -195,4 +195,119 @@ fn warlock_accept_blood_boil_success_captures_target_without_replaying_start_sou
     assert_eq!(rows.at_send(Some(7), 380, None).play, ["Warlock_Skill_Blood_Boil_Cast_01"]);
     let mut starts = WarlockStartSounds::default();
     assert_eq!(starts.take_native_start_for_test(&mut rows, ALL_CAPABILITIES, boiled), None);
+}
+
+#[cfg(feature = "world")]
+#[test]
+fn warlock_accept_blood_boil_confirms_individual_demons_and_rejects_reuse() {
+    use crate::world_feed::warlock::Feed;
+    use d2_gs::monsters::{MonsterPacket, ServerUnitId, UnitRef};
+    use d2r_render::world_frame::{
+        server_key,
+        warcry_recipients::{Recipient, WarlockAction},
+    };
+
+    let mut world = ClientWorld::new("Ash");
+    let mut wire = Wire::new();
+    let mut feed = Feed::default();
+    let me = Recipient::Local {
+        id: 8,
+        assignment: 1,
+    };
+    let peer = Recipient::OtherPlayer {
+        id: 9,
+        generation: 1,
+    };
+    let assign = |id, class: u16| {
+        let [lo, hi] = class.to_le_bytes();
+        [0xac, id, 0, 0, 0, lo, hi, 111, 0, 122, 0, 128, 14, 1]
+    };
+    let event = |serial, owner, id| {
+        let mut frame = BLOOD_BOIL;
+        frame[1] = owner;
+        frame[7] = serial;
+        frame[11] = id;
+        frame
+    };
+    for (id, class) in [(24, 742), (25, 743), (26, 744), (27, 19)] {
+        assert_eq!(receive(&mut wire, &mut world, &assign(id, class)), None);
+    }
+    let gained = [0x7a, 1, 20, 0xe7, 2, 8, 0, 0, 0, 25, 0, 0, 0];
+    assert_eq!(receive(&mut wire, &mut world, &gained), None);
+    assert!(world.pets.assignment(25).is_some());
+    // One cast can confirm two of three nearby demons. The first claim has
+    // no pet roster row, the second has the matching one.
+    let first = receive(&mut wire, &mut world, &BLOOD_BOIL).unwrap();
+    let second = receive(&mut wire, &mut world, &event(3, 8, 25)).unwrap();
+    for success in [first, second, first, second] {
+        feed.success(success, Some(me), &world);
+    }
+    assert_eq!(receive(&mut wire, &mut world, &event(3, 8, 25)), None);
+    let queued = feed.snapshot(|_| true);
+    assert_eq!(queued.len(), 2);
+    for (command, success) in queued.iter().zip([first, second]) {
+        assert_eq!(command.owner, me);
+        assert_eq!(command.received, success.received);
+        assert_eq!(
+            command.action,
+            WarlockAction::BloodBoil {
+                target: server_key(success.target_spawn.unwrap(), success.target_id).unwrap(),
+            }
+        );
+        assert_eq!(command.action.applied_state(), None);
+    }
+    // A real peer cannot claim another player's known pet, nor can a
+    // non-demon or unresolved GUID stand in for an accepted target.
+    for (serial, id) in [(4, 25), (5, 27), (6, 28)] {
+        let bad = receive(&mut wire, &mut world, &event(serial, 9, id)).unwrap();
+        feed.success(bad, Some(peer), &world);
+    }
+    assert_eq!(feed.snapshot(|_| true), queued);
+    let old = ServerUnitId(24);
+    wire.warlock.remember_removed(&world.monsters, old);
+    world.apply(&WorldEvent::Monster(MonsterPacket::Removed {
+        unit: UnitRef {
+            unit_type: 1,
+            id: old,
+        },
+    }));
+    feed.retain_live(&world, |_| true);
+    assert!(!queued[0].take());
+    let removed = receive(&mut wire, &mut world, &event(7, 8, 24)).unwrap();
+    assert_eq!(removed.target_spawn, first.target_spawn);
+    feed.success(removed, Some(me), &world);
+    assert_eq!(receive(&mut wire, &mut world, &assign(24, 742)), None);
+    let new_spawn = world.monsters.get(old).unwrap().spawn;
+    assert_ne!(Some(new_spawn), first.target_spawn);
+    feed.success(
+        WarlockSuccess {
+            serial: 8,
+            ..removed
+        },
+        Some(me),
+        &world,
+    );
+    let replay = feed.snapshot(|_| true);
+    assert_eq!(replay.len(), 1);
+    assert!(queued[1].take());
+    assert!(!replay[0].take());
+    feed.retain_live(&world, |_| true);
+    let fresh = receive(&mut wire, &mut world, &event(9, 9, 24)).unwrap();
+    feed.success(fresh, Some(peer), &world);
+    let held = feed.snapshot(|_| true);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].owner, peer);
+    assert_eq!(
+        held[0].action,
+        WarlockAction::BloodBoil {
+            target: server_key(new_spawn, 24).unwrap()
+        }
+    );
+    let other_pet = [0x7a, 1, 20, 0xe6, 2, 8, 0, 0, 0, 24, 0, 0, 0];
+    assert_eq!(receive(&mut wire, &mut world, &other_pet), None);
+    feed.retain_live(&world, |_| true);
+    assert!(!held[0].take());
+    feed.clear();
+    feed.success(fresh, Some(peer), &world);
+    assert!(feed.is_empty());
 }

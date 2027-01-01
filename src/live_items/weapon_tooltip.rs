@@ -43,6 +43,23 @@ pub(super) fn active() -> Option<&'static Tables> {
     TABLES.get_or_init(|| crate::classic_tables::TableView::current().load_tooltip_tables(files, Tables::load)).as_ref()
 }
 
+impl ItemHover {
+    /// Static ranges are already resolved. Only a card with a positive context level
+    /// can resolve a deferred maximum. Never cache that level on the item.
+    pub fn weapon_damage_at(&self, level: Option<u32>) -> (WeaponDamage, [bool; 2]) {
+        if self.weapon_damage == WeaponDamage::default()
+            && let Some(level) = level.filter(|&n| n > 0)
+            && let Some(code) = self.base_code.as_deref()
+            && let HoverField::Value(lists) = &self.stats
+            && lists.complete
+            && let Some(result) = active().and_then(|tables| tables.project(code, self, Some(level)))
+        {
+            return result;
+        }
+        (self.weapon_damage, self.one_hand_enhanced)
+    }
+}
+
 impl Tables {
     pub(super) fn load(files: &dyn CatalogFiles) -> Option<Self> {
         let weapons = Tsv::parse(&files.read(WEAPONS).ok()?);
@@ -54,16 +71,21 @@ impl Tables {
             return None;
         }
         let ids = ["mindamage", "maxdamage", "secondary_mindamage", "secondary_maxdamage", "item_throw_mindamage", "item_throw_maxdamage"];
-        let (mut unsupported, mut per_level) = (HashSet::new(), HashMap::new());
+        let (mut unsupported, mut per_level, mut seen_ids) = (HashSet::new(), HashMap::new(), HashSet::new());
         for row in &stats.rows {
             let name = stats.get(row, "Stat");
             if !ids.contains(&name) && !ops.iter().any(|key| ids.contains(&stats.get(row, key))) {
                 continue;
             }
             let id: u16 = stats.get(row, "*ID").parse().ok()?;
+            if !seen_ids.insert(id) {
+                per_level.remove(&id);
+                unsupported.insert(id);
+                continue;
+            }
             let targets: Vec<_> = ops.iter().map(|key| stats.get(row, key)).filter(|target| !target.is_empty()).collect();
             if matches!(stats.get(row, "op"), "4" | "5") && stats.get(row, "op base") == "level" && matches!(stats.get(row, "ValShift"), "" | "0")
-                && targets.iter().all(|target| MAXIMUMS.contains(target))
+                && !targets.is_empty() && targets.iter().all(|target| MAXIMUMS.contains(target))
                 && let Some(shift @ 0..=31) = number(stats.get(row, "op param"))
             {
                 let modes = MAXIMUMS.map(|name| targets.contains(&name));
@@ -100,6 +122,10 @@ impl Tables {
 
     /// `None` without a `level` for an item with a bonus per level.
     pub(super) fn for_item(&self, code: &str, hover: &ItemHover, level: Option<u32>) -> Option<(WeaponDamage, [bool; 2])> {
+        self.project(code, hover, level)
+    }
+
+    fn project(&self, code: &str, hover: &ItemHover, level: Option<u32>) -> Option<(WeaponDamage, [bool; 2])> {
         let weapon = self.weapons.get(code)?;
         let ethereal = hover.ethereal?;
         let lists = match &hover.stats {
@@ -132,20 +158,30 @@ impl Tables {
             for stat in &child.stats { mods.add(self, stat.id, stat.param, stat.value)?; }
         }
         let mut by_level = [LevelBonus::default(); 3];
-        for (id, value) in mods.per_level {
-            let rule = self.per_level.get(&id)?;
-            let part = value.checked_mul(i64::from(level?))? >> rule.shift;
-            for bonus in by_level.iter_mut().zip(rule.modes).filter_map(|(bonus, applies)| applies.then_some(bonus)) {
-                *(if rule.percent { &mut bonus.percent } else { &mut bonus.flat }) += part;
+        if mods.per_level.is_empty() {
+            // A second pass must never supply unrelated missing ranges.
+            if level.is_some() { return None; }
+        } else {
+            let level = i64::from(level?);
+            for (id, value) in mods.per_level {
+                let rule = self.per_level.get(&id)?;
+                let part = value.checked_mul(level)? >> rule.shift;
+                for bonus in by_level.iter_mut().zip(rule.modes).filter_map(|(bonus, applies)| applies.then_some(bonus)) {
+                    let slot = if rule.percent { &mut bonus.percent } else { &mut bonus.flat };
+                    *slot = slot.checked_add(part)?;
+                }
             }
         }
-        let mode = |i: usize| damage(weapon.base[i], quality, ethereal, mods.percent, mods.flat[i], by_level[i]);
-        let ranges = WeaponDamage { one_hand: mode(0), two_hand: mode(1), throw: mode(2) };
+        let range = |mode: usize| damage(weapon.base[mode], quality, ethereal, mods.percent, mods.flat[mode], by_level[mode]);
+        let ranges = WeaponDamage { one_hand: range(0), two_hand: range(1), throw: range(2) };
         // Use the same validated totals as the physical range. Quality, ethereal scaling
         // and bonuses to other damage modes do not establish an enhanced one-hand value.
-        let level_bonus = by_level[0].percent > 0 || by_level[0].flat > 0;
-        let one_hand_enhanced = [0, 1].map(|i| ranges.one_hand.is_some() && (mods.percent[i] > 0 || mods.flat[0][i] > 0 || (i == 1 && level_bonus)));
-        Some((ranges, one_hand_enhanced))
+        let mut raised = [0, 1].map(|i| ranges.one_hand.is_some() && (mods.percent[i] > 0 || mods.flat[0][i] > 0));
+        if by_level[0].percent != 0 && let (Some(_), Some((_, base))) = (ranges.one_hand, weapon.base[0]) {
+            raised[1] |= adjusted(base, quality, ethereal, 2)?.checked_mul(by_level[0].percent)? / 100 > 0;
+        }
+        raised[1] |= ranges.one_hand.is_some() && by_level[0].flat > 0;
+        Some((ranges, raised))
     }
 
     fn relevant(&self, id: u16) -> bool {
@@ -199,22 +235,29 @@ fn number(cell: &str) -> Option<i64> {
     if cell.is_empty() { Some(0) } else { cell.parse().ok() }
 }
 
-fn damage(base: Option<(i64, i64)>, quality: HoverQuality, ethereal: bool, percent: [i64; 2], flat: [i64; 2], level: LevelBonus) -> Option<(i64, i64)> {
+fn adjusted(mut base: i64, quality: HoverQuality, ethereal: bool, floor: i64) -> Option<i64> {
+    if quality == HoverQuality::Inferior {
+        base = (base.checked_mul(3)? / 4).max(floor);
+    }
+    if ethereal {
+        base = base.checked_mul(3)? / 2;
+    }
+    Some(base)
+}
+
+fn damage(
+    base: Option<(i64, i64)>, quality: HoverQuality, ethereal: bool, percent: [i64; 2], flat: [i64; 2], level: LevelBonus,
+) -> Option<(i64, i64)> {
     let (min, max) = base?;
-    let bound = |mut base: i64, percent: i64, flat: i64, floor: i64, level: LevelBonus| {
-        if quality == HoverQuality::Inferior {
-            base = (base.checked_mul(3)? / 4).max(floor);
-        }
-        if ethereal {
-            base = base.checked_mul(3)? / 2;
-        }
-        let by_level = (base.checked_mul(level.percent)? / 100).checked_add(level.flat)?;
-        base.checked_add(base.checked_mul(percent)? / 100)?.checked_add(flat)?.checked_add(by_level)
+    let bound = |base: i64, percent: i64, flat: i64| {
+        base.checked_add(base.checked_mul(percent)? / 100)?.checked_add(flat)
     };
-    let min = bound(min, percent[0], flat[0], 1, LevelBonus::default())?;
-    let max = bound(max, percent[1], flat[1], 2, level)?;
-    // The server never rolls a maximum at or below the minimum.
-    (min > 0).then_some((min, max.max(min + 1)))
+    let min = bound(adjusted(min, quality, ethereal, 1)?, percent[0], flat[0])?;
+    let base = adjusted(max, quality, ethereal, 2)?;
+    let flat_max = flat[1].checked_add(level.flat)?;
+    // Op 5 uses the same item base as enhanced damage, with its own truncation.
+    let max = bound(base, percent[1], flat_max)?.checked_add(base.checked_mul(level.percent)? / 100)?;
+    (min > 0).then_some((min, max.max(min.checked_add(1)?)))
 }
 
 #[cfg(test)]
@@ -242,6 +285,38 @@ mod tests {
                 pctperlevel\t219\t\t5\tmaxdamage\tsecondary_maxdamage\t\tlevel\t3\n").into_bytes())
         }
         fn contains(&self, _: &str) -> bool { false }
+    }
+
+    #[test]
+    fn weapon_card_level_requires_unambiguous_stock_operations() {
+        struct Rates(String);
+        impl CatalogFiles for Rates {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                if rel != STAT_COST { return Files("1").read(rel); }
+                let base = String::from_utf8(Files("1").read(rel)?).unwrap();
+                Ok(format!("{}{}", base.split("perlevel\t").next().unwrap()
+                    .replacen("op stat3\top base\top param\n", "op stat3\top param\top base\n", 1), self.0).into_bytes())
+            }
+            fn contains(&self, _: &str) -> bool { false }
+        }
+        let row = "item_maxdamage_perlevel\t218\t\t4\tmaxdamage\tsecondary_maxdamage\titem_throw_maxdamage\t3\tlevel\n";
+        let project = |raw: String, list: &[(u16, i64)], level| {
+            let hover = ItemHover {
+                ethereal: Some(false), identified: Some(true), quality: Some(HoverQuality::Magic),
+                socket_properties: HoverField::Absent,
+                stats: HoverField::Value(HoverStatLists { base: stats(list), complete: true, ..Default::default() }),
+                ..Default::default()
+            };
+            Tables::load(&Rates(raw)).unwrap().project(ItemCode::new("7@A").unwrap().as_str(), &hover, level).and_then(|(d, _)| d.one_hand)
+        };
+        assert_eq!(project(row.into(), &[(218, 8)], Some(10)), Some((24, 39)));
+        assert_eq!(project(row.replace("\t3\t", "\t2\t"), &[(218, 8)], Some(10)), Some((24, 49)));
+        // Modded tables may vary op param within 0..=31; reject out-of-range shifts and mismatched ops.
+        for bad in [String::new(), row.repeat(2), row.replace("\tlevel", "\tenergy"),
+            row.replace("\t3\t", "\t32\t"), row.replace("item_throw_maxdamage", "item_throw_mindamage")] {
+            assert_eq!(project(bad.clone(), &[(218, 8)], Some(10)), None);
+            assert_eq!(project(bad, &[], None), Some((24, 29)));
+        }
     }
 
     fn stats(list: &[(u16, i64)]) -> Vec<HoverStat> {

@@ -4669,6 +4669,24 @@ impl Network {
         }
     }
 
+    #[cfg(feature = "world")]
+    fn echo_ticket(&self, sent: std::time::Instant) -> Option<crate::casts::EchoTicket> {
+        use crate::casts::{EchoSource, EchoTicket};
+        let hero = crate::connected_movement::ConfirmedHero::read(&self.world, self.pointer.identity())?;
+        if hero.class != 7 || self.movement.life != movement::LifeState::Alive {
+            return None;
+        }
+        let assignment = self.world.hud.skill_owner?.generation_for(hero.player)?;
+        let worn = movement::others::worn_of(&self.world.items, hero.player);
+        let motion = self.movement.view(self.started);
+        Some(EchoTicket {
+            source: EchoSource { hero, assignment, placement: motion.placement_epoch, hands: EchoSource::hands(&worn) },
+            revision: self.world.items.revision(),
+            sent,
+            moving: motion.moving || motion.path.is_some(),
+        })
+    }
+
     fn presented_cast(&self, planned: &crate::casts::PlannedCast, _from_hold: bool) -> crate::casts::PresentedCast {
         // Every cast notes the rate, because every
         // attack-rate and sequence skill reads it (`skill_attack_timing`); SC casts ignore it.
@@ -5486,6 +5504,8 @@ impl Network {
             } {
                 Ok(None) => {}
                 Ok(Some(planned)) => {
+                    #[cfg(feature = "world")]
+                    let echo = (planned.skill == 388).then(|| self.echo_ticket(std::time::Instant::now())).flatten();
                     let sent_at = self.now_ms();
                     if planned.skill == 83
                         && let d2_gs::skill_casts::CastTarget::Unit { unit_type: 1, unit_id } = planned.command.target
@@ -5531,7 +5551,7 @@ impl Network {
                     }
                     self.start_skill_delay(planned.skill, sent_at, cast.faster_cast_rate);
                     if let Some(feed) = &self.cast_feed {
-                        feed.push_written(cast, spin, #[cfg(feature = "world")] fitted);
+                        feed.push_written(cast, spin, #[cfg(feature = "world")] fitted, #[cfg(feature = "world")] echo);
                     }
                     let anim_ctx = self.anim_context();
                     if self.allow_cast_sound(planned.skill, anim_ctx, now) {
@@ -5620,6 +5640,8 @@ impl Network {
                 ) {
                     Ok(false) => {}
                     Ok(true) => {
+                    #[cfg(feature = "world")]
+                    let echo = (planned.skill == 388).then(|| self.echo_ticket(std::time::Instant::now())).flatten();
                     self.cast_written(&planned, now);
                     let spin = self.whirlwind_written(planned.skill, planned.command);
                     self.whirlwind_travel(&planned, spin.is_some(), now);
@@ -5636,7 +5658,7 @@ impl Network {
                     }
                     if let Some(feed) = &self.cast_feed {
                         if present {
-                            feed.push_written(cast, spin, #[cfg(feature = "world")] fitted);
+                            feed.push_written(cast, spin, #[cfg(feature = "world")] fitted, #[cfg(feature = "world")] echo);
                         } else {
                             feed.set_held(Some(cast));
                         }
@@ -9923,7 +9945,7 @@ impl Network {
                     // ui: the NPC arrived at the quest player (server `_PlayerNpcInteraction`, greeting.rs).
                     self.npc_approach_greeting(id);
                 } else if self.sounds.npc_service_event(unit_type, id, event, &self.world) {
-                    // Nonlocal NPC service audio (Akara heal/cure 0x2C event 10) scoped to confirmed actor.
+                    // The confirmed healer owns the positional service effect.
                 } else if self.full_bag_refusal.take_event(unit_type == 0 && self.world.player_id == Some(id), event, self.now_ms()) {
                     // The server's can't-carry event after its full-bag refusal: voice, [Game] line, 2 s.
                     self.full_bag_speech();
@@ -11288,6 +11310,7 @@ impl PlayNetwork {
                         })),
                         movement: Some(net.movement.with_settlement_observation(movement_view)),
                         others: Some(others_view),
+                        local_worn_revision: world.items.revision(),
                         local_worn: world.player_id.map(|id| movement::others::worn_of(&world.items, id)),
                         item_requirements,
                         // Identified town NPCs for the non-combat pointer path (`crate::npc_pick`); empty outside town.

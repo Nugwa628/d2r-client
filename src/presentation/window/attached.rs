@@ -203,6 +203,11 @@ impl<G: Copy + Eq> AttachedGame<G> {
         if app.shared.ended() {
             let reason = app.shared.end_reason();
             self.stop_with_notice(RenderStop::NetworkEnded(reason));
+        } else if let Some(lease) = &app.game_lease
+            && let Err(error) = lease.gpu().check_health()
+        {
+            // Events and minimized waits both pass through wake before retrying.
+            self.stop_with_notice(RenderStop::RendererFailed(error));
         } else {
             app.read_snapshot();
         }

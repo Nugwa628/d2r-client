@@ -1,15 +1,6 @@
-//! Nonlocal NPC service audio from S2C `0x2C` (`PlaySound`) scoped to the confirmed service actor.
-//!
-//! 1.14d protocol:
-//! - When Akara (monstats class `0x94` = 148) heals or cures a player or pet, the server attaches
-//!   `0x2C` unit sound event `10` (`0x0A`) to Akara's monster unit (`unit_type == 1`) with no
-//!   restricted recipient so clients with Akara visible hear it positionally from her actor.
-//! - The installed `sounds.txt` row is `akara_act1_q4_instructions` (redirects to
-//!   `akara_act1_q4_instructions_hd`), positional and nonlooping.
-//! - The active voice belongs to the confirmed `(id, spawn)` actor: it re-places as Akara or the
-//!   local listener moves, respects Options -> NPC Speech (`TextOnly` stays silent), and retires
-//!   cleanly when that actor is removed or replaced, when Town leaves the revealed room set, or
-//!   when the act unloads / resets.
+//! Monster event 10 identifies the healer, including when another player or a pet was cured.
+//! Track each positional effect by actor generation. NPC speech and recipient overlays have
+//! separate owners. Neither packet identifies a transaction shared with the other.
 
 use d2_gs::monsters::ServerUnitId;
 
@@ -17,16 +8,16 @@ use crate::monster_view::ActorKey;
 use crate::world::ClientWorld;
 
 use super::ItemSounds;
-use super::npc_talk;
+use crate::wire::unit_overlays::NPC_HEAL_SOUND;
 
 /// Akara's monstats class id (`0x94`).
 pub const AKARA_CLASS: u16 = 0x94;
-/// S2C `0x2C` monster unit sound event emitted by Akara after healing/curing.
+/// Monster unit sound emitted when a town service restored vitals or cured a state.
 pub const NPC_SERVICE_HEAL_EVENT: u16 = 10;
-/// Installed `sounds.txt` row for Akara's heal/cure service voice.
-pub const AKARA_SERVICE_VOICE: &str = "akara_act1_q4_instructions";
-/// Act I Rogue Encampment level id (used only when installed town tables are unavailable).
-const ROGUE_ENCAMPMENT_LEVEL: u8 = 1;
+/// Installed service effect. Kept for callers that referenced the Akara-specific name.
+pub const AKARA_SERVICE_VOICE: &str = NPC_HEAL_SOUND;
+/// Akara, Atma, Fara, Ormus, Jamella and Malah in the connected server's monstats.
+const HEALERS: [u16; 6] = [AKARA_CLASS, 176, 178, 255, 405, 513];
 
 #[derive(Clone, Debug, PartialEq)]
 struct ActiveServiceVoice {
@@ -41,18 +32,18 @@ struct ActiveServiceVoice {
 /// Active nonlocal NPC service voice owned by [`ItemSounds`].
 #[derive(Default)]
 pub struct NpcServiceVoice {
-    active: Option<ActiveServiceVoice>,
+    active: Vec<ActiveServiceVoice>,
 }
 
 impl NpcServiceVoice {
     #[cfg(test)]
     pub(crate) fn active_actor(&self) -> Option<ActorKey> {
-        self.active.as_ref().map(|a| a.actor)
+        self.active.first().map(|a| a.actor)
     }
 
     #[cfg(test)]
     pub(crate) fn active_voice(&self) -> Option<u64> {
-        self.active.as_ref().map(|a| a.voice)
+        self.active.first().map(|a| a.voice)
     }
 }
 
@@ -62,103 +53,83 @@ pub fn has_town_room(world: &ClientWorld) -> bool {
     if let Some(towns) = world.towns.as_deref() {
         world.area.revealed_rooms().any(|room| towns.contains(u16::from(room.level)))
     } else {
-        world.area.revealed_rooms().any(|room| room.level == ROGUE_ENCAMPMENT_LEVEL)
+        world.area.revealed_rooms().any(|room| crate::casts::town_level(u16::from(room.level)))
     }
 }
 
-fn confirmed_akara(world: &ClientWorld, id: ServerUnitId) -> Option<(ActorKey, [f32; 2])> {
+fn confirmed_healer(world: &ClientWorld, id: ServerUnitId) -> Option<(ActorKey, [f32; 2])> {
     let unit = world.monsters.get(id)?;
-    if !unit.alive() || unit.class.class.0 != AKARA_CLASS {
+    if !unit.alive() || !HEALERS.contains(&unit.class.class.0) {
         return None;
     }
     Some((ActorKey { id: unit.id, spawn: unit.spawn }, [f32::from(unit.position.x), f32::from(unit.position.y)]))
 }
 
 impl ItemSounds {
-    /// Handle a nonlocal NPC service `0x2C` (`PlaySound`) event when it targets a confirmed service actor.
-    /// Returns `true` when the `(unit_type, event)` pair belongs to this path (whether spoken or gated silent).
+    /// Consume service events even if the actor or listener is no longer available.
     pub fn npc_service_event(&mut self, unit_type: u8, guid: u32, event: u16, world: &ClientWorld) -> bool {
-        self.npc_service_event_with(unit_type, guid, event, world, npc_talk::npc_speech_audio())
-    }
-
-    pub(crate) fn npc_service_event_with(
-        &mut self,
-        unit_type: u8,
-        guid: u32,
-        event: u16,
-        world: &ClientWorld,
-        speech_audio: bool,
-    ) -> bool {
         if unit_type != 1 || event != NPC_SERVICE_HEAL_EVENT {
             return false;
         }
-        let Some((actor, emitter)) = confirmed_akara(world, ServerUnitId(guid)) else {
-            self.say(format!("item sounds: 0x2C service event {event} for unconfirmed monster {guid}: silent"));
+        let (Some((actor, emitter)), Some(player)) = (confirmed_healer(world, ServerUnitId(guid)), world.position) else {
             return true;
         };
         if !has_town_room(world) {
-            self.say(format!("item sounds: 0x2C service event {event} for Akara {guid} outside town: silent"));
-            return true;
-        }
-        let Some(player) = world.position else {
-            return true;
-        };
-        if !speech_audio {
             return true;
         }
         let listener = [f32::from(player.x), f32::from(player.y)];
-        self.stop_npc_service();
-        if let Some((voice, member, path)) = self.play_loop_at(AKARA_SERVICE_VOICE, emitter, listener) {
-            self.npc_service.active = Some(ActiveServiceVoice { actor, voice, member, path, emitter, listener });
+        // This API returns the handle for tracking. The installed row controls looping.
+        if let Some((voice, member, path)) = self.play_loop_at(NPC_HEAL_SOUND, emitter, listener) {
+            self.npc_service.active.push(ActiveServiceVoice { actor, voice, member, path, emitter, listener });
         }
         true
     }
 
-    /// Keep an active nonlocal NPC service voice bound to its confirmed `(id, spawn)` actor and town
-    /// presence, re-placing it when emitter or listener moves and retiring it when the actor disappears,
-    /// is replaced, dies, leaves town, or the act unloads.
+    /// Follow overlapping effects independently, including simultaneous services in the same town.
     pub fn follow_npc_service(&mut self, world: &ClientWorld) {
-        let Some(active) = self.npc_service.active.clone() else { return };
-        let current = confirmed_akara(world, active.actor.id).filter(|(key, _)| *key == active.actor);
-        let (Some((_, emitter)), Some(player)) = (current, world.position) else {
+        if self.npc_service.active.is_empty() {
+            return;
+        }
+        let Some(player) = world.position.filter(|_| has_town_room(world)) else {
             self.stop_npc_service();
             return;
         };
-        if !has_town_room(world) {
-            self.stop_npc_service();
-            return;
-        }
         let listener = [f32::from(player.x), f32::from(player.y)];
-        if emitter != active.emitter || listener != active.listener {
-            if self.place_voice(active.voice, &active.member, &active.path, emitter, listener) {
-                if let Some(slot) = self.npc_service.active.as_mut() {
-                    slot.emitter = emitter;
-                    slot.listener = listener;
+        let mut voices = std::mem::take(&mut self.npc_service.active);
+        voices.retain_mut(|active| {
+            let current = confirmed_healer(world, active.actor.id).filter(|(key, _)| *key == active.actor);
+            let Some((_, emitter)) = current else {
+                self.stop_voice(active.voice);
+                return false;
+            };
+            if emitter != active.emitter || listener != active.listener {
+                if !self.place_voice(active.voice, &active.member, &active.path, emitter, listener) {
+                    return false;
                 }
-            } else {
-                self.npc_service.active = None;
+                active.emitter = emitter;
+                active.listener = listener;
+                return true;
             }
-        } else if self.mixer.as_ref().and_then(|m| m.lock().ok()).is_some_and(|m| !m.playing(active.voice)) {
-            self.npc_service.active = None;
-        }
+            !self.mixer.as_ref().and_then(|m| m.lock().ok()).is_some_and(|m| !m.playing(active.voice))
+        });
+        self.npc_service.active = voices;
     }
 
-    /// Stop any active nonlocal NPC service voice cleanly.
     pub fn stop_npc_service(&mut self) {
-        if let Some(active) = self.npc_service.active.take() {
+        for active in std::mem::take(&mut self.npc_service.active) {
             self.stop_voice(active.voice);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use d2_gs::area_state::RoomMessage;
     use d2_gs::d2gs::{Position, WorldEvent};
     use d2_gs::monsters::{Life128, MonsterAssign, MonsterClassId, MonsterPacket, UnitRef};
 
-    fn world_with_akara(guid: u32, class: u16, akara_pos: Position, player_pos: Position, level: u8) -> ClientWorld {
+    pub(crate) fn world_with_akara(guid: u32, class: u16, akara_pos: Position, player_pos: Position, level: u8) -> ClientWorld {
         let mut world = ClientWorld::new("AuditHero");
         world.apply(&WorldEvent::PlayerAssigned {
             id: 1,
@@ -185,31 +156,28 @@ mod tests {
 
         // Unrelated unit type or event is not claimed.
         let world = world_with_akara(6, AKARA_CLASS, akara_pos, player_pos, 1);
-        assert!(!sounds.npc_service_event_with(0, 6, NPC_SERVICE_HEAL_EVENT, &world, true));
-        assert!(!sounds.npc_service_event_with(1, 6, 12, &world, true));
+        assert!(!sounds.npc_service_event(0, 6, NPC_SERVICE_HEAL_EVENT, &world));
+        assert!(!sounds.npc_service_event(1, 6, 12, &world));
         assert!(sounds.resolved_sounds().is_empty());
 
-        // Unknown GUID, wrong NPC class, outside town, or TextOnly stay silent.
-        assert!(sounds.npc_service_event_with(1, 99, NPC_SERVICE_HEAL_EVENT, &world, true));
+        // Unknown GUID, wrong NPC class, or outside town stay silent.
+        assert!(sounds.npc_service_event(1, 99, NPC_SERVICE_HEAL_EVENT, &world));
         assert!(sounds.resolved_sounds().is_empty());
 
         let wrong_class = world_with_akara(6, 0x9A, akara_pos, player_pos, 1);
-        assert!(sounds.npc_service_event_with(1, 6, NPC_SERVICE_HEAL_EVENT, &wrong_class, true));
+        assert!(sounds.npc_service_event(1, 6, NPC_SERVICE_HEAL_EVENT, &wrong_class));
         assert!(sounds.resolved_sounds().is_empty());
 
         let wilderness = world_with_akara(6, AKARA_CLASS, akara_pos, player_pos, 2);
-        assert!(sounds.npc_service_event_with(1, 6, NPC_SERVICE_HEAL_EVENT, &wilderness, true));
+        assert!(sounds.npc_service_event(1, 6, NPC_SERVICE_HEAL_EVENT, &wilderness));
         assert!(sounds.resolved_sounds().is_empty());
 
-        assert!(sounds.npc_service_event_with(1, 6, NPC_SERVICE_HEAL_EVENT, &world, false));
-        assert!(sounds.resolved_sounds().is_empty());
-
-        // Confirmed Akara in mixed town + wilderness rooms triggers akara_act1_q4_instructions.
+        // Confirmed Akara in mixed town + wilderness rooms plays the service effect.
         let mut mixed = world;
         mixed.apply(&WorldEvent::Room(RoomMessage { added: true, tile_x: 101, tile_y: 100, level: 2 }));
         assert!(has_town_room(&mixed));
-        assert!(sounds.npc_service_event_with(1, 6, NPC_SERVICE_HEAL_EVENT, &mixed, true));
-        assert_eq!(sounds.resolved_sounds(), [AKARA_SERVICE_VOICE]);
+        assert!(sounds.npc_service_event(1, 6, NPC_SERVICE_HEAL_EVENT, &mixed));
+        assert_eq!(sounds.resolved_sounds(), [NPC_HEAL_SOUND]);
     }
 
     #[test]
@@ -218,11 +186,11 @@ mod tests {
         let player_pos = Position { x: 5790, y: 4500 };
 
         let seed_active = |sounds: &mut ItemSounds, spawn: u32| {
-            sounds.npc_service.active = Some(ActiveServiceVoice {
+            sounds.npc_service.active.push(ActiveServiceVoice {
                 actor: ActorKey { id: ServerUnitId(6), spawn },
                 voice: 42,
-                member: "akara_act1_q4_instructions_hd".to_owned(),
-                path: "act1\\akara\\aka_act1_q4_instructions.flac".to_owned(),
+                member: "npc_heal_hd".to_owned(),
+                path: "object\\shrine\\npc_heal_refill_hd.flac".to_owned(),
                 emitter: [f32::from(akara_pos.x), f32::from(akara_pos.y)],
                 listener: [f32::from(player_pos.x), f32::from(player_pos.y)],
             });
@@ -270,5 +238,102 @@ mod tests {
         world.apply(&WorldEvent::UnloadComplete);
         sounds.follow_npc_service(&world);
         assert_eq!(sounds.npc_service.active_actor(), None);
+    }
+
+    #[test]
+    fn town_heal_uses_the_service_actor_in_every_act() {
+        let at = Position { x: 103, y: 101 };
+        let me = Position { x: 100, y: 100 };
+        for (class, level) in [(148, 1), (176, 40), (178, 40), (255, 75), (405, 103), (513, 109)] {
+            let mut world = world_with_akara(6, class, at, me, level);
+            world.towns = None;
+            let mut sounds = ItemSounds::silent("test");
+            assert!(!sounds.npc_service_event(0, 6, 10, &world));
+            assert!(!sounds.npc_service_event(1, 6, 18, &world));
+            assert!(sounds.npc_service_event(1, 6, 10, &world));
+            assert_eq!(sounds.resolved_sounds(), ["npc_heal"], "class {class}");
+            world.position = None;
+            assert!(sounds.npc_service_event(1, 6, 10, &world));
+            world.position = Some(me);
+            world.apply(&WorldEvent::Monster(MonsterPacket::Action {
+                id: ServerUnitId(6), action: 8, position: at, mode_data: 2, hit_class: 0,
+            }));
+            assert!(sounds.npc_service_event(1, 6, 10, &world));
+            assert_eq!(sounds.resolved_sounds().len(), 1);
+        }
+    }
+
+    #[test]
+    fn town_heal_does_not_consume_or_rearm_overlay_audio() {
+        use crate::wire::{Facts, unit_overlays::UnitOverlays};
+        let world = world_with_akara(6, 148, Position { x: 103, y: 101 }, Position { x: 100, y: 100 }, 1);
+        let facts = Facts { world: &world, now_ms: 0 };
+        let mut overlays = UnitOverlays::default();
+        for (kind, id) in [(0, 1), (1, 6)] {
+            assert!(overlays.on_frame(&[0x11, kind, id, 0, 0, 0, 26, 0], &facts, |_| false, Some(400)));
+            let cue = overlays.pending.last().unwrap();
+            assert_eq!((cue.unit, cue.overlay, cue.sound), ((kind, u32::from(id)), 26, Some("npc_heal")));
+        }
+        for overlay_first in [true, false] {
+            let mut sounds = ItemSounds::silent("test");
+            if overlay_first {
+                sounds.play_unit_overlay_sound("npc_heal", None, None);
+            }
+            let previous = sounds.last_npc_heal;
+            assert!(sounds.npc_service_event(1, 6, 10, &world));
+            assert_eq!(sounds.last_npc_heal, previous);
+            if !overlay_first {
+                sounds.play_unit_overlay_sound("npc_heal", None, None);
+            }
+            assert_eq!(sounds.resolved_sounds(), ["npc_heal", "npc_heal"]);
+        }
+    }
+
+    #[test]
+    fn town_heal_tracks_position_and_leaves_akara_dialogue_playing() {
+        use super::super::{ItemPlayer, Mixer, Played, Reader, npc_talk};
+        use std::sync::{Arc, Mutex};
+        let files = d2r_assets::gamefiles::require();
+        let read: Reader = Box::new(move |path| files.read(path).map_err(|e| e.0));
+        let mixer = Arc::new(Mutex::new(Mixer::new(48000, ItemPlayer::voice_caps(&*read).unwrap())));
+        let mut player = ItemPlayer::load(read, Some(mixer.clone())).unwrap();
+        player.gate.go_live();
+        let row = npc_talk::talk_row(&player.bank, "aka_act1_q4_instructions").unwrap();
+        let Played::Started { voice, .. } = player.play(&row, d2r_audio::items::CueAt::Item) else {
+            panic!("expected installed Akara quest dialogue");
+        };
+        let mut sounds = ItemSounds { player: Some(player), mixer: Some(mixer.clone()), ..ItemSounds::silent("test") };
+        let line = npc_talk::SaidLine { npc: 6, opened: 1, change: 1 };
+        sounds.talk.voice = Some((line, voice));
+        let mut world = world_with_akara(6, 148, Position { x: 103, y: 101 }, Position { x: 100, y: 100 }, 1);
+        assert!(sounds.npc_service_event(1, 6, 10, &world));
+        assert_eq!(sounds.resolved_sounds(), ["npc_heal"]);
+        let active = sounds.npc_service.active.first().unwrap();
+        let first = active.voice;
+        assert_eq!((active.emitter, active.listener), ([103., 101.], [100., 100.]));
+        assert_ne!(active.voice, voice);
+        world.position = Some(Position { x: 101, y: 100 });
+        sounds.follow_npc_service(&world);
+        assert_eq!(sounds.npc_service.active.iter().next().unwrap().listener, [101., 100.]);
+        world.apply(&WorldEvent::Monster(MonsterPacket::Assign(MonsterAssign {
+            id: ServerUnitId(7), class: MonsterClassId(178), position: Position { x: 102, y: 101 },
+            life: Life128(128), bits: Vec::new(),
+        })));
+        assert!(sounds.npc_service_event(1, 7, 10, &world));
+        assert_eq!(sounds.npc_service.active.len(), 2);
+        let second = sounds.npc_service.active[1].voice;
+        assert_ne!(first, second);
+        let live = |id| mixer.lock().unwrap().joinable(id);
+        assert!(live(first) && live(second));
+        world.apply(&WorldEvent::Monster(MonsterPacket::Removed {
+            unit: UnitRef { unit_type: 1, id: ServerUnitId(6) },
+        }));
+        sounds.follow_npc_service(&world);
+        assert_eq!(sounds.npc_service.active_actor().unwrap().id, ServerUnitId(7));
+        assert!(!live(first) && live(second));
+        sounds.stop_npc_service();
+        assert!(!live(second));
+        assert_eq!(sounds.talk.voice, Some((line, voice)));
+        assert!(mixer.lock().unwrap().playing(voice));
     }
 }

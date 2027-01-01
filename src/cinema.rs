@@ -101,7 +101,7 @@ impl Gfx {
         }
         config.present_mode = crate::display::initial_present_mode(true, &caps.present_modes);
         config.desired_maximum_frame_latency = crate::surface::frame_latency_for_window(&window, config.desired_maximum_frame_latency);
-        surface.configure(&device, &config);
+        crate::surface::configure_once(&surface, &device, &config)?;
         let renderer = d2r_ui::gpu::Renderer::new(&device, &queue, config.format);
         let movie = MoviePass::new(&device, config.format);
         Ok(Self { window, surface, device, queue, config, renderer, movie })
@@ -123,18 +123,22 @@ struct App {
 impl App {
     fn draw(&mut self) {
         let Some(g) = self.gfx.as_mut() else { return };
-        let frame = match g.surface.get_current_texture() {
+        if self.error.is_some() {
+            return;
+        }
+        let (acquired, error) = crate::surface::acquire_named(&g.surface, &g.device);
+        let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 self.next_frame = Some(Instant::now() + crate::display::OCCLUDED_RETRY);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                g.surface.configure(&g.device, &g.config);
+                self.error = crate::surface::configure_once(&g.surface, &g.device, &g.config).err();
                 return;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                self.error = Some("surface texture validation error".into());
+                self.error = Some(error.unwrap_or_else(|| "surface texture validation error".into()));
                 return;
             }
         };
@@ -210,7 +214,9 @@ impl ApplicationHandler for App {
                 {
                     g.config.width = s.width;
                     g.config.height = s.height;
-                    crate::surface::configure(&g.surface, &g.device, &g.config);
+                    if self.error.is_none() {
+                        self.error = crate::surface::configure_once(&g.surface, &g.device, &g.config).err();
+                    }
                 }
             }
             WindowEvent::Focused(focused) => {

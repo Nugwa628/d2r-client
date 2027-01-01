@@ -176,12 +176,15 @@ impl Frontend {
         })
     }
 
-    pub(super) fn next_worker_reply(&self, worker: &worker::Worker) -> Option<super::Reply> {
+    pub(super) fn next_worker_reply(&mut self, worker: &worker::Worker) -> Option<super::Reply> {
         use std::sync::mpsc::TryRecvError;
         match worker.replies.try_recv() {
             Ok(reply) => Some(reply),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => self.offline_worker_lost(),
+            Err(TryRecvError::Disconnected) => {
+                self.cancel_stage_choice();
+                self.offline_worker_lost()
+            }
         }
     }
 

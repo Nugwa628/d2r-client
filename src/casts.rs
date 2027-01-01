@@ -1966,9 +1966,39 @@ fn assignment(s: crate::play::owner_whirlwind::OwnerScope) -> Assignment {
     Assignment { connection: s.connection, world: s.world, player: s.player, assignment: s.assignment, placement: s.placement }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// The local weapon and owner at the successful write, independent of when
+/// the window drains the event and samples its next inventory snapshot.
+#[cfg(feature = "world")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EchoSource {
+    pub hero: crate::connected_movement::ConfirmedHero,
+    pub assignment: u64,
+    pub placement: u64,
+    pub hands: Vec<(String, String)>,
+}
+
+#[cfg(feature = "world")]
+impl EchoSource {
+    pub fn hands(worn: &[(String, String)]) -> Vec<(String, String)> {
+        let mut hands: Vec<_> = worn.iter().filter(|(_, slot)| matches!(slot.as_str(), "rarm" | "larm")).cloned().collect();
+        hands.sort();
+        hands
+    }
+}
+
+#[cfg(feature = "world")]
+#[derive(Clone, Debug)]
+pub struct EchoTicket {
+    pub source: EchoSource,
+    pub revision: u64,
+    pub sent: std::time::Instant,
+    pub moving: bool,
+}
+
+#[derive(Clone, Debug)]
 pub enum CastEvent {
-    Cast(PresentedCast, #[cfg(feature = "world")] Option<(Write, Option<Resident>)>),
+    Cast(PresentedCast, #[cfg(feature = "world")] Option<(Write, Option<Resident>)>,
+        #[cfg(feature = "world")] Option<Box<EchoTicket>>),
     #[cfg(feature = "world")]
     Pose(PoseReceipt),
     #[cfg(feature = "world")]
@@ -2077,7 +2107,7 @@ impl CastFeed {
         self.lock().class = class;
     }
     pub fn push(&self, cast: PresentedCast) {
-        self.push_written(cast, None, #[cfg(feature = "world")] None);
+        self.push_written(cast, None, #[cfg(feature = "world")] None, #[cfg(feature = "world")] None);
     }
 
     #[cfg(feature = "world")]
@@ -2087,6 +2117,7 @@ impl CastFeed {
 
     pub fn push_written(&self, cast: PresentedCast, key: Option<WriteKey>,
         #[cfg(feature = "world")] original: Option<Resident>,
+        #[cfg(feature = "world")] echo: Option<EchoTicket>,
     ) {
         let mut s = self.lock();
         #[cfg(feature = "world")]
@@ -2096,7 +2127,7 @@ impl CastFeed {
         });
         #[cfg(not(feature = "world"))]
         let _ = key;
-        s.casts.push(CastEvent::Cast(cast, #[cfg(feature = "world")] ticket));
+        s.casts.push(CastEvent::Cast(cast, #[cfg(feature = "world")] ticket, #[cfg(feature = "world")] echo.map(Box::new)));
     }
 
     #[cfg(feature = "world")]

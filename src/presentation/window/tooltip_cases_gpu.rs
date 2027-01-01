@@ -236,7 +236,26 @@ fn worlds() -> Vec<World> {
     g_items.extend(sigon());
     g_items.extend(runes(200, &|c, r| At::Stash(c, r), sw, sh));
     let g = World { items: g_items, strength: 150, stash: true };
-    vec![a(true), a(false), b, World { items: c(), strength: 120, stash: false }, d, e, f, g]
+    // A +1 Might staffmod requires level one. Arctic Furs has a requirement of two.
+    let boundary = World {
+        items: vec![
+            (Spec { level: 4, durability: (50, 50), param_stats: &[(107, 98, 1)], ..spec(201, b"scp ") }, At::Bag(0, 0)),
+            (
+                Spec {
+                    quality: 5,
+                    row: 55,
+                    defense: Some(12),
+                    durability: (20, 20),
+                    stats: &[(16, 300), (39, 10), (41, 10), (43, 10), (45, 10)],
+                    ..spec(202, b"qui ")
+                },
+                At::Bag(2, 0),
+            ),
+        ],
+        strength: 120,
+        stash: false,
+    };
+    vec![a(true), a(false), b, World { items: c(), strength: 120, stash: false }, d, e, f, g, boundary]
 }
 
 const SOJ_ROWS: &[&str] = &[
@@ -373,6 +392,34 @@ fn cases() -> Vec<Case> {
         Case { rows: SIGON_ROWS, ..case("15-stash-item-move-to-inventory", 6, Point::Stash(40), &[&[EQUIP, MOVE_INV, SHIFT]], "Sigon's Guard") },
         Case { rows: SIGON_ROWS, ..case("16-inventory-item-stash-full-no-move", 7, Point::Bag(40), &[&[EQUIP, SHIFT]], "Sigon's Guard") },
         case("17-low-quality-leather-armor", 0, Point::Bag(1), &[&[DROP]], "Low Quality Leather Armor"),
+        Case {
+            rows: &[
+                "One-Hand Damage: 6 to 11",
+                "Durability: 50 of 50",
+                "Required Strength: 25",
+                "Mace Class - Fast Attack Speed",
+                "+1 to Might (Paladin Only)",
+            ],
+            ..case("18-level-one-scepter", 8, Point::Bag(201), &[&[EQUIP, DROP]], "Scepter")
+        },
+        Case {
+            rows: &[
+                "Quilted Armor",
+                "Defense: 48",
+                "Durability: 20 of 20",
+                "Required Strength: 12",
+                "Required Level: 2",
+                "+300% Enhanced Defense",
+                "All Resistances +10",
+                "",
+                "Arctic Gear",
+                "Arctic Mitts",
+                "Arctic Binding",
+                "Arctic Furs",
+                "Arctic Horn",
+            ],
+            ..case("19-level-two-armor", 8, Point::Bag(202), &[&[EQUIP, DROP]], "Arctic Furs")
+        },
     ]
 }
 
@@ -1124,4 +1171,140 @@ fn vendor_item_level_dx12() {
         assert!(matches!(&action, Action::Wire(crate::wire::commands::WireCommand::TradeUiFacts(_))), "hover sent {action:?}");
     }
     std::fs::write(dir.join("vendor.json"), serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+}
+
+#[test]
+#[ignore = "installed English assets, classic columns, Windows DX12 and WEAPON_CARD_GPU_DUMP"]
+fn weapon_card_level_dx12() {
+    let dir = std::path::PathBuf::from(std::env::var_os("WEAPON_CARD_GPU_DUMP")
+        .filter(|s| !s.is_empty()).expect("WEAPON_CARD_GPU_DUMP"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let w = Witness::get();
+    for id in [218, 219] {
+        let def = w.classic.get(id).unwrap();
+        assert_eq!((def.save_bits, def.save_add, def.param_bits, def.val_shift), (6, 0, 0, 0));
+    }
+    let axe = |id, stats: &'static [(u16, i64)]| Spec { durability: (28, 28), stats, ..spec(id, b"hax ") };
+    let world = World {
+        items: vec![
+            (axe(41, &[(218, 2)]), At::Bag(2, 0)),
+            (axe(42, &[(219, 16)]), At::Bag(4, 0)),
+            (axe(43, &[]), At::Bag(6, 0)),
+        ],
+        strength: 120,
+        stash: false,
+    };
+    let mut snapshot = publish(w, &world, &ItemRules::load(w.files));
+    for (spec, _) in &world.items {
+        let item = snapshot.inventory.as_ref().unwrap().items.iter().find(|i| i.id == spec.id).unwrap();
+        assert_eq!(item.size, [1, 3]);
+        assert_eq!(item.hover.item_level, Some(30));
+        let crate::presentation::HoverField::Value(lists) = &item.hover.stats else { panic!("missing stats for {}", spec.id) };
+        assert!(lists.complete && lists.base.iter().all(|s| s.param == 0));
+        assert_eq!(lists.base.iter().map(|s| (s.id, s.value)).collect::<Vec<_>>().as_slice(), spec.stats);
+    }
+    let (mut app, publisher, actions) = open_inventory(snapshot.clone());
+    let ui = app.ui.as_mut().unwrap();
+    let template = ui.tables.item_modifier("ItemStats1l").unwrap();
+    let durability = item_tooltip::fill(&ui.tables.item_modifier("ItemStats1d").unwrap(), &[28, 28]);
+    let look = item_tooltip::Look::from_assets(&ui.overlay.assets);
+    let (mut top, mut height) = (0., 0.);
+    ui.overlay.custom(&d2r_ui::ui::Input::default(), WIDTH, HEIGHT, |u| {
+        top = u.px(look.padding[1]);
+        height = u.line_h(&look.font);
+    });
+
+    let instance = wgpu::Instance::new(crate::presentation::ui_instance_descriptor());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))
+    .expect("graphics adapter");
+    assert_eq!(adapter.get_info().backend, wgpu::Backend::Dx12);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("weapon card"), ..Default::default() }))
+        .expect("graphics device");
+    let mut renderer = d2r_ui::gpu::Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+    let background: Vec<u8> = std::iter::repeat_n([GREY[0], GREY[1], GREY[2], 255], (WIDTH * HEIGHT) as usize).flatten().collect();
+
+    let mut results = Vec::new();
+    let mut failures = Vec::new();
+    // Same inventory Arc and stationary pointer through each level change.
+    // 218 adds floor(level * 2 / 8). 219 adds floor(6 * (level * 2) / 100).
+    for (id, maxima) in [
+        (41, [Some(26), Some(16), None]),
+        (42, [Some(15), Some(10), None]),
+        (43, [Some(6); 3]),
+    ] {
+        let ui = app.ui.as_mut().unwrap();
+        let cursor = point_rect(ui, Point::Bag(id)).unwrap().center();
+        ui.cursor_moved(cursor.map(f64::from));
+        for (level, maximum) in [Some(80), Some(41), None].into_iter().zip(maxima) {
+            snapshot.hud.attributes.remove(&model::stat::LEVEL);
+            if let Some(n) = level {
+                snapshot.hud.attributes.insert(model::stat::LEVEL, n);
+            }
+            publisher.publish(snapshot.clone());
+            app.ui.as_mut().unwrap().accept_snapshot(app.shared.take_latest().unwrap());
+            let _ = frame(&mut app);
+            let out = frame(&mut app);
+            let ui = app.ui.as_mut().unwrap();
+            assert_eq!(ui.panel.hovered_item(), Some(id));
+            let [card] = ui.quick.drawn.as_slice() else { panic!("expected one bag card for {id}") };
+            let r = card.rect;
+            assert!(r.x >= 0. && r.y >= 0. && r.right() <= EXTENT[0] && r.bottom() <= EXTENT[1]);
+            let rows: Vec<_> = card.body.iter().map(|s| visible(s)).collect();
+            let item = snapshot.inventory.as_ref().unwrap().items.iter().find(|i| i.id == id).unwrap();
+            assert_eq!(rows[0], item.label);
+            let expected = maximum.map(|max| item_tooltip::fill(&template, &[3, max]));
+            let line = expected.as_ref().unwrap_or(&durability);
+            let suffix = maximum.filter(|&max| max > 6).map(|max| max.to_string()).unwrap_or_default();
+            let plain = line.strip_suffix(suffix.as_str()).expect("English maximum at end of range");
+            let raw = if suffix.is_empty() { plain.to_owned() } else { format!("{plain}\u{ff}c3{suffix}\u{ff}c0") };
+            let prefix = template.split_once('%').unwrap().0;
+            assert!(!prefix.is_empty());
+            let count = rows.iter().filter(|s| s.starts_with(prefix)).count();
+            let semantic = card.body.get(1) == Some(&raw) && count == usize::from(maximum.is_some())
+                && rows.get(1 + count) == Some(&durability);
+
+            let rgba = renderer.composite_rgba(&device, &queue, &background, WIDTH, HEIGHT, &out.list, ui.overlay.glyphs()).unwrap();
+            let bg = out.list.quads.iter().rposition(|q| matches!(q.tex, draw::Tex::White)
+                && q.dst == r.arr() && q.tint == look.background).expect("card background");
+            let band = draw::Rect::new(r.x + 3., r.y + top + height, r.w - 6., height);
+            let white = look.color(Tint::Default);
+            let blue = look.color(Tint::Magic);
+            let glyphs = out.list.quads[bg + 1..].iter().filter_map(|q| {
+                let [x, y, w, h] = q.dst;
+                (matches!(q.tex, draw::Tex::Glyphs) && band.contains([x + w * 0.5, y + h * 0.5])
+                    && !look.font.shadow.is_some_and(|(shadow, _)| shadow == q.tint)).then_some(q.tint)
+            });
+            let colors = [(plain, white), (suffix.as_str(), blue)].into_iter().flat_map(|(s, color)| {
+                s.chars().filter(|c| !c.is_whitespace()).map(move |_| color)
+            });
+            let spans = glyphs.eq(colors);
+            let (mut normal, mut magic) = (0, 0);
+            for y in band.y.ceil() as u32..band.bottom() as u32 {
+                for x in band.x.ceil() as u32..band.right() as u32 {
+                    let p = pixel(&rgba, x as f32, y as f32);
+                    if near(p, white, 3) { normal += 1; }
+                    if near(p, blue, 3) { magic += 1; }
+                }
+            }
+            let ink = normal >= 20 && if suffix.is_empty() { magic == 0 } else { magic >= 20 };
+            let file = format!("axe_{id}_{}_1920x1080.rgba", level.unwrap_or_default());
+            std::fs::write(dir.join(&file), rgba).unwrap();
+            if !semantic || !spans || !ink {
+                failures.push(format!("{file}: expected {raw:?}, got {rows:?}, spans={spans}, pixels={normal}/{magic}"));
+            }
+            results.push(serde_json::json!({"file": file, "id": id, "level": level, "body": card.body, "expected": raw,
+                "rect": r.arr(), "band": band.arr(), "semantic": semantic, "spans": spans, "ink": ink,
+                "default_pixels": normal, "magic_pixels": magic}));
+        }
+    }
+    std::fs::write(dir.join("weapon-card.json"), serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+    while let Some(action) = actions.try_recv() {
+        assert!(matches!(&action, Action::Wire(crate::wire::commands::WireCommand::TradeUiFacts(_))), "hover sent {action:?}");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
