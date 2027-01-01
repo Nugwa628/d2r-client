@@ -1848,6 +1848,7 @@ impl InventoryActions {
 pub const ITEMTYPES: &str = "data/global/excel/itemtypes.txt";
 pub const PLAYERCLASS: &str = "data/global/excel/playerclass.txt";
 pub const BELTS: &str = "data/global/excel/belts.txt";
+pub const CHARSTATS: &str = "data/global/excel/charstats.txt";
 
 /// Why an equip is kept local. Nothing was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1938,6 +1939,7 @@ pub struct ItemRules {
     bases: HashMap<String, BaseRow>,
     types: HashMap<String, TypeRow>,
     classes: Vec<String>,
+    two_handed_offhand_restrict: Vec<String>,
     belts: Option<BeltTable>,
     notes: Vec<String>,
 }
@@ -1990,7 +1992,8 @@ impl ItemRules {
                 notes.push(format!("{rel}: {e}"));
             }
         }
-        let mut rules = Self::parse([get(0), get(1), get(2)], get(3), get(4), get(5));
+        let charstats = read(CHARSTATS).ok();
+        let mut rules = Self::parse_with_charstats([get(0), get(1), get(2)], get(3), get(4), get(5), charstats.as_deref());
         notes.append(&mut rules.notes);
         rules.notes = notes;
         rules
@@ -1998,6 +2001,17 @@ impl ItemRules {
 
     /// Builds the rules from table texts (`None` = unreadable). `items` = weapons, armor, misc.
     pub fn parse(items: [Option<&str>; 3], itemtypes: Option<&str>, playerclass: Option<&str>, belts: Option<&str>) -> Self {
+        Self::parse_with_charstats(items, itemtypes, playerclass, belts, None)
+    }
+
+    /// Builds the rules from table texts including optional `charstats.txt`.
+    pub fn parse_with_charstats(
+        items: [Option<&str>; 3],
+        itemtypes: Option<&str>,
+        playerclass: Option<&str>,
+        belts: Option<&str>,
+        charstats: Option<&str>,
+    ) -> Self {
         let mut rules = Self::default();
         for (rel, text) in [WEAPONS, ARMOR, MISC].into_iter().zip(items) {
             let Some(text) = text else { continue };
@@ -2088,7 +2102,28 @@ impl ItemRules {
                 Err(e) => rules.notes.push(format!("{BELTS}: {e}")),
             }
         }
+        if let Some(text) = charstats {
+            let t = Tsv::parse(text);
+            if let (Some(class_col), Some(restrict_col)) = (t.col("class"), t.col("twohandedoffhandrestrictitemtype")) {
+                rules.two_handed_offhand_restrict = t
+                    .rows
+                    .iter()
+                    .filter(|r| {
+                        let name = cell(r, Some(class_col));
+                        !name.is_empty() && !name.eq_ignore_ascii_case("expansion")
+                    })
+                    .map(|r| cell(r, Some(restrict_col)).to_ascii_lowercase())
+                    .collect();
+            }
+        }
         rules
+    }
+
+    fn two_handed_offhand_restrict(&self, class: u8) -> Option<&str> {
+        self.two_handed_offhand_restrict
+            .get(usize::from(class))
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
     }
 
     /// Unreadable tables and missing columns.
@@ -2165,8 +2200,23 @@ impl ItemRules {
                 (true, true) => class? != BARBARIAN,
             })
         };
-        if two(base_a)? || two(base_b)? {
-            return Some(false);
+        let (two_a, two_b) = (two(base_a)?, two(base_b)?);
+        if two_a || two_b {
+            let allows_pair = |weap: &HashSet<String>, other: &HashSet<String>| -> Option<bool> {
+                if !weap.contains("mele") {
+                    return Some(false);
+                }
+                match class {
+                    Some(c) => Some(self.two_handed_offhand_restrict(c).is_some_and(|r| other.contains(r))),
+                    None if self.two_handed_offhand_restrict.iter().any(|r| !r.is_empty() && other.contains(r)) => None,
+                    None => Some(false),
+                }
+            };
+            return match (two_a, two_b) {
+                (true, false) => allows_pair(&chain_a, &chain_b),
+                (false, true) => allows_pair(&chain_b, &chain_a),
+                _ => Some(false),
+            };
         }
         let (weapon_a, weapon_b) = (chain_a.contains("weap"), chain_b.contains("weap"));
         Some(match (weapon_a, weapon_b) {
@@ -2751,6 +2801,65 @@ mod tests {
         let no_columns = rules();
         let ssd = it("ssd");
         assert_eq!(no_columns.hands_compatible(&ssd, &ssd, barb), None, "weapons.txt without the hand columns");
+    }
+
+    #[test]
+    fn warlock_two_handed_melee_offhand_restrict_allows_grim_and_qgrm() {
+        const W: &str = "name\ttype\ttype2\tcode\t2handed\t1or2handed\tinvwidth\tinvheight\n\
+            Short Staff\tstaf\t\tsst\t1\t0\t1\t3\n\
+            Bastard Sword\tswor\t\tbsw\t1\t1\t2\t4\n\
+            Short Bow\tbow\t\tsbw\t1\t0\t2\t3\n\
+            Light Crossbow\txbow\t\tlxb\t1\t0\t2\t3\n\
+            Dagger\tknif\t\tdgr\t0\t0\t1\t2\n";
+        const A: &str = "name\ttype\ttype2\tcode\tinvwidth\tinvheight\n\
+            Buckler\tshie\t\tbuc\t2\t2\n\
+            Occult Tome\tgrim\ttier\tv11\t2\t2\n\
+            Abyssal Grimoire\tqgrm\t\t@v5\t2\t2\n";
+        const M: &str = "name\ttype\ttype2\tcode\tinvwidth\tinvheight\n";
+        const T: &str = "ItemType\tCode\tEquiv1\tEquiv2\tShoots\tQuiver\tBeltable\tClass\n\
+            Staff\tstaf\tmele\t\t\t\t\t\n\
+            Sword\tswor\tmele\t\t\t\t\t\n\
+            Knife\tknif\tmele\t\t\t\t\t\n\
+            Melee Weapon\tmele\tweap\t\t\t\t\t\n\
+            Missile Weapon\tmiss\tweap\t\t\t\t\t\n\
+            Weapon\tweap\t\t\t\t\t\t\n\
+            Bow\tbow\tmiss\t\tbowq\t\t\t\n\
+            Crossbow\txbow\tmiss\t\txboq\t\t\t\n\
+            Shield\tshie\tshld\t\t\t\t\t\n\
+            Grimoire\tgrim\tshld\twarl\t\t\t\twar\n\
+            Sacred Grimoire\tqgrm\tgrim\tct1a\t\t\t\twar\n\
+            Warlock Item\twarl\t\t\t\t\t\twar\n\
+            Tiered\ttier\t\t\t\t\t\t\n\
+            Craftable\tct1a\t\t\t\t\t\t\n\
+            Any Shield\tshld\tarmo\t\t\t\t\t\n\
+            Any Armor\tarmo\t\t\t\t\t\t\n";
+        const CS_WITH_EXP: &str = "class\tTwoHandedOffHandRestrictItemType\n\
+            Amazon\t\nSorceress\t\nNecromancer\t\nPaladin\t\nBarbarian\t\nExpansion\t\nDruid\t\nAssassin\t\nWarlock\tgrim\n";
+        const CS_NO_EXP: &str = "class\tTwoHandedOffHandRestrictItemType\n\
+            Amazon\t\nSorceress\t\nNecromancer\t\nPaladin\t\nBarbarian\t\nDruid\t\nAssassin\t\nWarlock\tgrim\n";
+        for cs in [CS_WITH_EXP, CS_NO_EXP] {
+            let r = ItemRules::parse_with_charstats([Some(W), Some(A), Some(M)], Some(T), Some(PLAYERCLASS_TXT), Some(BELTS_TXT), Some(cs));
+            let it = |code: &str| live(1, code, ItemQuality::Normal, ItemFlags::IDENTIFIED, BAG);
+            let pair = |a: &str, b: &str, class: Option<u8>| r.hands_compatible(&it(a), &it(b), class);
+            let (sorc, barb, war) = (Some(1), Some(4), Some(7));
+            for weap in ["sst", "bsw"] {
+                for grim in ["v11", "@v5"] {
+                    assert_eq!(pair(weap, grim, war), Some(true), "Warlock {weap} + {grim}");
+                    assert_eq!(pair(grim, weap, war), Some(true), "Warlock {grim} + {weap}");
+                    assert_eq!(pair(weap, grim, sorc), Some(false), "Sorceress {weap} + {grim}");
+                }
+            }
+            assert_eq!(pair("sst", "v11", barb), Some(false));
+            assert_eq!(pair("sst", "v11", None), None);
+            assert_eq!(pair("sbw", "v11", war), Some(false));
+            assert_eq!(pair("v11", "sbw", war), Some(false));
+            assert_eq!(pair("lxb", "@v5", war), Some(false));
+            assert_eq!(pair("sst", "buc", war), Some(false));
+            assert_eq!(pair("bsw", "buc", war), Some(false));
+            assert_eq!(pair("sst", "dgr", war), Some(false));
+            assert_eq!(pair("dgr", "@v5", war), Some(true));
+            assert_eq!(pair("v11", "@v5", war), Some(false));
+        }
     }
     fn live(id: u32, code: &str, quality: ItemQuality, flags: u32, place: Place) -> LiveItem {
         LiveItem {
@@ -4081,6 +4190,80 @@ mod cursor_place_tests {
         let planned = vec![pick, ItemCommand::SwapCursorWithBody { item: ItemGuid(AXE), loc: BodyLoc::RightArm }, back];
         assert_eq!(hand_rule_steps(planned.clone(), &g.items, never), vec![pick, ItemCommand::SwapCursorWithBothHands { item: ItemGuid(AXE), loc: BodyLoc::RightArm }]);
         assert_eq!(hand_rule_steps(planned.clone(), &g.items, unknown), planned);
+    }
+
+    #[test]
+    fn warlock_grimoire_equip_emits_0x1a_and_swap_emits_0x1d_beside_two_handed_melee() {
+        const W: &str = "name\ttype\ttype2\tcode\t2handed\t1or2handed\tinvwidth\tinvheight\n\
+            Short Staff\tstaf\t\tsst\t1\t0\t1\t3\n\
+            Short Bow\tbow\t\tsbw\t1\t0\t2\t3\n";
+        const A: &str = "name\ttype\ttype2\tcode\tinvwidth\tinvheight\n\
+            Occult Tome\tgrim\ttier\tv11\t2\t2\n\
+            Abyssal Grimoire\tqgrm\t\t@v5\t2\t2\n";
+        const M: &str = "name\ttype\ttype2\tcode\tinvwidth\tinvheight\n";
+        const T: &str = "ItemType\tCode\tEquiv1\tEquiv2\tShoots\tQuiver\tBeltable\tClass\n\
+            Staff\tstaf\tmele\t\t\t\t\t\n\
+            Melee Weapon\tmele\tweap\t\t\t\t\t\n\
+            Bow\tbow\tmiss\t\tbowq\t\t\t\n\
+            Missile Weapon\tmiss\tweap\t\t\t\t\t\n\
+            Weapon\tweap\t\t\t\t\t\t\n\
+            Grimoire\tgrim\tshld\twarl\t\t\t\twar\n\
+            Sacred Grimoire\tqgrm\tgrim\tct1a\t\t\t\twar\n\
+            Warlock Item\twarl\t\t\t\t\t\twar\n\
+            Tiered\ttier\t\t\t\t\t\t\n\
+            Craftable\tct1a\t\t\t\t\t\t\n\
+            Any Shield\tshld\tarmo\t\t\t\t\t\n\
+            Any Armor\tarmo\t\t\t\t\t\t\n";
+        const CS: &str = "class\tTwoHandedOffHandRestrictItemType\n\
+            Amazon\t\nSorceress\t\nNecromancer\t\nPaladin\t\nBarbarian\t\nDruid\t\nAssassin\t\nWarlock\tgrim\n";
+        let rules = ItemRules::parse_with_charstats([Some(W), Some(A), Some(M)], Some(T), None, None, Some(CS));
+        const STAFF: u32 = 30;
+        const GRIM: u32 = 31;
+        let left = Location::Equipment(BodyLoc::LeftArm as u8);
+        let right = Location::Equipment(BodyLoc::RightArm as u8);
+
+        let mut g = Game::new();
+        let _ = g.server(packet(0x9d, ItemAction::Equip, STAFF, b"sst ", ItemMode::Equip, body(WireLoc::RightArm)));
+        let _ = g.server(packet(0x9c, ItemAction::ToCursor, CAP, b"@v5 ", ItemMode::OnCursor, stored(0, 0, None)));
+        let hands = |a: u32, b: u32| rules.hands_compatible(g.items.get(a)?, g.items.get(b)?, Some(7));
+        let equip_step = g.actions.on_action_with_hands(
+            &Action::PlaceCursorItem { item_id: CAP, to: left },
+            &g.items,
+            None,
+            0,
+            &ANY,
+            &hands,
+        ).unwrap();
+        assert_eq!(equip_step.send, Some(ItemCommand::EquipCursorItem { item: ItemGuid(CAP), loc: BodyLoc::LeftArm }));
+
+        let mut g = Game::new();
+        let _ = g.server(packet(0x9d, ItemAction::Equip, STAFF, b"sst ", ItemMode::Equip, body(WireLoc::RightArm)));
+        let _ = g.server(packet(0x9d, ItemAction::Equip, GRIM, b"v11 ", ItemMode::Equip, body(WireLoc::LeftArm)));
+        let _ = g.server(packet(0x9c, ItemAction::ToCursor, CAP, b"@v5 ", ItemMode::OnCursor, stored(0, 0, None)));
+        let hands = |a: u32, b: u32| rules.hands_compatible(g.items.get(a)?, g.items.get(b)?, Some(7));
+        let swap_step = g.actions.on_action_with_hands(
+            &Action::PlaceCursorItem { item_id: CAP, to: left },
+            &g.items,
+            None,
+            0,
+            &ANY,
+            &hands,
+        ).unwrap();
+        assert_eq!(swap_step.send, Some(ItemCommand::SwapCursorWithBody { item: ItemGuid(CAP), loc: BodyLoc::LeftArm }));
+
+        let mut g = Game::new();
+        let _ = g.server(packet(0x9d, ItemAction::Equip, GRIM, b"v11 ", ItemMode::Equip, body(WireLoc::LeftArm)));
+        let _ = g.server(packet(0x9c, ItemAction::ToCursor, CAP, b"sbw ", ItemMode::OnCursor, stored(0, 0, None)));
+        let hands = |a: u32, b: u32| rules.hands_compatible(g.items.get(a)?, g.items.get(b)?, Some(7));
+        let bow_step = g.actions.on_action_with_hands(
+            &Action::PlaceCursorItem { item_id: CAP, to: right },
+            &g.items,
+            None,
+            0,
+            &ANY,
+            &hands,
+        ).unwrap();
+        assert_eq!(bow_step.send, Some(ItemCommand::EquipReplacingOppositeHand { item: ItemGuid(CAP), loc: BodyLoc::RightArm }));
     }
 
     #[test]
