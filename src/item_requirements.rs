@@ -1206,14 +1206,14 @@ fn attribute_lines(tables: &dyn RequirementTables, item: &ItemInput, children: &
         }
         if !player.is_mercenary {
             let code = player.stats.class.and_then(|c| tables.class_code(c)).ok_or(U::ClassUnknown)?;
-            if REQUIREMENT_MASTERY_CLASSES.contains(&code) {
+            if REQUIREMENT_MASTERY_CLASSES.contains(&code)
+                && tables.is_weapon(item.code.ok_or(U::NoCode)?).ok_or(U::RequirementMastery)?
+            {
                 let Levitation::Native(percent) = player.totals.levitation else { return Err(U::RequirementMastery) };
                 if player.stats.class != Some(7) {
                     return Err(U::RequirementMastery);
                 }
-                if tables.is_weapon(item.code.ok_or(U::NoCode)?).ok_or(U::RequirementMastery)? {
-                    own += percent.ok_or(U::RequirementMastery)?;
-                }
+                own += percent.ok_or(U::RequirementMastery)?;
             }
         }
         Ok((own + sockets.percent, flags.has(ItemFlags::ETHEREAL), sockets))
@@ -2560,5 +2560,57 @@ mod tests {
             admit_equip_requirements(requirement_lines(&f, &orb, &[], ama_in), ama_in),
             Err(EquipRefusal::WrongClass)
         );
+    }
+
+    #[test]
+    fn warlock_sacred_unique_grimoire_admits_without_levitation_and_enforces_requirements() {
+        let mut f = fixture();
+        f.classes.swap(2, 7);
+        f.bases.insert("@v5", [Some(30), Some(0), Some(445)]);
+        f.item_classes.insert("@v5", Some("war"));
+        f.uniques.as_mut().unwrap().insert(500, Some(100));
+
+        let tail = empty();
+        let ars = ItemInput {
+            row: WireRow::Row(500),
+            ..item(10, "@v5", ItemQuality::Unique, ItemFlags::SOCKETED, &tail)
+        };
+        let warlock_met = Owner {
+            is_mercenary: false,
+            stats: PlayerStats { class: Some(7), level: Some(120), strength: Some(200), dexterity: Some(500) },
+            totals: StatTotals { strength: Some(200), dexterity: Some(500), levitation: Levitation::Unavailable },
+            expansion: Some(true),
+        };
+        let lines = requirement_lines(&f, &ars, &[], warlock_met);
+        assert_eq!(lines.level, shown(100, Some(true)));
+        assert_eq!(lines.strength, Line::Zero);
+        assert_eq!(lines.dexterity, shown(445, Some(true)));
+        assert_eq!(lines.class, ClassLine::Shown(ClassOnly { key: "WarOnly", met: Some(true) }));
+        assert_eq!(admit_equip_requirements(lines, warlock_met), Ok(()));
+
+        let low_lvl = Owner { stats: PlayerStats { level: Some(99), ..warlock_met.stats }, ..warlock_met };
+        assert_eq!(
+            admit_equip_requirements(requirement_lines(&f, &ars, &[], low_lvl), low_lvl),
+            Err(EquipRefusal::LevelTooLow { need: 100, have: 99 })
+        );
+        let low_dex = Owner {
+            stats: PlayerStats { dexterity: Some(444), ..warlock_met.stats },
+            totals: StatTotals { dexterity: Some(444), ..warlock_met.totals },
+            ..warlock_met
+        };
+        assert_eq!(
+            admit_equip_requirements(requirement_lines(&f, &ars, &[], low_dex), low_dex),
+            Err(EquipRefusal::DexterityTooLow { need: 445, have: 444 })
+        );
+        let wrong_class = Owner { stats: PlayerStats { class: Some(1), ..warlock_met.stats }, ..warlock_met };
+        assert_eq!(
+            admit_equip_requirements(requirement_lines(&f, &ars, &[], wrong_class), wrong_class),
+            Err(EquipRefusal::WrongClass)
+        );
+        // Weapons on a Warlock still require Levitation to be resolved.
+        let weapon = item(11, "zw1", ItemQuality::Normal, 0, &tail);
+        let wlines = requirement_lines(&f, &weapon, &[], warlock_met);
+        assert_eq!(wlines.strength, Line::Unknown(Unknown::RequirementMastery));
+        assert_eq!(admit_equip_requirements(wlines, warlock_met), Err(EquipRefusal::RequirementUnknown));
     }
 }
