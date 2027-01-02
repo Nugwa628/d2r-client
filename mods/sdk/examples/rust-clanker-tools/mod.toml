@@ -1,0 +1,50 @@
+id = "kill-counter"
+name = "Kill Counter (Clanker Example)"
+version = "0.1.0"
+side = "client"
+required = false
+description = "Counts the monsters that die near you. Clanker can read and reset the count."
+wasm_module = "mod.wasm"
+dependencies = ["clanker"]
+
+[hooks]
+c2s_opcodes = [0x15]
+s2c_opcodes = [0x69]
+
+[[hotkeys]]
+id = "reset"
+title = "Reset the Count"
+description = "The number of kills starts at zero"
+key = "Ctrl+F10"
+
+[clanker]
+instructions = "kill-counter counts every monster that dies near the player, no matter who killed it."
+words = ["Kill Counter"]
+
+[[clanker.tools]]
+name = "kills"
+description = "How many monsters died near the player since the count began, and how far the goal is."
+online = true
+
+[[clanker.tools]]
+name = "set_goal"
+description = "Sets the number of kills the player wants to reach. Can also start the count at zero."
+online = true
+writes = true
+parameters.goal = { type = "integer", description = "The number of kills, 0 for no goal", minimum = 0 }
+parameters.restart = { type = "boolean", description = "Starts the count at zero", optional = true }
+
+[[clanker.prompts]]
+id = "progress"
+title = "How is my hunt going?"
+description = "The count and the goal"
+text = "How many monsters died so far, and how far is my goal?"
+instructions = "Read the kills tool and answer in one short, cheerful sentence."
+inventory = true
+hotkey = "Ctrl+F9"
+
+[[clanker.prompts]]
+id = "goal"
+title = "Set a hunting goal"
+text = "My goal for this hunt: "
+send = false

@@ -83,7 +83,7 @@ keys and compose cleanly across mods.
 ### Complete `mod.toml` Reference
 
 ```toml
-id = "better-axes"            # Required unique ID: ASCII alphanumeric, '-', '_', '.'
+id = "better-axes"            # Required unique ID: ASCII alphanumeric, '-', '_', '.'; signs and capitals alone do not make it unique
 name = "Better Axes"          # Required display name
 version = "0.2.0"             # Default: "0.1.0"
 author = "Sanctuary Forge"    # Optional display metadata shown in the Mods panel
@@ -92,6 +92,7 @@ load_order = 100              # Default: 0 (lower runs earlier; higher runs late
 enabled = true                # Default: true
 dependencies = []             # Mod IDs that must be enabled first (topologically sorted)
 conflicts = []                # Mod IDs that cannot be active at the same time
+# permissions = ["world.command"]   # Lets the Wasm module run game commands on the server (default: none)
 
 # Optional Tier 2 / Tier 3 attachments (may be combined freely with Tier 1 patches):
 # wasm_module = "mod.wasm"
@@ -210,6 +211,10 @@ with no WASI or JIT assumptions.
 | `log` | `(level: i32, ptr: i32, len: i32)` | Emits a UTF-8 log line (`0=Error, 1=Warn, 2=Info, 3=Debug`; max 8192 bytes). Level `0` (`Error`) is also captured in the client Mods panel runtime diagnostics. |
 | `read_asset` | `(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32` | Reads base unhooked game asset bytes. Pass `out_cap = 0` to query required byte length; otherwise copies into `out_ptr` and returns bytes written (`-1` missing/unreadable asset, `-2` buffer too small, `-3` invalid memory/UTF-8). |
 | `dispatch_hook` | `(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32, out_ptr: i32, out_cap: i32) -> i32` | Emits a custom inter-mod hook (`"mod:<namespace>.<event>"`) with UTF-8 JSON bytes. Pass `out_cap = 0` to query mutated length; otherwise writes into `out_ptr` and returns bytes written (`-1` invalid memory/UTF-8, `-2` buffer too small, `-3` memory write failed, `-4` invalid non-custom hook ID, `-5` recursion depth > 8). |
+| `world_command` | `(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Runs a game command, a UTF-8 JSON object with `op`, for the host of the game. Needs `permissions = ["world.command"]`. Returns `0` queued, `-1` bad memory/length, `-3` second command in this callback, `-5` not permitted. See [Running game commands](#running-game-commands-worldcommand). |
+
+These are the imports for data hooks and game commands. The [Mod Wiki](mod-wiki/api-wasm-abi.md) lists all of them,
+including packets, mod messages and world queries.
 
 #### Guest Exports
 
@@ -221,6 +226,7 @@ with no WASI or JIT assumptions.
 | `d2r_mod_init` | `()` | Required; called once when enabled (register hooks here) |
 | `d2r_mod_shutdown` | `()` | Optional; called before disabling and deregistering hooks |
 | `d2r_mod_invoke` | `(callback_id: u32, payload_ptr: i32, payload_len: i32) -> i64` | Required when registering hooks; receives UTF-8 JSON payload |
+| `d2r_mod_on_world_reply` | `(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Required when using `world_command`; receives the JSON result |
 
 #### `d2r_mod_invoke` Return Value Encoding (`i64`)
 
@@ -232,6 +238,24 @@ with no WASI or JIT assumptions.
   - Upper 32 bits: `out_ptr` (`u32`)
   - Lower 32 bits: `(cancel_bit << 31) | (out_len & 0x7FFF_FFFF)`
 
+### Running Game Commands (`world.command`)
+
+The server part of a Wasm mod can spawn monsters and items, move, heal and change the hero in a game that the
+player hosts:
+
+1. Put `permissions = ["world.command"]` at the top level of `mod.toml`. Each side reads only its own installed file.
+2. The client sends the mod a message on its own channel.
+3. In `d2r_mod_on_net_message`, the mod calls `world_command` with the sender of the message and, for example,
+   `{"op":"heal"}`.
+4. The server runs the command after the callback and passes the result to `d2r_mod_on_world_reply`.
+
+Guests, realm games and 1.14d connections are refused. A mod with this permission can change saved characters, so
+pass on only the commands your mod needs. Only Wasm modules can use it, not native plugins.
+
+The [Mod Wiki](mod-wiki/api-wasm-abi.md#running-game-commands-world_command) has the rules and the list of commands, the
+[SDK guide](modding-sdk.md#4-running-game-commands-world_command) has examples, and [DevTools](devtools.md) is a
+complete mod.
+
 ### Execution Limits, Fuel Metering & Error Isolation (`WasmLimits`)
 
 `wasmi` is a pure-Rust, MIT/Apache-2.0 WebAssembly interpreter (no LLVM, no JIT W^X pages, portable
@@ -241,7 +265,7 @@ bounds (`WasmLimits::default()`):
 | Limit | Default | Purpose |
 | --- | --- | --- |
 | `init_fuel` | `10_000_000` | Fuel budget for module start + `d2r_mod_init()` |
-| `fuel_per_call` | `5_000_000` | Fuel budget per `d2r_mod_invoke(...)` callback |
+| `fuel_per_call` | `5_000_000` | Fuel budget per `d2r_mod_invoke(...)`, `d2r_mod_on_net_message(...)`, `d2r_mod_on_packet(...)` or `d2r_mod_on_world_reply(...)` call |
 | `cleanup_fuel` | `250_000` | Fuel budget for `d2r_mod_shutdown()` and `d2r_mod_dealloc(...)` |
 | `max_memory_bytes` | `16 MiB` (`16 * 1024 * 1024`) | Maximum guest linear memory size |
 | `max_table_elements` | `10_000` | Maximum elements in guest function tables |
@@ -489,6 +513,85 @@ Open the Mods overlay from the Pause menu (**Mods** button or **`M`** shortcut):
   status (`Error` / `Wasm Err`), and the right-hand **WASM / RUNTIME ERRORS** callout.
 - **Reload Mods**: click **RELOAD MODS** (or press **`R`**) after editing a `mod.toml` or replacing
   a `.wasm` file on disk to tear down and re-initialize mods cleanly without restarting the client.
+
+---
+
+## Hotkeys (`[[hotkeys]]`)
+
+A client mod lists commands that the player starts with a key in its `mod.toml`:
+
+```toml
+[[hotkeys]]
+id = "reset"                # letters, digits, _ and -
+title = "Reset the Count"   # the name in Options > Controls
+description = "The number of kills starts at zero"   # optional, shown as a tooltip
+key = "Ctrl+F10"            # optional default key; without one the player chooses
+on_item = false             # optional; true: the command works on the item under the cursor
+```
+
+They appear in **Options > Controls** below the game's commands, under the mod's name, with two keys each like every
+other command. Keys can have Ctrl, Shift and Alt, and the extra mouse buttons are `Mouse3` to `Mouse5`. Escape, the left
+mouse button, the wheel and modifiers alone are not possible. A mistake in the list is shown on the mod in the
+Mods panel.
+
+A command with `on_item = true` works only while the cursor is on an item: in the inventory, worn, in the stash, the cube
+or the belt, or worn by the mercenary. Its press has the item's unit id as `item`. Beside an item its key does what it
+does without the mod, so such a command can also have the right mouse button: `Mouse2`, `Ctrl+Mouse2`, `Shift+Mouse2`.
+A plain right click on an item that it uses, such as a potion, still uses it.
+
+The hook `mod:<mod id>.hotkey`, with dots of the id written as `-`, gets `{"hotkey": "reset", "pressed": true}` and,
+when the key goes up, the same with `false`. Every press gets one release, also when the window loses the focus, unless
+the mod was switched off in between. Keys do nothing while the player types or while a menu covers the game. With the Rust SDK:
+
+```rust
+fn init(app: &mut ModApp) {
+    hotkeys::listen("kill-counter");
+}
+
+fn key(press: &Press) {
+    if press.pressed && press.hotkey == "reset" { /* ... */ }
+}
+
+export_wasm_mod!(init);
+export_hotkeys!(key);
+```
+
+### When two commands want the same key
+
+**Switching a mod on never takes a key away from something that works. Only the player moves keys.**
+
+| Case | What happens |
+| --- | --- |
+| A mod's default key is used by the game | The game keeps it. The mod's key is red in the list and waits. |
+| Two mods have the same default key | The mod that was switched on first keeps it, the other one waits. |
+| The mod that has the key is switched off | The waiting command gets the key at once. |
+| The first mod is switched on again | The other mod keeps the key, and now the first one waits. |
+| The player gives a command a used key | It works at once, and the other command waits. |
+| The player gave a mod a key of the game | The game's command works again while that mod is off. |
+| A mod is removed and installed again later | The keys that the player chose are still there, unless something else uses them. |
+
+The tooltip of a red key names the command that has it, and the chat names a waiting key once when a game starts. A
+plain key with one of Ctrl, Shift or Alt still counts as the game's key, because these are held in play to run, stand
+still and show items. Two of them together, as in `Ctrl+Shift+E`, or a key that the game does not use, such as
+`Ctrl+F10`, are good defaults.
+
+The keys are stored in `keybindings-mods.json` in the settings folder. The game's own bindings are not changed.
+
+## Clanker Tools & Prompts (`[clanker]`)
+
+With the bundled `clanker` mod, every mod can give Codex or Claude its own tools (served over MCP), prompt
+templates and buttons that open a talk with a prepared prompt. Tools are declared in `mod.toml` and carried out by
+the hook `mod:<mod id>.clanker`. The `mod:clanker.ask` hook opens a draft for the player to review and send.
+See [clanker.md](clanker.md#for-mod-authors)
+and the example [`mods/sdk/examples/rust-clanker-tools`](../mods/sdk/examples/rust-clanker-tools/).
+
+---
+
+## Bundled Mod: Theorycrafter (`theorycrafter`)
+
+An item and hero editor with damage numbers and a damage log for private local games. It shows how a native plugin
+and a server Wasm module work together, and how a mod gives Clanker tools. See
+[theorycrafter.md](theorycrafter.md).
 
 ---
 

@@ -37,7 +37,7 @@ Five bit-packed S2C packets (`0x9C`, `0x9D`, `0xAC`, `0xA8`, `0xAA`) append one 
 
 ## Host Imports (Module `"d2r_host"`)
 
-Verified against `d2-proto/crates/d2-mod/src/wasm_host.rs` (**13 imports**):
+Verified against `d2-proto/crates/d2-mod/src/wasm_host.rs` (**14 imports**):
 
 | # | Import Name | Wasm Signature | Behavior & Return Codes |
 | --- | --- | --- | --- |
@@ -52,8 +52,9 @@ Verified against `d2-proto/crates/d2-mod/src/wasm_host.rs` (**13 imports**):
 | 9 | `set_packet_output` | `(ptr: i32, len: i32) -> i32` | Stages mutated canonical binary ABI v1 packet bytes (`[1, dir, opcode, ...fields]`, max `65536` bytes) during `d2r_mod_on_packet` before returning `2` (`Modify`). Returns `0` ok, `-1` invalid memory/length. |
 | 10 | `send_packet` | `(target_kind: i32, target_id: u32, opcode: u32, bin_ptr: i32, bin_len: i32) -> i32` | Injects a canonical binary ABI v1 D2GS packet (`[1, dir, opcode, ...fields]`, max `65536` bytes) encoded through `d2-gs`'s official bit-aligned codec to `target_kind`/`target_id`. Returns `0` ok, `-1` bad memory/length, `-2` bad target/opcode, `-3` no net sender, `-4` encode/send failed. |
 | 11 | `query_monsters_and_corpses` | `(out_ptr: i32, out_cap: i32) -> i32` | Queries live monsters and corpses in canonical binary ABI v1 format (`[abi_ver=1][count: u16 LE]` + `count` x 24-byte LE `WorldUnit` records). Pass `out_cap = 0` to query length; else writes bytes (`-1` no bridge/query error, `-2` buffer too small, `-3` memory write error). |
-| 12 | `set_corpse_airborne` | `(unit_id: u32, airborne: i32) -> i32` | Marks (`airborne != 0`) or clears (`0`) the authoritative in-transport airborne flag on a dead monster corpse. Returns `1` updated, `0` not a dead monster corpse, `-2` no world bridge, `-3` bridge error. |
-| 13 | `land_corpse` | `(unit_id: u32, target_x: i32, target_y: i32) -> i64` | Snaps `(target_x, target_y)` to the nearest walkable tile, updates authoritative corpse coordinates, clears `airborne`, and returns packed `i64`: `>= 0` encodes `((x & 0x7FFF_FFFF) << 32) | (y & 0xFFFF_FFFF)`; `< 0` error (`-1` not a corpse, `-2` no bridge, `-3` bridge error). |
+| 12 | `world_command` | `(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Runs a game command, a UTF-8 JSON object with `op`, for the player whose mod message is being handled. Needs `permissions = ["world.command"]`. Returns `0` queued, `-1` bad memory/length, `-3` second command in this callback, `-5` not permitted. See [Running Game Commands](#running-game-commands-world_command). |
+| 13 | `set_corpse_airborne` | `(unit_id: u32, airborne: i32) -> i32` | Marks (`airborne != 0`) or clears (`0`) the authoritative in-transport airborne flag on a dead monster corpse. Returns `1` updated, `0` not a dead monster corpse, `-2` no world bridge, `-3` bridge error. |
+| 14 | `land_corpse` | `(unit_id: u32, target_x: i32, target_y: i32) -> i64` | Snaps `(target_x, target_y)` to the nearest walkable tile, updates authoritative corpse coordinates, clears `airborne`, and returns packed `i64`: `>= 0` encodes `((x & 0x7FFF_FFFF) << 32) | (y & 0xFFFF_FFFF)`; `< 0` error (`-1` not a corpse, `-2` no bridge, `-3` bridge error). |
 
 ## Guest Exports
 
@@ -68,6 +69,7 @@ Exported by the guest `.wasm` module and resolved by `d2-mod::wasm_host`:
 | `d2r_mod_shutdown` | `()` | Optional | Called before disabling the mod and deregistering its hooks (`cleanup_fuel`). |
 | `d2r_mod_invoke` | `(callback_id: u32, payload_ptr: i32, payload_len: i32) -> i64` | Optional | Receives hook callbacks registered via `register_hook` (`fuel_per_call`). Returns packed `i64` flow/buffer verdict. |
 | `d2r_mod_on_net_message` | `(sender_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Optional | Receives inbound `0xEC` mod-channel binary payloads routed to this mod's channel (`>= 0` ok, `< 0` error). |
+| `d2r_mod_on_world_reply` | `(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Optional | Receives the JSON result of a `world_command` (`fuel_per_call`; `>= 0` ok, `< 0` error). Required to use `world_command`. |
 | `d2r_mod_on_packet` | `(dir: i32, opcode: u32, peer_id: u32, bin_ptr: i32, bin_len: i32) -> i32` | Optional | Receives decoded D2GS packets in mandatory canonical binary ABI v1 (`[1, dir, opcode, ...fields]`) for subscribed opcodes. Returns `0` (`Allow`), `1` (`Block`), or `2` (`Modify`). |
 
 ## Verdicts and 256-Bit Opcode Masks
@@ -105,6 +107,66 @@ Packet interception uses two lock-free 256-bit bitmasks (`[AtomicU64; 4]`, one f
 - Subscriptions from `mod.toml` (`[hooks] c2s_opcodes` / `s2c_opcodes`) and dynamic
   `d2r_host.subscribe_packet(dir, opcode)` calls during `d2r_mod_init()` are merged via bitwise OR.
 
+## Running Game Commands (`world_command`)
+
+A server-side Wasm mod can run commands in the game: spawn monsters and items, move, heal, set gold or level.
+The commands belong to `d2-server`; the mod only passes JSON to them, so no packet or opcode is involved.
+
+1. Allow it in `mod.toml`, at the top level: `permissions = ["world.command"]`. The server reads this from its own
+   installed copy of the mod. It is never sent to or accepted from the other side.
+2. Export `d2r_mod_on_world_reply`. Without it, every call returns `-5`.
+3. In `d2r_mod_on_net_message`, call `world_command(player_id, request_id, ptr, len)` with the sender of that message
+   and a UTF-8 JSON object such as `{"op":"heal"}`. `0` means queued. `request_id` is any number you choose.
+4. After the callback returns, the server runs the command and calls `d2r_mod_on_world_reply` once with the same
+   `player_id` and `request_id` and the JSON result.
+
+### Rules
+
+- Only the player who hosts the game can use it, in an open native D2R game. Guests, realm games and 1.14d
+  connections cannot. The command always acts on the sender; a request with `name` is refused.
+- One command per `d2r_mod_on_net_message` call. Inside `d2r_mod_on_world_reply`, `d2r_mod_init` and
+  `d2r_mod_on_packet`, `world_command` returns `-5`.
+- If `d2r_mod_on_net_message` traps or returns a negative value, the queued command is dropped.
+- Requests and results have at most 16,380 bytes. That leaves 4 bytes of a mod message for a number of your own.
+- The client also loads the Wasm module of a `side = "both"` mod. There, every call returns `-5`.
+- A `d2-server` or `d2r-client` built without `world_command` cannot load a module that imports it.
+- A mod with this permission can change saved characters. Pass on only the commands your mod needs.
+
+### Return Codes
+
+| Value | Meaning |
+| --- | --- |
+| `0` | Queued; the result follows in `d2r_mod_on_world_reply` |
+| `-1` | Invalid memory, empty, or longer than 16,380 bytes |
+| `-3` | A command is already queued in this callback |
+| `-5` | Not permitted: no permission, no reply export, wrong callback, or the sender is not the host |
+
+### Results and Commands
+
+A result is `{"ok":true, ...}` with the fields below or `{"ok":false,"error":"..."}`. `life` and `max_life` are
+1/256 hit points: divide by 256. Ask the running server with `{"op":"commands"}` instead of relying on a fixed list.
+
+| `op` | Arguments | Fields of the result |
+| --- | --- | --- |
+| `commands` | - | `commands`: every operation with a description and a JSON schema of its arguments |
+| `player` | - | `guid act level x y life max_life`; `level` is the area |
+| `monster` | `guid` | `guid class mode x y level life max_life` |
+| `spawn-monster` | `class`; optional `dx`, `dy`, `dead` | as `monster` |
+| `spawn-corpse` | optional `class`, `count` (1 to 64), `dx`, `dy` or `x`, `y` | as `monster`, plus `corpse_selectable count guids` |
+| `spawn-item` | `code`; optional `quality`, `level` | `guid code x y` |
+| `warp` | `level` (area) | as `player` |
+| `god` | optional `on` | `on` |
+| `gold` | optional `amount`; without it, fills to the limit | `gold` |
+| `heal` | - | `healed` |
+| `level` | `level` (1 to 255) | `level` |
+| `respec` | - | `reset` |
+| `killall` | - | `killed` |
+| `players` | `count` (1 to 8 or `"auto"`) | `count effective` |
+
+The SDKs wrap this as `world_command` / `on_world_reply` (Rust), `worldCommand` / `onWorldReply` (TypeScript) and
+`worldCommandUtf8` (AssemblyScript). Examples are in `docs/modding-sdk.md`; the bundled `mods/devtools/server.wat`
+is a complete module.
+
 ## Execution Limits and Sandboxing
 
 Parsed directly from `WasmLimits::default()` in `d2-proto/crates/d2-mod/src/wasm_host.rs`:
@@ -112,7 +174,7 @@ Parsed directly from `WasmLimits::default()` in `d2-proto/crates/d2-mod/src/wasm
 | Limit | Default Value | Description |
 | --- | --- | --- |
 | `init_fuel` | `10,000,000` | Fuel budget for module startup and `d2r_mod_init()` |
-| `fuel_per_call` | `5,000,000` | Fuel budget per `d2r_mod_invoke`, `d2r_mod_on_packet`, or `d2r_mod_on_net_message` call |
+| `fuel_per_call` | `5,000,000` | Fuel budget per `d2r_mod_invoke`, `d2r_mod_on_packet`, `d2r_mod_on_net_message`, or `d2r_mod_on_world_reply` call |
 | `cleanup_fuel` | `250,000` | Fuel budget for `d2r_mod_shutdown()` and `d2r_mod_dealloc()` |
 | `max_memory_bytes` | `16,777,216` (16 MiB) | Hard cap on guest linear memory growth |
 | `max_table_elements` | `10,000` | Hard cap on Wasm function table elements |

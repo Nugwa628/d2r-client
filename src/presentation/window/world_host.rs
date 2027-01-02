@@ -282,6 +282,25 @@ fn local_hero(hero: crate::connected_movement::ConfirmedHero) -> d2r_render::wor
     d2r_render::world_frame::LocalHero { player: hero.player, class: hero.class, ground_hd: crate::world_feed::ground_hd([f32::from(x), f32::from(y)]) }
 }
 
+// Item effects arrive before this frame's peer list and predicted hero are published.
+// Local carries only an id, so preserve the assignment observed at drain as well.
+fn current_item_caster(
+    caster: d2r_render::world_frame::unit_overlay::StagedOverlayOwner,
+    staged: Option<crate::world::SkillOwner>,
+    drawn: Option<u32>,
+    assigned: Option<crate::world::SkillOwner>,
+    peers: &[d2r_render::world_frame::OtherPlayer],
+) -> bool {
+    use d2r_render::world_frame::unit_overlay::StagedOverlayOwner;
+    match caster {
+        StagedOverlayOwner::Local(id) => drawn == Some(id) && staged == assigned
+            && assigned.and_then(|owner| owner.generation_for(id)).is_some_and(|generation| generation != 0),
+        StagedOverlayOwner::Other { id, generation } => generation != 0 && peers.iter()
+            .any(|peer| peer.id == id && peer.generation == generation && peer.corpse_of.is_none()),
+        StagedOverlayOwner::Monster { .. } => false,
+    }
+}
+
 fn prime_on_open() -> bool {
     std::env::var("D2R_CLIENT_PRIME_ON_OPEN").map_or(true, |v| v != "0")
 }
@@ -531,7 +550,7 @@ struct RoomKey {
     difficulty: usize,
 }
 #[cfg(d2r_world_host)]
-type RoomJob = std::thread::JoinHandle<Vec<RoomRect>>;
+type RoomJob = std::thread::JoinHandle<Option<Vec<RoomRect>>>;
 
 #[cfg(d2r_world_host)]
 enum RoomLoad {
@@ -544,6 +563,7 @@ enum RoomLoad {
 struct ActRooms {
     cached: Option<(RoomKey, Vec<RoomRect>)>,
     jobs: Vec<(RoomKey, RoomJob)>,
+    failed: Vec<(RoomKey, std::time::Instant)>,
 }
 
 #[cfg(d2r_world_host)]
@@ -552,16 +572,34 @@ impl ActRooms {
         self.cached.as_ref().filter(|(k, _)| k == key).map(|(_, rooms)| rooms.as_slice())
     }
 
+    // Resolution can fail on every redraw until the data becomes available.
+    // Retry on demand, allowing a second seed while capacity permits.
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
     fn request(&mut self, key: RoomKey, load: impl FnOnce(&RoomKey) -> Option<RoomLoad>) -> Option<&[RoomRect]> {
+        self.request_at(key, std::time::Instant::now, load)
+    }
+
+    fn request_at(
+        &mut self,
+        key: RoomKey,
+        clock: impl Fn() -> std::time::Instant,
+        load: impl FnOnce(&RoomKey) -> Option<RoomLoad>,
+    ) -> Option<&[RoomRect]> {
+        if !self.failed.is_empty() {
+            let now = clock();
+            self.failed.retain(|(_, since)| now.saturating_duration_since(*since) < Self::RETRY_DELAY);
+        }
         // A new seed can start while its predecessor retires. Keep both handles
         // until completion, including when a quick return requests the old seed.
         // A third distinct request retries on a later redraw instead of waiting.
         for i in (0..self.jobs.len()).rev() {
             if self.jobs[i].1.is_finished() {
                 let (done, job) = self.jobs.swap_remove(i);
-                let rooms = job.join().unwrap_or_default();
-                if done == key {
-                    self.cached = Some((done, rooms));
+                match job.join() {
+                    Ok(Some(rooms)) if done == key => self.cached = Some((done, rooms)),
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => self.failed.push((done, clock())),
                 }
             }
         }
@@ -569,7 +607,17 @@ impl ActRooms {
             if self.jobs.len() >= 2 || self.jobs.iter().any(|(running, _)| running == &key) {
                 return None;
             }
-            match load(&key)? {
+            // Reserve a failure record for each running job. Keep both active
+            // slots available even with two failed keys, without unbounded growth
+            // or evicting retry limits as the requested seed changes.
+            if self.failed.len() + self.jobs.len() >= 4 || self.failed.iter().any(|(k, _)| k == &key) {
+                return None;
+            }
+            let Some(result) = load(&key) else {
+                self.failed.push((key, clock()));
+                return None;
+            };
+            match result {
                 RoomLoad::Ready(rooms) => self.cached = Some((key, rooms)),
                 RoomLoad::Running(job) => {
                     self.jobs.push((key, job));
@@ -582,7 +630,7 @@ impl ActRooms {
 }
 
 #[cfg(d2r_world_host)]
-static ACT1_ROOMS: std::sync::Mutex<ActRooms> = std::sync::Mutex::new(ActRooms { cached: None, jobs: Vec::new() });
+static ACT1_ROOMS: std::sync::Mutex<ActRooms> = std::sync::Mutex::new(ActRooms { cached: None, jobs: Vec::new(), failed: Vec::new() });
 
 #[cfg(d2r_world_host)]
 fn drain_room_jobs(rooms: &std::sync::Mutex<ActRooms>, owner: std::thread::ThreadId, leaving: impl Fn() -> bool) {
@@ -640,23 +688,22 @@ fn act1_revealed_level(identity: WorldIdentity, difficulty: usize, player: Posit
     // D2R_CLIENT_ROOMS_THREAD=0: resolved on the window thread, as before.
     let resolve = |k: &RoomKey| {
         use d2r_render::world_host::client::connected_act1_room_rects;
-        connected_act1_room_rects(&k.root, k.seed, k.difficulty).unwrap_or_else(|e| {
+        connected_act1_room_rects(&k.root, k.seed, k.difficulty).map_err(|e| {
             eprintln!("d2r-client world: cannot resolve mixed Act I room reveals: {e}");
-            Vec::new()
-        })
+        }).ok()
     };
     let key = RoomKey { root: world_root(), seed: identity.seed, difficulty };
     let mut cache = ACT1_ROOMS.lock().unwrap_or_else(|e| e.into_inner());
     let rooms = cache.request(key, |k| {
         if std::env::var("D2R_CLIENT_ROOMS_THREAD").is_ok_and(|v| v == "0") {
-            return Some(RoomLoad::Ready(resolve(k)));
+            return resolve(k).map(RoomLoad::Ready);
         }
         let k = k.clone();
         let started = std::time::Instant::now();
         crate::worker_stack::builder("act1 rooms").spawn(move || {
-            let rooms = resolve(&k);
+            let rooms = resolve(&k)?;
             eprintln!("d2r-client world: Act I room rectangles resolved in {:.1} s on their thread ({} rooms)", started.elapsed().as_secs_f64(), rooms.len());
-            rooms
+            Some(rooms)
         }).ok().map(RoomLoad::Running)
     })?;
     revealed_act1_level(player, revealed, rooms)
@@ -1368,7 +1415,9 @@ impl WaitingEcho {
         let expected = &ticket.source;
         if now.saturating_duration_since(ticket.sent) >= std::time::Duration::from_millis(crate::casts::HELD_FALLBACK_MS)
             || drawn.assignment != expected.assignment || drawn.placement != expected.placement
-            || drawn.hero != expected.hero
+            // Particle continuity can change without changing the cast placement.
+            || drawn.hero.world != expected.hero.world || drawn.hero.player != expected.hero.player
+            || drawn.hero.class != expected.hero.class || drawn.hero.position != expected.hero.position
         {
             return None;
         }
@@ -1389,6 +1438,7 @@ impl WaitingEcho {
 }
 /// An open engine world and its one-time logs.
 pub(super) struct WorldView {
+    hero_continuity: crate::connected_movement::HeroContinuity,
     waiting_echo: Option<WaitingEcho>,
     unit_overlay_lease: Option<crate::world_feed::UnitOverlayLease>,
     warcry_world: Option<crate::world_feed::UnitOverlayWorld>,
@@ -1446,6 +1496,7 @@ pub(super) struct WorldView {
     legacy_gate: Legacy2dGate,
     last_hero_motion: Option<d2r_render::locomotion::HeroMotion>,
     last_hero_life: Option<crate::play::movement::LifeState>,
+    frame_item_casts: Vec<(d2r_render::world_frame::ItemCast, Option<crate::world::SkillOwner>)>,
     last_other_players: Vec<d2r_render::world_frame::OtherPlayer>,
     anomaly_frames: u32,
     anomaly_area: Option<(u8, u16)>,
@@ -2370,7 +2421,7 @@ impl App {
         if let Some(inbox) = &self.config.world_units {
             inbox.replay_live_world(&object_input, identity);
         }
-        let world = WorldView { waiting_echo: None, object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, last_other_players: Vec::new(), anomaly_frames: 0, anomaly_area: None, portal_missing_checks: Default::default(), portal_anomalies_logged: Default::default(), area_missing_logged: false, area_withheld_logged: false, next_map_hint: Default::default() };
+        let world = WorldView { hero_continuity: Default::default(), waiting_echo: None, object_input, unit_overlay_lease: None, warcry_world: None, unit_overlay_slots: Default::default(), host, objects: ObjectSupply::default(), extent, live_want: None, live_window: None, unshowable: false, frame_presentation: Default::default(), aspect_blitter: Default::default(), identity, open, level_logged: false, ready: false, reveal: reveal::Reveal::opened_at(started), copy_logged: false, frame_logged: false, feed_logged: false, bestiary: Default::default(), worn_colours: None, object_positions: Default::default(), object_modes: Default::default(), recent_drop_sources: Vec::new(), fresh_sources: Vec::new(), server_drops: Default::default(), legacy: Default::default(), legacy_target: None, legacy_active: false, legacy_gate: Legacy2dGate::default(), last_hero_motion: None, last_hero_life: None, frame_item_casts: Vec::new(), last_other_players: Vec::new(), anomaly_frames: 0, anomaly_area: None, portal_missing_checks: Default::default(), portal_anomalies_logged: Default::default(), area_missing_logged: false, area_withheld_logged: false, next_map_hint: Default::default() };
         match Gfx::with_world(window, world, #[cfg(d2r_world_host)] self.game_lease.as_ref()) {
             Ok(mut gfx) => {
                 gfx.window_state.sync_occluded(self.occluded);
@@ -3126,6 +3177,7 @@ impl Gfx {
         let Some(feed) = feed else {
             if let WorldSlot::Open(world) = &mut self.world {
                 world.waiting_echo = None;
+                world.frame_item_casts.clear();
             }
             return;
         };
@@ -3153,11 +3205,10 @@ impl Gfx {
                 .and_then(|h| Some((h.player, owner?.generation_for(h.player)?)));
             world.host.set_druid_states(feed.take_druid(local));
         }
-        feed.drain_item_casts(|cast| {
-            if let Err(e) = world.host.item_cast(cast) {
-                eprintln!("d2r-client world: item cast not presented ({e})");
-            }
-        });
+        world.frame_item_casts.clear();
+        let staged = hero.filter(|h| alive && h.world == world.identity)
+            .and_then(|h| owner.filter(|o| o.generation_for(h.player).is_some()));
+        feed.drain_item_casts(|cast| world.frame_item_casts.push((cast, staged)));
         let local_war_cry_owner = hero.filter(|hero| alive && hero.class == 4 && hero.world == world.identity)
             .and_then(|hero| Some(d2r_render::world_frame::LocalWarCryOwner {
                 player: hero.player,
@@ -3378,6 +3429,9 @@ impl Gfx {
         let WorldSlot::Open(world) = world else {
             return None;
         };
+        // Consume before any early return. A hidden, replaced or legacy frame must
+        // never replay an act-relative effect on a later HD frame.
+        let item_casts = std::mem::take(&mut world.frame_item_casts);
         if snapshot_world != Some(world.identity) || !source.live() || source != &world.object_input {
             world.legacy_active = false;
             world.legacy_gate.exit();
@@ -3576,7 +3630,20 @@ impl Gfx {
             }
             drawn
         });
-        world.host.set_assigned_local_hero(drawn_hero, overlay_assignment.map(crate::world::SkillOwner::assignment));
+        let owner = overlay_assignment.map(crate::world::SkillOwner::assignment);
+        let pose = hero.zip(drawn_hero).map(|(confirmed, drawn)| (confirmed.local_reassign, drawn.ground_hd));
+        if world.hero_continuity.update(owner.filter(|&(id, _)| drawn_hero.is_some_and(|h| h.player == id)), pose) {
+            world.host.break_local_particle_trails();
+        }
+        world.host.set_assigned_local_hero(drawn_hero, owner);
+        let peers = if peers_current { world.last_other_players.as_slice() } else { &[] };
+        for (cast, staged) in item_casts {
+            if current_item_caster(cast.caster, staged, drawn_hero.map(|h| h.player), overlay_assignment, peers) {
+                if let Err(e) = world.host.item_cast(cast) {
+                    eprintln!("d2r-client world: item cast not presented ({e})");
+                }
+            }
+        }
         // Casts, local placement, equipment and life were delivered before this sample.
         // The body sampler owns the final fitted-row, shape and action-channel checks.
         let ordinary = source.identity() != 0 && !world.host.player_busy();
@@ -3877,8 +3944,42 @@ mod tests {
     use crate::monster_view::ActorKey;
 
     #[test]
+    fn item_effect_requires_the_drawn_local_assignment() {
+        use crate::world::SkillOwner;
+        use d2r_render::world_frame::unit_overlay::StagedOverlayOwner::Local;
+        let owner = Some(SkillOwner::for_test(7, 4));
+        let accepts = |staged, drawn, assigned| current_item_caster(Local(7), staged, drawn, assigned, &[]);
+        assert!(accepts(owner, Some(7), owner));
+        assert!(!accepts(None, Some(7), owner));
+        assert!(!accepts(owner, None, owner));
+        assert!(!accepts(owner, Some(8), owner));
+        assert!(!accepts(owner, Some(7), Some(SkillOwner::for_test(7, 5))));
+        assert!(!accepts(None, Some(7), None));
+    }
+
+    #[test]
+    fn item_effect_requires_a_current_peer_generation() {
+        use d2r_render::world_frame::{OtherPlayer, OtherPlayerPose, unit_overlay::StagedOverlayOwner::*};
+        let mut peer = OtherPlayer {
+            id: 8, generation: 3, class: 1, ground_hd: [1., 2.], pose: OtherPlayerPose::Death,
+            worn: Vec::new(), corpse_of: None,
+        };
+        let accepts = |caster, peers: &[OtherPlayer]| current_item_caster(caster, None, None, None, peers);
+        let caster = Other { id: 8, generation: 3 };
+        assert!(!accepts(caster, &[]));
+        assert!(accepts(caster, std::slice::from_ref(&peer)));
+        assert!(!accepts(Monster { id: 8, spawn: 3 }, std::slice::from_ref(&peer)));
+        peer.corpse_of = Some(8);
+        assert!(!accepts(caster, std::slice::from_ref(&peer)));
+        peer.corpse_of = None;
+        peer.generation = 4;
+        assert!(!accepts(caster, &[peer]));
+    }
+
+    #[test]
     fn echo_wait_preserves_the_sent_cast_only_for_the_same_placement_and_hands() {
         let hero = crate::connected_movement::ConfirmedHero {
+            local_reassign: 0,
             world: WorldIdentity { act: 0, area: 2, seed: 17 },
             player: 1, class: 7, position: Position { x: 5666, y: 5605 },
         };
@@ -3897,6 +3998,13 @@ mod tests {
         let drawn = || Some(source.clone());
         assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, true, now), Some(cast));
         assert!(pending.is_none());
+
+        // A stationary reassign keeps the same actor, position and hands.
+        assert_eq!(poll(&mut pending, Some(sent(false)), drawn(), 12, false, false, now), None);
+        let mut reassigned = source.clone();
+        reassigned.hero.local_reassign += 1;
+        assert_eq!(poll(&mut pending, None, Some(reassigned), 12, false, true, now), Some(cast));
+        assert_eq!(poll(&mut pending, None, drawn(), 12, false, true, now), None);
 
         // Both the actor and the last UI snapshot still agree on the dagger.
         let dagger = EchoSource { hands: vec![("7dg".into(), "rarm".into())], ..source.clone() };
@@ -3952,7 +4060,7 @@ mod tests {
     #[cfg(d2r_world_host)]
     fn pending_rooms() -> (RoomLoad, std::sync::mpsc::Sender<Vec<RoomRect>>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let job = std::thread::spawn(move || rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        let job = std::thread::spawn(move || Some(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()));
         (RoomLoad::Running(job), tx)
     }
 
@@ -3983,10 +4091,212 @@ mod tests {
         while !state.jobs[0].1.is_finished() { std::thread::yield_now(); }
         assert_eq!(state.request(a.clone(), |_| panic!("lost cache")), Some(current.as_slice()));
         assert!(state.jobs.is_empty(), "completed stale job reaped even on a cache hit");
-        assert!(state.request(c.clone(), |_| None).is_none(), "refused spawn must not return stale rooms");
+        let now = std::time::Instant::now();
+        assert!(state.request_at(c.clone(), || now, |_| None).is_none(), "refused spawn must not return stale rooms");
         assert_eq!(state.get(&a), Some(current.as_slice()));
-        assert!(state.request(c, |_| Some(RoomLoad::Ready(vec![]))).unwrap().is_empty());
+        assert!(state.request_at(c.clone(), || now, |_| panic!("immediate retry")).is_none());
+        let next = now + ActRooms::RETRY_DELAY;
+        assert!(state.request_at(c, || next, |_| Some(RoomLoad::Ready(vec![]))).unwrap().is_empty());
         assert!(state.get(&a).is_none());
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_jobs_observed_failure_reserves_space_and_retry_refusal_restarts_delay() {
+        use std::time::{Duration, Instant};
+        let key = |seed| RoomKey { root: ".".into(), seed, difficulty: 0 };
+        let mut state = ActRooms::default();
+        let start = Instant::now();
+        let delay = ActRooms::RETRY_DELAY;
+        let observed = start + delay;
+        // Two earlier failures and two jobs fill the budget. Hold the jobs
+        // until both are admitted, then reap both on a matching miss.
+        let mut releases = Vec::new();
+        for seed in 1..=2 {
+            assert!(state.request_at(key(seed), || start, |_| None).is_none());
+        }
+        for seed in 3..=4 {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            releases.push(tx);
+            assert!(state.request_at(key(seed), || start, |_| {
+                Some(RoomLoad::Running(std::thread::spawn(move || {
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    None
+                })))
+            }).is_none());
+        }
+        assert_eq!((state.failed.len(), state.jobs.len()), (2, 2));
+        for tx in releases { tx.send(()).unwrap(); }
+        let wait = Instant::now();
+        while state.jobs.iter().any(|(_, job)| !job.is_finished()) {
+            assert!(wait.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let before = observed - Duration::from_nanos(1);
+        assert!(state.request_at(key(3), || before, |_| panic!("matching failure restarted")).is_none());
+        assert_eq!((state.failed.len(), state.jobs.len()), (4, 0));
+        assert!(state.request_at(key(5), || before, |_| panic!("fifth key admitted")).is_none());
+        assert!(state.request_at(key(5), || observed, |_| Some(RoomLoad::Ready(vec![]))).is_some());
+        let retry = before + delay;
+        for seed in [3, 4] {
+            assert!(state.request_at(key(seed), || retry - Duration::from_nanos(1), |_| panic!("early")).is_none());
+        }
+        let mut attempts = 0;
+        assert!(state.request_at(key(3), || retry, |_| { attempts += 1; None }).is_none());
+        assert_eq!(attempts, 1);
+        assert!(state.request_at(key(3), || retry + delay - Duration::from_nanos(1), |_| panic!("refusal loop")).is_none());
+        let valid = vec![(2, [904, 1128, 8, 8])];
+        assert_eq!(state.request_at(key(3), || retry + delay, |_| Some(RoomLoad::Ready(valid.clone()))), Some(valid.as_slice()));
+        assert_eq!(state.request_at(key(3), || retry + delay, |_| panic!("lost hit")), Some(valid.as_slice()));
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_drain_owner_fallback_does_not_publish_a_panicked_load() {
+        use std::time::{Duration, Instant};
+        let limit = Duration::from_secs(5);
+        let owner = std::thread::current().id();
+        let state = std::sync::Mutex::new(ActRooms::default());
+        let key = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let job: RoomJob = std::thread::spawn(move || {
+            held.recv_timeout(limit).unwrap();
+            panic!("injected room lookup failure")
+        });
+        assert!(state.lock().unwrap().request(key.clone(), |_| Some(RoomLoad::Running(job))).is_none());
+
+        // The retained close runs inline on spawn refusal, with the job still running.
+        drain_room_jobs(&state, owner, || panic!("owner polled a room worker"));
+        let cache = state.lock().unwrap();
+        assert_eq!(cache.jobs.len(), 1);
+        assert!(!cache.jobs[0].1.is_finished());
+        drop(cache);
+        release.send(()).unwrap();
+        let mut cache = state.lock().unwrap();
+        let start = Instant::now();
+        while !cache.jobs[0].1.is_finished() {
+            assert!(start.elapsed() < limit, "room worker did not unwind");
+            std::thread::yield_now();
+        }
+        let now = Instant::now();
+        assert!(cache.request_at(key.clone(), || now, |_| panic!("relaunched on unwind")).is_none());
+        assert!(cache.jobs.is_empty());
+        let valid = vec![(1, [1, 2, 3, 4])];
+        let retry = now + ActRooms::RETRY_DELAY;
+        assert_eq!(cache.request_at(key, || retry, |_| Some(RoomLoad::Ready(valid.clone()))), Some(valid.as_slice()));
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_drain_worker_panic_does_not_skip_the_next_job() {
+        let state = std::sync::Mutex::new(ActRooms::default());
+        let owner = std::thread::current().id();
+        let key = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let failed: RoomJob = std::thread::spawn(|| panic!("injected room lookup failure"));
+        let start = std::time::Instant::now();
+        while !failed.is_finished() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let (pending, release) = pending_rooms();
+        {
+            let mut cache = state.lock().unwrap();
+            assert!(cache.request(key.clone(), |_| Some(pending)).is_none());
+            cache.jobs.insert(0, (RoomKey { seed: 2, ..key }, failed));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let sent = std::cell::Cell::new(false);
+                drain_room_jobs(&state, owner, || {
+                    assert!(state.try_lock().unwrap().jobs.is_empty());
+                    if !sent.replace(true) { release.send(vec![]).unwrap(); }
+                    false
+                });
+                assert!(sent.get());
+            }).join().unwrap();
+        });
+        assert!(state.lock().unwrap().jobs.is_empty());
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_drain_native_exit_leaves_a_live_lookup_running() {
+        let owner = std::thread::current().id();
+        let state = std::sync::Mutex::new(ActRooms::default());
+        let (load, release) = pending_rooms();
+        let key = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        assert!(state.lock().unwrap().request(key, |_| Some(load)).is_none());
+        std::thread::scope(|scope| {
+            scope.spawn(|| drain_room_jobs(&state, owner, || true)).join().unwrap();
+        });
+        assert!(state.lock().unwrap().jobs.is_empty());
+        release.send(vec![]).unwrap();
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_jobs_failures_are_bounded_by_key_and_recover_on_demand() {
+        use std::time::{Duration, Instant};
+        let now = std::cell::Cell::new(Instant::now());
+        let tick = || now.get();
+        let k = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let other = RoomKey { seed: 2, ..k.clone() };
+        let third = RoomKey { difficulty: 2, ..k.clone() };
+        let fourth = RoomKey { root: "other".into(), ..k.clone() };
+        let mut state = ActRooms::default();
+        assert!(state.request_at(k.clone(), tick, |_| {
+            now.set(tick() + ActRooms::RETRY_DELAY);
+            None
+        }).is_none());
+        let retry = tick() + ActRooms::RETRY_DELAY;
+        let empty = RoomKey { seed: 3, ..k.clone() };
+        assert_eq!(state.request_at(empty.clone(), tick, |_| Some(RoomLoad::Ready(vec![]))), Some([].as_slice()));
+        for key in [other, third, fourth] {
+            let mut called = false;
+            assert!(state.request_at(key, tick, |_| { called = true; None }).is_none());
+            assert!(called);
+        }
+        let fifth = RoomKey { seed: 4, ..k.clone() };
+        now.set(retry - Duration::from_nanos(1));
+        for key in [k.clone(), fifth.clone()] {
+            assert!(state.request_at(key, tick, |_| panic!("unbounded failure history")).is_none());
+        }
+        assert_eq!(state.request_at(empty, tick, |_| panic!("lost successful empty result")), Some([].as_slice()));
+        now.set(retry);
+        assert!(state.request_at(fifth, tick, |_| Some(RoomLoad::Ready(Vec::new()))).is_some());
+        assert!(state.failed.is_empty());
+        assert!(state.request_at(k, tick, |_| Some(RoomLoad::Ready(vec![(2, [1; 4])]))).is_some());
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    fn room_jobs_stale_failure_reaped_on_hit_does_not_replace_it_or_restart() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut state = ActRooms::default();
+        let a = RoomKey { root: ".".into(), seed: 1, difficulty: 0 };
+        let b = RoomKey { seed: 2, ..a.clone() };
+        assert!(state.request_at(a.clone(), || now, |_| Some(RoomLoad::Ready(vec![]))).is_some());
+        for attempt in 0..2 {
+            let t = now + ActRooms::RETRY_DELAY * attempt;
+            let job = std::thread::spawn(move || if attempt == 0 { None } else { Some(Vec::new()) });
+            assert!(state.request_at(b.clone(), || t, |_| Some(RoomLoad::Running(job))).is_none());
+            let started = Instant::now();
+            while !state.jobs[0].1.is_finished() {
+                assert!(started.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            if attempt == 0 {
+                assert!(state.request_at(a.clone(), || t, |_| panic!("lost hit")).is_some());
+                assert_eq!(state.get(&b), None);
+                for _ in 0..100 {
+                    assert!(state.request_at(b.clone(), || t, |_| panic!("retry storm")).is_none());
+                }
+            } else {
+                assert_eq!(state.request_at(b.clone(), || t, |_| panic!("restarted success")), Some([].as_slice()));
+                assert!(state.get(&a).is_none());
+            }
+        }
     }
 
     #[cfg(d2r_world_host)]
@@ -4335,6 +4645,44 @@ mod tests {
         assert_eq!(join_close_for_open(), Ok(()), "the open goes on");
         assert!(CLOSING.lock().unwrap_or_else(|p| p.into_inner()).is_none(), "the close was joined");
         assert_eq!(join_close_for_open(), Ok(()), "no close running");
+    }
+
+    #[cfg(d2r_world_host)]
+    #[test]
+    #[ignore = "installed Act I generator with an isolated room cache"]
+    fn installed_room_error_does_not_hide_the_camp_moor_seam() {
+        use std::time::{Duration, Instant};
+        let messages = [
+            [0x07, 0x80, 0x03, 0x60, 0x04, 1],
+            [0x07, 0x80, 0x03, 0x68, 0x04, 1],
+            [0x07, 0x88, 0x03, 0x68, 0x04, 2],
+        ].map(|bytes| RoomMessage::parse(&bytes).unwrap());
+        let identity = WorldIdentity { act: 0, area: 1, seed: 179_150_518 };
+        let camp = Position { x: 4519, y: 5656 };
+        let moor = Position { x: 4520, y: 5656 };
+        let read = |difficulty, player| {
+            let start = Instant::now();
+            loop {
+                let found = act1_revealed_level(identity, difficulty, player, &messages);
+                let state = ACT1_ROOMS.lock().unwrap();
+                if state.jobs.is_empty() {
+                    let key = RoomKey { root: world_root(), seed: identity.seed, difficulty };
+                    return (found, state.get(&key).map(|rects| rects.len()));
+                }
+                drop(state);
+                assert!(start.elapsed() < Duration::from_secs(60), "room worker did not retire");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // Unsupported difficulty takes the real resolver error path.
+        let failed = read(3, camp);
+        let before = read(0, camp);
+        let after = read(0, moor);
+        eprintln!("room error {failed:?}, camp {before:?}, moor {after:?}");
+        assert_eq!((before.0, after.0), (Some(1), Some(2)));
+        assert!(before.1.is_some_and(|n| n > 0));
+        assert_eq!(before.1, after.1);
+        assert_eq!(failed, (None, None), "resolver error became a cache hit");
     }
 
     #[test]

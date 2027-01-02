@@ -87,6 +87,11 @@ EXPECTED_HOST_IMPORTS: tuple[tuple[str, tuple[tuple[str, str], ...], str], ...] 
         "i32",
     ),
     ("query_monsters_and_corpses", (("out_ptr", "i32"), ("out_cap", "i32")), "i32"),
+    (
+        "world_command",
+        (("player_id", "u32"), ("request_id", "u32"), ("payload_ptr", "i32"), ("payload_len", "i32")),
+        "i32",
+    ),
     ("set_corpse_airborne", (("unit_id", "u32"), ("airborne", "i32")), "i32"),
     ("land_corpse", (("unit_id", "u32"), ("target_x", "i32"), ("target_y", "i32")), "i64"),
 )
@@ -99,6 +104,7 @@ EXPECTED_GUEST_EXPORTS: tuple[tuple[str, str, bool], ...] = (
     ("d2r_mod_shutdown", "()", False),
     ("d2r_mod_invoke", "(callback_id: u32, payload_ptr: i32, payload_len: i32) -> i64", False),
     ("d2r_mod_on_net_message", "(sender_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -> i32", False),
+    ("d2r_mod_on_world_reply", "(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32", False),
     ("d2r_mod_on_packet", "(dir: i32, opcode: u32, peer_id: u32, bin_ptr: i32, bin_len: i32) -> i32", False),
 )
 
@@ -247,7 +253,7 @@ def _verify_wasm_host_abi(proto_dir: Path) -> AbiConstants:
     )
     mod_reject_toml = tomllib.loads((proto_dir / "spec" / "d2gs" / "d2r_mod_reject.toml").read_text(encoding="utf-8"))
 
-    # Verify all 13 `d2r_host` imports are linked in `wasm_host.rs`
+    # Verify all `d2r_host` imports are linked in `wasm_host.rs`
     linked_imports = re.findall(r'\.func_wrap\(\s*"d2r_host",\s*"(\w+)"', wasm_host_rs)
     expected_names = [name for name, _, _ in EXPECTED_HOST_IMPORTS]
     if linked_imports != expected_names:
@@ -658,13 +664,15 @@ def render_ts_abi(model: ProtocolModel) -> str:
             "",
             "/** Required and optional guest exports recognized by `d2-mod`. */",
             "export interface D2RModGuestExports {",
-            "  memory: WebAssembly.Memory;",
+            "  /** A `WebAssembly.Memory`, described by its shape so that the SDK needs no DOM typings. */",
+            "  memory: { readonly buffer: ArrayBuffer };",
             "  d2r_mod_alloc(len: number): number;",
             "  d2r_mod_dealloc?(ptr: number, len: number): void;",
             "  d2r_mod_init(): void;",
             "  d2r_mod_shutdown?(): void;",
             "  d2r_mod_invoke?(callbackId: number, payloadPtr: number, payloadLen: number): bigint;",
             "  d2r_mod_on_net_message?(senderId: number, channelId: number, payloadPtr: number, payloadLen: number): number;",
+            "  d2r_mod_on_world_reply?(playerId: number, requestId: number, payloadPtr: number, payloadLen: number): number;",
             "  d2r_mod_on_packet?(dir: number, opcode: number, peerId: number, binPtr: number, binLen: number): number;",
             "}",
             "",
@@ -681,6 +689,8 @@ def render_ts_abi(model: ProtocolModel) -> str:
             "  setPacketOutput(bin: Uint8Array): number;",
             "  sendPacket(targetKind: ModNetTargetKind, targetId: number, opcode: number, bin: Uint8Array): number;",
             "  queryMonstersAndCorpsesBin(): Uint8Array | null;",
+            "  /** Absent in hosts that cannot run game commands. */",
+            "  worldCommand?(playerId: number, requestId: number, command: Uint8Array): number;",
             "  setCorpseAirborne(unitId: number, airborne: boolean): number;",
             "  landCorpse(unitId: number, targetX: number, targetY: number): TileCoord | null;",
             "}",
@@ -2148,17 +2158,33 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "",
         "export type PacketHandler<T> = (ctx: PacketContext, packet: T) => PacketVerdict<T>;",
         "export type NetMessageHandler = (senderId: number, channelId: number, payload: Uint8Array) => void;",
+        "export type WorldReplyHandler = (playerId: number, requestId: number, payload: Uint8Array) => void;",
         "",
         "type RawPacketHandler = (ctx: PacketContext, bin: Uint8Array) => PacketVerdict<Uint8Array>;",
         "",
-        "function castPointOpcode(hand: CastHand, repeat: CastRepeat): C2SOpcode {",
+        "type CastPointOpcode =",
+        "  | typeof C2S_OPCODE.LeftSkillAt",
+        "  | typeof C2S_OPCODE.LeftSkillAtHeld",
+        "  | typeof C2S_OPCODE.RightSkillAt",
+        "  | typeof C2S_OPCODE.RightSkillAtHeld;",
+        "type CastUnitOpcode =",
+        "  | typeof C2S_OPCODE.LeftSkillOn",
+        "  | typeof C2S_OPCODE.LeftSkillOnStand",
+        "  | typeof C2S_OPCODE.LeftSkillOnHeld",
+        "  | typeof C2S_OPCODE.LeftSkillOnStandHeld",
+        "  | typeof C2S_OPCODE.RightSkillOn",
+        "  | typeof C2S_OPCODE.RightSkillOnStand",
+        "  | typeof C2S_OPCODE.RightSkillOnHeld",
+        "  | typeof C2S_OPCODE.RightSkillOnStandHeld;",
+        "",
+        "function castPointOpcode(hand: CastHand, repeat: CastRepeat): CastPointOpcode {",
         '  if (hand === "Left") {',
         '    return repeat === "Press" ? C2S_OPCODE.LeftSkillAt : C2S_OPCODE.LeftSkillAtHeld;',
         "  }",
         '  return repeat === "Press" ? C2S_OPCODE.RightSkillAt : C2S_OPCODE.RightSkillAtHeld;',
         "}",
         "",
-        "function castUnitOpcode(hand: CastHand, repeat: CastRepeat, stand: boolean): C2SOpcode {",
+        "function castUnitOpcode(hand: CastHand, repeat: CastRepeat, stand: boolean): CastUnitOpcode {",
         '  if (hand === "Left") {',
         '    if (repeat === "Press") return stand ? C2S_OPCODE.LeftSkillOnStand : C2S_OPCODE.LeftSkillOn;',
         "    return stand ? C2S_OPCODE.LeftSkillOnStandHeld : C2S_OPCODE.LeftSkillOnHeld;",
@@ -2173,6 +2199,7 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "  private readonly c2sHandlers = new Map<number, RawPacketHandler[]>();",
         "  private readonly s2cHandlers = new Map<number, RawPacketHandler[]>();",
         "  private readonly netHandlers: NetMessageHandler[] = [];",
+        "  private readonly worldReplyHandlers: WorldReplyHandler[] = [];",
         "",
         "  constructor(host: D2RHostBridge) {",
         "    this.host = host;",
@@ -2213,6 +2240,24 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "  /** Registers a handler for inbound `0xEC` mod-channel messages. */",
         "  onNetMessage(handler: NetMessageHandler): void {",
         "    this.netHandlers.push(handler);",
+        "  }",
+        "",
+        "  // -------------------------------------------------------------------------",
+        "  // Game Commands (needs `permissions = [\"world.command\"]` in `mod.toml`)",
+        "  // -------------------------------------------------------------------------",
+        "",
+        "  /**",
+        "   * Queues one game command, a UTF-8 JSON object with `op`, for the player whose message is being handled.",
+        "   * Only works inside an `onNetMessage` handler and only for the host of the game. Returns `0` when queued,",
+        "   * `-1` bad length, `-3` second command in this callback, `-5` not permitted.",
+        "   */",
+        "  worldCommand(playerId: number, requestId: number, command: Uint8Array): number {",
+        "    return this.host.worldCommand?.(playerId >>> 0, requestId >>> 0, command) ?? -5;",
+        "  }",
+        "",
+        "  /** Registers a handler for the JSON results of `worldCommand`, matched by `requestId`. */",
+        "  onWorldReply(handler: WorldReplyHandler): void {",
+        "    this.worldReplyHandlers.push(handler);",
         "  }",
         "",
         "  // -------------------------------------------------------------------------",
@@ -2321,13 +2366,21 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "    return 0;",
         "  }",
         "",
+        "  /** Entry point to wire directly from exported `d2r_mod_on_world_reply`. */",
+        "  handleWorldReply(playerId: number, requestId: number, payload: Uint8Array): number {",
+        "    for (const handler of this.worldReplyHandlers) {",
+        "      handler(playerId, requestId, payload);",
+        "    }",
+        "    return 0;",
+        "  }",
+        "",
         "  // -------------------------------------------------------------------------",
         "  // Ergonomic High-Level Helpers (Multi-Opcode Casts & UTF-8 Chat)",
         "  // -------------------------------------------------------------------------",
         "",
         "  /** Subscribe to all four C2S point-cast opcodes (`0x05`, `0x08`, `0x0C`, `0x0F`). */",
         "  onCastAt(handler: PacketHandler<C2SCastAt>): void {",
-        "    const specs: ReadonlyArray<readonly [C2SOpcode, CastHand, CastRepeat]> = [",
+        "    const specs: ReadonlyArray<readonly [CastPointOpcode, CastHand, CastRepeat]> = [",
         '      [C2S_OPCODE.LeftSkillAt, "Left", "Press"],',
         '      [C2S_OPCODE.LeftSkillAtHeld, "Left", "Held"],',
         '      [C2S_OPCODE.RightSkillAt, "Right", "Press"],',
@@ -2346,7 +2399,7 @@ def render_ts_sdk(model: ProtocolModel) -> str:
         "",
         "  /** Subscribe to all eight C2S unit-cast opcodes (`0x06`, `0x07`, `0x09`, `0x0A`, `0x0D`, `0x0E`, `0x10`, `0x11`). */",
         "  onCastOn(handler: PacketHandler<C2SCastOn>): void {",
-        "    const specs: ReadonlyArray<readonly [C2SOpcode, CastHand, CastRepeat, boolean]> = [",
+        "    const specs: ReadonlyArray<readonly [CastUnitOpcode, CastHand, CastRepeat, boolean]> = [",
         '      [C2S_OPCODE.LeftSkillOn, "Left", "Press", false],',
         '      [C2S_OPCODE.LeftSkillOnStand, "Left", "Press", true],',
         '      [C2S_OPCODE.LeftSkillOnHeld, "Left", "Held", false],',
@@ -2480,7 +2533,7 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
         "// @generated by `python tools/gen_mod_sdk.py` from `d2-proto`; do not edit manually.",
         "// Native AssemblyScript Core Wasm bindings (`d2r_host` imports + binary ABI v1 cursors).",
         "// Compile a mod importing this file with:",
-        "//   asc mod.ts -o mod.wasm --optimize --runtime minimal --exportRuntime",
+        "//   asc mod.ts -o mod.wasm --optimize --runtime minimal --exportRuntime --use abort=",
         "",
         f"export const MOD_BIN_ABI_VERSION: u8 = {abi.mod_bin_abi_version};",
         f"export const PACKET_DIR_C2S: i32 = {abi.dir_c2s};",
@@ -2608,6 +2661,7 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "",
             "  readBytes(): Uint8Array {",
             "    const len = <i32>this.readU16();",
+            "    if (len > this.remaining) unreachable();",
             "    const slice = this.bytes.subarray(this.pos, this.pos + len);",
             "    this.pos += len;",
             "    return slice;",
@@ -2625,8 +2679,9 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "  private pos: i32 = 0;",
             "",
             "  constructor(initialCapacity: i32 = 64) {",
-            "    this.buf = new Uint8Array(initialCapacity < 16 ? 16 : initialCapacity);",
-            "    this.view = new DataView(this.buf.buffer);",
+            "    const buf = new Uint8Array(initialCapacity < 16 ? 16 : initialCapacity);",
+            "    this.buf = buf;",
+            "    this.view = new DataView(buf.buffer);",
             "  }",
             "",
             "  private ensure(extra: i32): void {",
@@ -2654,6 +2709,7 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "  writeF64(v: f64): void { this.ensure(8); this.view.setFloat64(this.pos, v, true); this.pos += 8; }",
             "",
             "  writeBytes(bytes: Uint8Array): void {",
+            "    if (bytes.byteLength > 0xffff) unreachable();",
             "    this.writeU16(<u16>bytes.byteLength);",
             "    this.ensure(bytes.byteLength);",
             "    this.buf.set(bytes, this.pos);",
@@ -2780,6 +2836,16 @@ def render_assemblyscript_host(model: ProtocolModel) -> str:
             "",
             "export function queryMonstersAndCorpses(): WorldUnit[] {",
             "  return decodeWorldUnits(queryMonstersAndCorpsesBin());",
+            "}",
+            "",
+            "/** Queues one game command (UTF-8 JSON object with `op`) from inside `d2r_mod_on_net_message`. */",
+            "export function worldCommandUtf8(playerId: u32, requestId: u32, command: string): i32 {",
+            "  const buf = String.UTF8.encode(command, false);",
+            "  return host_world_command(playerId, requestId, changetype<i32>(buf), buf.byteLength);",
+            "}",
+            "",
+            "export function worldCommandBytes(playerId: u32, requestId: u32, command: Uint8Array): i32 {",
+            "  return host_world_command(playerId, requestId, changetype<i32>(command.dataStart), command.byteLength);",
             "}",
             "",
             "export function setCorpseAirborne(unitId: u32, airborne: bool): bool {",
@@ -3308,7 +3374,14 @@ def render_rust_abi(model: ProtocolModel) -> str:
     for name, params, ret in EXPECTED_HOST_IMPORTS:
         r_params = ", ".join(f"_{p}: {t}" for p, t in params)
         r_ret = "" if ret == "void" else f" -> {ret}"
-        body = "" if ret == "void" else (" -1" if name in ("read_asset", "dispatch_hook", "query_monsters_and_corpses", "land_corpse") else " 0")
+        failures = {
+            "read_asset": " -1",
+            "dispatch_hook": " -1",
+            "query_monsters_and_corpses": " -1",
+            "land_corpse": " -1",
+            "world_command": " -5",
+        }
+        body = "" if ret == "void" else failures.get(name, " 0")
         lines.append(f"    pub unsafe fn {name}({r_params}){r_ret} {{{body} }}")
     lines.append("}")
     lines.append("#[cfg(not(target_arch = \"wasm32\"))]")
@@ -3418,6 +3491,15 @@ def render_rust_abi(model: ProtocolModel) -> str:
             "    decode_world_units(&buf)",
             "}",
             "",
+            "/// Queues one game command, a UTF-8 JSON object with `op`, for the player whose message is being handled.",
+            "///",
+            "/// Needs `permissions = [\"world.command\"]` in `mod.toml`. Only works inside `d2r_mod_on_net_message` and only",
+            "/// for the host of the game. The result arrives in `d2r_mod_on_world_reply`. Returns `0` when queued, `-1` bad",
+            "/// memory or length (1 to 16,380 bytes), `-3` second command in this callback, `-5` not permitted.",
+            "pub fn host_world_command(player_id: u32, request_id: u32, command: &[u8]) -> i32 {",
+            "    unsafe { world_command(player_id, request_id, command.as_ptr() as i32, command.len() as i32) }",
+            "}",
+            "",
             "pub fn host_set_corpse_airborne(unit_id: u32, airborne: bool) -> Result<bool, i32> {",
             "    let rc = unsafe { set_corpse_airborne(unit_id, i32::from(airborne)) };",
             "    if rc < 0 { Err(rc) } else { Ok(rc != 0) }",
@@ -3450,6 +3532,7 @@ def render_rust_abi(model: ProtocolModel) -> str:
             "        host_set_corpse_airborne as set_corpse_airborne,",
             "        host_set_packet_output as set_packet_output,",
             "        host_subscribe_packet as subscribe_packet,",
+            "        host_world_command as world_command,",
             "    };",
             "}",
             "",
@@ -4434,7 +4517,7 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "    host_deregister_hook, host_dispatch_hook, host_get_mod_channel_id, host_land_corpse,",
         "    host_log, host_query_monsters_and_corpses, host_read_asset, host_register_hook,",
         "    host_send_mod_message, host_send_packet, host_set_corpse_airborne, host_set_packet_output,",
-        "    host_subscribe_packet,",
+        "    host_subscribe_packet, host_world_command,",
         "};",
         "use crate::packets::{CastAt, CastHand, CastOn, CastRepeat, PacketCodec, c2s, s2c};",
         "",
@@ -4459,6 +4542,7 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "",
         "type RawPacketHandler = Box<dyn FnMut(PacketContext, &[u8]) -> PacketVerdict<Vec<u8>>>;",
         "type NetMessageHandler = Box<dyn FnMut(u32, u16, &[u8])>;",
+        "type WorldReplyHandler = Box<dyn FnMut(u32, u32, &[u8])>;",
         "",
         "/// Stateful typed binary mod runtime managing packet subscriptions, `0xEC` handlers, and host calls.",
         "#[derive(Default)]",
@@ -4466,6 +4550,7 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "    c2s_handlers: BTreeMap<u8, Vec<RawPacketHandler>>,",
         "    s2c_handlers: BTreeMap<u8, Vec<RawPacketHandler>>,",
         "    net_handlers: Vec<NetMessageHandler>,",
+        "    world_reply_handlers: Vec<WorldReplyHandler>,",
         "}",
         "",
         "/// Ergonomic alias for [`ModApp`] when routing typed per-opcode packet callbacks.",
@@ -4507,6 +4592,19 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "        F: FnMut(u32, u16, &[u8]) + 'static,",
         "    {",
         "        self.net_handlers.push(Box::new(handler));",
+        "    }",
+        "",
+        "    /// Queues one game command for the player whose message is being handled; see [`host_world_command`].",
+        "    pub fn world_command(&self, player_id: u32, request_id: u32, command: &[u8]) -> i32 {",
+        "        host_world_command(player_id, request_id, command)",
+        "    }",
+        "",
+        "    /// Registers a callback for the JSON results of `world_command`: `(player_id, request_id, payload)`.",
+        "    pub fn on_world_reply<F>(&mut self, handler: F)",
+        "    where",
+        "        F: FnMut(u32, u32, &[u8]) + 'static,",
+        "    {",
+        "        self.world_reply_handlers.push(Box::new(handler));",
         "    }",
         "",
         "    pub fn query_monsters_and_corpses(&self) -> Result<Vec<WorldUnitSnapshot>, String> {",
@@ -4601,6 +4699,14 @@ def render_rust_sdk(model: ProtocolModel) -> str:
         "    pub fn dispatch_net_message(&mut self, sender_id: u32, channel_id: u16, payload: &[u8]) -> i32 {",
         "        for handler in self.net_handlers.iter_mut() {",
         "            handler(sender_id, channel_id, payload);",
+        "        }",
+        "        0",
+        "    }",
+        "",
+        "    /// Dispatches an incoming `d2r_mod_on_world_reply` call from the host.",
+        "    pub fn dispatch_world_reply(&mut self, player_id: u32, request_id: u32, payload: &[u8]) -> i32 {",
+        "        for handler in self.world_reply_handlers.iter_mut() {",
+        "            handler(player_id, request_id, payload);",
         "        }",
         "        0",
         "    }",
@@ -4952,6 +5058,9 @@ class ModSdkGeneratorTests(unittest.TestCase):
             "queryMonstersAndCorpses(",
             "setCorpseAirborne(",
             "landCorpse(",
+            "worldCommand(",
+            "onWorldReply(",
+            "handleWorldReply(",
         ):
             self.assertIn(symbol, ts_sdk, f"Missing TS SDK helper: {symbol}")
 
@@ -4963,6 +5072,8 @@ class ModSdkGeneratorTests(unittest.TestCase):
             "export function queryMonstersAndCorpses(",
             "export function setPacketOutputBin(",
             "export function sendPacketBin(",
+            "export function worldCommandUtf8(",
+            "export function worldCommandBytes(",
         ):
             self.assertIn(symbol, as_host, f"Missing AssemblyScript binary symbol: {symbol}")
 
@@ -4994,6 +5105,9 @@ class ModSdkGeneratorTests(unittest.TestCase):
             "fn query_monsters_and_corpses",
             "fn set_corpse_airborne",
             "fn land_corpse",
+            "fn world_command",
+            "fn on_world_reply",
+            "fn dispatch_world_reply",
         ):
             self.assertIn(symbol, rs_sdk, f"Missing Rust SDK helper: {symbol}")
 
@@ -5007,6 +5121,22 @@ class ModSdkGeneratorTests(unittest.TestCase):
         self.assertIn("pub mod automap {", rs_packets)
         self.assertIn("pub struct AutomapOverlayPayload {", rs_packets)
         self.assertIn("pub struct FindPathPayload {", rs_packets)
+
+    def test_assemblyscript_byte_lengths_are_checked_before_use(self) -> None:
+        host = self.outputs[Path("mods/sdk/ts/assemblyscript/d2r_host.ts")]
+        with self.subTest(method="writeBytes"):
+            self.assertIn(
+                "if (bytes.byteLength > 0xffff) unreachable();\n"
+                "    this.writeU16(<u16>bytes.byteLength);",
+                host,
+            )
+        with self.subTest(method="readBytes"):
+            self.assertIn(
+                "const len = <i32>this.readU16();\n"
+                "    if (len > this.remaining) unreachable();\n"
+                "    const slice = this.bytes.subarray(",
+                host,
+            )
 
     def test_generated_files_use_lf_and_no_trailing_cr(self) -> None:
         for rel, content in self.outputs.items():

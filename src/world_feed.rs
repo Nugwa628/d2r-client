@@ -227,6 +227,22 @@ impl WorldFeed {
 
     /// [`WorldFeed::on_applied_event`] at the lane clock `now_ms` (each Act II Jab holds its caster's drawn point).
     pub fn on_applied_event_at(&mut self, event: &WorldEvent, world: &ClientWorld, now_ms: u64) {
+        self.on_applied_event_with_players(event, world, now_ms, None);
+    }
+
+    pub(crate) fn on_applied_event_with_players(&mut self, event: &WorldEvent, world: &ClientWorld,
+        now_ms: u64, players: Option<(&crate::play::movement::others::OthersTracker, u64)>) {
+        // Borrow the current movement view only for this event. Never retain a player id across spawns.
+        let remote = |id: u32| -> Option<Position> {
+            if world.player_id == Some(id) { return None; }
+            let (players, receipt_ms) = players?;
+            let unit = players.units.get(&id)?;
+            if unit.corpse_of.is_some() || unit.life != crate::play::movement::others::OtherLife::Alive {
+                return None;
+            }
+            let [x, y] = unit.at(receipt_ms as f64);
+            Some(Position { x: x as u16, y: y as u16 })
+        };
         self.on_event(event);
         self.hireling_jab.observe(event, world, &mut self.actors, now_ms);
         match event {
@@ -273,9 +289,9 @@ impl WorldFeed {
                     let room_count = world.revealed_world_rooms().len();
                     monster_admission::registered(key, format_args!("class={} player={player:?} level={level:?} rooms={room_count}", a.class.0));
                 }
-                self.actors.observe_monster(packet, &world.monsters);
+                self.actors.observe_monster(packet, &world.monsters, remote);
             }
-            WorldEvent::Cast(packet) => self.actors.observe_cast_aim(packet, &world.monsters),
+            WorldEvent::Cast(packet) => self.actors.observe_cast_aim(packet, &world.monsters, remote),
             _ => {}
         }
     }

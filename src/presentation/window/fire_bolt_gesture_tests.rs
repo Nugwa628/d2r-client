@@ -578,7 +578,7 @@ fn fire_bolt_gesture_repeat_dispatch_controls() {
     };
     let feed = CastFeed::default();
     let hold =
-        ActiveFireBoltHold { gesture, weapons: [None; 4], cadence: FireBoltCadence::after_send(40, 320) };
+        ActiveFireBoltHold { gesture, weapons: [None; 4], chest_only_objects: false, cadence: FireBoltCadence::after_send(40, 320) };
     let press = CastPress { right: true, free: true, ..CastPress::default() };
     let old_target = ActorKey { id: ServerUnitId(17), spawn: 2 };
     let replacement = ActorKey { spawn: 3, ..old_target };

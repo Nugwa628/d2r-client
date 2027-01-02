@@ -2939,7 +2939,6 @@ Axe C\tgax\t2hsl\t-10\nBow D\tsbw\tbow\t0\n";
             }
         }
     }
-
     #[test]
     fn throw_anim_skills_resolve_release_sound_from_missile_or_fallback() {
         use crate::play::cast_missile_sounds::CastMissileTables;

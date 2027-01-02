@@ -49,6 +49,69 @@ fn repair_requires_the_first_types_own_repair_flag() {
 
 #[test]
 #[ignore = "requires installed item and pricing tables (D2R_GAME_FILES)"]
+fn installed_empty_sockets_repair_quote_and_request_agree_until_confirmed_wear_changes() {
+    let files = d2r_assets::gamefiles::require();
+    let catalog = Arc::new(ItemCatalog::load(files, "enUS"));
+    let columns = crate::server_stats::ServerColumns::read_d2r(files).unwrap();
+    let mut items = LiveItems::with_server_columns(Some(catalog), &columns);
+    items.set_player(1);
+    let (mut stock, mut desk) = (MerchantStock::new(), TradeDesk::new());
+    stock.open(NPC, StoreMode::Trade);
+    stock.set_repair(true);
+    let opened = stock.opens();
+    // Identified superior Bardiche with three empty sockets and +10% maximum durability.
+    let mut w = Bits::default();
+    let flags = ItemFlags::IDENTIFIED | ItemFlags::ITEM | ItemFlags::JUST_SAVED | ItemFlags::SOCKETED;
+    w.put(flags, 32).put(101, 10).put(0, 3).put(0, 4).put(0, 8).put(1, 3);
+    w.put(u32::from_le_bytes(*b"bar "), 32).put(0, 3).put(50, 7).put(3, 4).put(0, 1).put(0, 1).put(0, 3);
+    w.put(50, 8).put(50, 9).put(3, 4).put(75, 9).put(30, 7).put(511, 9);
+    const WEAPON: u32 = 3;
+    let packet = crate::live_items::tests::owned(ItemAction::PutInContainer, WEAPON, (0, 1), d2_items::items::decode_item_bits(&w.bytes));
+    items.apply(&packet);
+    let mut wire = PriceWire::default();
+    wire.on_item(&packet, &items);
+    let feed = vendor_prices::load_feed();
+    let store = StoreFacts {
+        npc_class: Some(154), // Charsi
+        player_level: Some(30),
+        reduced_prices: Some(0),
+        quest_record: QuestRecord::from_bytes(&[0; QUEST_RECORD_BYTES]),
+        player: Some(1),
+        ..Default::default()
+    };
+    let prices = |items: &LiveItems| vendor_prices::compute(&feed, &[], false, items, &store, &|item| wire.header(item));
+    let snapshot = items.get(WEAPON).unwrap().clone();
+    let durability = |items: &LiveItems| {
+        let item = items.get(WEAPON).unwrap();
+        items.resolve_view(item, BAG, &mut Vec::new()).unwrap().hover.durability
+    };
+    use crate::presentation::{HoverCount, HoverField};
+    assert_eq!(durability(&items), HoverField::Value(HoverCount { current: 50, max: 55, max_final: true }));
+    let before = prices(&items);
+    assert!(matches!(before.repair_tip(WEAPON), Some(RepairTip::Cost(_))));
+    assert_eq!(before.repair_all_price().unwrap().gold, 0, "bag excluded from Repair All");
+
+    let request = |desk: &TradeDesk, items: &LiveItems| {
+        require_store_open(&stock, opened)?;
+        desk.repair(NPC, WEAPON, BAG, &TradeFacts { stock: &stock, items, gold: Some(0), bank: Some(0) })
+    };
+    let command = request(&desk, &items).unwrap();
+    assert_eq!(command, TradeCommand::Repair { npc: NPC, item: WEAPON, item_mode: ITEM_MODE_STORED, durability: 50 });
+    assert_eq!(command.encode(), [0x35, 0x40, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0]);
+    desk.sent(command, opened, 0);
+    assert_eq!(request(&desk, &items), Err(TradeRefused::Pending(command)));
+    let done = desk.on_connected_result(&result(1, RESULT_REPAIRED, u32::MAX), Some(opened));
+    assert!(matches!(done[..], [TradeCompletion { end: TradeEnd::Answered { outcome: TradeOutcome::Repaired, .. }, .. }]));
+    assert_eq!(items.get(WEAPON), Some(&snapshot), "only a stat update changes durability");
+    assert_eq!(prices(&items), before);
+    items.apply_stat(&ItemStat { item: ItemGuid(WEAPON), stat: 72, value: 55, layer: 0 });
+    assert_eq!(durability(&items), HoverField::Value(HoverCount { current: 55, max: 55, max_final: true }));
+    assert_eq!(prices(&items).repair_tip(WEAPON), Some(RepairTip::NoLine));
+    assert!(matches!(request(&desk, &items), Err(TradeRefused::Unresolved(_))));
+}
+
+#[test]
+#[ignore = "requires installed item and pricing tables (D2R_GAME_FILES)"]
 fn classic_stacks_selected_quote_sends_one_repair_and_waits_for_confirmed_quantity() {
     let (mut items, mut stock, mut desk) = (inventory(), MerchantStock::new(), TradeDesk::new());
     stock.open(NPC, StoreMode::Trade);
@@ -131,10 +194,10 @@ fn classic_stacks_selected_refill_rechecks_item_type_and_location() {
     let flags = ItemFlags::IDENTIFIED | ItemFlags::ITEM;
     let mut blocked = with_durability(&items, JAV, flags, 20, Some(20), vec![(StatListKind::Base, STAT_INDESTRUCTIBLE)]);
     tail(&mut blocked).quantity = TailField::Value(40);
-    assert_eq!(repair_durability(&blocked, items.entry(&blocked)), Err(TradeRefused::NotRepairable));
+    assert_eq!(repair_durability(&blocked, &items), Err(TradeRefused::NotRepairable));
     let mut extra = with_durability(&items, JAV, flags, 20, Some(20), vec![(StatListKind::Base, STAT_ITEM_EXTRA_STACK)]);
     tail(&mut extra).quantity = TailField::Value(60);
-    assert!(matches!(repair_durability(&extra, items.entry(&extra)), Err(TradeRefused::Unresolved(_))), "bonus capacity alone");
+    assert!(matches!(repair_durability(&extra, &items), Err(TradeRefused::Unresolved(_))), "bonus capacity alone");
 
     let mut check = |edit: fn(&mut LiveItem)| {
         let mut item = original.clone();

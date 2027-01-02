@@ -257,6 +257,7 @@ fn two_normal_leaves_reuse_the_seat_without_billing_the_guest_to_the_worker() {
                     plan: StopPlan::PUBLIC,
                     character: "Hero".into(),
                 }),
+                edited: None,
             });
         }
         let mut returned = upload.clone();

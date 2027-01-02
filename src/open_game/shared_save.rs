@@ -194,6 +194,10 @@ impl SinkState {
         shared.final_saved = snapshot.final_save;
         self.awaiting_native_admission = false;
         self.written += 1;
+        // The server itself names the final one.
+        self.final_image = snapshot.final_save.then(|| FinalImage {
+            size: snapshot.character.len() as u32, drops: self.delivered_drops, written: Some(snapshot.character.clone()),
+        });
         if snapshot.final_save && self.left {
             self.after_leave += 1;
             if let Some(receipt) = &mut self.receipt {

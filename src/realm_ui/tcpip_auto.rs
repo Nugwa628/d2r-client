@@ -1,7 +1,8 @@
 //! tcpip-mp (1212, `--test-drivers` only): the unattended TCP/IP character select of a two-client test run.
 //!
 //! `D2R_TCPIP_AUTO=host:<character>:<port>` hosts a public game (the left button in public mode: the window's
-//! `Cmd::HostTcpip` with `public: true` on that port); `join:<character>:<host[:port]>` joins one (the join panel's
+//! `Cmd::HostTcpip` with `public: true` on that port); `local:<character>` starts the private game of the Play
+//! button; `join:<character>:<host[:port]>` joins one (the join panel's
 //! `Cmd::JoinTcpip`). `D2R_TCPIP_AUTO_GAMES=N` (default 1) plays N games in a row: after each game returns to the
 //! character select the next one starts (the rejoin), and after the last one the window closes. A join that comes
 //! back to the select without entering the game (the host not listening yet) is tried again, up to [`JOIN_TRIES`]
@@ -29,6 +30,8 @@ pub const ROSTER_TIMEOUT: Duration = Duration::from_secs(30);
 pub enum Plan {
     Host { character: String, port: u16, difficulty: u8 },
     Join { character: String, address: String },
+    /// Host a game nobody else can join, like the select's Play button.
+    Local { character: String, difficulty: u8 },
     /// Create a fresh offline native Warlock through the local writer queue, then host public TCP/IP games.
     CreateWarlock { character: String, port: u16, difficulty: u8 },
 }
@@ -38,14 +41,15 @@ impl Plan {
     pub fn parse(text: &str, difficulty: u8) -> Result<Self, String> {
         let mut parts = text.trim().splitn(3, ':');
         let (verb, character, rest) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        if character.is_empty() || rest.is_empty() {
-            return Err(format!("{ENV}: host:<character>:<port>, join:<character>:<host[:port]>, or create-warlock:<character>:<port>, not {text:?}"));
+        if character.is_empty() || rest.is_empty() != (verb == "local") {
+            return Err(format!("{ENV}: local:<character>, host:<character>:<port>, join:<character>:<host[:port]>, or create-warlock:<character>:<port>, not {text:?}"));
         }
         match verb {
             "host" => {
                 let port = rest.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| format!("{ENV}: {rest:?} is not a port"))?;
                 Ok(Self::Host { character: character.into(), port, difficulty })
             }
+            "local" => Ok(Self::Local { character: character.into(), difficulty }),
             "join" => {
                 super::tcpip::parse_address(rest).map_err(|e| format!("{ENV}: {}", e.message()))?;
                 Ok(Self::Join { character: character.into(), address: rest.into() })
@@ -54,13 +58,13 @@ impl Plan {
                 let port = rest.parse::<u16>().ok().filter(|&p| p != 0).ok_or_else(|| format!("{ENV}: {rest:?} is not a port"))?;
                 Ok(Self::CreateWarlock { character: character.into(), port, difficulty })
             }
-            v => Err(format!("{ENV}: host, join, or create-warlock, not {v:?}")),
+            v => Err(format!("{ENV}: local, host, join, or create-warlock, not {v:?}")),
         }
     }
 
     fn character(&self) -> &str {
         match self {
-            Self::Host { character, .. } | Self::Join { character, .. } | Self::CreateWarlock { character, .. } => character,
+            Self::Host { character, .. } | Self::Local { character, .. } | Self::Join { character, .. } | Self::CreateWarlock { character, .. } => character,
         }
     }
 }
@@ -148,7 +152,7 @@ impl TcpipAuto {
             } else {
                 self.tries += 1;
                 eprintln!("tcpip-auto: attempt {} came back without the game", self.tries);
-                if self.tries >= JOIN_TRIES || matches!(self.plan, Plan::Host { .. } | Plan::CreateWarlock { .. }) {
+                if self.tries >= JOIN_TRIES || matches!(self.plan, Plan::Host { .. } | Plan::Local { .. } | Plan::CreateWarlock { .. }) {
                     eprintln!("tcpip-auto: giving up; the window closes");
                     front.exit = true;
                     return;
@@ -208,6 +212,12 @@ impl TcpipAuto {
                 let terror_zones = front.creator_terror_zones(&character, *difficulty);
                 front.send(Cmd::HostTcpip { character, difficulty: *difficulty, public: true, port: *port, terror_zones });
             }
+            Plan::Local { difficulty, .. } => {
+                front.select.tcpip = Some(TcpipMode { public: false, online: false });
+                eprintln!("tcpip-auto: local game of {character}, difficulty {difficulty} (game {})", self.played + 1);
+                let terror_zones = front.creator_terror_zones(&character, *difficulty);
+                front.send(Cmd::HostTcpip { character, difficulty: *difficulty, public: false, port: front.tcpip_port, terror_zones });
+            }
             Plan::Join { address, .. } => {
                 front.tcpip_address = address.clone();
                 front.join_wait = Some(JoinModal::Wait);
@@ -229,7 +239,8 @@ mod tests {
         assert_eq!(Plan::parse("join:TcpPala:127.0.0.1:4000", 0), Ok(Plan::Join { character: "TcpPala".into(), address: "127.0.0.1:4000".into() }));
         assert_eq!(Plan::parse("join:TcpPala:localhost", 0), Ok(Plan::Join { character: "TcpPala".into(), address: "localhost".into() }));
         assert_eq!(Plan::parse("create-warlock:AshHex:4000", 0), Ok(Plan::CreateWarlock { character: "AshHex".into(), port: 4000, difficulty: 0 }));
-        for bad in ["", "host:TcpSorc", "host:TcpSorc:0", "host:TcpSorc:x", "play:TcpSorc:4000", "join:TcpPala:", "host::4000", "join:TcpPala:203.0.113.4:99999", "create-warlock:AshHex:0", "create-warlock::4000"] {
+        assert_eq!(Plan::parse("local:TcpSorc", 2), Ok(Plan::Local { character: "TcpSorc".into(), difficulty: 2 }));
+        for bad in ["", "local:", "local:TcpSorc:4000", "host:TcpSorc", "host:TcpSorc:0", "host:TcpSorc:x", "play:TcpSorc:4000", "join:TcpPala:", "host::4000", "join:TcpPala:203.0.113.4:99999", "create-warlock:AshHex:0", "create-warlock::4000"] {
             assert!(Plan::parse(bad, 0).is_err(), "{bad:?}");
         }
     }

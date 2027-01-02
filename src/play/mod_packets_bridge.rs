@@ -1423,7 +1423,6 @@ mod tests {
     fn isolated_bridge() -> ClientModWorldBridge {
         ClientModWorldBridge::new(Arc::new(ClientCorpseTransportStore::new()))
     }
-
     #[test]
     fn a_custom_whirlwind_row_launches_corpses_as_whirlwind() {
         let mut t = String::from("skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tsrvdofunc\n");
@@ -1437,7 +1436,6 @@ mod tests {
         assert_eq!(kind(151), CorpseImpulseKind::Tornado);
         assert_eq!(kind(1), CorpseImpulseKind::Tornado);
     }
-
     #[test]
     fn client_bridge_session_policy_fails_closed_until_the_session_names_its_owner() {
         let bridge = isolated_bridge();
@@ -1451,7 +1449,6 @@ mod tests {
             assert_eq!(bridge.session_policy(), SessionPolicy::ServerManaged, "disconnect resets to server-managed");
         }
     }
-
     struct PacketHookTestPlugin {
         id: &'static str,
         c2s_ops: OpcodeMask,

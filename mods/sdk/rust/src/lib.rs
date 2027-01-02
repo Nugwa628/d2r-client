@@ -12,6 +12,8 @@ extern crate alloc;
 
 pub mod abi;
 pub mod binary;
+pub mod clanker;
+pub mod hotkeys;
 pub mod hud;
 pub mod jsonscan;
 pub mod packets;
@@ -39,6 +41,7 @@ pub use abi::{
     host_dispatch_hook, host_get_mod_channel_id, host_land_corpse, host_log,
     host_query_monsters_and_corpses, host_read_asset, host_register_hook, host_send_mod_message,
     host_send_packet, host_set_corpse_airborne, host_set_packet_output, host_subscribe_packet,
+    host_world_command,
 };
 pub use binary::{
     BinReader, BinWriter, DIR_C2S, DIR_S2C, MOD_BIN_ABI_VERSION, WORLD_UNIT_FLAG_AIRBORNE,
@@ -176,6 +179,14 @@ pub fn query_monsters_and_corpses() -> Result<Vec<WorldUnitSnapshot>, String> {
     host_query_monsters_and_corpses()
 }
 
+/// Queues one game command, a UTF-8 JSON object with `op`, for the player whose message is being handled.
+///
+/// Call it inside an [`ModApp::on_net_message`] callback and read the result in
+/// [`ModApp::on_world_reply`]. See [`host_world_command`] for the permission and the return codes.
+pub fn world_command(player_id: u32, request_id: u32, command: &[u8]) -> i32 {
+    host_world_command(player_id, request_id, command)
+}
+
 /// Sets or clears the authoritative airborne state on a dead monster corpse.
 pub fn set_corpse_airborne(unit_id: u32, airborne: bool) -> Result<bool, i32> {
     host_set_corpse_airborne(unit_id, airborne)
@@ -270,11 +281,31 @@ pub mod __runtime {
             }
         })
     }
+
+    pub fn on_world_reply(
+        player_id: u32,
+        request_id: u32,
+        payload_ptr: i32,
+        payload_len: i32,
+    ) -> i32 {
+        let payload = if payload_ptr > 0 && payload_len > 0 {
+            unsafe { core::slice::from_raw_parts(payload_ptr as *const u8, payload_len as usize) }
+        } else {
+            &[]
+        };
+        ACTIVE_APP.with(|slot| {
+            if let Some(app) = slot.as_mut() {
+                app.dispatch_world_reply(player_id, request_id, payload)
+            } else {
+                0
+            }
+        })
+    }
 }
 
 /// Generates all required Core Wasm ABI exports (`d2r_mod_alloc`, `d2r_mod_dealloc`,
-/// `d2r_mod_init`, `d2r_mod_shutdown`, `d2r_mod_on_packet`, `d2r_mod_on_net_message`)
-/// and binds them to your `fn init(app: &mut ModApp)` entrypoint.
+/// `d2r_mod_init`, `d2r_mod_shutdown`, `d2r_mod_on_packet`, `d2r_mod_on_net_message`,
+/// `d2r_mod_on_world_reply`) and binds them to your `fn init(app: &mut ModApp)` entrypoint.
 #[macro_export]
 macro_rules! export_wasm_mod {
     ($init:path) => {
@@ -324,6 +355,16 @@ macro_rules! export_wasm_mod {
         ) -> i32 {
             $crate::__runtime::on_net_message(sender_id, channel_id, payload_ptr, payload_len)
         }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn d2r_mod_on_world_reply(
+            player_id: u32,
+            request_id: u32,
+            payload_ptr: i32,
+            payload_len: i32,
+        ) -> i32 {
+            $crate::__runtime::on_world_reply(player_id, request_id, payload_ptr, payload_len)
+        }
     };
 }
 
@@ -331,7 +372,26 @@ macro_rules! export_wasm_mod {
 mod tests {
     use super::*;
     use alloc::borrow::ToOwned;
+    use alloc::rc::Rc;
     use alloc::vec;
+    use core::cell::RefCell;
+
+    #[test]
+    fn world_replies_reach_every_handler_with_player_and_request() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut app = ModApp::new();
+        for _ in 0..2 {
+            let seen = Rc::clone(&seen);
+            app.on_world_reply(move |player, request, payload| {
+                seen.borrow_mut().push((player, request, payload.to_vec()));
+            });
+        }
+        assert_eq!(app.dispatch_world_reply(7, 42, br#"{"ok":true}"#), 0);
+        let reply = (7, 42, br#"{"ok":true}"#.to_vec());
+        assert_eq!(*seen.borrow(), vec![reply.clone(), reply]);
+        // Without a game host the command is never accepted.
+        assert_eq!(app.world_command(7, 42, br#"{"op":"heal"}"#), -5);
+    }
 
     #[test]
     fn c2s_walk_and_s2c_unit_hit_match_exact_d2_proto_binary_bytes() {

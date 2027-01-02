@@ -139,7 +139,7 @@ use d2_items::items::{
 };
 
 use crate::presentation::{
-    BeltItemView, BeltView, CursorItemView, HoverCount, HoverEarOwner, HoverField, HoverQuality, HoverSocketItem, HoverSocketSlot, HoverSockets,
+    BeltItemView, BeltView, CursorItemView, HoverAffixes, HoverCount, HoverEarOwner, HoverField, HoverQuality, HoverSocketItem, HoverSocketSlot, HoverSockets,
     HoverStat, HoverStatLists, InventoryView, ItemHover, ItemView, Location, MoveRequest, NameStatus,
 };
 
@@ -808,6 +808,8 @@ pub struct LiveItems {
     /// Complete headers whose name or table-dependent tail could not be decoded.
     /// Decoded tails (including native shared storage) carry their own level.
     header_levels: HashMap<u32, (u32, u8)>,
+    /// The spawn and the prefix and suffix slots of rare and crafted items, from the last quality data.
+    affix_slots: HashMap<u32, (u32, [(Option<u16>, Option<u16>); 3])>,
     /// Display-only 0x7D receipts keyed by item ID, with the receiving spawn.
     tooltip_broken: HashMap<u32, (u32, bool)>,
     /// Socket index from the wire column. Placement assigns x in insertion order, starting at zero, with y = 0.
@@ -844,6 +846,7 @@ pub struct LiveItems {
     equip_arrivals: HashMap<u32, u64>,
     view: Option<(u64, Arc<InventoryView>)>,
     belt_view: Option<(u64, Arc<BeltView>)>,
+    other_weapons: Option<(u64, Arc<Vec<ItemView>>)>,
     ignored: u64,
 }
 
@@ -895,6 +898,7 @@ impl LiveItems {
             cube: GridDims::CUBE.cells(),
             items: HashMap::new(),
             header_levels: HashMap::new(),
+            affix_slots: HashMap::new(),
             tooltip_broken: HashMap::new(),
             socket_index: HashMap::new(),
             socket_refresh: None,
@@ -915,6 +919,7 @@ impl LiveItems {
             equip_arrivals: HashMap::new(),
             view: None,
             belt_view: None,
+            other_weapons: None,
             ignored: 0,
         }
     }
@@ -1612,7 +1617,13 @@ impl LiveItems {
             (InstanceTail::NotDecoded | InstanceTail::Unresolved(_), None) if retain_tail => false,
             _ => self.header_levels.remove(&id).is_some(),
         };
-        let changed = previous.as_ref() != Some(&item) || level_changed;
+        let slots_changed = match bits.quality_data.as_ref() {
+            Some(QualityData::Rare { affixes, .. }) => self.affix_slots.insert(id, (spawn, *affixes)) != Some((spawn, *affixes)),
+            // A packet without quality data, such as a move, leaves the slots while the quality is the same.
+            None if previous.as_ref().is_some_and(|p| p.quality == quality) => false,
+            _ => self.affix_slots.remove(&id).is_some(),
+        };
+        let changed = previous.as_ref() != Some(&item) || level_changed || slots_changed;
         let custody_changed = previous.as_ref().is_some_and(|p| p.holder != holder)
             || !self.has_tooltip_custody(&item);
         let tooltip_changed = (flags.is_some() || changes_contents(packet.action) || custody_changed)
@@ -1874,6 +1885,7 @@ impl LiveItems {
             let Some(item) = self.items.remove(&id) else { continue };
             self.socket_index.remove(&id);
             self.header_levels.remove(&id);
+            self.affix_slots.remove(&id);
             self.tooltip_broken.remove(&id);
             self.absolute_item_stats.remove(&id);
             self.ground_arrivals.remove(&id);
@@ -1927,7 +1939,7 @@ impl LiveItems {
         // A zero maximum can arrive even when the list contained no flat bonus. Keep that
         // receipt for the hover projection until the next complete item snapshot.
         let absent_max = update == StatUpdate::AbsentZero && stat.stat == STAT_MAXDURABILITY && stat.layer == 0
-            && item.flags.is_some_and(|f| f.identified() && !f.socketed()) && !matches!(item.holder, Holder::Parent(_))
+            && matches!(item.flags, Some(flags) if flags.identified()) && !matches!(item.holder, Holder::Parent(_))
             && matches!(&item.tail, InstanceTail::Decoded { tail, stats, sockets_filled: 0, .. }
                 if matches!(tail.durability, TailField::Value(WireDurability { current: Some(_), .. })) && has_durability_percent(stats));
         let new_absolute = (matches!(update, StatUpdate::Same | StatUpdate::Applied) || absent_max)
@@ -2025,6 +2037,7 @@ impl LiveItems {
         self.inventory_loaded = false;
         self.items.clear();
         self.header_levels.clear();
+        self.affix_slots.clear();
         self.tooltip_broken.clear();
         self.socket_index.clear();
         self.absolute_item_stats.clear();
@@ -2206,6 +2219,19 @@ impl LiveItems {
         self.catalog.as_deref()?.resolve(item.code.as_ref()?)
     }
 
+    /// Reuse the price and tooltip projection for a percentage bonus. The wire maximum
+    /// is the base operand. Only a final projection can justify repairs above that base.
+    pub(crate) fn percent_durability_max(&self, item: &LiveItem) -> Option<i64> {
+        let InstanceTail::Decoded { stats, .. } = &item.tail else { return None };
+        if !has_durability_percent(stats) {
+            return None;
+        }
+        match tail_hover(item, self.entry(item)?, self, &mut Vec::new()).1 {
+            HoverField::Value(count) if count.max_final => Some(count.max),
+            _ => None,
+        }
+    }
+
     /// True when `item` is broken (`ItemFlags::BROKEN`, live 0x7D/0x3E
     /// `tooltip_broken`, or decoded durability `0` with `max_durability > 0`). Used to suppress broken equipped
     /// items from the 3D hero model while keeping them in the Inventory UI paperdoll.
@@ -2297,6 +2323,28 @@ impl LiveItems {
         pages.into_iter().collect()
     }
 
+    /// The character's weapon set that is not in use (`bodylocs.txt` rows 11 and 12), cached until the next change.
+    pub fn other_weapons(&mut self) -> Arc<Vec<ItemView>> {
+        if let Some((rev, view)) = &self.other_weapons
+            && *rev == self.revision
+        {
+            return view.clone();
+        }
+        let mut worn: Vec<_> = self.items.values().filter(|i| self.is_local(i)).filter_map(|i| match i.place {
+            Place::Equipped(slot @ 11..=12) => Some((slot, i.id)),
+            _ => None,
+        }).collect();
+        worn.sort_unstable();
+        let mut notes = Vec::new();
+        let view: Vec<_> = worn.into_iter().filter_map(|(slot, id)| self.resolve_view(&self.items[&id], Location::Equipment(slot), &mut notes)).collect();
+        for note in notes {
+            self.note(note);
+        }
+        let view = Arc::new(view);
+        self.other_weapons = Some((self.revision, view.clone()));
+        view
+    }
+
     /// Resolve the same installed name, icon and hover facts for inventory and stash items.
     pub(crate) fn resolve_view(&self, item: &LiveItem, location: Location, notes: &mut Vec<String>) -> Option<ItemView> {
         let id = item.id;
@@ -2325,7 +2373,7 @@ impl LiveItems {
         hover.socket_properties = socket_properties::project(self, item, entry, &hover);
         hover.poison_receipt = self.absolute_item_stats.get(&id).is_some_and(|keys| keys.iter().any(|&(stat, _)| matches!(stat, 57..=59)));
         if entry.table == d2r_assets::item_catalog::ItemTable::Weapons
-            && let Some((damage, one_hand_enhanced)) = weapon_tooltip::active().and_then(|tables| tables.for_item(entry.code.as_str(), &hover, None))
+            && let Some((damage, one_hand_enhanced)) = weapon_tooltip::active().and_then(|tables| tables.for_entry(entry, &hover, None))
         {
             hover.weapon_damage = damage;
             hover.one_hand_enhanced = one_hand_enhanced;
@@ -3036,6 +3084,22 @@ fn hover_of(
         rune_letters: None,
         ear_owner: item.ear_owner,
         set_membership: None,
+        affixes: hover_affixes(item, live),
+    }
+}
+
+/// The affix slots of an identified magic, rare or crafted item, once its quality data arrived.
+fn hover_affixes(item: &LiveItem, live: &LiveItems) -> Option<HoverAffixes> {
+    if !item.flags?.identified() {
+        return None;
+    }
+    match (item.quality?, item.names) {
+        (ItemQuality::Magic, WireNames::Magic { prefix, suffix }) => Some(HoverAffixes { prefixes: [prefix, 0, 0], suffixes: [suffix, 0, 0] }),
+        (ItemQuality::Rare | ItemQuality::Crafted, _) => {
+            let (_, slots) = live.affix_slots.get(&item.id).filter(|s| s.0 == item.spawn)?;
+            Some(HoverAffixes { prefixes: slots.map(|s| s.0.unwrap_or(0)), suffixes: slots.map(|s| s.1.unwrap_or(0)) })
+        }
+        _ => None,
     }
 }
 
@@ -3116,6 +3180,13 @@ fn tail_hover(
             }
         },
     };
+    // Capacity alone contributes no stats. Require agreement with the raw count because
+    // socket_total clamps zero and excess counts to fit the item and its level.
+    let sockets_clear = sockets_filled == 0 && item.flags.is_some_and(|flags| match (flags.socketed(), tail.sockets, sockets) {
+        (false, TailField::Absent, HoverField::Absent) => true,
+        (true, TailField::Value(raw), HoverField::Value(slot)) => raw > 0 && raw == slot.total,
+        _ => false,
+    });
     let durability = match tail.durability {
         TailField::Absent | TailField::Value(WireDurability { current: None, .. }) => HoverField::Absent,
         TailField::NotDecoded => HoverField::Unknown,
@@ -3125,7 +3196,7 @@ fn tail_hover(
                 HoverField::Unknown
             }
             Some(false) => HoverField::Absent,
-            Some(true) => match (hover_max_durability(live, item, stats, &tail, sockets_filled, max, current), total(TotalStat::Indestructible, 0)) {
+            Some(true) => match (hover_max_durability(live, item, stats, &tail, sockets_clear, max, current), total(TotalStat::Indestructible, 0)) {
                 (Ok(max), _) if max <= 0 => HoverField::Absent,
                 (Ok(_), Ok(indestructible)) if indestructible > 0 => HoverField::Absent,
                 (Ok(max), Ok(_)) => HoverField::Value(HoverCount { current, max, max_final: true }),
@@ -3163,7 +3234,7 @@ fn has_durability_percent(stats: &ItemStats) -> bool {
 /// The base maximum plus its flat and percent stats. Socket fillers do not change an item's maximum durability.
 /// Only a known server writer keeps the parent's own lists apart from its fillers and its rune word.
 fn hover_max_durability(
-    live: &LiveItems, item: &LiveItem, stats: &ItemStats, tail: &ItemTail, sockets_filled: u8, base: i64, current: i64,
+    live: &LiveItems, item: &LiveItem, stats: &ItemStats, tail: &ItemTail, sockets_clear: bool, base: i64, current: i64,
 ) -> Result<i64, String> {
     let tables = live.stat_tables.as_ref();
     if !has_durability_percent(stats) {
@@ -3172,8 +3243,8 @@ fn hover_max_durability(
     let unknown = || "stat 75 maximum durability operands are unconfirmed".to_owned();
     let own_lists = tables.is_some_and(|t| t.writer_widths);
     let plain = || {
-        item.flags.is_some_and(|f| !f.socketed() && !f.has(ItemFlags::RUNEWORD))
-            && sockets_filled == 0 && tail.sockets == TailField::Absent && !matches!(item.holder, Holder::Parent(_))
+        item.flags.is_some_and(|f| !f.has(ItemFlags::RUNEWORD))
+            && sockets_clear && !matches!(item.holder, Holder::Parent(_))
             && live.socket_children_current(item.id) && !live.items.values().any(|child| child.holder == Holder::Parent(item.id))
     };
     if !tables.is_some_and(|t| t.durability_percent) || tail.stat_lists != StatLists::Present || !lists_trusted(stats)
@@ -4652,6 +4723,30 @@ Odd	odd	1	1	x
         assert_eq!(v.items.iter().find(|i| i.id == 206).unwrap().art.as_deref(), None);
         let notes = l.take_notes();
         assert!(notes.iter().any(|n| n.contains("item code rin: HD picture UNRESOLVED")), "{notes:?}");
+
+        // An axe record on a ring cannot authorize plain art for its missing second graphic.
+        l.apply(&put(207, b"rin ", ItemQuality::Unique, QualityData::Unique(QualityRow::Row(1)), Some(1), 7));
+        let view = l.view();
+        let parts = crate::presentation::model::InventoryParts::new(Some(view.as_ref()));
+        let panel = parts.inventory();
+        let mut icons = Vec::new();
+        for (id, label, base) in [
+            (201, "Band of Echoes", Some("Ring")),
+            (202, "Band of Echoes", Some("Ring")),
+            (203, "Shadow Cleaver", Some("Hand Axe")),
+            (204, "Warden Hatchet", Some("Hand Axe")),
+            (205, "Phantom Bow", Some("Short Bow")),
+            (206, "Band of Echoes", Some("Ring")),
+            (207, "Ring", None),
+        ] {
+            let item = view.items.iter().find(|i| i.id == id).unwrap();
+            let shown = panel.items.iter().find(|i| i.id == id).unwrap();
+            assert_eq!((shown.label, item.hover.base_name.as_deref()), (label, base), "item {id}");
+            assert_eq!(item.hover.name, if id == 207 { NameStatus::Unresolved } else { NameStatus::Final });
+            icons.push(shown.icon);
+        }
+        let axe = Some("items/weapon/axe/hand_axe");
+        assert_eq!(icons, [Some("items/misc/ring/ring1"), Some("items/misc/ring/ring"), axe, axe, None, None, None]);
     }
 
     #[test]
@@ -4871,8 +4966,16 @@ Odd	odd	1	1	x
                 rune_letters: None,
                 ear_owner: None,
                 set_membership: None,
+                affixes: None,
             }
         );
+        let slots = [(Some(7), None), (None, Some(9)), (None, None)];
+        let rare = |flags| axe(153, ItemQuality::Rare, flags, Some(QualityData::Rare { names: Some((2, 1)), affixes: slots }), 1);
+        l.apply(&rare(F));
+        let affixes = |l: &mut LiveItems| l.view().items.iter().find(|i| i.id == 153).unwrap().hover.affixes;
+        assert_eq!(affixes(&mut l), Some(HoverAffixes { prefixes: [7, 0, 0], suffixes: [0, 9, 0] }));
+        l.apply(&rare(F & !ItemFlags::IDENTIFIED));
+        assert_eq!(affixes(&mut l), None, "an unidentified item keeps its secret");
         let unid = hover(151);
         assert_eq!((unid.quality, unid.identified, unid.base_name), (Some(HoverQuality::Unique), Some(false), None), "label is the base name already");
         assert_eq!(unid.name, NameStatus::Unidentified);
@@ -6080,23 +6183,34 @@ Odd	odd	1	1	x
             let missing_low = masked.packet_icon(masked.resolve(&code).unwrap(), &wire(Some(2)));
             assert_eq!(missing_low.icon.hd.path(), Some(HD_3), "{name}");
             assert!(matches!(missing_low.icon.hd_lowend, Art::Unresolved { candidate: Some(path), .. } if path == LOW_3), "{name}");
+            // A classic-only override has no bearing on the indexed HD fallback.
             let classic_override = classic.packet_icon(classic.resolve(&code).unwrap(), &wire(Some(2)));
             assert_eq!(classic_override.icon.classic.path(), Some(OVERRIDE_DC6), "{name}");
             assert_eq!(classic_override.icon.hd.path(), Some(HD_3), "{name}");
+            assert_eq!(classic_override.icon.hd_lowend.path(), Some(LOW_3), "{name}");
             let mut entry_with_base_override = entry.clone();
             entry_with_base_override.unique_icon = Some(entry.base_icon.clone());
             let base_override = catalog.packet_icon(&entry_with_base_override, &wire(Some(2)));
             assert_eq!(base_override.icon.classic, entry.base_icon.classic, "{name}");
             assert_eq!(base_override.icon.hd.path(), Some(HD_3), "{name}");
+            assert_eq!(base_override.icon.hd_lowend.path(), Some(LOW_3), "{name}");
 
             let mut exact = LiveItems::new(Some(explicit.clone()));
             exact.set_player(ME);
             exact.apply(&sunder_inventory_packet(item_id, 2, base, 7, item_id, Some(2), true));
             assert_eq!(exact.get(item_id).unwrap().inv_gfx, Some(2), "{name}");
             assert_eq!(exact.view().items[0].art.as_deref(), Some(HD_1), "{name}");
+            let assigned = explicit.packet_icon(explicit.resolve(&code).unwrap(), &wire(Some(2)));
+            assert_eq!(assigned.icon.hd_lowend.path(), Some(LOW_1), "{name}");
+            // The declared low-end file still exists. Falling back must switch the pair together.
+            let masked_row = missing_explicit.quality_row(QualityKind::Unique, id).unwrap();
+            let tier = &masked_row.hd_tiers.as_ref().unwrap()[0];
+            assert!(matches!(&tier.hd, Art::Unresolved { candidate: Some(path), .. } if path == HD_1), "{name}");
+            assert_eq!(tier.hd_lowend.path(), Some(LOW_1), "{name}");
             let missing = missing_explicit.packet_icon(missing_explicit.resolve(&code).unwrap(), &wire(Some(2)));
             assert_eq!(missing.icon.hd.path(), Some(HD_3), "{name}");
             assert_eq!(missing.icon.hd_lowend.path(), Some(LOW_3), "{name}");
+            assert!(missing.note.contains("base HD fallback"), "{name}");
         }
 
         let mut controls = LiveItems::new(Some(catalog.clone()));
@@ -6139,6 +6253,7 @@ Odd	odd	1	1	x
             assert_eq!(picked.row, Some((QualityKind::Unique, id)));
             assert_eq!(picked.icon.hd.path(), Some(HD_3), "row {id}");
             assert_eq!(picked.icon.hd_lowend.path(), Some(LOW_3), "row {id}");
+            assert!(picked.note.contains("base HD fallback"), "row {id}");
         }
     }
 
@@ -6297,6 +6412,251 @@ Odd	odd	1	1	x
             "item 999: 0x3E stat 70 for an unknown item",
         ] {
             assert!(notes.iter().any(|n| n.starts_with(want)), "{want}: {notes:?}");
+        }
+    }
+
+    mod socket_durability {
+        use super::*;
+        use crate::server_stats::ServerColumns;
+        use d2r_assets::item_catalog::{ITEMSTATCOST, ITEMTYPES, has_durability_percent_rule};
+
+        const ID: u32 = 309;
+        const STATS: &str = concat!(
+            "Stat\tID\tSave Bits\tSave Add\tSave Param Bits\tValShift\top\top stat1\top stat2\top stat3\n",
+            "armorclass\t31\t11\t10\t0\t0\t0\t\t\t\n",
+            "durability\t72\t9\t0\t0\t0\t0\t\t\t\n",
+            "maxdurability\t73\t8\t0\t0\t0\t0\t\t\t\n",
+            "item_maxdurability_percent\t75\t7\t20\t0\t0\t13\tmaxdurability\t\t\n",
+            "item_indesctructible\t152\t1\t0\t0\t0\t0\t\t\t\n",
+            "item_numsockets\t194\t4\t0\t0\t0\t0\t\t\t\n",
+        );
+
+        fn fixture(native: bool, installed: bool, writer: bool) -> LiveItems {
+            let header = "name\tcode\ttype\tnamestr\tinvfile\tinvwidth\tinvheight\tgemsockets\tstackable\tnodurability\tdurability\n";
+            let rules = |enabled| if enabled { STATS.to_owned() } else { STATS.replace("\t13\t", "\t12\t") };
+            let files = Files(HashMap::from([
+                (WEAPONS, format!("{header}Bardiche\tbar\tpole\tbar\tinvbar\t2\t4\t3\t0\t0\t50\n")),
+                (ARMOR, format!("{header}Cap\tcap\thelm\tcap\tinvcap\t2\t2\t3\t0\t0\t12\n")),
+                (MISC, header.to_owned()),
+                (ITEMTYPES, concat!(
+                    "Code\tEquiv1\tMaxSockets1\tMaxSocketsLevelThreshold1\tMaxSockets2\tMaxSocketsLevelThreshold2\tMaxSockets3\n",
+                    "helm\tarmo\t1\t25\t2\t40\t3\narmo\t\t0\t25\t0\t40\t0\npole\tweap\t3\t25\t3\t40\t3\nweap\t\t0\t25\t0\t40\t0\n",
+                ).into()),
+                (ITEMSTATCOST, rules(installed).replace("\tID\t", "\t*ID\t")),
+            ]), HashSet::new());
+            let catalog = Arc::new(ItemCatalog::load(&files, "enUS"));
+            assert_eq!(catalog.durability_percent, installed);
+            let text = rules(writer);
+            let items = d2_items::item_stats::parse_itemstatcost(&text).unwrap();
+            let durability_percent = has_durability_percent_rule(text.as_bytes());
+            assert_eq!(durability_percent, writer);
+            let columns = if native {
+                ServerColumns::D2r {
+                    items: Arc::new(items), durability_percent, state_widths: Default::default(),
+                    itemstatcost: text.replace("\tID\t", "\t*ID\t").into(),
+                }
+            } else {
+                ServerColumns::Classic { items, durability_percent, state_widths: Ok(Default::default()) }
+            };
+            let mut live = LiveItems::with_server_columns(Some(catalog), &columns);
+            live.set_player(ME);
+            live
+        }
+
+        fn snapshot(live: &mut LiveItems, capacity: Option<u32>, filled: u32, quality: u32, current: u32, extra: &[(u32, u32, usize)]) {
+            let flags = if capacity.is_some() { F | ItemFlags::SOCKETED } else { F };
+            let mut packet = Bits::complete(flags, b"bar ", 0, filled, quality);
+            packet.put(0, match quality { 3 => 3, 4 => 22, _ => panic!() });
+            packet.put(50, 8).put(current, 9);
+            if let Some(total) = capacity {
+                packet.put(total, 4);
+            }
+            packet.put(75, 9).put(30, 7);
+            for &(stat, value, width) in extra {
+                packet.put(stat, 9).put(value, width);
+            }
+            packet.put(511, 9);
+            live.apply(&world(ItemAction::PutInContainer, ID, d2_items::items::decode_item_bits(&packet.bytes)));
+        }
+
+        fn shown(live: &mut LiveItems) -> HoverField<HoverCount> {
+            live.view().items.iter().find(|row| row.id == ID).unwrap().hover.durability
+        }
+
+        fn count(current: i64, max: i64, max_final: bool) -> HoverField<HoverCount> {
+            HoverField::Value(HoverCount { current, max, max_final })
+        }
+
+        #[test]
+        fn armor_respects_level_cap_and_same_flat_receipt_invalidates_cached_views() {
+            for native in [false, true] {
+                let mut live = fixture(native, true, true);
+                for (raw, expected) in [(3, count(12, 12, false)), (2, count(12, 18, true))] {
+                    // Level 30 allows two sockets despite three on the row and four inventory cells.
+                    let mut packet = Bits::complete(F | ItemFlags::SOCKETED, b"cap ", 0, 0, 3);
+                    packet.put(0, 3).put(13, 11).put(12, 8).put(12, 9).put(raw, 4);
+                    packet.put(75, 9).put(30, 7).put(73, 9).put(5, 8).put(511, 9);
+                    live.apply(&world(ItemAction::PutInContainer, ID, d2_items::items::decode_item_bits(&packet.bytes)));
+                    assert_eq!(shown(&mut live), expected);
+                }
+                let revision = live.revision();
+                live.apply_stat(&cmd::ItemStat { item: ItemGuid(ID), stat: 73, layer: 0, value: 5 });
+                assert!(live.revision() > revision);
+                assert_eq!(shown(&mut live), count(12, 12, false));
+            }
+        }
+
+        #[test]
+        fn empty_capacity_preserves_the_confirmed_current_and_base_operands() {
+            for native in [false, true] {
+                for capacity in [None, Some(1), Some(3)] {
+                    let mut live = fixture(native, true, true);
+                    snapshot(&mut live, capacity, 0, 3, 55, &[]);
+                    assert_eq!(live.get(ID).unwrap().quality, Some(ItemQuality::Superior));
+                    assert_eq!(shown(&mut live), count(55, 55, true));
+                    live.apply_stat(&cmd::ItemStat { item: ItemGuid(ID), stat: 72, layer: 0, value: 41 });
+                    assert_eq!(shown(&mut live), count(41, 55, true));
+                    snapshot(&mut live, capacity, 0, 4, 38, &[(73, 11, 8)]);
+                    assert_eq!(live.get(ID).unwrap().quality, Some(ItemQuality::Magic));
+                    assert_eq!(shown(&mut live), count(38, 66, true), "only the base receives the percentage");
+                    snapshot(&mut live, capacity, 0, 3, 44, &[(152, 1, 1)]);
+                    assert_eq!(shown(&mut live), HoverField::Absent);
+                }
+            }
+        }
+
+        #[test]
+        fn absolute_zero_without_a_flat_operand_invalidates_until_replacement() {
+            for native in [false, true] {
+                let mut live = fixture(native, true, true);
+                snapshot(&mut live, Some(3), 0, 3, 31, &[]);
+                live.apply_stat(&cmd::ItemStat { item: ItemGuid(ID), stat: 73, layer: 1, value: 0 });
+                assert!(!live.absolute_item_stats.contains_key(&ID));
+                let _ = live.view();
+                live.apply_stat(&cmd::ItemStat { item: ItemGuid(ID), stat: 73, layer: 0, value: 0 });
+                assert!(live.absolute_item_stats.get(&ID).is_some_and(|keys| keys.contains(&(73, 0))));
+                assert_eq!(shown(&mut live), count(31, 50, false));
+                live.apply_stat(&cmd::ItemStat { item: ItemGuid(ID), stat: 72, layer: 0, value: 30 });
+                assert_eq!(shown(&mut live), count(30, 50, false));
+                snapshot(&mut live, Some(3), 0, 3, 30, &[]);
+                assert_eq!(shown(&mut live), count(30, 55, true));
+                live.apply_stat(&cmd::ItemStat { item: ItemGuid(ID), stat: 75, layer: 0, value: 10 });
+                assert_eq!(shown(&mut live), count(30, 50, false));
+                snapshot(&mut live, Some(3), 0, 3, 30, &[(152, 1, 1)]);
+                live.apply_stat(&cmd::ItemStat { item: ItemGuid(ID), stat: 152, layer: 0, value: 0 });
+                assert_eq!(shown(&mut live), count(30, 50, false));
+            }
+        }
+
+        #[test]
+        fn selected_repair_accepts_damage_above_the_wire_base() {
+            use crate::merchant_trade::{TradeDesk, TradeFacts};
+            use d2_gs::merchant::{MerchantStock, StoreMode};
+            use d2_gs::merchant_trade::{ITEM_MODE_STORED, TradeCommand};
+
+            let mut stock = MerchantStock::new();
+            stock.open(64, StoreMode::Trade);
+            stock.set_repair(true);
+            let desk = TradeDesk::new();
+            let bag = Location::Bag { column: 0, row: 0 };
+            for native in [false, true] {
+                let mut live = fixture(native, true, true);
+                for (capacity, current) in [(Some(3), 49), (Some(3), 55), (Some(3), 50), (Some(3), 54), (None, 53)] {
+                    snapshot(&mut live, capacity, 0, 3, current, &[]);
+                    assert_eq!(shown(&mut live), count(i64::from(current), 55, true));
+                    let facts = TradeFacts { stock: &stock, items: &live, gold: None, bank: None };
+                    let request = desk.repair(64, ID, bag, &facts);
+                    if current == 55 {
+                        assert!(request.is_err());
+                    } else {
+                        assert_eq!(request, Ok(TradeCommand::Repair {
+                            npc: 64, item: ID, item_mode: ITEM_MODE_STORED, durability: current,
+                        }));
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn selected_repair_cannot_infer_extra_wear_from_unresolved_operands() {
+            use crate::merchant_trade::{TradeDesk, TradeFacts};
+            use d2_gs::merchant::{MerchantStock, StoreMode};
+
+            let mut stock = MerchantStock::new();
+            stock.open(64, StoreMode::Trade);
+            stock.set_repair(true);
+            let desk = TradeDesk::new();
+            let request = |live: &LiveItems| {
+                let facts = TradeFacts { stock: &stock, items: live, gold: None, bank: None };
+                desk.repair(64, ID, Location::Bag { column: 0, row: 0 }, &facts)
+            };
+            let mut live = fixture(false, true, true);
+            for (capacity, filled) in [(0, 0), (4, 0), (3, 1)] {
+                snapshot(&mut live, Some(capacity), filled, 3, 50, &[]);
+                assert!(request(&live).is_err());
+            }
+            snapshot(&mut live, Some(3), 0, 3, 50, &[]);
+            assert!(request(&live).is_ok());
+            live.apply_stat(&cmd::ItemStat { item: ItemGuid(ID), stat: 73, layer: 0, value: 0 });
+            assert!(request(&live).is_err());
+        }
+
+        #[test]
+        fn inserts_and_pending_children_prevent_parent_only_totals() {
+            for native in [false, true] {
+                for filled in [0, 1] {
+                    let mut live = fixture(native, true, true);
+                    snapshot(&mut live, Some(3), filled, 3, 49, &[]);
+                    if filled == 1 {
+                        assert_eq!(shown(&mut live), count(49, 50, false));
+                    }
+                    let child = bits(F | ItemFlags::COMPACT_SAVE, ItemMode::Socketed, stored(0, 0, None), code(b"r01 "));
+                    live.apply(&owned(ItemAction::ItemInSocket, 310, (UNIT_ITEM, ID), child));
+                    assert_eq!(live.get(310).unwrap().holder, Holder::Parent(ID));
+                    assert_eq!(shown(&mut live), count(49, 50, false));
+                }
+                let mut live = fixture(native, true, true);
+                snapshot(&mut live, Some(3), 0, 3, 49, &[]);
+                live.socket_refresh = Some(SocketRefresh { parent: ID, waiting: [310].into() });
+                assert_eq!(shown(&mut live), count(49, 50, false));
+            }
+        }
+
+        #[test]
+        fn malformed_capacity_or_untrusted_operands_keep_the_base_nonfinal() {
+            for native in [false, true] {
+                for (installed, writer) in [(false, true), (true, false)] {
+                    let mut live = fixture(native, installed, writer);
+                    snapshot(&mut live, Some(3), 0, 3, 49, &[]);
+                    assert_eq!(shown(&mut live), count(49, 50, false));
+                }
+                let mut live = fixture(native, true, true);
+                for (capacity, current, extra) in [
+                    (0, 49, &[][..]), (4, 49, &[][..]), (3, 56, &[][..]),
+                    (3, 49, &[(75, 30, 7)][..]), (3, 49, &[(400, 1, 8)][..]),
+                ] {
+                    snapshot(&mut live, Some(capacity), 0, 3, current, extra);
+                    assert_eq!(shown(&mut live), count(i64::from(current), 50, false));
+                }
+                snapshot(&mut live, Some(3), 0, 3, 49, &[]);
+                let project = |item: &LiveItem| {
+                    hover_of(item, live.entry(item).unwrap(), &live, None, NameStatus::Final, &mut vec![]).durability
+                };
+                let mut child = live.get(ID).unwrap().clone();
+                child.holder = Holder::Parent(311);
+                assert_eq!(project(&child), count(49, 50, false));
+                for capacity in [TailField::Absent, TailField::NotDecoded] {
+                    let mut item = live.get(ID).unwrap().clone();
+                    let InstanceTail::Decoded { tail, .. } = &mut item.tail else { panic!() };
+                    tail.sockets = capacity;
+                    assert_eq!(project(&item), count(49, 50, false));
+                }
+                for flags in [F, F | ItemFlags::SOCKETED | ItemFlags::RUNEWORD, (F & !ItemFlags::IDENTIFIED) | ItemFlags::SOCKETED] {
+                    let mut item = live.get(ID).unwrap().clone();
+                    item.flags = Some(ItemFlags(flags));
+                    assert_eq!(project(&item), count(49, 50, false));
+                }
+            }
         }
     }
 

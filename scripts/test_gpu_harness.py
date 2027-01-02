@@ -11,6 +11,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +26,7 @@ from scripts.gpu_harness import (
     colossal_jewels,
     colossal_summit,
     common,
+    devtools,
     diablo_clone,
     gateway_restart,
     heavy_armor_drift,
@@ -227,41 +229,90 @@ class HarnessModuleTests(unittest.TestCase):
             )
             self.assertTrue(res["passed"], res)
 
+    def _tooltip_dump(self, dump):
+        dump.mkdir(parents=True, exist_ok=True)
+        captures = []
+        for row in [*range(401, 407), *range(426, 438)]:
+            for show in (False, True):
+                tag = "on" if show else "off"
+                name = f"sunder_{row}_{tag}_4x4.rgba"
+                (dump / name).write_bytes(bytes([row - 400, int(show), 0, 255]) * 16)
+                body = [f"Charm {row}", "Grand Charm", "Required Level: 75"]
+                if show:
+                    body.insert(2, "Item Level: 83")
+                captures.append(dict(row=row, show_item_level=show, file=name, rect=[0, 0, 2, 2], body=body))
+        data = dict(width=4, height=4, captures=captures)
+        (dump / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+        return data
+
     def test_tooltip_matrix_builds_18_off_and_18_on_contact_sheets(self):
         with tempfile.TemporaryDirectory() as tmp:
-            dump = Path(tmp) / "dump"
-            sheets = Path(tmp) / "sheets"
-            dump.mkdir()
-            w, h = 64, 48
-            rgba = bytes([60, 80, 120, 255] * (w * h))
-            captures = []
-            for row in range(401, 419):
-                for show in (False, True):
-                    tag = "on" if show else "off"
-                    fname = f"sunder_{row}_{tag}.rgba"
-                    (dump / fname).write_bytes(rgba)
-                    body = ["Charm Title", "Grand Charm"]
-                    if show:
-                        body.append("Item Level: 83")
-                    captures.append(
-                        {
-                            "row": row,
-                            "show_item_level": show,
-                            "file": fname,
-                            "rect": [10.0, 8.0, 30.0, 20.0],
-                            "body": body,
-                        }
-                    )
-            (dump / "manifest.json").write_text(
-                json.dumps({"width": w, "height": h, "captures": captures}),
-                encoding="utf-8",
-            )
-            report = tooltip_matrix.build_contact_sheets(dump, sheets)
+            dump, sheets = Path(tmp) / "dump", Path(tmp) / "sheets"
+            data = self._tooltip_dump(dump)
+            captures = data["captures"]
+            captures[1::2] = reversed(captures[1::2])
+            (dump / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+            with mock.patch.object(tooltip_matrix, "compose_contact_sheet", wraps=common.compose_contact_sheet) as compose:
+                report = tooltip_matrix.build_contact_sheets(dump, sheets)
+            pairs = compose.call_args.args[0]
+            self.assertEqual([tile[2][:2] for tile in pairs],
+                             [bytes([row - 400, mode]) for row in [*range(401, 407), *range(426, 438)] for mode in (0, 1)])
             self.assertEqual((report["off_count"], report["on_count"]), (18, 18))
             self.assertTrue(report["level_diff_ok"])
             for name in ("sunder-18-off.png", "sunder-18-on.png", "sunder-18-off-vs-on.png"):
                 p = sheets / name
                 self.assertTrue(p.is_file() and p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_tooltip_matrix_rejects_bad_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "dump"
+            for case in ("duplicate", "wrong row", "mode", "level", "twice", "title", "off level", "short", "rect", "file"):
+                with self.subTest(case=case):
+                    data = self._tooltip_dump(dump)
+                    off, on, _, other = data["captures"][:4]
+                    if case == "duplicate":
+                        data["captures"][1] = other
+                    elif case == "wrong row":
+                        off["row"] = on["row"] = 407
+                    elif case == "mode":
+                        on["show_item_level"] = 1
+                    elif case == "level":
+                        on["body"][2] = "Item Level: 75"
+                    elif case == "twice":
+                        on["body"].append("Item Level: 83")
+                    elif case == "title":
+                        on["body"][0] = "Other charm"
+                    elif case == "off level":
+                        off["body"].append("Item Level: 83")
+                        on["body"].append("Item Level: 83")
+                    elif case == "short":
+                        (dump / on["file"]).write_bytes(bytes(60))
+                    elif case == "rect":
+                        on["rect"] = [-1, 0, 2, 2]
+                    else:
+                        on["file"] = other["file"]
+                    (dump / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        tooltip_matrix.build_contact_sheets(dump, Path(tmp) / "sheets", margin=0)
+
+    def test_tooltip_matrix_requires_fresh_dump_and_selected_test(self):
+        from argparse import Namespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = Namespace(out=tmp, test_exe="unused", cap=1)
+            self._tooltip_dump(Path(tmp) / "dump")
+            passed = f"test {tooltip_matrix.TEST_SELECTOR} ... diagnostics\nok\ntest result: ok. 1 passed; 0 failed; 0 ignored;"
+            for fresh, log, expected in ((False, passed, 1), (True, "running 0 tests", 1),
+                                         (True, passed.replace(tooltip_matrix.TEST_SELECTOR, "other"), 1), (True, passed, 0)):
+                def fake_run(argv, log_path, *, env, **kwargs):
+                    log_path.write_text(log, encoding="utf-8")
+                    if fresh:
+                        self._tooltip_dump(Path(env["D2R_UI_DUMP_DIR"]))
+                    return 0
+
+                with self.subTest(fresh=fresh, log=log), mock.patch.object(tooltip_matrix, "run_logged", fake_run):
+                    self.assertEqual(tooltip_matrix.run_tooltip_matrix(args), expected)
+                    self.assertEqual(json.loads((Path(tmp) / "verdict.json").read_text())["passed"], expected == 0)
 
     def test_diablo_clone_script_and_log_verification(self):
         steps = diablo_clone.build_clone_steps(111)
@@ -451,8 +502,8 @@ class HarnessModuleTests(unittest.TestCase):
             ]
         )
         debug_events = [
-            {"event": "debug", "ok": True, "level": 3},
-            {"event": "debug", "ok": True, "class": 5, "guid": 99},
+            {"op": "warp", "ok": True, "level": 3},
+            {"op": "spawn-monster", "ok": True, "class": 5, "guid": 99},
         ]
         res = mosaic_assassin.analyze_mosaic_log(log, debug_events)
         self.assertTrue(res["passed"], res)
@@ -487,8 +538,8 @@ class HarnessModuleTests(unittest.TestCase):
                 *[f"sound trace: started cue_{i} voice {i}" for i in range(25)],
             ]
         )
-        all_dbg = [{"event": "debug", "ok": True, "level": 3}] + [
-            {"event": "debug", "ok": True, "class": 9, "guid": 100 + i} for i in range(6)
+        all_dbg = [{"op": "warp", "ok": True, "level": 3}] + [
+            {"op": "spawn-monster", "ok": True, "class": 9, "guid": 100 + i} for i in range(6)
         ]
         all_res = mosaic_assassin.analyze_mosaic_log(all_log, all_dbg, all_stacks=True)
         self.assertTrue(all_res["passed"], all_res)
@@ -512,7 +563,7 @@ class HarnessModuleTests(unittest.TestCase):
             ]
         )
         # Cross-act warp returns ok=True with the pre-warp act/level before Act 5 finishes loading.
-        debug_events = [{"event": "debug", "ok": True, "act": 0, "level": 1}]
+        debug_events = [{"op": "warp", "ok": True, "act": 0, "level": 1}]
         res = colossal_summit.analyze_summit_log(log, debug_events)
         self.assertTrue(res["passed"], res)
         self.assertTrue(res["warped_colossal_summit"])
@@ -576,14 +627,54 @@ class HarnessModuleTests(unittest.TestCase):
         live_res = colossal_jewels.analyze_live_jewel_log(
             live_log,
             [
-                {"event": "debug", "ok": True, "code": "cjw", "guid": 55},
-                {"event": "debug", "ok": True, "code": "cjw", "guid": 56},
+                {"op": "spawn-item", "ok": True, "code": "cjw", "guid": 55},
+                {"op": "spawn-item", "ok": True, "code": "cjw", "guid": 56},
             ],
         )
         self.assertTrue(live_res["passed"], live_res)
         self.assertEqual(live_res["identified_count"], 2)
         self.assertEqual(live_res["valid_colossal_rows"], [422])
         self.assertEqual(live_res["rare_fallback_count"], 1)
+
+    def test_devtools_commands_go_through_the_client(self):
+        # A stand-in for the client: it logs like one and answers as `src/mods/devtools/stdio.rs` does.
+        stand_in = (
+            "import json, sys\n"
+            "print('level 1 ready', flush=True)\n"
+            "asked = 0\n"
+            "for line in sys.stdin:\n"
+            "    body = json.loads(line)\n"
+            "    number, op = body.pop('id'), body.pop('op')\n"
+            "    asked += op == 'ready'\n"
+            "    answer = {'id': number, 'op': op, 'ok': op != 'fly', **body}\n"
+            "    if op == 'ready': answer['commands'] = ['warp'] if asked > 1 else []\n"
+            "    if op == 'end': sys.exit(3)\n"
+            "    print('devtools: {broken', flush=True)\n"
+            "    print('devtools: ' + json.dumps(answer), flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            mods = devtools.install(out / "mods")
+            manifest = (mods / "devtools" / "mod.toml").read_text(encoding="utf-8")
+            self.assertIn("enabled = true", manifest)
+            self.assertTrue((mods / "devtools" / "server.wasm").read_bytes().startswith(b"\0asm"))
+            self.assertEqual(devtools.client_env(mods)["D2R_DEVTOOLS_STDIN"], "1")
+            log = out / "client.log"
+            client = devtools.DevToolsClient([sys.executable, "-I", "-c", stand_in], log, cwd=out, env=common.base_env())
+            try:
+                self.assertEqual(client.wait_ready(10.0), ["warp"])
+                self.assertEqual(client.run("warp", level=3)["level"], 3)
+                with self.assertRaisesRegex(RuntimeError, "fly failed"):
+                    client.run("fly")
+                with self.assertRaisesRegex(RuntimeError, "the client ended"):
+                    client.run("end", timeout_s=10.0)
+                self.assertEqual(client.wait(timeout=10.0), 3)
+            finally:
+                if client.poll() is None:
+                    client.kill()
+                    client.wait(timeout=10.0)
+                client.proc.stdin.close()
+            self.assertIn("level 1 ready", log.read_text(encoding="utf-8"))
 
     def test_harness_sources_contain_no_private_paths_or_lan_ips(self):
         harness_dir = ROOT / "scripts" / "gpu_harness"

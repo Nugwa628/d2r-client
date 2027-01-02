@@ -188,7 +188,9 @@ mod tests {
     }
 
     fn live() -> LiveItems {
-        let mut items = LiveItems::new(Some(Arc::new(ItemCatalog::load(&Tables, "enUS"))));
+        // Use the widths in Tables for both the authored dagger tail and its charge rows.
+        let catalog = Arc::new(ItemCatalog::load(&Tables, "enUS"));
+        let mut items = LiveItems::with_server_columns(Some(catalog), &crate::server_stats::ServerColumns::Installed);
         items.set_player(PLAYER);
         items
     }
@@ -594,11 +596,22 @@ mod tests {
     #[test]
     fn charged_skills_omit_ambiguous_or_invalid_layers() {
         let mut items = live();
-        equipped(
-            &mut items, PLAYER, FIRST, BodyLoc::RightArm, ItemAction::Equip, ACTIVE_FLAGS,
-            &[(LAYER, 0x0c0a), (LAYER + 1, 0x0201), (55 << 6, 0x0501), ((56 << 6) | 1, 0x0102)],
-        );
-        assert!(available(&items, PLAYER).is_empty());
+        // A valid charge on the same item distinguishes filtering from a failed decode.
+        let rows = [
+            (LAYER, 0x0c0a), (LAYER + 1, 0x0201), (55 << 6, 0x0501),
+            ((56 << 6) | 1, 0x0102), ((57 << 6) | 2, 0x0504),
+        ];
+        equipped(&mut items, PLAYER, FIRST, BodyLoc::RightArm, ItemAction::Equip, ACTIVE_FLAGS, &rows);
+        let OwnStats::Lists(stats) = items.get(FIRST).expect("equipped dagger").own_stats() else {
+            panic!("expected complete charge lists from the authored dagger");
+        };
+        let [base] = stats.lists.as_slice() else { panic!("expected one stat list") };
+        assert_eq!(base.kind, StatListKind::Base);
+        assert_eq!(base.stats.len(), rows.len());
+        for (stat, (layer, charges)) in base.stats.iter().zip(rows) {
+            assert_eq!((stat.id, stat.param, stat.value, stat.val_shift), (STAT_CHARGED_SKILL, u32::from(layer), i64::from(charges), 0));
+        }
+        assert_eq!(available(&items, PLAYER), [ChargedSkill { id: 57, owner: FIRST, rank: 2, remaining: 4 }]);
     }
 
     #[test]

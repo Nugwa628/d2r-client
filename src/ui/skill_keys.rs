@@ -30,7 +30,7 @@
 //! `SkillBindTemplate`: rect (690, 80) scale 0.9 in the HUD panel, `skillsOnRow` 13; at 3840x2160 the first icon
 //! starts at (1156, 1828), 117 px, and the ref's first icon at (1157, 1826) of the same size confirms it). Skills the
 //! use check forbids draw red ([`super::skill_use`]). `D2R_CLIENT_SKILL_BINDS=0` hides it.
-use d2r_ui::bindings::game_keys::{self, GameCommand, GameKeys};
+use d2r_ui::bindings::game_keys::{self, GameCommand, GameKeys, KEY_FILE_ROWS};
 use d2r_ui::bindings::{Bindings, Input, COMMANDS};
 use d2r_ui::playtest_hud::{Icon, SkillSlot};
 
@@ -255,6 +255,39 @@ fn apply_explicit_rows(keys: &mut GameKeys, bindings: &Bindings) -> Explicit {
 pub fn apply_client_overrides(keys: &mut GameKeys, bindings: &Bindings) -> Vec<u8> {
     let explicit = apply_explicit_rows(keys, bindings);
     (1..=16u8).filter(|n| GameCommand::Skill(*n).id().is_some_and(|id| explicit.kept.contains(&id))).collect()
+}
+
+/// Measured defaults of the movement commands (key file ids and virtual keys): run Ctrl, run lock R, stand still Shift,
+/// force move E. They count while the key file has no key for the command (`window::move_input` module note).
+pub const MOVEMENT_DEFAULTS: [(u32, u16); 4] = [(34, 0x11), (35, 0x52), (36, 0x10), (59, 0x45)];
+
+static KEY_FILE: std::sync::RwLock<Option<GameKeys>> = std::sync::RwLock::new(None);
+
+/// Keeps the keys of the game's key file for [`hidden_inputs`].
+pub fn keep_key_file(keys: &GameKeys) {
+    *KEY_FILE.write().unwrap_or_else(|e| e.into_inner()) = Some(keys.clone());
+}
+
+/// Key file commands without a [`GameCommand`] that the client acts on, with their string keys. A key file also holds
+/// commands the client does nothing with, such as Help or the spoken messages. Their keys are free.
+const MORE_COMMANDS: [(u32, &str); 10] = [
+    (3, "CfgMessageLog"), (34, "CfgRun"), (35, "CfgRunLock"), (36, "CfgStandStill"), (37, "CfgShowItems"), (59, "CfgForceMove"),
+    (63, "CfgMoveUp"), (64, "CfgMoveRight"), (65, "CfgMoveDown"), (66, "CfgMoveLeft"),
+];
+
+/// Every input the client uses with these Controls bindings, also those no row shows, such as F1-F8 for Skill 1-8.
+/// Each has its command's string key. The default keys of mods stay away from them.
+pub fn hidden_inputs(bindings: &Bindings) -> Vec<(Input, String)> {
+    let file = KEY_FILE.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    let keys = client_keys(file, bindings);
+    let name = |id: u32| {
+        let more = || KEY_FILE_ROWS.iter().chain(&MORE_COMMANDS).find(|r| r.0 == id).map(|r| r.1.to_string());
+        GameCommand::from_id(id).map(|c| c.game_name()).or_else(more)
+    };
+    let movement = MOVEMENT_DEFAULTS.into_iter().filter(|d| keys.by_id(d.0) == [None, None]).map(|(id, vk)| (id, Input::Key(vk)));
+    let show_items = d2r_ui::ground_labels::show_items_keys(&keys).into_iter().flatten().map(|input| (37, input));
+    let chat = (Input::Key(0x0D), "CfgChat".to_string());
+    keys.bound().filter(|b| b.0 != 37).chain(movement).chain(show_items).filter_map(|(id, input)| Some((input, name(id)?))).chain([chat]).collect()
 }
 
 /// The game's keys with the client's Controls rows (module note). Notes go to `keys.notes`.
@@ -984,5 +1017,29 @@ mod table_tests {
             restart.set_host(super::super::support::CLIENT);
             assert_eq!(restart.bindings(), &saved, "{id}: a restart keeps the unbind");
         }
+    }
+
+    #[test]
+    fn keys_without_a_row_are_known_to_the_controls_page() {
+        /// The key file is one for the process. A failure must not leave this test's.
+        struct Restore(Option<GameKeys>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *KEY_FILE.write().unwrap_or_else(|e| e.into_inner()) = self.0.take();
+            }
+        }
+        let _restore = Restore(KEY_FILE.write().unwrap().take());
+        let name = |vk| hidden_inputs(&client_defaults()).into_iter().find(|h| h.0 == Input::Key(vk)).map(|h| h.1);
+        assert_eq!(name(0x70).as_deref(), Some("CfgSkill1"), "F1 is the second key of Skill 1");
+        assert_eq!(name(0x0D).as_deref(), Some("CfgChat"));
+        assert_eq!(name(0x52).as_deref(), Some("CfgRunLock"));
+        assert_eq!(name(0x12).as_deref(), Some("CfgShowItems"));
+        // A measured key file has a spoken message on F10 and the message log on M.
+        let mut file = GameKeys::default();
+        file.set_by_id(9, [Some(Input::Key(0x79)), None]);
+        file.set_by_id(3, [Some(Input::Key(0x4D)), None]);
+        keep_key_file(&file);
+        assert_eq!(name(0x4D).as_deref(), Some("CfgMessageLog"));
+        assert_eq!(name(0x79), None, "the client does nothing with spoken messages");
     }
 }

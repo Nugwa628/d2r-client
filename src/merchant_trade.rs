@@ -652,7 +652,7 @@ impl TradeDesk {
             Location::Bag { .. } => ITEM_MODE_STORED,
             Location::Equipment(_) => ITEM_MODE_EQUIPPED,
         };
-        let durability = repair_durability(live, facts.items.entry(live))?;
+        let durability = repair_durability(live, facts.items)?;
         Ok(TradeCommand::Repair { npc, item, item_mode, durability })
     }
 
@@ -900,7 +900,7 @@ fn needs_refill(entry: &ItemEntry, quantity: u16) -> bool {
 }
 
 /// Compute the single-item repair field after checking the available item facts.
-fn repair_durability(live: &LiveItem, entry: Option<&ItemEntry>) -> Result<u32, TradeRefused> {
+fn repair_durability(live: &LiveItem, items: &LiveItems) -> Result<u32, TradeRefused> {
     use d2_items::items::{TailField, WireDurability};
     let flags = live.flags.ok_or(TradeRefused::Unresolved("repair: the item flags are not decoded"))?;
     if !flags.identified() || flags.ethereal() {
@@ -922,11 +922,13 @@ fn repair_durability(live: &LiveItem, entry: Option<&ItemEntry>) -> Result<u32, 
         OwnStats::Nothing => {}
         OwnStats::NotSent | OwnStats::Unknown => return Err(TradeRefused::Unresolved("repair: the item's stat lists are not known")),
     }
-    let refill = || entry.zip(tail.quantity.value()).is_some_and(|(row, n)| needs_refill(row, n));
+    let refill = || items.entry(live).zip(tail.quantity.value()).is_some_and(|(row, n)| needs_refill(row, n));
     let current = match tail.durability {
         TailField::Value(d) if d.max > 0 => {
             let n = d.current.ok_or(TradeRefused::Unresolved("repair: the current durability is not decoded"))?;
-            let needed = n < d.max || used_charge(live) || (n == d.max && refill());
+            // Match the smith's quote without changing the current durability sent to the server.
+            let max = items.percent_durability_max(live).unwrap_or(d.max);
+            let needed = n < max || used_charge(live) || (n == d.max && refill());
             if !needed {
                 return Err(TradeRefused::Unresolved("repair: no confirmed damage, spent charge or refillable stack deficit"));
             }
@@ -1612,7 +1614,7 @@ mod tests {
         assert!(matches!(desk.repair(NPC, 30, bag, &f), Err(TradeRefused::Unresolved(_))));
 
         let id = ItemFlags::IDENTIFIED | ItemFlags::ITEM;
-        let repair_durability = |item: &LiveItem| super::repair_durability(item, l.entry(item));
+        let repair_durability = |item: &LiveItem| super::repair_durability(item, &l);
         assert_eq!(repair_durability(&with_durability(&l, 30, id, 20, Some(7), vec![])), Ok(7), "the current value is written");
         assert_eq!(repair_durability(&with_durability(&l, 30, id, 20, Some(0), vec![])), Ok(0), "broken: zero");
         assert_eq!(repair_durability(&with_durability(&l, 30, ItemFlags::ITEM, 20, Some(7), vec![])), Err(TradeRefused::NotRepairable), "unidentified");

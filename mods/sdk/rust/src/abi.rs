@@ -127,6 +127,7 @@ unsafe extern "C" {
     fn set_packet_output(ptr: i32, len: i32) -> i32;
     fn send_packet(target_kind: i32, target_id: u32, opcode: u32, bin_ptr: i32, bin_len: i32) -> i32;
     fn query_monsters_and_corpses(out_ptr: i32, out_cap: i32) -> i32;
+    fn world_command(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32;
     fn set_corpse_airborne(unit_id: u32, airborne: i32) -> i32;
     fn land_corpse(unit_id: u32, target_x: i32, target_y: i32) -> i64;
 }
@@ -146,6 +147,7 @@ mod host_stubs {
     pub unsafe fn set_packet_output(_ptr: i32, _len: i32) -> i32 { 0 }
     pub unsafe fn send_packet(_target_kind: i32, _target_id: u32, _opcode: u32, _bin_ptr: i32, _bin_len: i32) -> i32 { 0 }
     pub unsafe fn query_monsters_and_corpses(_out_ptr: i32, _out_cap: i32) -> i32 { -1 }
+    pub unsafe fn world_command(_player_id: u32, _request_id: u32, _payload_ptr: i32, _payload_len: i32) -> i32 { -5 }
     pub unsafe fn set_corpse_airborne(_unit_id: u32, _airborne: i32) -> i32 { 0 }
     pub unsafe fn land_corpse(_unit_id: u32, _target_x: i32, _target_y: i32) -> i64 { -1 }
 }
@@ -371,6 +373,15 @@ pub fn host_query_monsters_and_corpses() -> Result<Vec<WorldUnitSnapshot>, Strin
     decode_world_units(&buf)
 }
 
+/// Queues one game command, a UTF-8 JSON object with `op`, for the player whose message is being handled.
+///
+/// Needs `permissions = ["world.command"]` in `mod.toml`. Only works inside `d2r_mod_on_net_message` and only
+/// for the host of the game. The result arrives in `d2r_mod_on_world_reply`. Returns `0` when queued, `-1` bad
+/// memory or length (1 to 16,380 bytes), `-3` second command in this callback, `-5` not permitted.
+pub fn host_world_command(player_id: u32, request_id: u32, command: &[u8]) -> i32 {
+    unsafe { world_command(player_id, request_id, command.as_ptr() as i32, command.len() as i32) }
+}
+
 pub fn host_set_corpse_airborne(unit_id: u32, airborne: bool) -> Result<bool, i32> {
     let rc = unsafe { set_corpse_airborne(unit_id, i32::from(airborne)) };
     if rc < 0 { Err(rc) } else { Ok(rc != 0) }
@@ -406,6 +417,7 @@ pub mod d2r_host {
         host_set_corpse_airborne as set_corpse_airborne,
         host_set_packet_output as set_packet_output,
         host_subscribe_packet as subscribe_packet,
+        host_world_command as world_command,
     };
 }
 

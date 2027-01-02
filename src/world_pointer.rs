@@ -198,7 +198,7 @@ impl PointerSnapshot {
         }
         let monster_classes = actors
             .actors()
-            .filter(|a| !a.dying() && !a.corpse() && !a.class.npc && a.class.killable)
+            .filter(|a| !a.dying() && !a.corpse() && !a.class.npc && !a.class.interact)
             .map(|a| (a.key, a.class.class.0))
             .collect();
         Self { player, units, monster_classes, objects: stash.pickables(facts), classic_select: stash.classic_select_boxes(), automap_marks, town_npc_subtiles, ..Default::default() }
@@ -471,21 +471,28 @@ impl PointerProducer {
     /// Call after `ClientWorld::apply(event)` for every event. An act load (0x03) resets the feed (a `Reset` command,
     /// the registry already dropped its units and keeps its spawn counters) and raises the stash act epoch.
     pub fn on_event(&mut self, event: &WorldEvent, world: &ClientWorld) {
-        self.on_event_with_clock(event, world, None);
+        self.on_event_with_clock(event, world, None, None);
     }
 
     /// [`PointerProducer::on_event`] at the lane clock `now_ms` (town_b: the local Act II Jab samples the drawn
     /// point at it; without a clock the feed uses its last sync time).
     pub fn on_event_at(&mut self, event: &WorldEvent, world: &ClientWorld, now_ms: u64) {
-        self.on_event_with_clock(event, world, Some(now_ms));
+        self.on_event_with_clock(event, world, Some(now_ms), None);
     }
 
-    fn on_event_with_clock(&mut self, event: &WorldEvent, world: &ClientWorld, now_ms: Option<u64>) {
+    /// Sample other players at movement observation time. Dispatch can happen later in the same event.
+    pub fn on_event_with_players(&mut self, event: &WorldEvent, world: &ClientWorld,
+        now_ms: u64, receipt_ms: u64, players: &crate::play::movement::others::OthersTracker) {
+        self.on_event_with_clock(event, world, Some(now_ms), Some((players, receipt_ms)));
+    }
+
+    fn on_event_with_clock(&mut self, event: &WorldEvent, world: &ClientWorld, now_ms: Option<u64>,
+        players: Option<(&crate::play::movement::others::OthersTracker, u64)>) {
         if self.object_input.present() && matches!(event, WorldEvent::ActLoaded { .. }) {
             self.rotate_object_inputs();
         }
         match now_ms {
-            Some(now_ms) => self.feed.on_applied_event_at(event, world, now_ms),
+            Some(now_ms) => self.feed.on_applied_event_with_players(event, world, now_ms, players),
             None => self.feed.on_applied_event(event, world),
         }
         use d2_gs::{hirelings::PetPacket, monsters::MonsterPacket};
@@ -611,8 +618,8 @@ impl PointerProducer {
                 let meta = self.object_label_catalog.resolve(row)?;
                 return Some((key, crate::object_labels::ObjectLabelCatalog::titled(meta, self.portals.level_name(level))));
             }
-            let row = self.doors.chest_label_row(key)?;
-            Some((key, self.object_label_catalog.resolve(row)?))
+            let (row, locked_chest) = self.doors.chest_label_row(key)?;
+            Some((key, self.object_label_catalog.container_title(row, locked_chest)?))
         }).collect();
         now.objects.extend(self.portals.pickables()); // Warps, portals, shrines
         self.portals.publish(); // Their click areas and labels for the window
@@ -786,6 +793,11 @@ impl PointerProducer {
     pub fn stash(&self) -> &StashBinding {
         &self.stash
     }
+    /// Only expand item-targeting presses to confirmed chests. Menu replies require separate ownership.
+    pub(crate) fn telekinesis_chest(&self, key: ObjectKey) -> bool {
+        self.doors.is_chest(key) && self.door_press(key).is_some()
+    }
+
     /// True when `key` identifies a live selectable
     /// world object (shrine/portal/stairs, door, waypoint, or stash) that Telekinesis (`unit_type = 2`) may target.
     pub fn object_telekinesis_live(&self, key: ObjectKey, world: &ClientWorld) -> bool {
@@ -1825,6 +1837,181 @@ Pet	1		1
     }
 
     #[test]
+    fn locked_chest_title_follows_the_current_assignment() {
+        use crate::door_pick::{DoorBinding, container_definitions, extra_containers_on};
+        use crate::object_labels::ObjectLabelCatalog;
+        use d2_gs::d2gs::decode_world_typed;
+
+        let table = concat!(
+            "Class\tName\tToken\tSelectable0\tSelectable1\tSelectable2\tSelectable3\tSelectable4\tSelectable5\tSelectable6\tSelectable7\tSizeX\tSizeY\tNameOffset\tOperateFn\tIsDoor\tSubClass\tLockable\n",
+            "Box\tbox\tbx\t1\t0\t0\t0\t0\t0\t0\t0\t1\t1\t-60\t4\t0\t8\t1\n",
+            "Other\tbox\tot\t1\t0\t0\t0\t0\t0\t0\t0\t1\t1\t-60\t4\t0\t8\t1\n",
+        );
+        let index = r#"{
+            "box": { "asset_path": "chests" },
+            "other": { "asset_path": "caskets" }
+        }"#;
+        let catalog = |json: &str| ObjectLabelCatalog::parse(json.as_bytes(), "test").unwrap();
+        let titles = r#"[{"Key":"box","test":"A"},{"Key":"lockedchest","test":"B"}]"#;
+        let mut p = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        p.doors = DoorBinding::new(container_definitions(table, index).unwrap());
+        p.object_label_catalog = catalog(titles);
+        let mut world = ClientWorld::new("Sage");
+        let town = Arc::new(TownNpcList::default());
+        let mut publish = |p: &mut PointerProducer, bytes: &[u8]| {
+            let (event, len) = decode_world_typed(bytes).unwrap().unwrap();
+            assert_eq!(len, bytes.len());
+            step(&mut world, p, event);
+            p.publish(&world, &town, 0)
+        };
+        let assign = |record, flags| [0x51, 2, 42, 0, 0, 0, record, 0, 25, 0, 32, 0, 0, flags];
+        let state = |mode| [0x0e, 2, 42, 0, 0, 0, 3, 1, mode, 0, 0, 0];
+        let row = crate::stash_pick::ObjectRow::parse(table, 0).unwrap();
+        let ordinary = catalog(titles).resolve(&row).unwrap();
+        let locked = catalog(r#"[{"Key":"box","test":"B"}]"#).resolve(&row).unwrap();
+        let first = publish(&mut p, &assign(0, 0x83));
+        let key = first.objects[0].key;
+        assert_eq!(first.object_labels[&key], locked);
+        for mode in [1, 2] {
+            let snap = publish(&mut p, &state(mode));
+            assert!(snap.objects.is_empty() && snap.object_labels.is_empty());
+        }
+        assert_eq!(publish(&mut p, &state(0)).object_labels[&key], locked);
+        assert!(publish(&mut p, &[0x0a, 2, 42, 0, 0, 0]).objects.is_empty());
+        for (flags, expected) in [(0, &ordinary), (0x80, &locked), (3, &ordinary)] {
+            let snap = publish(&mut p, &assign(0, flags));
+            assert_eq!(snap.objects.len(), 1);
+            assert!(!snap.object_labels.contains_key(&key));
+            assert_eq!(&snap.object_labels[&snap.objects[0].key], expected);
+        }
+        let other = publish(&mut p, &assign(1, 0x80));
+        assert_eq!(other.object_labels.get(&other.objects[0].key), extra_containers_on().then_some(&ordinary));
+        assert!(publish(&mut p, &assign(60, 0x85)).objects.is_empty());
+
+        for (json, expected) in [
+            (r#"[{"Key":"box","test":"A"}]"#, Some(&ordinary)),
+            (r#"[{"Key":"box","test":"A"},{"Key":"lockedchest","test":" "}]"#, Some(&ordinary)),
+            (r#"[{"Key":"box","test":"A"},{"Key":"lockedchest","test":"B"},{"Key":"lockedchest","test":"B"}]"#, Some(&ordinary)),
+            (r#"[{"Key":"lockedchest","test":"B"}]"#, Some(&locked)),
+            ("[]", None),
+        ] {
+            p.object_label_catalog = catalog(json);
+            let snap = publish(&mut p, &assign(0, 0x80));
+            assert_eq!(snap.object_labels.get(&snap.objects[0].key), expected);
+        }
+        p.object_label_catalog = catalog(titles);
+        for objects in [table.replace("Lockable", "Unused"), table.replace("\t1\n", "\t0\n"), table.replace("\t1\n", "\t?\n")] {
+            p.doors = DoorBinding::new(container_definitions(&objects, index).unwrap());
+            let snap = publish(&mut p, &assign(0, 0x80));
+            assert_eq!(snap.object_labels[&snap.objects[0].key], ordinary);
+        }
+    }
+
+    #[cfg(feature = "world")]
+    #[test]
+    fn installed_locked_chest_hover_uses_assignment_and_object_strings() {
+        use crate::object_labels::{ObjectLabelCatalog, rendered_label_why};
+        use crate::stash_pick::{HD_OBJECTS, OBJECTS_TXT};
+        use d2_gs::d2gs::decode_world_typed;
+
+        let files = d2r_assets::gamefiles::require();
+        let objects = files.read(OBJECTS_TXT).expect("installed objects.txt");
+        let index = files.read(HD_OBJECTS).expect("installed HD object index");
+        let definitions = crate::door_pick::container_definitions(
+            &String::from_utf8_lossy(&objects),
+            &String::from_utf8_lossy(&index),
+        ).unwrap();
+        let chest = &definitions[&139];
+        assert_eq!(chest.path, "data/hd/objects/chests/chest_outdoor_1.json");
+        assert_eq!(chest.row.class, "ChestOutdoor1");
+        assert_eq!(chest.row.name, "chest");
+        assert_eq!(chest.row.name_offset, -60);
+        assert_eq!(&chest.row.selectable[..3], &[true, false, false]);
+
+        // Read exact keys independently of the catalog, including its fallback paths.
+        let bytes = files.read(crate::portal_pick::OBJECT_STRINGS).expect("installed object strings");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).unwrap();
+        assert_eq!(crate::wire::strings::LANGUAGE, "enUS");
+        let english = |key: &str| {
+            let mut matches = rows.iter().filter(|row| row["Key"].as_str() == Some(key));
+            let row = matches.next().unwrap_or_else(|| panic!("missing {key}"));
+            assert!(matches.next().is_none(), "ambiguous {key}");
+            let text = row["enUS"].as_str().unwrap_or_else(|| panic!("no English for {key}"));
+            assert!(!text.trim().is_empty(), "blank English for {key}");
+            text.to_owned()
+        };
+        let ordinary = english(&chest.row.name);
+        let locked = english("lockedchest");
+        assert_ne!(ordinary, locked);
+
+        let mut p = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        p.doors = crate::door_pick::DoorBinding::from_active();
+        p.object_label_catalog = ObjectLabelCatalog::from_active();
+        p.rotate_object_inputs();
+        let mut world = ClientWorld::new("Sage");
+        world.position = Some(Position { x: 25, y: 31 });
+        let town = Arc::new(TownNpcList::default());
+        let mut publish = |p: &mut PointerProducer, raw: &[u8]| {
+            let (event, len) = decode_world_typed(raw).unwrap().unwrap();
+            assert_eq!(len, raw.len());
+            step(&mut world, p, event);
+            p.on_frame(raw);
+            p.publish(&world, &town, 0)
+        };
+        let assign = |record, flags| [0x51, 2, 1, 2, 3, 4, record, 0, 25, 0, 32, 0, 0, flags];
+        let state = |mode| [0x0e, 2, 1, 2, 3, 4, 3, 1, mode, 0, 0, 0];
+        let raw = assign(139, 0x83);
+        assert!(decode_world_typed(&raw[..13]).unwrap().is_none());
+        let Some((WorldEvent::Object(a), 14)) = decode_world_typed(&raw).unwrap() else { panic!("object assignment") };
+        assert_eq!((a.guid, a.class, a.mode, a.interact_type), (0x0403_0201, 139, 0, 0x83));
+
+        // Only the drawn frame is synthetic. Use the published object's generation for both suppliers.
+        let query = |snap: &PointerSnapshot, expected: &str| {
+            assert_eq!(snap.objects.len(), 1);
+            let key = snap.objects[0].key;
+            assert_eq!(key.guid, 0x0403_0201);
+            let supplier = key.supplier_key().unwrap();
+            let picks = WorldPicks {
+                objects: vec![PickCandidate { key, rect: Rect::new(80., 90., 40., 50.), depth: 2., selectable: true }],
+                ..Default::default()
+            };
+            assert_eq!(hover(&picks, [100., 110.], &[]), Some(WorldPick::Object(key)));
+            let extent = [1920., 1080.];
+            let (text, anchor) = rendered_label_why(
+                key, snap, &picks, &[(supplier, [80., 90., 40., 50.])], &[(supplier, [106., 150.])], extent,
+            ).unwrap();
+            assert_eq!(text, expected);
+            assert_eq!(anchor, [106., 150. - 60. * snap.view(extent, ViewPan::Closed).unwrap().scale()]);
+            key
+        };
+        let first = query(&publish(&mut p, &raw), &locked);
+        for mode in [1, 2] {
+            let snap = publish(&mut p, &state(mode));
+            assert!(snap.objects.is_empty() && snap.object_labels.is_empty());
+            assert!(p.doors.chest_label_row(first).is_none());
+        }
+        assert_eq!(query(&publish(&mut p, &state(0)), &locked), first);
+        let removed = publish(&mut p, &[0x0a, 2, 1, 2, 3, 4]);
+        assert!(removed.objects.is_empty() && removed.object_labels.is_empty());
+        let mut previous = first;
+        for (flags, expected) in [(0, &ordinary), (0x80, &locked), (3, &ordinary)] {
+            let snap = publish(&mut p, &assign(139, flags));
+            let current = query(&snap, expected);
+            assert_ne!(current, previous);
+            assert!(p.doors.chest_label_row(previous).is_none());
+            previous = current;
+        }
+
+        let sewer = &definitions[&246].row;
+        assert_eq!(sewer.name, "ratnest");
+        let base = p.object_label_catalog.resolve(sewer).expect("installed sewer chest title");
+        let snap = publish(&mut p, &assign(246, 0x80));
+        assert_eq!(snap.objects.len(), 1);
+        assert_eq!(snap.object_labels[&snap.objects[0].key], base);
+    }
+
+    #[test]
     fn installed_sewer_stairs_marker_follows_confirmed_mode_and_reassignment() {
         use crate::automap_marks::{Kind, Mark};
         use crate::portal_pick::{PortalBinding, Tables};
@@ -2071,6 +2258,306 @@ Pet	1		1
         assert!(frame(&p, &fresh, fresh.objects[0].key, 16, 2).objects.is_empty(), "new object input generation");
     }
 
+    fn telekinesis_hold(origin: crate::casts::PointerCast, item: bool) -> crate::casts::ActiveFireBoltHold {
+        use crate::casts::{ActiveFireBoltHold, FireBoltCadence, PointerHoldGesture, PointerHoldKind};
+        ActiveFireBoltHold {
+            gesture: PointerHoldGesture {
+                kind: PointerHoldKind::from_press(&origin).unwrap(), edge: 1,
+                weapon_set: crate::presentation::WeaponSet::One, owner: crate::world::SkillOwner::for_test(2, 1),
+                world: origin.world.unwrap(), level: Some(2), quick_vk: None,
+            },
+            weapons: [None; 4],
+            cadence: FireBoltCadence::at(0),
+            chest_only_objects: origin.itemless_telekinesis(item),
+        }
+    }
+
+    #[test]
+    fn telekinesis_press_dispatch() {
+        use crate::casts::{CastAim, CastFacts, CastGuard, CastPress, PointerCast, PointerDispatch,
+            TELEKINESIS, active_skill_costs, targets_corpse, targets_item};
+        use crate::door_pick::{DoorBinding, container_definitions};
+        use crate::ground_pick::GroundKey;
+        use crate::live_items::tests::{F, bag_item, bits, code, live};
+        use d2_gs::world_objects::ObjectAssign;
+        use d2_items::items::{ItemAction, ItemLocation, ItemMode, ItemPacket};
+
+        d2r_assets::gamefiles::require();
+        let costs = active_skill_costs().unwrap();
+        let guard = CastGuard::new(Some(costs.clone()));
+        let mut world = ClientWorld::new("Sage");
+        world.player_id = Some(2);
+        world.monsters = registry();
+        world.items = live();
+        let selection = d2r_ui::monster_target::selection_table(MONSTATS, MONSTATS2);
+        let mut pointer = PointerProducer::new(selection, StashBinding::new(None), None);
+        let rows = concat!(
+            "Class\tName\t*ID\tToken\tSelectable0\tSelectable1\tSelectable2\tSelectable3\t",
+            "Selectable4\tSelectable5\tSelectable6\tSelectable7\tSizeX\tSizeY\tNameOffset\tOperateFn\tIsDoor\tSubClass\n",
+            "Box\tbox\t0\tbx\t1\t0\t0\t0\t0\t0\t0\t0\t1\t1\t0\t4\t0\t8\n",
+        );
+        let index = "{\n  \"box\": { \"asset_path\": \"chests\" }\n}";
+        pointer.doors = DoorBinding::new(container_definitions(rows, index).unwrap());
+        step(&mut world, &mut pointer, WorldEvent::ActLoaded { act: 0, area: 2, seed: 1 });
+        world.skills.set_player(2, 1);
+        let (list, _) = d2_gs::d2gs::decode_world(&[0x94, 2, 2, 0, 0, 0, 43, 0, 1, 90, 0, 1]).unwrap().unwrap();
+        step(&mut world, &mut pointer, list);
+        let at = Position { x: 30, y: 40 };
+        step(&mut world, &mut pointer, monster(&assign(28, 19, at.x, at.y, 128, mode::NEUTRAL)));
+        let actor = key(28, 1);
+        assert_eq!(pointer.cast_position(&world, actor, false), Some(at));
+        let chest = || WorldEvent::Object(ObjectAssign::parse(&[0x51, 2, 42, 0, 0, 0, 0, 0, 30, 0, 40, 0, 0, 0]).unwrap());
+        step(&mut world, &mut pointer, chest());
+        let object = pointer.doors.key_of(42).unwrap();
+        assert_eq!(pointer.door_press(object), Some(42));
+        let identity = pointer.identity().unwrap();
+        let press = |skill, target, object_target, shift| {
+            let input = CastPress { right: true, free: true, shift, ..Default::default() };
+            let mut cast = PointerCast::press(input, target, Some(at), Some(skill), Some(identity), None).unwrap();
+            cast.object_target = object_target;
+            cast
+        };
+        let dispatch = |cast: PointerCast, current, p: &PointerProducer, w: &ClientWorld| {
+            assert!(targets_item(Some(costs), current));
+            cast.route_pointer_with_item(current, p, w, targets_corpse(Some(costs), current), targets_item(Some(costs), current))
+        };
+        let ignore = PointerDispatch::Ignore;
+        let hit = press(TELEKINESIS, Some(actor), None, false);
+        let open = press(TELEKINESIS, None, Some(object), false);
+        let enabled = std::env::var("D2R_TELEKINESIS_OBJECT").map_or(true, |s| s.trim() != "0");
+        assert_eq!(crate::casts::telekinesis_object_on(), enabled);
+        for cast in [hit, open] {
+            assert_eq!(dispatch(cast, Some(90), &pointer, &world), ignore);
+            let mut golem = cast;
+            golem.skill = Some(90);
+            assert_eq!(dispatch(golem, golem.skill, &pointer, &world), ignore);
+            let mut old = cast;
+            old.world.as_mut().unwrap().seed += 1;
+            assert_eq!(dispatch(old, old.skill, &pointer, &world), ignore);
+        }
+
+        let drop_item = |w: &mut ClientWorld| {
+            w.items.apply(&ItemPacket {
+                opcode: 0x9c, action: ItemAction::AddToGround, length: 0, component: 0, item_id: 77, owner: None,
+                item: bits(F, ItemMode::Dropping, ItemLocation::Ground { x: at.x, y: at.y }, code(b"hax ")),
+            });
+        };
+        drop_item(&mut world);
+        let item = GroundKey { id: 77, spawn: world.items.get(77).unwrap().spawn };
+        let check_wire = |cast: PointerCast, w: &ClientWorld, expected: [u8; 9]| {
+            let result = dispatch(cast, cast.skill, &pointer, w);
+            let PointerDispatch::Cast(aim) = result else { panic!("{cast:?} dispatched as {result:?}") };
+            let position = |kind, id| match (kind, id) {
+                (1, 28) => pointer.cast_position(w, actor, false),
+                (2, 42) => pointer.object_position(id),
+                (4, 77) => w.items.get(id).and_then(|it| match it.place {
+                    crate::live_items::Place::Ground { x, y } => Some(Position { x, y }),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let facts = CastFacts {
+                player: w.player_id, position: Some(Position { x: 29, y: 40 }), left_skill: None,
+                right_skill: cast.skill, mana: Some(100), skills: &w.skills, unit_at: &position,
+                in_town: false, granted: &[], skill_delay: false, charged_hand: [false; 2],
+            };
+            let plan = guard.plan(&facts, cast.hand, aim, cast.stand).unwrap();
+            assert_eq!(plan.command.encode(), expected);
+            if cast.skill == Some(43) && cast.ground_item.is_none() && crate::casts::all_skills_hold_on() {
+                let hold = telekinesis_hold(cast, true);
+                assert!(hold.chest_only_objects);
+                assert_eq!(cast.route_active_repeat(&hold, &pointer, w, false), result);
+                let mut wire = expected;
+                wire[0] = if cast.stand { 0x11 } else { 0x10 };
+                let planned = guard.plan_pointer_hold(&facts, hold.gesture.kind, aim, cast.stand,
+                    d2_gs::skill_casts::CastRepeat::Held).unwrap();
+                assert_eq!(planned.command.encode(), wire);
+            }
+        };
+        let mut overlaps = [hit, open, press(90, Some(actor), None, false)];
+        for cast in &mut overlaps {
+            cast.ground_item = Some(item);
+            check_wire(*cast, &world, [0x0d, 4, 0, 0, 0, 77, 0, 0, 0]);
+        }
+        let stale = |w: &ClientWorld| {
+            for cast in overlaps {
+                assert_eq!(dispatch(cast, cast.skill, &pointer, w), ignore);
+            }
+        };
+        bag_item(&mut world.items, 77, b"hax ", 0, 0);
+        assert_eq!(world.items.get(77).unwrap().spawn, item.spawn);
+        stale(&world);
+        world.items.remove(77);
+        stale(&world);
+        drop_item(&mut world);
+        assert_ne!(world.items.get(77).unwrap().spawn, item.spawn);
+        stale(&world);
+        world.items.remove(77);
+
+        assert_eq!(hit.route_pointer(hit.skill, &pointer, &world, false),
+            PointerDispatch::Cast(CastAim::Unit { unit_type: 1, unit_id: 28 }));
+        if enabled {
+            check_wire(open, &world, [0x0d, 2, 0, 0, 0, 42, 0, 0, 0]);
+        } else {
+            assert_eq!(dispatch(open, open.skill, &pointer, &world), ignore);
+            assert_eq!(open.route_pointer(open.skill, &pointer, &world, false), ignore);
+        }
+        check_wire(hit, &world, [0x0d, 1, 0, 0, 0, 28, 0, 0, 0]);
+        check_wire(press(43, Some(actor), None, true), &world, [0x0e, 1, 0, 0, 0, 28, 0, 0, 0]);
+        for cast in &overlaps[..2] {
+            assert_eq!(cast.route_pointer(cast.skill, &pointer, &world, false), ignore);
+        }
+        step(&mut world, &mut pointer, chest());
+        assert_ne!(pointer.doors.key_of(42), Some(object));
+        let wrong_spawn = press(43, Some(key(28, 2)), None, false);
+        for cast in [open, wrong_spawn, press(43, None, None, false)] {
+            assert_eq!(dispatch(cast, cast.skill, &pointer, &world), ignore);
+            assert_eq!(cast.route_pointer(cast.skill, &pointer, &world, false), ignore);
+            if crate::casts::all_skills_hold_on() {
+                let hold = telekinesis_hold(hit, true);
+                assert_eq!(cast.route_active_repeat(&hold, &pointer, &world, false), ignore);
+            }
+        }
+        let bolt = press(36, None, None, false);
+        assert_eq!(bolt.route_pointer(bolt.skill, &pointer, &world, false),
+            PointerDispatch::Cast(CastAim::Point { x: at.x, y: at.y }));
+    }
+
+    #[test]
+    fn telekinesis_press_without_item_metadata_has_no_point_fallback() {
+        use crate::casts::{CastPress, PointerCast, PointerDispatch, PointerHoldGesture, PointerHoldKind, TELEKINESIS};
+        let mut world = ClientWorld::new("Sage");
+        let mut pointer = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        step(&mut world, &mut pointer, WorldEvent::ActLoaded { act: 0, area: 2, seed: 1 });
+        let input = CastPress { right: true, free: true, ..Default::default() };
+        let cast = PointerCast::press(input, None, Some(Position { x: 30, y: 40 }),
+            Some(TELEKINESIS), pointer.identity(), None).unwrap();
+        assert_eq!(cast.route_pointer(cast.skill, &pointer, &world, false), PointerDispatch::Ignore);
+        if crate::casts::all_skills_hold_on() {
+            let gesture = PointerHoldGesture {
+                kind: PointerHoldKind::RightGeneric { skill: TELEKINESIS }, edge: 1,
+                weapon_set: crate::presentation::WeaponSet::One, owner: crate::world::SkillOwner::for_test(2, 1),
+                world: pointer.identity().unwrap(), level: Some(2), quick_vk: None,
+            };
+            assert_eq!(PointerHoldKind::from_press(&cast), Some(gesture.kind));
+            assert_eq!(cast.route_hold_repeat_for_world(gesture, &pointer, &world, false), PointerDispatch::Ignore);
+        }
+    }
+
+    #[test]
+    fn telekinesis_press_menu_boundaries() {
+        use crate::casts::{CastAim, CastPress, PointerCast, PointerDispatch};
+        use crate::ground_pick::GroundKey;
+        use crate::live_items::tests::{F, bits, code, live};
+        use d2_items::items::{ItemAction, ItemLocation, ItemMode, ItemPacket};
+        use d2_gs::d2gs::decode_world_typed;
+
+        d2r_assets::gamefiles::require();
+        let enabled = crate::casts::telekinesis_object_on();
+        let ignore = PointerDispatch::Ignore;
+        let unit = |unit_type| PointerDispatch::Cast(CastAim::Unit { unit_type, unit_id: 28 });
+        let at = Position { x: 5600, y: 4600 };
+        for (area, class, mode) in [(2u8, 119u16, 0), (1, 119, 2), (1, 267, 0)] {
+            let mut world = ClientWorld::new("Owner");
+            world.towns = Some(std::sync::Arc::new(d2_gs::area_state::TownLevels::from_tables(
+                b"act\ttown\n0\tAct 1 - Town\n", b"Name\tId\nAct 1 - Town\t1\nAct 1 - Wilderness 1\t2\n",
+            ).unwrap()));
+            world.monsters = registry();
+            world.items = live();
+            let selection = d2r_ui::monster_target::selection_table(MONSTATS, MONSTATS2);
+            let mut pointer = PointerProducer::new(selection, StashBinding::from_active(), None);
+            let decode = |raw: &[u8]| decode_world_typed(raw).unwrap().unwrap().0;
+            for e in [
+                // Act load names the town. The room message below selects the actual level.
+                WorldEvent::ActLoaded { act: 0, area: 1, seed: 43 },
+                WorldEvent::PlayerAssigned { id: 2, class: 1, name: b"Owner".to_vec(), position: at },
+                decode(&[7, 96, 4, 152, 3, area]),
+                WorldEvent::LoadComplete,
+            ] {
+                step(&mut world, &mut pointer, e);
+            }
+            assert_eq!(world.in_town(), Some(area == 1));
+            let [lo, hi] = class.to_le_bytes();
+            let assign_menu = || decode(&[0x51, 2, 28, 0, 0, 0, lo, hi, 0xe6, 0x15, 0xf8, 0x11, mode, 0]);
+            step(&mut world, &mut pointer, assign_menu());
+            let object = if class == 267 {
+                pointer.stash().live_stash().unwrap().0
+            } else {
+                let rows = pointer.stash().live_waypoints();
+                assert_eq!((rows[0].2, rows[0].3), (mode, true));
+                rows[0].0
+            };
+            assert!(pointer.object_telekinesis_live(object, &world));
+            let input = CastPress { right: true, free: true, ..Default::default() };
+            let mut menu = PointerCast::press(input, None, Some(at), Some(43), pointer.identity(), None).unwrap();
+            menu.object_target = Some(object);
+            let route = |cast: PointerCast, item, p: &PointerProducer, w: &ClientWorld| {
+                cast.route_pointer_with_item(cast.skill, p, w, false, item)
+            };
+            assert_eq!(route(menu, true, &pointer, &world), ignore);
+            assert_eq!(route(menu, false, &pointer, &world), if enabled { unit(2) } else { ignore });
+            let mut mixed = menu;
+            world.items.apply(&ItemPacket {
+                opcode: 0x9c, action: ItemAction::AddToGround, length: 0, component: 0, item_id: 28, owner: None,
+                item: bits(F, ItemMode::Dropping, ItemLocation::Ground { x: at.x, y: at.y }, code(b"hax ")),
+            });
+            mixed.ground_item = Some(GroundKey { id: 28, spawn: world.items.get(28).unwrap().spawn });
+            assert_eq!(route(mixed, true, &pointer, &world), unit(4));
+            let empty = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+            let mut absent = mixed;
+            absent.world = None;
+            assert_eq!(empty.identity(), None);
+            assert_eq!(route(absent, true, &empty, &world), ignore);
+            assert_eq!(route(mixed, false, &pointer, &world), ignore);
+            if crate::casts::all_skills_hold_on() {
+                let item_hold = telekinesis_hold(mixed, true);
+                let legacy = telekinesis_hold(menu, false);
+                assert!(!item_hold.chest_only_objects && !legacy.chest_only_objects);
+                for hold in [&item_hold, &legacy] {
+                    let repeat = |sample: PointerCast| sample.route_active_repeat(hold, &pointer, &world, false);
+                    assert_eq!(repeat(menu), if enabled { unit(2) } else { ignore });
+                    assert_eq!(repeat(mixed), ignore);
+                    let mut old = menu;
+                    old.world.as_mut().unwrap().seed += 1;
+                    assert_eq!(repeat(old), ignore);
+                    old = menu;
+                    old.skill = Some(90);
+                    assert_eq!(repeat(old), ignore);
+                    old = menu;
+                    old.object_target = None;
+                    assert_eq!(repeat(old), ignore);
+                }
+            }
+            world.items.remove(28);
+            assert_eq!(route(mixed, true, &pointer, &world), ignore);
+            {
+                step(&mut world, &mut pointer, monster(&assign(28, 19, at.x, at.y, 128, mode::NEUTRAL)));
+                let actor = PointerCast::press(input, Some(key(28, 1)), Some(at), Some(43), pointer.identity(), None).unwrap();
+                assert_eq!(route(actor, true, &pointer, &world), unit(1));
+                if crate::casts::all_skills_hold_on() {
+                    let hold = telekinesis_hold(actor, true);
+                    assert!(hold.chest_only_objects);
+                    assert_eq!(menu.route_active_repeat(&hold, &pointer, &world, false), ignore);
+                }
+            }
+            step(&mut world, &mut pointer, assign_menu());
+            assert!(!pointer.object_telekinesis_live(object, &world));
+            if crate::casts::all_skills_hold_on() {
+                let hold = telekinesis_hold(menu, false);
+                assert_eq!(menu.route_active_repeat(&hold, &pointer, &world, false), ignore);
+            }
+            for item in [true, false] {
+                assert_eq!(route(menu, item, &pointer, &world), ignore);
+            }
+        }
+        let world = ClientWorld::new("Owner");
+        let p = PointerProducer::new(HashMap::new(), StashBinding::new(None), None);
+        let at = Some(at);
+        let cast = PointerCast::press(CastPress { right: true, free: true, ..Default::default() },
+            None, at, Some(43), None, None).unwrap();
+        assert_eq!(cast.route_pointer(Some(43), &p, &world, false), ignore);
+    }
+
     #[test]
     fn queued_press_requires_the_picked_death_on_the_same_spawn() {
         use crate::casts::{CastAim, CastPress, PointerCast, PointerDispatch};
@@ -2296,6 +2783,308 @@ Pet	1		1
         press.send(&world, after_load, free, now + Duration::from_millis(CONFIRM_TIMEOUT_MS), write).unwrap();
         expect_init(press.on_info(&world, &mut menu, &reply, free));
         assert_eq!(menu.opens(), 2);
+    }
+
+    #[cfg(feature = "world")]
+    mod remote_facing {
+        use super::*;
+        use crate::play::movement::{MovementLane, local_position, others::OtherLife};
+        use crate::world_feed::host_commands;
+        use d2_gs::monsters::{OP_TARGET_ACTION, direction_angle};
+        use d2_gs::skill_casts::CastPacket;
+        use d2r_render::world_frame::{KindReady, WorldUnitCommand, WorldUnits, external_units::ExternalUnits, server_key};
+
+        struct Scene {
+            world: ClientWorld,
+            lane: MovementLane,
+            pointer: PointerProducer,
+            town: Arc<TownNpcList>,
+            inbox: CommandInbox,
+            units: WorldUnits,
+            drawn: ExternalUnits,
+            ms: u64,
+        }
+
+        impl Scene {
+            fn event(&mut self, event: WorldEvent) {
+                self.ms += 10;
+                self.world.apply(&event);
+                if let Some(point) = local_position(&event, self.world.player_id) {
+                    self.world.position = Some(point);
+                }
+                self.lane.observe(&event, self.world.position, self.world.player_id, self.ms);
+                self.pointer.on_event_with_players(&event, &self.world, self.ms, self.ms, &self.lane.players);
+            }
+
+            fn player(&mut self, id: u32, name: &[u8], x: u16, y: u16) {
+                self.event(WorldEvent::PlayerAssigned { id, name: name.to_vec(), class: 1, position: Position { x, y } });
+            }
+
+            fn attack(&mut self, target: u8) {
+                self.event(monster(&[OP_TARGET_ACTION, 5, 0, 0, 0, 10, 0, target, 0, 0, 0, 0]));
+            }
+
+            fn remove(&mut self) {
+                self.event(monster(&[0x0a, 0, 8, 0, 0, 0]));
+                assert!(!self.lane.players.units.contains_key(&8));
+            }
+
+            fn apply_update(&mut self, supplied: Option<u8>) {
+                self.pointer.publish(&self.world, &self.town, self.ms);
+                let commands = host_commands(self.inbox.drain());
+                let updates: Vec<_> = commands.iter().filter_map(|c| match c {
+                    WorldUnitCommand::Update(u) => Some((u.server_id, u.generation, u.facing)),
+                    _ => None,
+                }).collect();
+                assert_eq!(updates, [(5, self.world.monsters.get(ServerUnitId(5)).unwrap().spawn, supplied.map(direction_angle))], "supplier at {} ms", self.ms);
+                let now = self.ms as f64 / 1000.;
+                assert_eq!(self.units.apply(commands, now).updated, 1);
+            }
+
+            fn publish(&mut self, supplied: Option<u8>, displayed: u8) {
+                self.apply_update(supplied);
+                // Allow the classic turn to finish (at most 64 frames at 25 Hz).
+                self.ms += 3000;
+                let now = self.ms as f64 / 1000.;
+                assert_eq!(self.units.stage(now, &|_, _| KindReady::Ready, &|_, _| Some(0.), &mut self.drawn).drawn, 1);
+                assert_eq!(self.drawn.get(server_key(self.world.monsters.get(ServerUnitId(5)).unwrap().spawn, 5).unwrap()).unwrap().facing, Some(direction_angle(displayed)));
+            }
+
+            fn new() -> Self {
+                let inbox = CommandInbox::default();
+                let mut s = Self {
+                    world: ClientWorld::new("Sage"),
+                    lane: MovementLane::new(None, false, false),
+                    pointer: PointerProducer::new(HashMap::new(), StashBinding::new(None), Some(inbox.clone())),
+                    town: Arc::new(TownNpcList::default()), inbox,
+                    units: WorldUnits::default(), drawn: ExternalUnits::default(), ms: 0,
+                };
+                s.world.monsters = registry();
+                s.event(WorldEvent::ActLoaded { act: 0, area: 2, seed: 7 });
+                s.player(7, b"Sage", 4996, 5096);
+                s.player(8, b"Other", 5004, 5104);
+                assert_eq!(s.world.player_id, Some(7));
+                assert_eq!(s.lane.players.units[&8].generation, 1);
+                s.event(monster(&assign(5, 19, 5000, 5100, 128, mode::NEUTRAL)));
+                s.pointer.publish(&s.world, &s.town, s.ms);
+                assert_eq!(s.units.apply(host_commands(s.inbox.drain()), s.ms as f64 / 1000.).spawned, 1);
+                s.attack(7);
+                s.publish(Some(32), 32);
+                s
+            }
+        }
+
+        // Use the real path sampler with a fixed speed, independent of installed class tables.
+        // On receipt the peer is 0.75 subtile along +y. At delayed dispatch it is 1.5 along.
+        fn moving_peer_sample(event: impl Fn() -> WorldEvent, origin: Position, coincident: bool) {
+            use crate::play::movement::{PredictedPath, locomotion::{Locomotion, Motion}};
+            for delay in [0_u64, 120] {
+                let mut s = Scene::new();
+                let x = f32::from(origin.x) + if coincident { 0.75 } else { 1.0 };
+                let y = f32::from(origin.y);
+                let peer = s.lane.players.units.get_mut(&8).unwrap();
+                peer.path = PredictedPath {
+                    from: [x, y], to: [x, y + 3.0], since_ms: s.ms, speed: 6.25,
+                    ..PredictedPath::default()
+                };
+                peer.travel = Some(Motion {
+                    locomotion: Locomotion::Walk, velocity_percent: 100, path_velocity: 1024,
+                    subtiles_per_second: 6.25, rate: 1.0,
+                });
+                let receipt_ms = s.ms + 120;
+                let dispatch_ms = receipt_ms + delay;
+                let event = event();
+                s.world.apply(&event);
+                s.lane.observe(&event, s.world.position, s.world.player_id, receipt_ms);
+                assert_eq!(s.world.monsters.get(ServerUnitId(5)).unwrap().position, origin);
+                let peer = &s.lane.players.units[&8];
+                assert!(peer.travelling(receipt_ms as f64).is_some());
+                assert_eq!(peer.at(receipt_ms as f64), [x, y + 0.75]);
+                assert_eq!(peer.at(dispatch_ms as f64), [x, y + if delay == 0 { 0.75 } else { 1.5 }]);
+                s.pointer.on_event_with_players(&event, &s.world, dispatch_ms, receipt_ms, &s.lane.players);
+                // Publish after the boundary even in the immediate-dispatch control.
+                s.ms = receipt_ms + 120;
+                // Truncation gives +x (sector 56) or the origin itself. Neither case
+                // may borrow a heading from later travel or the peer's confirmed cell.
+                s.apply_update(if coincident { None } else { Some(56) });
+            }
+        }
+
+        #[test]
+        fn target_action_uses_fractional_receipt_position() {
+            moving_peer_sample(
+                || monster(&[OP_TARGET_ACTION, 5, 0, 0, 0, 10, 0, 8, 0, 0, 0, 0]),
+                Position { x: 5000, y: 5100 }, false,
+            );
+        }
+
+        #[test]
+        fn target_action_at_uses_receipt_position_and_packet_origin() {
+            moving_peer_sample(
+                || monster(&[
+                    d2_gs::monsters::OP_TARGET_ACTION_AT, 5, 0, 0, 0, 10, 0, 8, 0, 0, 0, 0,
+                    0x90, 0x13, 0xf4, 0x13,
+                ]),
+                Position { x: 5008, y: 5108 }, false,
+            );
+        }
+
+        #[test]
+        fn on_unit_uses_receipt_position_before_delayed_dispatch() {
+            moving_peer_sample(
+                || WorldEvent::Cast(CastPacket::OnUnit {
+                    queued: false, unit_type: 1, unit_id: 5, skill: 36, level: 1,
+                    target_type: 0, target_id: 8, item_effect: 0,
+                }),
+                Position { x: 5000, y: 5100 }, false,
+            );
+        }
+
+        #[test]
+        fn coincident_receipt_cell_does_not_acquire_later_heading() {
+            moving_peer_sample(
+                || monster(&[OP_TARGET_ACTION, 5, 0, 0, 0, 10, 0, 8, 0, 0, 0, 0]),
+                Position { x: 5000, y: 5100 }, true,
+            );
+        }
+
+        #[test]
+        fn dying_dead_and_corpse_do_not_supply_facing() {
+            let mut s = Scene::new();
+            for code in [0x08, 0x09] {
+                s.event(WorldEvent::Cast(CastPacket::PlayerHit {
+                    unit_type: 0, unit_id: 8, hit_class: code, x: 5004, y: 5104, hit_type: 0, life: 0,
+                }));
+                let life = if code == 8 { OtherLife::Dying(s.ms) } else { OtherLife::Dead };
+                assert_eq!(s.lane.players.units[&8].life, life);
+                s.attack(8);
+                s.publish(None, 32);
+                s.attack(7);
+                s.publish(Some(32), 32);
+            }
+            s.event(WorldEvent::Motion(d2_gs::movement::ServerMotion::Corpse {
+                player_message: false, assign: true, owner: 7, corpse: 8,
+            }));
+            assert_eq!(s.lane.players.units[&8].corpse_of, Some(7));
+            s.attack(8);
+            s.publish(None, 32);
+        }
+
+        #[test]
+        fn death_between_attack_and_publish_preserves_only_the_old_sample() {
+            let mut s = Scene::new();
+            s.attack(8);
+            s.event(WorldEvent::Cast(CastPacket::UnitHit {
+                unit_type: 0, unit_id: 8, life: 0, message: 0, hit_class: 0,
+            }));
+            assert_eq!(s.lane.players.units[&8].life, OtherLife::Dying(s.ms));
+            s.publish(Some(0), 0);
+            s.attack(8);
+            s.publish(None, 0);
+        }
+
+        #[test]
+        fn missing_target_cannot_bind_to_later_assignment() {
+            let mut s = Scene::new();
+            s.remove();
+            s.attack(8);
+            s.player(8, b"Next", 5004, 5104);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.publish(None, 32);
+            s.attack(8);
+            s.publish(Some(0), 0);
+        }
+
+        #[test]
+        fn zero_point_cast_cannot_rebind_an_absent_target() {
+            let mut s = Scene::new();
+            s.remove();
+            s.attack(8);
+            s.player(8, b"Next", 5004, 5104);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.event(WorldEvent::Cast(CastPacket::AtPoint {
+                queued: false, unit_type: 1, unit_id: 5, skill: 36, level: 1, x: 0, y: 0, item_effect: 0,
+            }));
+            assert!(matches!(s.world.monsters.get(ServerUnitId(5)).unwrap().aim,
+                Some(d2_gs::monsters::Aim::Unit(t)) if t.unit_type == 0 && t.id.0 == 8));
+            s.apply_update(None);
+            s.event(WorldEvent::Cast(CastPacket::OnUnit {
+                queued: false, unit_type: 1, unit_id: 5, skill: 36, level: 1,
+                target_type: 0, target_id: 8, item_effect: 0,
+            }));
+            s.apply_update(Some(0));
+        }
+
+        #[test]
+        fn positioned_attack_samples_packet_origin_before_peer_moves() {
+            let mut s = Scene::new();
+            // The old origin and the later peer placement would each give 0.
+            s.event(monster(&[
+                d2_gs::monsters::OP_TARGET_ACTION_AT, 5, 0, 0, 0, 10, 0, 8, 0, 0, 0, 0,
+                0x90, 0x13, 0xf4, 0x13,
+            ]));
+            assert_eq!(s.world.monsters.get(ServerUnitId(5)).unwrap().position, Position { x: 5008, y: 5108 });
+            s.event(WorldEvent::Position { unit_type: 0, id: 8, position: Position { x: 5012, y: 5112 } });
+            assert_eq!(s.lane.players.units[&8].at(s.ms as f64), [5012., 5112.]);
+            s.publish(Some(32), 32);
+            s.attack(8);
+            s.publish(Some(0), 0);
+        }
+
+        #[test]
+        fn roster_departure_preserves_only_the_predeparture_sample() {
+            let mut s = Scene::new();
+            s.attack(8);
+            s.event(WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player: 8 }));
+            assert!(!s.lane.players.units.contains_key(&8));
+            s.publish(Some(0), 0);
+            s.attack(8);
+            s.publish(None, 0);
+            s.player(8, b"Next", 4996, 5096);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.attack(8);
+            s.publish(Some(32), 32);
+        }
+
+        #[test]
+        fn act_reset_retires_pending_aim_and_both_generations() {
+            use crate::world_feed::UnitCommand;
+            let mut s = Scene::new();
+            s.attack(8);
+            s.event(WorldEvent::ActLoaded { act: 1, area: 40, seed: 8 });
+            assert!(s.world.monsters.get(ServerUnitId(5)).is_none());
+            assert!(!s.lane.players.units.contains_key(&8));
+            s.player(7, b"Sage", 4996, 5096);
+            s.event(monster(&assign(5, 19, 5000, 5100, 128, mode::NEUTRAL)));
+            s.attack(8);
+            s.player(8, b"Next", 5004, 5104);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.pointer.publish(&s.world, &s.town, s.ms);
+            let batch = s.inbox.drain();
+            // Inspect the sample before the host adds a default heading to every spawn.
+            assert!(batch.iter().any(|c| matches!(c, UnitCommand::Reset(_))));
+            let spawns: Vec<_> = batch.iter().filter_map(|c| match c {
+                UnitCommand::Spawn(a) => Some((a.key, a.aim_direction)),
+                _ => None,
+            }).collect();
+            assert_eq!(spawns, [(key(5, 2), None)]);
+            assert_eq!(s.units.apply(host_commands(batch), s.ms as f64 / 1000.).spawned, 1);
+            s.attack(8);
+            s.publish(Some(0), 0);
+            assert!(s.drawn.get(server_key(1, 5).unwrap()).is_none());
+        }
+
+        #[test]
+        fn sampled_attack_survives_reuse_until_next_attack() {
+            let mut s = Scene::new();
+            s.attack(8);
+            s.remove();
+            s.player(8, b"Next", 4996, 5096);
+            assert_eq!(s.lane.players.units[&8].generation, 2);
+            s.publish(Some(0), 0);
+            s.attack(8);
+            s.publish(Some(32), 32);
+        }
     }
 
     fn spawned(commands: &[crate::world_feed::UnitCommand]) -> Vec<ActorKey> {

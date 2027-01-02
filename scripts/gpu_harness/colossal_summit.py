@@ -1,6 +1,6 @@
 """Colossal Summit and Uber Ancients encounter GPU harness.
 
-Launches `d2-server serve-control --d2r --debug-commands` hosting a Hell game,
+Launches `d2-server serve-control --d2r` and the DevTools mod hosting a Hell game,
 joins with a Hell-ready native hero (`SummitHero.d2s`, supplied or generated),
 warps to Colossal Summit (level 137), captures the Altar of the Heavens (object 583)
 and the three Colossal Statues (584..586), activates the Altar, and verifies admission
@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from .common import base_env, inspect_d2s_header, write_verdict
+from .devtools import DevToolsClient, client_env, install
 from .serve_control import ServeControl, generate_native_fixtures
 
 COLOSSAL_SUMMIT_LEVEL = 137
@@ -54,7 +55,7 @@ def analyze_summit_log(log_text: str, debug_events: list[dict[str, object]]) -> 
     # so accept either a direct level=137 reply or an ok=true warp paired with client level-137 arrival.
     reached_level_137 = bool(LEVEL_137_READY_RE.search(log_text))
     warped = any(
-        e.get("event") == "debug"
+        e.get("op") == "warp"
         and e.get("ok") is True
         and (e.get("level") == COLOSSAL_SUMMIT_LEVEL or reached_level_137)
         for e in debug_events
@@ -98,8 +99,9 @@ def run_colossal_summit(args: argparse.Namespace) -> int:
     steps_path = out_dir / "steps.txt"
     steps_path.write_text(build_summit_steps(), encoding="utf-8")
 
-    server = ServeControl(Path(args.server_exe), Path(args.server_data_dir), server_dir)
-    client_proc: subprocess.Popen[bytes] | None = None
+    mods_dir = install(out_dir / "mods")
+    server = ServeControl(Path(args.server_exe), Path(args.server_data_dir), server_dir, mods_dir=mods_dir)
+    client_proc: DevToolsClient | None = None
     client_log_path = out_dir / "client.log"
     debug_events: list[dict[str, object]] = []
     client_rc = -1
@@ -124,26 +126,20 @@ def run_colossal_summit(args: argparse.Namespace) -> int:
                 "D2R_CLIENT_SOUND_TRACE": "1",
                 "D2R_PACKET_HEADERS": "1",
                 "D2R_CLIENT_EXIT_AFTER_WORLD_S": str(args.cap),
+                **client_env(mods_dir),
             }
         )
-        with client_log_path.open("wb") as log_file:
-            client_proc = subprocess.Popen(
-                argv,
-                cwd=str(out_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
-            server.wait_player_joined(hero_name, timeout_s=120.0)
-            time.sleep(2.5)
-            debug_events.append(server.debug("warp", hero_name, level=COLOSSAL_SUMMIT_LEVEL))
-            try:
-                client_rc = client_proc.wait(timeout=args.cap + 60)
-            except subprocess.TimeoutExpired:
-                client_proc.kill()
-                client_proc.wait()
-                client_rc = 124
+        client_proc = DevToolsClient(argv, client_log_path, cwd=out_dir, env=env)
+        server.wait_player_joined(hero_name, timeout_s=120.0)
+        time.sleep(2.5)
+        client_proc.wait_ready()
+        debug_events.append(client_proc.run("warp", level=COLOSSAL_SUMMIT_LEVEL))
+        try:
+            client_rc = client_proc.wait(timeout=args.cap + 60)
+        except subprocess.TimeoutExpired:
+            client_proc.kill()
+            client_proc.wait()
+            client_rc = 124
     except Exception as exc:
         error_note = str(exc)
         if client_proc is not None and client_proc.poll() is None:

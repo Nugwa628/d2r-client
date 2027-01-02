@@ -1,4 +1,4 @@
-//! Item-card physical damage. The installed base, confirmed flags and item-local lists supply the inputs.
+//! Item-card physical and explosion damage. The installed base, confirmed flags and item-local lists supply the inputs.
 //! Account for inferior and ethereal quality, stat ops 1 and 13, the per-level ops 4 and 5 for a known level
 //! and property functions 5 and 6.
 //! D2R rendering parity needs separate verification.
@@ -34,6 +34,7 @@ struct PerLevel {
 pub(super) struct Tables {
     weapons: HashMap<String, Weapon>,
     per_level: HashMap<u16, PerLevel>,
+    explosions: HashMap<String, (i64, i64)>,
     unsupported: HashSet<u16>,
 }
 
@@ -62,7 +63,8 @@ impl ItemHover {
 
 impl Tables {
     pub(super) fn load(files: &dyn CatalogFiles) -> Option<Self> {
-        let weapons = Tsv::parse(&files.read(WEAPONS).ok()?);
+        let bytes = files.read(WEAPONS).ok()?;
+        let weapons = Tsv::parse(&bytes);
         let stats = Tsv::parse(&files.read(STAT_COST).ok()?);
         let ops = ["op stat1", "op stat2", "op stat3"];
         if !["code", "2handed", "1or2handed"].into_iter().chain(MODES.iter().flat_map(|&(min, max, _, _)| [min, max])).all(|key| weapons.has(key))
@@ -117,12 +119,20 @@ impl Tables {
                 (code.to_ascii_lowercase(), Weapon { base })
             })
         });
-        Some(Self { weapons: rows.collect(), per_level, unsupported })
+        Some(Self { weapons: rows.collect(), per_level, explosions: explosion_ranges(files, &weapons, &bytes), unsupported })
     }
 
     /// `None` without a `level` for an item with a bonus per level.
     pub(super) fn for_item(&self, code: &str, hover: &ItemHover, level: Option<u32>) -> Option<(WeaponDamage, [bool; 2])> {
         self.project(code, hover, level)
+    }
+
+    pub(super) fn for_entry(&self, entry: &d2r_assets::item_catalog::ItemEntry, hover: &ItemHover, level: Option<u32>) -> Option<(WeaponDamage, [bool; 2])> {
+        if entry.type_code == "tpot" && !self.weapons.contains_key(entry.code.as_str()) {
+            let bounds = *self.explosions.get(entry.code.as_str())?;
+            return Some((WeaponDamage { throw: Some(bounds), ..Default::default() }, [false; 2]));
+        }
+        self.project(entry.code.as_str(), hover, level)
     }
 
     fn project(&self, code: &str, hover: &ItemHover, level: Option<u32>) -> Option<(WeaponDamage, [bool; 2])> {
@@ -231,6 +241,78 @@ impl Modifiers {
 
 }
 
+// Static explosion bounds only. Poison clouds use separate missiles and a duration.
+fn unique_width(bytes: &[u8]) -> Option<usize> {
+    let mut keys = HashSet::new();
+    let mut width = 0;
+    for raw in bytes.split(|&b| b == b'\n').next()?.split(|&b| b == b'\t') {
+        // Match Tsv's Latin-1 decoding and Unicode trim before checking for
+        // aliases that an ASCII case-insensitive field lookup could bind.
+        let decoded: String = raw.iter().copied().map(char::from).collect();
+        let key = decoded.trim();
+        if !key.is_empty() && !keys.insert(key.to_ascii_lowercase()) { return None; }
+        width += 1;
+    }
+    Some(width)
+}
+
+fn explosion_ranges(files: &dyn CatalogFiles, weapons: &Tsv, source: &[u8]) -> HashMap<String, (i64, i64)> {
+    let mut ranges = HashMap::new();
+    let Some(columns) = unique_width(source) else { return ranges };
+    let mut potions = weapons.rows.iter().filter(|row| {
+        row.len() == columns && weapons.get(row, "type") == "tpot"
+            && weapons.get(row, "mindam") == "0" && weapons.get(row, "maxdam") == "1"
+            && ["2handmindam", "2handmaxdam", "minmisdam", "maxmisdam"]
+                .into_iter().all(|key| weapons.get(row, key).is_empty())
+    }).peekable();
+    if potions.peek().is_none() { return ranges; }
+    let Ok(bytes) = files.read("data/global/excel/missiles.txt") else { return ranges };
+    let Some(width) = unique_width(&bytes) else { return ranges };
+    let missiles = Tsv::parse(&bytes);
+    for row in potions {
+        let code = weapons.get(row, "code");
+        if code.is_empty() || weapons.rows.iter().filter(|r| weapons.get(r, "code").eq_ignore_ascii_case(code)).count() != 1 {
+            continue;
+        }
+        let Ok(id) = weapons.get(row, "missiletype").parse::<u16>() else { continue };
+        if let Some(bounds) = explosion_bounds(&missiles, id, width) {
+            ranges.insert(code.to_ascii_lowercase(), bounds);
+        }
+    }
+    ranges
+}
+
+fn explosion_bounds(table: &Tsv, id: u16, width: usize) -> Option<(i64, i64)> {
+    // Require both the flight ID and the compiled row index to identify the same record.
+    let mut matches = table.rows.iter().enumerate().filter(|(_, row)| table.get(row, "*ID").parse::<u16>() == Ok(id));
+    let (index, row) = matches.next()?;
+    if row.len() != width || index != usize::from(id) || matches.next().is_some() { return None; }
+    let cell = |key: &str| table.get(row, key);
+    if (cell("pSrvHitFunc"), cell("HitShift"), cell("EType")) != ("3", "8", "fire") {
+        return None;
+    }
+    let absent = |key: &str| table.has(key) && cell(key).is_empty();
+    if !["pSrvDmgFunc", "Skill", "SrcDamage", "SrcMissDmg", "ApplyMastery", "ELen", "DmgCalc1", "DmgSymPerCalc", "EDmgSymPerCalc"]
+        .into_iter().all(absent)
+    {
+        return None;
+    }
+    for prefix in ["MinLevDam", "MaxLevDam", "MinELev", "MaxELev"] {
+        if !(1..=5).all(|n| absent(&format!("{prefix}{n}"))) { return None; }
+    }
+    // With HitShift 8 each cell already counts whole points. Require each
+    // component and the combined bound to fit signed fixed-point damage.
+    let pair = |lo, hi| {
+        let min = cell(lo).parse::<u32>().ok()?;
+        let max = cell(hi).parse::<u32>().ok()?;
+        (min > 0 && min <= max).then_some((min, max))
+    };
+    let physical = pair("MinDamage", "MaxDamage")?;
+    let fire = pair("EMin", "EMax")?;
+    let max = physical.1.checked_add(fire.1)?;
+    (max <= (i32::MAX as u32 >> 8)).then(|| (i64::from(physical.0 + fire.0), i64::from(max)))
+}
+
 fn number(cell: &str) -> Option<i64> {
     if cell.is_empty() { Some(0) } else { cell.parse().ok() }
 }
@@ -317,6 +399,318 @@ mod tests {
             assert_eq!(project(bad.clone(), &[(218, 8)], Some(10)), None);
             assert_eq!(project(bad, &[], None), Some((24, 29)));
         }
+    }
+
+    const FLIGHT: &str = "*ID\tpSrvHitFunc\tHitShift\tEType\tMinDamage\tMaxDamage\tEMin\tEMax\tELen\tSkill\tSrcDamage\tSrcMissDmg\tApplyMastery\tDmgCalc1\tDmgSymPerCalc\tEDmgSymPerCalc\tMinLevDam1\tMinLevDam2\tMinLevDam3\tMinLevDam4\tMinLevDam5\tMaxLevDam1\tMaxLevDam2\tMaxLevDam3\tMaxLevDam4\tMaxLevDam5\tMinELev1\tMinELev2\tMinELev3\tMinELev4\tMinELev5\tMaxELev1\tMaxELev2\tMaxELev3\tMaxELev4\tMaxELev5\tpSrvDmgFunc\n";
+
+    struct ThrowFiles(Option<String>);
+
+    impl CatalogFiles for ThrowFiles {
+        fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+            match rel {
+                WEAPONS => Ok(b"name\ttype\tcode\t2handed\t1or2handed\tmindam\tmaxdam\t2handmindam\t2handmaxdam\tminmisdam\tmaxmisdam\tmissiletype\n\
+                    Flask\ttpot\tflk\t\t\t0\t1\t\t\t\t\t1\n\
+                    Knife\tknif\tknf\t\t\t2\t4\t\t\t6\t9\t1\n".to_vec()),
+                "data/global/excel/missiles.txt" => self.0.as_ref().map(|s| s.as_bytes().to_vec()).ok_or_else(|| rel.into()),
+                _ => Files("1").read(rel),
+            }
+        }
+        fn contains(&self, _: &str) -> bool { false }
+    }
+
+
+    #[test]
+    fn potion_card_preserves_physical_modes_and_rejects_modified_flights() {
+        struct TablesWithOverrides {
+            weapons: String,
+            flight: String,
+        }
+        impl CatalogFiles for TablesWithOverrides {
+            fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+                match path {
+                    WEAPONS => Ok(self.weapons.as_bytes().to_vec()),
+                    "data/global/excel/missiles.txt" => Ok(self.flight.as_bytes().to_vec()),
+                    _ => Files("1").read(path),
+                }
+            }
+            fn contains(&self, _: &str) -> bool { false }
+        }
+        let weapons = String::from_utf8(ThrowFiles(None).read(WEAPONS).unwrap()).unwrap();
+        let base = format!("{FLIGHT}0\n1\t3\t8\tfire\t4\t9\t6\t8{}\n", "\t".repeat(29));
+        let check = |weapons: &str, flight: &str| card(&TablesWithOverrides {
+            weapons: weapons.to_owned(), flight: flight.to_owned(),
+        }, "flk");
+        let extra = |text: &str, key: &str, data: &str| {
+            let mut rows = text.lines();
+            let header = rows.next().unwrap();
+            let mut result = format!("{header}\t{key}\n");
+            for row in rows { result.push_str(&format!("{row}\t{data}\n")); }
+            result
+        };
+        let physical = weapons.replace("\t0\t1\t\t\t\t\t1", "\t2\t4\t\t\t6\t9\t1");
+        assert_ne!(physical, weapons);
+        for bytes in ["", base.as_str()] {
+            let before = check(&physical, bytes);
+            assert_eq!(before.one_hand, Some((2, 4)));
+            assert_eq!(before.throw, Some((6, 9)));
+        }
+        assert_eq!(check(&weapons, &base).throw, Some((10, 17)));
+        for key in [" EMax ", "*ID"] {
+            assert_eq!(check(&weapons, &extra(&base, key, if key=="*ID" {"1"} else {"99"})).throw, None);
+        }
+        assert_eq!(check(&extra(&weapons, "missiletype", "1"), &base).throw, None);
+        assert_eq!(check(&weapons, &format!("{}13\n",base.trim_end_matches('\n'))).throw, None);
+        assert_eq!(check(&weapons, &format!("{}\t13\n",base.trim_end_matches('\n'))).throw, None);
+    }
+
+    fn card(files: &dyn CatalogFiles, code: &str) -> WeaponDamage {
+        let catalog = ItemCatalog::load(files, "enUS");
+        let entry = catalog.resolve(&ItemCode::new(code).unwrap()).unwrap();
+        let mut hover = ItemHover {
+            quality: Some(HoverQuality::Normal), ethereal: Some(false), identified: Some(true),
+            stats: HoverField::Value(HoverStatLists { complete: true, ..Default::default() }),
+            socket_properties: HoverField::Absent, ..Default::default()
+        };
+        let result = Tables::load(files).unwrap().for_item(entry, &hover).unwrap_or_default();
+        hover.weapon_damage = result.0;
+        for level in [None, Some(0), Some(1), Some(99)] {
+            assert_eq!(hover.weapon_damage_at(level), result);
+        }
+        result.0
+    }
+
+    #[test]
+    fn potion_card_isolates_static_fire_from_weapon_damage() {
+        let row = "1\t3\t8\tfire\t4\t9\t6\t8";
+        let table = |r: &str| Some(format!("{FLIGHT}0\n{r}{}\n", "\t".repeat(29)));
+        let good = ThrowFiles(table(row));
+        assert_eq!(card(&good, "flk"), WeaponDamage { throw: Some((10, 17)), ..Default::default() });
+        assert_eq!(card(&good, "knf").throw, Some((6, 9)));
+        let equal = ThrowFiles(table("1\t3\t8\tfire\t4\t4\t6\t6"));
+        let bounds = card(&equal, "flk").throw;
+        assert_eq!(bounds, Some((10, 10)));
+        let facts = d2r_ui::item_tooltip::ItemFacts { throw_damage: bounds, ..Default::default() };
+        let lines = facts.lines(&|key| (key == "strItemStatThrowDamageRange").then(|| "[%d / %d]".into()));
+        assert_eq!(lines.iter().map(|line| line.text.as_ref()).collect::<Vec<_>>(), ["[10 / 10]"]);
+        assert!(facts.lines(&|_| None).is_empty());
+    }
+
+    #[test]
+    fn potion_card_rejects_ambiguous_missiles_locally() {
+        let row = "1\t3\t8\tfire\t4\t9\t6\t8";
+        let table = |r: &str| Some(format!("{FLIGHT}0\n{r}{}\n", "\t".repeat(29)));
+        for data in [
+            None, Some("*ID\n0\n1\n".into()), table("2\t3\t8\tfire\t4\t9\t6\t8"),
+            Some(format!("{FLIGHT}0\n{row}\n")), table(&format!("{row}{}\n{row}", "\t".repeat(29))), table("1\t3\t8\tfire\t4\t9\t\t8"),
+            table("1\t3\t8\tfire\t9\t4\t6\t8"), table("1\t3\t8\tfire\t4\t9\t6\tbad"),
+            table("1\t3\t8\tfire\t4\t9\t6\t2147483647"), table("1\t3\t0\tfire\t4\t9\t6\t8"),
+            Some(format!("{FLIGHT}0\n1\t2\t8\tpois\t\t\t6\t6\t50{}\n", "\t".repeat(28))),
+        ] {
+            let files = ThrowFiles(data);
+            assert_eq!(card(&files, "flk"), WeaponDamage::default());
+            assert_eq!(card(&files, "knf").throw, Some((6, 9)));
+        }
+    }
+
+    struct PotionFiles {
+        weapons: Vec<u8>,
+        missiles: Vec<u8>,
+    }
+
+    impl CatalogFiles for PotionFiles {
+        fn read(&self, path: &str) -> Result<Vec<u8>, String> {
+            match path {
+                WEAPONS => Ok(self.weapons.clone()),
+                "data/global/excel/missiles.txt" => Ok(self.missiles.clone()),
+                STAT_COST => {
+                    let base = String::from_utf8(Files("1").read(path)?).unwrap();
+                    let header = base.split("perlevel\t").next().unwrap()
+                        .replacen("op stat3\n", "op stat3\top param\top base\n", 1);
+                    Ok(format!("{header}item_maxdamage_perlevel\t218\t\t4\tmaxdamage\tsecondary_maxdamage\titem_throw_maxdamage\t3\tlevel\n").into_bytes())
+                }
+                _ => Files("1").read(path),
+            }
+        }
+        fn contains(&self, _: &str) -> bool { false }
+    }
+
+    fn potion_files() -> PotionFiles {
+        let mut weapons = ThrowFiles(None).read(WEAPONS).unwrap();
+        weapons.extend_from_slice(b"Other\ttpot\toth\t\t\t0\t1\t\t\t\t\t2\n");
+        let pad = "\t".repeat(29);
+        let missiles = format!("{FLIGHT}0\t3\t8\tfire\t1\t2\t3\t4{pad}\n\
+            1\t3\t8\tfire\t4\t9\t6\t8{pad}\n2\t3\t8\tfire\t2\t7\t3\t8{pad}\n").into_bytes();
+        PotionFiles { weapons, missiles }
+    }
+
+    fn check_potions(files: &PotionFiles, flask: Option<(i64, i64)>, other: Option<(i64, i64)>) {
+        let tables = Tables::load(files).unwrap();
+        assert_eq!(tables.explosions.get("flk").copied(), flask);
+        assert_eq!(tables.explosions.get("oth").copied(), other);
+        let knife = card(files, "knf");
+        assert_eq!((knife.one_hand, knife.throw), (Some((2, 4)), Some((6, 9))));
+    }
+
+    fn insert_column(source: &[u8], key: &[u8], value: &[u8], first: bool) -> Vec<u8> {
+        let mut result = Vec::new();
+        for (i, row) in source.split(|&b| b == b'\n').filter(|r| !r.is_empty()).enumerate() {
+            let cell = if i == 0 { key } else { value };
+            let (left, right) = if first { (cell, row) } else { (row, cell) };
+            result.extend_from_slice(left);
+            result.push(b'\t');
+            result.extend_from_slice(right);
+            result.push(b'\n');
+        }
+        result
+    }
+
+    #[test]
+    fn potion_card_rejects_missile_header_aliases() {
+        for (key, value, first) in [
+            (&b"psrvdmgfunc"[..], &b"13"[..], true),
+            (b"emax", b"99", true),
+            (b" EMaX\xa0", b"99", false),
+            (b"\x85EMax", b"99", false),
+        ] {
+            let mut files = potion_files();
+            files.missiles = insert_column(&files.missiles, key, value, first);
+            check_potions(&files, None, None);
+        }
+    }
+
+    #[test]
+    fn potion_card_rejects_latin1_shadowed_maximum() {
+        let mut files = potion_files();
+        files.missiles = insert_column(&files.missiles, b"\xa0EMax", b"99", false);
+        let parsed = Tsv::parse(&files.missiles);
+        assert_eq!(parsed.get(&parsed.rows[1], "EMax"), "99");
+        check_potions(&files, None, None);
+    }
+
+    #[test]
+    fn potion_card_rejects_weapon_header_aliases() {
+        for (key, first) in [(&b"MissileType"[..], true), (b"missiletype\xa0", false)] {
+            let mut files = potion_files();
+            files.weapons = insert_column(&files.weapons, key, b"2", first);
+            check_potions(&files, None, None);
+        }
+    }
+
+    #[test]
+    fn potion_card_checks_individual_flight_fields() {
+        let good = Some((5, 15));
+        check_potions(&potion_files(), Some((10, 17)), good);
+        let mut cases = vec![("pSrvHitFunc", "2"), ("EType", "pois"), ("HitShift", "7"),
+            ("MinDamage", "0"), ("EMin", "0"), ("EMax", "5")];
+        // Exercise every required blank independently without changing row width.
+        cases.extend(FLIGHT.trim_end().split('\t').skip(8).map(|key| (key, "1")));
+        for (key, value) in cases {
+            let mut files = potion_files();
+            let text = std::str::from_utf8(&files.missiles).unwrap();
+            let mut rows: Vec<_> = text.lines().map(|line| line.split('\t').collect::<Vec<_>>()).collect();
+            let index = rows[0].iter().position(|&name| name == key).unwrap();
+            rows[2][index] = value;
+            assert!(rows.iter().all(|row| row.len() == rows[0].len()));
+            files.missiles = rows.iter().map(|row| row.join("\t")).collect::<Vec<_>>().join("\n").into_bytes();
+            check_potions(&files, None, good);
+        }
+    }
+
+    #[test]
+    fn potion_card_checks_identity_width_and_fixed_point_limits() {
+        let good = Some((5, 15));
+        let mut files = potion_files();
+        let text = std::str::from_utf8(&files.missiles).unwrap();
+        let mut rows: Vec<_> = text.lines().collect();
+        rows.swap(1, 2);
+        files.missiles = rows.join("\n").into_bytes();
+        check_potions(&files, None, good);
+
+        let mut files = potion_files();
+        let text = std::str::from_utf8(&files.missiles).unwrap();
+        files.missiles = text.lines().map(|line| line.rsplit_once('\t').unwrap().0).collect::<Vec<_>>().join("\n").into_bytes();
+        check_potions(&files, None, None);
+
+        for tail in ["", "\t1\t2"] {
+            let mut files = potion_files();
+            let padded = insert_column(&files.weapons, b"unused", b"1", false);
+            let text = std::str::from_utf8(&padded).unwrap();
+            files.weapons = text.replace("\t1\nKnife", &format!("{tail}\nKnife")).into_bytes();
+            check_potions(&files, None, good);
+        }
+        let mut files = potion_files();
+        files.weapons.extend_from_slice(b"Duplicate\ttpot\tFLK\t\t\t0\t1\t\t\t\t\t2\n");
+        check_potions(&files, None, good);
+
+        for (bounds, shown) in [
+            ("4\t9\t6\t8388598", Some((10, 8_388_607))),
+            ("4\t9\t6\t8388599", None),
+            ("1\t1\t6\t4294967295", None),
+        ] {
+            let mut files = potion_files();
+            let text = std::str::from_utf8(&files.missiles).unwrap();
+            files.missiles = text.replace("4\t9\t6\t8", bounds).into_bytes();
+            check_potions(&files, shown, good);
+        }
+    }
+
+    #[test]
+    fn potion_card_physical_level_projection_survives_ambiguous_missiles() {
+        let mut files = potion_files();
+        files.weapons = std::str::from_utf8(&files.weapons).unwrap()
+            .replacen("\t0\t1\t\t\t\t\t1", "\t2\t4\t\t\t6\t9\t1", 1).into_bytes();
+        files.missiles = insert_column(&files.missiles, b"emax", b"99", true);
+        let tables = Tables::load(&files).unwrap();
+        let catalog = ItemCatalog::load(&files, "enUS");
+        let entry = catalog.resolve(&ItemCode::new("flk").unwrap()).unwrap();
+        let hover = ItemHover {
+            base_code: Some("flk".into()), quality: Some(HoverQuality::Normal),
+            ethereal: Some(false), identified: Some(true), socket_properties: HoverField::Absent,
+            stats: HoverField::Value(HoverStatLists { base: stats(&[(218, 8)]), complete: true, ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(tables.for_item(entry, &hover).is_none());
+        let (damage, enhanced) = tables.project(hover.base_code.as_deref().unwrap(), &hover, Some(10)).unwrap();
+        assert_eq!((damage.one_hand, damage.throw, enhanced), (Some((2, 14)), Some((6, 19)), [false, true]));
+    }
+
+    #[test]
+    #[ignore = "requires installed game tables via D2R_GAME_FILES"]
+    fn potion_card_installed_missile_coverage() {
+        let files = d2r_assets::gamefiles::init_from_env().unwrap().expect("set D2R_GAME_FILES");
+        let weapons = Tsv::parse(&files.read(WEAPONS).unwrap());
+        let missiles = Tsv::parse(&files.read("data/global/excel/missiles.txt").unwrap());
+        let mut fire = HashMap::from([
+            ("opl", (44, (5, 15))), ("opm", (45, (16, 30))), ("ops", (46, (26, 64))),
+        ]);
+        let mut counts = [0; 3];
+        for row in weapons.rows.iter().filter(|r| weapons.get(r, "type") == "tpot") {
+            let code = weapons.get(row, "code");
+            let id = weapons.get(row, "missiletype").parse::<usize>().unwrap();
+            let cell = |key| missiles.get(&missiles.rows[id], key);
+            assert_eq!(cell("*ID").parse::<usize>(), Ok(id));
+            let shown = card(files, code).throw;
+            eprintln!("{code} missile {id} {}..{} + {}..{} {} length {} shown {shown:?}",
+                cell("MinDamage"), cell("MaxDamage"), cell("EMin"), cell("EMax"), cell("EType"), cell("ELen"));
+            match cell("EType") {
+                "fire" => {
+                    let value = |key| cell(key).parse::<i64>().unwrap();
+                    let expected = (value("MinDamage") + value("EMin"), value("MaxDamage") + value("EMax"));
+                    assert_eq!(fire.remove(code), Some((id, expected)), "{code}");
+                    assert_eq!(shown, Some(expected), "{code}");
+                    counts[0] += 1;
+                    counts[1] += usize::from(shown == Some(expected));
+                }
+                "pois" => {
+                    assert_eq!(cell("EMin"), cell("EMax"));
+                    assert_eq!(shown, None);
+                    counts[2] += 1;
+                }
+                other => panic!("unreviewed potion element {other}"),
+            }
+        }
+        assert!(fire.is_empty());
+        assert_eq!(counts, [3, 3, 3], "fire rows, matching ranges, deferred poison rows");
     }
 
     fn stats(list: &[(u16, i64)]) -> Vec<HoverStat> {

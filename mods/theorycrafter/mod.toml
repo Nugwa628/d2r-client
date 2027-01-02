@@ -1,0 +1,73 @@
+id = "theorycrafter"
+name = "Theorycrafter"
+version = "0.1.0"
+author = "5andr0"
+side = "both"
+builtin_plugin = "theorycrafter"
+wasm_module = "server.wasm"
+required = false
+description = "Item and hero editor, damage numbers and log, build snapshots, and tools for the Clanker mod, for private local games."
+load_order = 60
+enabled = false
+dependencies = ["clanker"]
+conflicts = []
+
+[[hotkeys]]
+id = "open"
+title = "Open the Editor"
+description = "Items, hero, monsters and damage"
+key = "Ctrl+Shift+E"
+
+[[hotkeys]]
+id = "edit-item"
+title = "Edit Hovered Item"
+description = "Right click with or without Ctrl, Shift and Alt, or a key"
+key = "Mouse2"
+on_item = true
+
+[[clanker.prompts]]
+id = "hero-check"
+title = "Check my hero"
+description = "Weak spots and the next useful steps"
+text = "Look at my hero and tell me what to improve first."
+instructions = """
+Read hero_status and hero_items first. Compare resistances with the caps of the present difficulty and speeds with their next \
+breakpoints. Name the two or three changes that help most, each with the numbers before and after. Change nothing unless the player \
+asks for it."""
+
+[[clanker.prompts]]
+id = "build-plan"
+title = "Plan a build"
+description = "You name a skill or an idea"
+text = "Plan a build for my hero around "
+send = false
+instructions = """
+Work out skill points, attributes and equipment for the build the player names. Look every item and skill up in the tables. Ask for the \
+budget and the goal when the player did not say them. Offer to store the present build with the builds tool before changing anything, and \
+make changes only after the player agrees."""
+
+[[clanker.prompts]]
+id = "upgrade"
+title = "Find an upgrade"
+description = "The best next item for one slot"
+text = "What is the best upgrade for my "
+send = false
+instructions = """
+Read hero_items, then search uniques, set items and runewords for the slot the player names. Use only what the hero can wear. Compare the \
+two best candidates with the item worn now."""
+
+[[clanker.prompts]]
+id = "damage"
+title = "Explain my damage"
+description = "From the last measured fight"
+text = "Explain the damage of my last fight and how to raise it."
+instructions = """
+Read damage_report and hero_status. Say which element and which monster took most of the damage, and estimate with time_to_kill how long \
+Baal takes in the present difficulty. Damage in the report is what the server applied, after resistances."""
+
+[[clanker.prompts]]
+id = "item"
+title = "Ask about an item"
+text = "What is this item good for, and how does it compare with what I wear? {item}"
+chat = false
+instructions = "The player chose this item in the editor. Compare it with the worn item of the same slot."

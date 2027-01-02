@@ -50,6 +50,41 @@ fn a_started_realm_game_ended_by_0xb4_publishes_its_reason_and_a_game_exit_does_
 }
 
 #[test]
+fn unrelated_notice_does_not_hide_a_disconnected_return() {
+    for destination in [ReturnTo::Lobby, ReturnTo::CharacterSelect] {
+        let mut f = Frontend::default();
+        f.screen = Screen::Lobby;
+        f.reply(Reply::Error("details unavailable".into()));
+        let Reply::Joined(mut game) = joined_fixture(GameTicket {
+            address: std::net::Ipv4Addr::LOCALHOST, port: 4000, game_hash: 1, game_token: 2,
+            game_name: "g".into(), character: Some(("Ab".into(), 1)),
+        }) else { unreachable!() };
+        game.destination = destination;
+        f.reply(Reply::Joined(game));
+        assert_eq!(f.join_wait, Some(JoinModal::Wait));
+        // No specific refusal came back from this attempt.
+        f.game_ended(GameGeneration::fixture(1), false);
+        f.reply(returned_fixture(destination));
+        f.finish_worker_batch().expect("matching return");
+        assert_eq!(f.notice.take().unwrap().prompt, "details unavailable");
+        assert_eq!(f.join_wait, Some(JoinModal::CannotConnect));
+    }
+}
+
+#[test]
+fn replacing_a_game_notice_invalidates_its_origin_even_for_identical_text() {
+    let mut f = Frontend::default();
+    f.screen = Screen::InGame;
+    let generation = GameGeneration::fixture(1);
+    assert!(f.return_fence.accept(GameKey { generation, destination: ReturnTo::Lobby }));
+    f.game_failure_notice("unavailable".into());
+    f.reply(Reply::Error("unavailable".into()));
+    f.game_ended(generation, false);
+    assert_eq!(f.notice.take().unwrap().prompt, "unavailable");
+    assert_eq!(f.join_wait, Some(JoinModal::CannotConnect));
+}
+
+#[test]
 fn a_refusal_notice_replaces_the_generic_cannot_connect_modal() {
     for refused in [false, true] {
         let mut f = Frontend::default();
@@ -63,7 +98,9 @@ fn a_refusal_notice_replaces_the_generic_cannot_connect_modal() {
         assert_eq!(f.screen, Screen::InGame);
         if refused {
             // the window set the refusal before the game's completion returned it to the lobby
-            f.notice = Some(Modal::message(shown(&refusals::system_error(code::GAME_FULL, true, "full"))));
+            f.game_failure_notice(shown(&refusals::system_error(code::GAME_FULL, true, "full")));
+            f.game_ended(GameGeneration::fixture(2), false);
+            assert_eq!(f.screen, Screen::InGame);
         }
         f.game_ended(GameGeneration::fixture(1), false);
         assert_eq!(f.screen, Screen::Lobby);

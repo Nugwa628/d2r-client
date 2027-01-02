@@ -4333,6 +4333,35 @@ mod cursor_place_tests {
     }
 
     #[test]
+    fn pending_cube_transfer_blocks_both_equipment_placement_forms() {
+        use crate::presentation::WeaponSet;
+        use crate::wire::commands::WireCommand;
+        use crate::wire::item_use::{CursorUses, RELEASE_MS};
+
+        let mut g = Game::new();
+        let set = Some(WeaponSet::One);
+        let frame = EquipmentFrame::capture(Some(ME), g.actions.cursor(), &g.items, set).unwrap();
+        let head = BodyLoc::Head as u8;
+        let click = frame.released(&frame, CAP, head, Some(HELM)).unwrap();
+        let direct = Action::PlaceCursorItem { item_id: CAP, to: Location::Equipment(head) };
+        let captured = Action::PlaceBodyCursor(click);
+        let mut uses = CursorUses::default();
+        uses.sent_command(&WireCommand::ItemToCube { item: CAP, cube: 900 }, 0);
+
+        // A delayed reply leaves the original slot and cursor valid. A stale-click
+        // check alone cannot prevent a second command for the same item.
+        assert_eq!(uses.observe(&g.items, RELEASE_MS - 1), None);
+        assert_eq!(click.admit(Some(ME), g.actions.cursor(), &g.items, set), Some(direct));
+        let blocked = |action: Action, now| action.requires_inventory_idle() && uses.waiting(now);
+        assert!(blocked(direct, RELEASE_MS - 1));
+        assert!(blocked(captured, RELEASE_MS - 1));
+        assert!(!blocked(Action::Resurrect, RELEASE_MS - 1));
+        assert!(!blocked(captured, RELEASE_MS));
+        assert!(!blocked(direct, RELEASE_MS));
+        assert!(g.actions.on_action(&direct, &g.items, None, RELEASE_MS, &ANY).unwrap().send.is_some());
+    }
+
+    #[test]
     fn queued_equipment_click_keeps_the_cursor_and_displayed_slot_until_dispatch() {
         use crate::presentation::WeaponSet;
 

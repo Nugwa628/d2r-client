@@ -739,6 +739,41 @@ pub(crate) fn convert_edition1_file(path: &Path, expected_name: &str, expected_c
     Ok(backup_path)
 }
 
+/// Replaces a save with its edited version. The file must still hold `original`, which stays beside it as
+/// `<name>.d2s.edited.<time>.bak`.
+pub(crate) fn write_edited(path: &Path, original: &[u8], edited: &[u8], name: &str, class: u8, edition: Option<u8>) -> Result<PathBuf, String> {
+    validate_upload(edited, name, class, edition)?;
+    install_edited(path, original, edited, name, || {})
+}
+
+/// [`write_edited`] for a checked save. `before_install` runs when everything is ready.
+fn install_edited(path: &Path, original: &[u8], edited: &[u8], name: &str, before_install: impl FnOnce()) -> Result<PathBuf, String> {
+    if !d2r_client_core::save_path::ordinary(path) {
+        return Err("Refused to edit the save: unsafe save path.".into());
+    }
+    check_write_back_ready(path)?;
+    let _guards = guard_save_path(path).map_err(|e| format!("Cannot verify save directory: {e}"))?;
+    let unchanged = || match existing(path) {
+        Ok(Some(now)) if now == original => Ok(()),
+        Ok(_) => Err(format!("{name}'s save file changed. Nothing was edited.")),
+        Err(e) => Err(format!("Cannot read save file: {e}")),
+    };
+    unchanged()?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let backup = sibling(path, &format!("edited.{stamp}.bak"));
+    let copied = std::fs::File::create_new(&backup).and_then(|mut f| f.write_all(original).and_then(|()| f.sync_all()));
+    copied.map_err(|e| format!("Failed to write backup {}: {e}", backup.display()))?;
+    if std::fs::read(&backup).ok().as_deref() != Some(original) {
+        return Err(format!("Backup verification failed for {}. Nothing was edited.", backup.display()));
+    }
+    let mut staged = Staged::new(sibling(path, "tmp"), edited).map_err(|e| format!("Failed to stage the edited save: {e}"))?;
+    before_install();
+    // Writing the copies took a while. Another program may have saved the character meanwhile.
+    unchanged()?;
+    staged.install(path).map_err(|e| format!("Failed to install the edited save (backup at {}): {e}", backup.display()))?;
+    Ok(backup)
+}
+
 /// Convert a v105 Lord of Destruction (edition 2) save image in memory to Reign of the Warlock (edition 3),
 /// appending the empty demon section, resealing size/checksum and verifying exact round-trip parse.
 #[cfg(test)]
@@ -896,6 +931,18 @@ enum NativeStart {
     Drain(usize),
 }
 
+/// The save with which a game surely ended. It is stricter than the write-back, which also keeps a classic checkpoint
+/// that only ended after the leave, and a classic game whose exit never came.
+#[derive(Debug)]
+struct FinalImage {
+    /// The advertised size, the same in every part.
+    size: u32,
+    /// The drop count before the first part. A block skipped since may have held a part or a newer save.
+    drops: usize,
+    /// The whole save, once it is written.
+    written: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Default)]
 struct SinkState {
     target: Target,
@@ -915,6 +962,8 @@ struct SinkState {
     awaiting_native_admission: bool,
     /// complete saves written
     written: u32,
+    /// The newest save that started after the leave, until something speaks against it.
+    final_image: Option<FinalImage>,
     /// Native character-only saves must start and finish in the drain. A shared
     /// final committed before the drain counts only after host termination and exit.
     after_leave: u32,
@@ -1015,6 +1064,15 @@ impl SinkState {
             Target::Classic => ReturnAssembler::new(),
             _ => ReturnAssembler::new_d2r(),
         };
+    }
+
+    /// Follows the save that may be the last one. Parts of a save from before the leave never belong to it.
+    fn follow_final(&mut self, part: &s2c::SavePart, prior_drops: usize) {
+        if part.first_part == 1 {
+            self.final_image = self.left.then(|| FinalImage { size: part.save_size, drops: prior_drops, written: None });
+        } else if part.first_part != 0 || self.final_image.as_ref().is_some_and(|f| f.written.is_some() || f.size != part.save_size) {
+            self.final_image = None;
+        }
     }
 
     fn push(&mut self, part: &s2c::SavePart, prior_drops: usize) -> Result<Option<Vec<u8>>, String> {
@@ -1177,7 +1235,7 @@ impl SaveSink {
         }
         match opcode {
             SYSTEM_ERROR => {
-                s.receipt = None;
+                (s.receipt, s.final_image) = (None, None);
                 if s.awaiting_native_admission
                     && let Ok(ServerMessage::SystemError(s2c::SystemError { error_code: BAD_FILE })) = ServerMessage::decode(frame)
                 {
@@ -1204,14 +1262,19 @@ impl SaveSink {
             Ok(_) => return,
             Err(e) => {
                 s.reset_parts();
+                s.final_image = None;
                 s.errors.push(format!("0xB3 did not decode: {e:?}"));
                 return;
             }
         };
+        s.follow_final(&part, prior_drops);
         match s.push(&part, prior_drops) {
             Ok(Some(save)) => match s.target.write(&self.path, &save) {
                 Ok(()) => {
                     s.written += 1;
+                    if let Some(image) = &mut s.final_image {
+                        image.written = Some(save.clone());
+                    }
                     if s.left {
                         if matches!(s.target, Target::Native(_)) && !matches!(s.native_start, NativeStart::Drain(_)) {
                             // Persist a valid crossing checkpoint, but do not credit it as a new final image.
@@ -1275,6 +1338,10 @@ impl SaveSink {
         if !matches!(exit, Some([GAME_EXIT])) || s.after_leave == 0 || !s.errors.is_empty() {
             s.receipt = None;
         }
+        let drops = s.delivered_drops;
+        if !matches!(exit, Some([GAME_EXIT])) || !s.errors.is_empty() || s.final_image.as_ref().is_some_and(|f| f.drops != drops) {
+            s.final_image = None;
+        }
         s.ended = true;
         drop(s);
         self.changed.notify_all();
@@ -1283,6 +1350,13 @@ impl SaveSink {
     pub fn report(&self) -> SinkReport {
         let s = self.lock();
         SinkReport { written: s.written, after_leave: s.after_leave, ended: s.ended, errors: s.errors.clone(), join_failed: s.join_failed.clone() }
+    }
+
+    /// The save with which the hero surely left the game: it started after the leave, arrived and was written whole, and
+    /// the server confirmed the exit. A save that this cannot tell about is not wrong, so the write-back does not ask.
+    pub(crate) fn final_image(&self) -> Option<Vec<u8>> {
+        let s = self.lock();
+        s.final_image.as_ref().filter(|_| s.ended)?.written.clone()
     }
 
     /// Waits until the game ended (0x06, the connection's end or the drain's deadline) or `timeout` passed.
@@ -1552,15 +1626,16 @@ pub fn take(address: Ipv4Addr, port: u16, character: &str) -> Option<OpenGame> {
     Some(game)
 }
 
-/// The worker ends the open game: no sink is active any more.
-pub fn retire(sink: &Arc<SaveSink>) {
+/// The worker ends the open game: no sink is active any more. True when the window never took the game.
+pub fn retire(sink: &Arc<SaveSink>) -> bool {
     // Match take's lock order. Release both before touching per-sink state.
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     if active.as_ref().is_some_and(|a| Arc::ptr_eq(a, sink)) {
         *active = None;
     }
-    if pending.as_ref().is_some_and(|g| Arc::ptr_eq(&g.sink, sink)) {
+    let untaken = pending.as_ref().is_some_and(|g| Arc::ptr_eq(&g.sink, sink));
+    if untaken {
         *pending = None;
     }
     drop((active, pending));
@@ -1575,6 +1650,7 @@ pub fn retire(sink: &Arc<SaveSink>) {
     } else if let Some(receipt) = &mut s.receipt {
         receipt.retired = true;
     }
+    untaken
 }
 
 /// The window has not taken the open game of `sink` (its game never started its join).
@@ -1742,8 +1818,28 @@ mod tests {
     mod same_slot;
     #[cfg(all(windows, feature = "world"))]
     mod supersede;
+    mod final_image;
     #[cfg(all(windows, feature = "world"))]
     mod power_loss;
+
+    #[test]
+    fn an_edited_save_never_replaces_a_newer_one() {
+        let d = dir("edited-save");
+        let hero = d.join("Hero.d2s");
+        std::fs::write(&hero, b"before").unwrap();
+        let newer = || std::fs::write(&hero, b"newer").unwrap();
+        let error = install_edited(&hero, b"before", b"edited", "Hero", newer).unwrap_err();
+        assert!(error.contains("Hero's save file changed"), "{error}");
+        assert_eq!(std::fs::read(&hero).unwrap(), b"newer");
+        assert!(install_edited(&hero, b"before", b"edited", "Hero", || panic!("it was different from the start")).is_err());
+        let gone = || std::fs::remove_file(&hero).unwrap();
+        assert!(install_edited(&hero, b"newer", b"edited", "Hero", gone).is_err());
+        assert!(!hero.exists(), "a deleted character does not come back");
+        std::fs::write(&hero, b"before").unwrap();
+        let backup = install_edited(&hero, b"before", b"edited", "Hero", || {}).unwrap();
+        assert_eq!((std::fs::read(&hero).unwrap(), std::fs::read(backup).unwrap()), (b"edited".to_vec(), b"before".to_vec()));
+        assert!(std::fs::read_dir(&d).unwrap().flatten().all(|e| !e.path().to_string_lossy().ends_with("tmp")));
+    }
 
     #[cfg(all(unix, d2r_world_host))]
     #[test]

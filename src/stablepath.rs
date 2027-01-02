@@ -381,6 +381,15 @@ fn kill_on_close_job() -> std::io::Result<*mut c_void> {
     }
 }
 
+/// Ends a child process together with this one, however this one ends.
+pub fn end_with_this_process(child: &std::process::Child) -> std::io::Result<()> {
+    static JOB: std::sync::OnceLock<Result<usize, i32>> = std::sync::OnceLock::new();
+    let job = JOB.get_or_init(|| kill_on_close_job().map(|job| job as usize).map_err(|e| e.raw_os_error().unwrap_or(0)));
+    let job = job.map_err(std::io::Error::from_raw_os_error)?;
+    // SAFETY: the job made above, which stays open, and the live child's process handle.
+    if unsafe { AssignProcessToJobObject(job as *mut c_void, child.as_raw_handle().cast()) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// Starts the client, waits for its end and returns its exit code. The two processes end together: the client
 /// is in a job that ends it when this process ends (a kill of this process included), and this process returns
 /// as soon as the client's process has ended, whatever ended it. `Err`: the client did not start.

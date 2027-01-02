@@ -17,11 +17,9 @@
 //! name, class, edition, hardcore, ladder}` (native data; answered by `created {id, name, class, bytes, save}`, the
 //! save as lower-case hex, or by an `error` with the code `create`), `shutdown`.
 //!
-//! The draft protocol for test debug commands uses the same stdin when `serve-control --debug-commands` is enabled.
-//! The server would answer `{"cmd":"debug","id":..,"op":..}` with
-//! `{"event":"debug","id":..,"ok":..}` or an `error`. [`Command::Raw`] sends any command object and
-//! [`Event::Other`] keeps the whole event with its `id`, so adding such commands requires no state machine changes.
-//! The product launch path never passes `--debug-commands`.
+//! [`Command::Raw`] sends any other command object and [`Event::Other`] keeps the whole event with its `id`, so adding
+//! commands requires no state machine changes. Commands for testing are not among them: they are messages of the
+//! DevTools mod in the game's own connection.
 
 use std::net::SocketAddrV4;
 
@@ -240,7 +238,7 @@ pub(in crate::realm_ui) enum Command {
     #[cfg_attr(not(test), allow(dead_code))]
     Status { id: String },
     Shutdown,
-    /// Any other command object, sent as it is (a later addition, such as the draft `debug` command).
+    /// Any other command object, sent as it is (a later addition).
     #[cfg_attr(not(test), allow(dead_code))]
     Raw(Value),
 }
@@ -333,12 +331,12 @@ mod tests {
         assert_eq!(parse(warmed), Ok(Event::Other { event: "warmed".into(), id: Some("g1".into()), fields: serde_json::from_str(warmed).unwrap() }));
         let moved = r#"{"event":"player","kind":"moved","id":"g1"}"#;
         assert_eq!(parse(moved), Ok(Event::Other { event: "player/moved".into(), id: Some("g1".into()), fields: serde_json::from_str(moved).unwrap() }));
-        // Keep the draft debug reply intact for the command that caused it.
-        let debug = parse(r#"{"event":"debug","id":"c1","ok":true,"unit":{"id":5,"x":25000}}"#).unwrap();
-        assert_eq!(debug.id(), Some("c1"));
-        let Event::Other { event, fields, .. } = &debug else { panic!("{debug:?}") };
-        assert_eq!((event.as_str(), &fields["ok"], &fields["unit"]["x"]), ("debug", &Value::Bool(true), &json!(25000)));
-        assert!(matches!(parse(r#"{"event":"debug","id":7}"#), Ok(Event::Other { id: None, .. })), "a strange id on an unknown event is no error");
+        // An unknown reply stays intact for the command that caused it.
+        let other = parse(r#"{"event":"saved","id":"c1","ok":true,"unit":{"id":5,"x":25000}}"#).unwrap();
+        assert_eq!(other.id(), Some("c1"));
+        let Event::Other { event, fields, .. } = &other else { panic!("{other:?}") };
+        assert_eq!((event.as_str(), &fields["ok"], &fields["unit"]["x"]), ("saved", &Value::Bool(true), &json!(25000)));
+        assert!(matches!(parse(r#"{"event":"saved","id":7}"#), Ok(Event::Other { id: None, .. })), "a strange id on an unknown event is no error");
         assert_eq!(parse(r#"  {"event":"listening","id":"g1","addr":"127.0.0.1:1","tls":false,"extra":{"a":[1]}}  "#),
             Ok(Event::Listening { id: Some("g1".into()), addr: "127.0.0.1:1".into() }));
         assert_eq!(parse(r#"{"event":"host-ended","reason":"stopped"}"#), Ok(Event::HostEnded { id: None, reason: "stopped".into() }), "no id is None");
@@ -390,10 +388,10 @@ mod tests {
         assert_eq!(Command::Status { id: "s1".into() }.line(), r#"{"cmd":"status","id":"s1"}"#);
         assert_eq!(Command::Shutdown.line(), r#"{"cmd":"shutdown"}"#);
         // any command object goes out as it is, still one line
-        let debug = Command::Raw(json!({"cmd":"debug","id":"c1","op":"spawn-item","code":"hp1","note":"a\nb"}));
-        let line = debug.line();
+        let other = Command::Raw(json!({"cmd":"save","id":"c1","note":"a\nb"}));
+        let line = other.line();
         assert!(!line.contains('\n'), "{line}");
-        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"cmd":"debug","id":"c1","op":"spawn-item","code":"hp1","note":"a\nb"}));
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), json!({"cmd":"save","id":"c1","note":"a\nb"}));
         for (class, edition) in [(4u8, 1u8), (6, 2), (7, 3)] {
             let create = Command::Raw(create_character_command("Hero", class, edition));
             let line = create.line();

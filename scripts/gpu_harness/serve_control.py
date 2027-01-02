@@ -1,4 +1,4 @@
-"""Reusable controller for `d2-server serve-control --d2r --debug-commands` and native fixture generation."""
+"""Reusable controller for `d2-server serve-control --d2r` and native fixture generation."""
 from __future__ import annotations
 
 import json
@@ -36,7 +36,7 @@ def generate_native_fixtures(test_exe: Path, out_dir: Path, *, timeout_s: float 
 
 
 class ServeControl:
-    """Line-delimited JSON supervisor for `d2-server serve-control --d2r --debug-commands`."""
+    """Line-delimited JSON supervisor for `d2-server serve-control --d2r`."""
 
     def __init__(
         self,
@@ -45,6 +45,7 @@ class ServeControl:
         out_dir: Path,
         *,
         shared_stash: bool = False,
+        mods_dir: Path | None = None,
         env: dict[str, str] | None = None,
     ) -> None:
         self.out_dir = out_dir
@@ -63,8 +64,9 @@ class ServeControl:
             str(data_dir.resolve()),
             "--data",
             "d2r",
-            "--debug-commands",
         ]
+        if mods_dir is not None:
+            argv.extend(["--mods-dir", str(mods_dir.resolve())])
         if shared_stash:
             argv.append("--shared-stash")
 
@@ -176,20 +178,6 @@ class ServeControl:
             timeout_s=timeout_s,
             label=f"player {name} joined",
         )
-
-    def debug(self, op: str, name: str, *, timeout_s: float = 30.0, **kwargs: Any) -> dict[str, Any]:
-        req_id = self._next_id(f"dbg-{op}")
-        cmd: dict[str, Any] = {"cmd": "debug", "id": req_id, "op": op, "name": name}
-        cmd.update(kwargs)
-        self.send(cmd)
-        ev = self.wait_event(
-            lambda e: e.get("id") == req_id and e.get("event") in ("debug", "error"),
-            timeout_s=timeout_s,
-            label=f"debug {op}",
-        )
-        if ev.get("event") == "error" or not ev.get("ok"):
-            raise RuntimeError(f"serve-control debug {op} failed: {ev}")
-        return ev
 
     def shutdown(self, timeout_s: float = 20.0) -> int:
         try:

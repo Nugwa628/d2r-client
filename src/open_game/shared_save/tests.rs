@@ -104,6 +104,7 @@ fn checkpoint_then_final_requires_exit_and_preserves_backup() {
         let report = sink.report();
         assert_eq!((report.written, report.after_leave, report.ended), (2, 1, true));
         assert_eq!(report.errors.is_empty(), exit);
+        assert_eq!(sink.final_image(), exit.then(|| last.character.clone()));
         assert_eq!(fs::read(&sink.path).unwrap(), last.character);
         assert_eq!(fs::read(sibling(&sink.path, "bak")).unwrap(), first.character);
         assert_eq!(fs::read(d.0.join("ModernSharedStashHardCoreV2.d2i")).unwrap(), last.stash);
@@ -139,6 +140,7 @@ fn shared_final_counts_once_in_either_host_order_or_after_local_leave() {
         let report = sink.report();
         assert_eq!((report.written, report.after_leave, report.ended), (2, 1, true));
         assert!(report.errors.is_empty() && report.join_failed.is_none());
+        assert_eq!(sink.final_image().as_ref(), Some(&last.character));
         assert_eq!(fs::read(&sink.path).unwrap(), last.character);
         assert_eq!(fs::read(sibling(&sink.path, "bak")).unwrap(), first.character);
         assert_eq!(fs::read(d.0.join("ModernSharedStashHardCoreV2.d2i")).unwrap(), last.stash);
@@ -169,7 +171,7 @@ fn early_pair_needs_final_host_end_and_clean_exit_on_the_same_stream() {
         match case {
             "replay" => assert!(sink.shared_snapshot(&pair).is_err()),
             "error" => sink.frame(&[SYSTEM_ERROR]),
-            "retired" => retire(sink),
+            "retired" => assert!(!retire(sink)),
             "expired" => drop(guards),
             _ => (),
         }

@@ -1096,6 +1096,10 @@ fn other_player_rates_from_items_states_and_weapon() {
     assert_eq!((chilled.attack_rate, chilled.other_anim_rate), (50, 50));
     let fast = ItemSpeed::of_parts(&[], &[(68, 100)], Some(0)).rates(None).unwrap();
     assert_eq!((fast.attack_rate, fast.other_anim_rate), (200, 100));
+    let speed = ItemSpeed::of_parts(&[(69, 5)], &[(69, -25)], Some(0));
+    let rates = speed.rates_with_bases(Some(110), Some(80)).unwrap();
+    assert_eq!((rates.attack_rate, rates.other_anim_rate), (110, 60));
+    assert_eq!(speed.rates_with_bases(None, None).unwrap().other_anim_rate, 80);
 }
 
 /// The drawn speed of another player follows its state stat lists as well as its items (Burst of

@@ -30,6 +30,49 @@ config overrides through `d2r_host.dispatch_hook`:
 | `HOOK_CONFIG` | `mod:physics.config` | Live-patch `gravity`, `impulse_scale`, `air_damping`, `ground_restitution`, `ground_friction`, `wall_restitution`, `max_corpse_drift_hd`, `hit_recoil_scale`, `prop_reaction_scale`, `wind_strength` |
 | `HOOK_CORPSE_LANDING` | `mod:physics.corpse_landing` | `unit_id: u64`, `world_x: f32`, `world_y: f32` (converge airborne corpse onto server landing tile) |
 
+## Hotkeys
+
+`[[hotkeys]]` in `mod.toml` lists commands with a default key. They appear in Options > Controls below the
+game's commands. The hook `mod:<mod id>.hotkey` gets `{"hotkey", "pressed"}` for each press and release. A
+command with `on_item = true` works on the item under the cursor and may use the right mouse button (`Mouse2`). A
+default key never takes a key away from the game or from a mod that was there first. See `docs/modding.md`.
+
+## `clanker`
+
+Connects Codex or Claude to the running game by chat or voice (`mods/clanker/`, implementation in
+`src/mods/clanker/`). Other mods give it MCP tools, prompts and buttons with a `[clanker]` section in
+`mod.toml`:
+
+- **Tools:** carried out by the hook `mod:<mod id>.clanker` with `{"tool", "arguments"}`; the mod adds `"result"` or `"error"`.
+- **Prompts:** buttons in the chat, beside the inventory or on the game screen, optional hotkeys in Options > Controls, or the hook `mod:clanker.ask`.
+- **Example:** `mods/sdk/examples/rust-clanker-tools`.
+- **Default hotkeys:** `Ctrl+Shift+A` opens the window, `Ctrl+Shift+T` held listens.
+
+The guide for players and mod authors is `docs/clanker.md`.
+
+## `devtools`
+
+Commands for testing in a game that the player hosts (`mods/devtools/`, implementation in `src/mods/devtools/`):
+
+- **Parts:** a native client plugin and the Wasm module `server.wasm`, which passes requests from the mod's
+  channel to the host function [`world_command`](api-wasm-abi.md#running-game-commands-world_command).
+- **Message:** a request number (u32, little endian) and a JSON object, the same way back.
+- **Use:** the chat line, tools for `clanker`, and the GPU harness.
+
+The guide is `docs/devtools.md`.
+
+## `theorycrafter`
+
+Edits items and the hero and shows damage numbers and a damage log in a private local game
+(`mods/theorycrafter/`, implementation in `src/mods/theorycrafter/`). It needs `clanker` and gives it tools:
+
+- **Parts:** a native client plugin and the Wasm module `server.wasm`, which reports applied damage from the
+  hooks `server.combat.hit` and `server.unit.killed` in the log of the local game server.
+- **Scope:** private local games only. Joined games and realms are never changed.
+- **Default hotkeys:** `Ctrl+Shift+E` opens the editor, a right click on an item opens that item.
+
+The user guide is `docs/theorycrafter.md`.
+
 ## `maphack`
 
 Reveals the full automap, marks monsters by rarity tier, and draws walkable A* paths to
@@ -131,5 +174,5 @@ export function d2r_mod_on_packet(dir: i32, opcode: u32, _peerId: u32, binPtr: i
 ```bash
 asc mods/sdk/examples/ts-combat-toolkit/assemblyscript_mod.ts \
     -o mods/sdk/examples/ts-combat-toolkit/mod.wasm \
-    --optimize --runtime minimal --exportRuntime
+    --optimize --runtime minimal --exportRuntime --use abort=
 ```

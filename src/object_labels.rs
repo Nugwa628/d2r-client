@@ -171,6 +171,13 @@ impl ObjectLabelCatalog {
         }
     }
 
+    pub(crate) fn container_title(&self, row: &ObjectRow, locked_chest: bool) -> Option<ObjectLabelMeta> {
+        if locked_chest && let Some(Some(text)) = self.objects.get("lockedchest") {
+            return Some(ObjectLabelMeta { text: Arc::clone(text), name_offset: row.name_offset });
+        }
+        self.resolve(row)
+    }
+
     pub(crate) fn resolve(&self, row: &ObjectRow) -> Option<ObjectLabelMeta> {
         let text = if row.record == SEWER_CHEST_RECORD && row.name == SEWER_CHEST_KEY {
             self.sewer_chest.as_ref()?

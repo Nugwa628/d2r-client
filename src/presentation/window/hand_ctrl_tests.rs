@@ -108,6 +108,233 @@ fn cube_clicks(app: &mut App, actions: &Actions) {
 }
 
 #[test]
+#[ignore = "requires installed English UI, inventory and vendor confirmation layouts"]
+fn empty_ctrl_press_cannot_reuse_a_blocked_vendor_release() {
+    use crate::merchant_trade::TradeNotice;
+    use ElementState::{Pressed, Released};
+
+    d2r_assets::gamefiles::require();
+    let (_publisher, presenter, actions) = crate::presentation::channel();
+    let mut app = App::new(presenter.shared, presenter.actions, Config { size: SIZE, ..Config::default() });
+    app.create_ui(Arc::new(RwLock::new(Store::memory())), None).unwrap();
+    let actor = crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(31), spawn: 2 };
+    let shop = |notice| Snapshot {
+        inventory: Some(Arc::new(InventoryView { size: [10, 4], items: vec![item(BAG.id, FROM, [1, 1])] })),
+        bag_move_births: Some(Arc::from([BAG])),
+        expansion: Some(true),
+        vendor: Some(Arc::new(VendorView {
+            npc: 31, opened: 9, notice,
+            trade_offer: Some(VendorTradeOffer { actor, items: vec![(BAG.id, BAG.spawn)], cursor: None }),
+            ..VendorView::empty(VendorMode::Trade)
+        })),
+        ..Default::default()
+    };
+    let ui = app.ui.as_mut().unwrap();
+    ui.accept_snapshot(shop(None));
+    ui.keys = GameKeys::defaults();
+    ui.moves = move_input::MoveInput::new(false);
+    ui.ctrl = true;
+    let sales = |app: &mut App| draw(app, &actions).into_iter()
+        .filter(|action| matches!(action, Action::VendorSell { .. })).collect::<Vec<_>>();
+    assert!(sales(&mut app).is_empty());
+    assert!(sales(&mut app).is_empty());
+    let ui = app.ui.as_ref().unwrap();
+    let a = CtrlClick { route: Sell, id: BAG.id }.target(ui, SIZE, SIZE).unwrap().cursor;
+    let layout = ui.layout.as_ref().unwrap();
+    let empty = layout.transform(SIZE.map(|n| n as f32)).rect(layout.grid.footprint(7, 1, [1, 1])).center();
+    assert_ne!(a, empty);
+    let edge = |app: &mut App, at: [f32; 2], state| {
+        app.ui.as_mut().unwrap().cursor_moved(at.map(f64::from));
+        left(app, state);
+        sales(app)
+    };
+    let sale = Action::VendorSell { actor, opened: 9, item_id: BAG.id, spawn: BAG.spawn, from: FROM };
+    assert!(edge(&mut app, a, Pressed).is_empty());
+    assert_eq!(edge(&mut app, a, Released), [sale]);
+
+    // The second press starts on an empty bag cell. Vary only the intervening idle draw.
+    for idle in [true, false] {
+        assert!(edge(&mut app, a, Pressed).is_empty());
+        let ui = app.ui.as_mut().unwrap();
+        assert_eq!(ui.vendor.hover(ui.snapshot.vendor.as_deref()).bag, Some(BAG.id));
+        ui.accept_snapshot(shop(Some(TradeNotice::Waiting { item: Some(30) })));
+        assert!(ui.vendor.notice_modal(ui.snapshot.vendor.as_deref()));
+        assert!(edge(&mut app, a, Released).is_empty());
+        let ui = app.ui.as_mut().unwrap();
+        assert!(!ui.down && !ui.released && ui.mouse_presses.is_empty());
+        ui.accept_snapshot(shop(None));
+        assert!(!ui.vendor.notice_modal(ui.snapshot.vendor.as_deref()));
+        if idle {
+            assert!(sales(&mut app).is_empty());
+        }
+        assert!(edge(&mut app, empty, Pressed).is_empty());
+        let ui = app.ui.as_ref().unwrap();
+        assert!(ui.ctrl && ui.down && ui.mouse_presses.is_empty());
+        assert_eq!(ui.vendor.hover(ui.snapshot.vendor.as_deref()).bag, None);
+        let got = edge(&mut app, a, Released);
+        assert!(got.is_empty(), "empty press sold the previous item, idle={idle}: {got:?}");
+        assert!(sales(&mut app).is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires installed English UI and item panel layouts"]
+fn vendor_ctrl_sale_rejects_reused_item_id_before_release() {
+    d2r_assets::gamefiles::require();
+    let (_publisher, presenter, actions) = crate::presentation::channel();
+    let mut app = App::new(presenter.shared, presenter.actions, Config { size: SIZE, ..Config::default() });
+    app.create_ui(Arc::new(RwLock::new(Store::memory())), None).unwrap();
+    let actor = crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(31), spawn: 2 };
+    let other = BagBirth { player: 1, id: 18, spawn: 4, cell: [3, 1] };
+    let second = Location::Bag { column: 3, row: 1 };
+    let ui = app.ui.as_mut().unwrap();
+    let snapshot = |birth: BagBirth| Snapshot {
+        inventory: Some(Arc::new(InventoryView {
+            size: [10, 4], items: vec![item(BAG.id, FROM, [1, 1]), item(other.id, second, [1, 1])],
+        })),
+        bag_move_births: Some(Arc::from([birth, other])),
+        expansion: Some(true),
+        vendor: Some(Arc::new(VendorView {
+            npc: 31, opened: 9, trade_offer: Some(VendorTradeOffer {
+                actor, items: vec![(birth.id, birth.spawn), (other.id, other.spawn)], cursor: None,
+            }),
+            ..VendorView::empty(VendorMode::Trade)
+        })),
+        ..Default::default()
+    };
+    ui.accept_snapshot(snapshot(BAG));
+    ui.keys = GameKeys::defaults();
+    ui.moves = move_input::MoveInput::new(false);
+    ui.ctrl = true;
+    // Allow the opening input guard and initial trade facts to settle.
+    let sales = |app: &mut App| draw(app, &actions).into_iter()
+        .filter(|action| matches!(action, Action::VendorSell { .. })).collect::<Vec<_>>();
+    assert!(sales(&mut app).is_empty());
+    assert!(sales(&mut app).is_empty());
+    let ui = app.ui.as_ref().unwrap();
+    let center = |id| CtrlClick { route: Sell, id }.target(ui, SIZE, SIZE).unwrap().cursor;
+    let (a, b) = (center(BAG.id), center(other.id));
+    assert_ne!(a, b);
+    let edge = |app: &mut App, at: [f32; 2], down| {
+        let ui = app.ui.as_mut().unwrap();
+        ui.cursor_moved(at.map(f64::from));
+        ui.left_button(down);
+    };
+    let sale = |birth: BagBirth, from| Action::VendorSell {
+        actor, opened: 9, item_id: birth.id, spawn: birth.spawn, from,
+    };
+
+    // Republishing an unchanged birth must preserve the gesture.
+    edge(&mut app, a, true);
+    assert!(sales(&mut app).is_empty());
+    app.ui.as_mut().unwrap().accept_snapshot(snapshot(BAG));
+    assert!(sales(&mut app).is_empty());
+    edge(&mut app, a, false);
+    assert_eq!(sales(&mut app), [sale(BAG, FROM)]);
+    assert!(sales(&mut app).is_empty());
+
+    // Same actor, opening, item ID and cell. Only the item's generation changes.
+    let replacement = BagBirth { spawn: BAG.spawn + 1, ..BAG };
+    edge(&mut app, a, true);
+    assert!(sales(&mut app).is_empty());
+    app.ui.as_mut().unwrap().accept_snapshot(snapshot(replacement));
+    assert!(sales(&mut app).is_empty());
+    edge(&mut app, a, false);
+    let crossed = sales(&mut app);
+    assert!(sales(&mut app).is_empty());
+
+    // A fresh gesture may still sell the replacement exactly once.
+    edge(&mut app, a, true);
+    assert!(sales(&mut app).is_empty());
+    edge(&mut app, a, false);
+    assert_eq!(sales(&mut app), [sale(replacement, FROM)]);
+    assert!(sales(&mut app).is_empty());
+    assert!(crossed.is_empty(), "old press emitted a sale after ID reuse: {crossed:?}");
+}
+
+#[test]
+#[ignore = "requires installed English UI and item panel layouts"]
+fn vendor_ctrl_sale_waits_for_the_held_presses_own_release() {
+    d2r_assets::gamefiles::require();
+    let (_publisher, presenter, actions) = crate::presentation::channel();
+    let mut app = App::new(presenter.shared, presenter.actions, Config { size: SIZE, ..Config::default() });
+    app.create_ui(Arc::new(RwLock::new(Store::memory())), None).unwrap();
+    let actor = crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(31), spawn: 2 };
+    let other = BagBirth { player: 1, id: 18, spawn: 4, cell: [3, 1] };
+    let second = Location::Bag { column: 3, row: 1 };
+    let ui = app.ui.as_mut().unwrap();
+    ui.accept_snapshot(Snapshot {
+        inventory: Some(Arc::new(InventoryView {
+            size: [10, 4], items: vec![item(BAG.id, FROM, [1, 1]), item(other.id, second, [1, 1])],
+        })),
+        bag_move_births: Some(Arc::from([BAG, other])),
+        expansion: Some(true),
+        vendor: Some(Arc::new(VendorView {
+            npc: 31, opened: 9, trade_offer: Some(VendorTradeOffer {
+                actor, items: vec![(BAG.id, BAG.spawn), (other.id, other.spawn)], cursor: None,
+            }),
+            ..VendorView::empty(VendorMode::Trade)
+        })),
+        ..Default::default()
+    });
+    ui.keys = GameKeys::defaults();
+    ui.moves = move_input::MoveInput::new(false);
+    ui.ctrl = true;
+    // Allow the opening input guard and initial trade facts to settle.
+    let sales = |app: &mut App| draw(app, &actions).into_iter()
+        .filter(|action| matches!(action, Action::VendorSell { .. })).collect::<Vec<_>>();
+    assert!(sales(&mut app).is_empty());
+    assert!(sales(&mut app).is_empty());
+    let ui = app.ui.as_ref().unwrap();
+    let center = |id| CtrlClick { route: Sell, id }.target(ui, SIZE, SIZE).unwrap().cursor;
+    let (a, b) = (center(BAG.id), center(other.id));
+    assert_ne!(a, b);
+    let edge = |app: &mut App, at: [f32; 2], down| {
+        let ui = app.ui.as_mut().unwrap();
+        ui.cursor_moved(at.map(f64::from));
+        ui.left_button(down);
+    };
+    let sale = |birth: BagBirth, from| Action::VendorSell {
+        actor, opened: 9, item_id: birth.id, spawn: birth.spawn, from,
+    };
+
+    // An undrawn completed tap still owns its up even with a newer button held.
+    edge(&mut app, a, true);
+    edge(&mut app, a, false);
+    edge(&mut app, b, true);
+    assert_eq!(sales(&mut app), [sale(BAG, FROM)]);
+    assert!(sales(&mut app).is_empty());
+    edge(&mut app, b, false);
+    assert_eq!(sales(&mut app), [sale(other, second)]);
+    assert!(sales(&mut app).is_empty());
+
+    // A real release over another item cannot retarget the original press.
+    edge(&mut app, a, true);
+    assert!(sales(&mut app).is_empty());
+    edge(&mut app, b, false);
+    assert!(sales(&mut app).is_empty());
+
+    let outcomes = [false, true].map(|release_on_b| {
+        edge(&mut app, a, true);
+        assert!(sales(&mut app).is_empty());
+        edge(&mut app, a, false);
+        edge(&mut app, b, true);
+        let ui = app.ui.as_ref().unwrap();
+        assert!(ui.ctrl && ui.down && ui.released && ui.mouse_presses.len() == 1);
+        assert_eq!(ui.mouse_presses[0].left_serial, Some(ui.sorc.left_edge));
+        let held = sales(&mut app);
+        edge(&mut app, if release_on_b { b } else { [1., 1.] }, false);
+        let released = sales(&mut app);
+        (held, released, sales(&mut app))
+    });
+    let none = Vec::<Action>::new;
+    assert_eq!(outcomes, [
+        (none(), none(), none()),
+        (none(), vec![sale(other, second)], none()),
+    ], "sales by frame (held, released, idle) for outside and matching releases");
+}
+
+#[test]
 #[ignore = "requires installed English UI and item panel layouts"]
 fn hand_ctrl_click_routes_installed_item_panels() {
     d2r_assets::gamefiles::require();

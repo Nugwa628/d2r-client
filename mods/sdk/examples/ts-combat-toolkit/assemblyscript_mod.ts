@@ -1,7 +1,7 @@
 /**
  * Native AssemblyScript example mod compiling directly to Core `wasm32` using binary ABI v1:
  *
- *   asc assemblyscript_mod.ts -o mod.wasm --optimize --runtime minimal --exportRuntime
+ *   asc assemblyscript_mod.ts -o mod.wasm --optimize --runtime minimal --exportRuntime --use abort=
  */
 
 import {

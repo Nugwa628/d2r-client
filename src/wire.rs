@@ -284,6 +284,13 @@ impl Wire {
         )
     }
 
+    fn on_player_left(&mut self, player: u32, local: Option<u32>) {
+        self.units.clear_party_player(player);
+        if local != Some(player) {
+            self.retire_peer_facts(player);
+        }
+    }
+
     fn retire_peer_facts(&mut self, player: u32) {
         let removed = self.units.on_removed(0, player);
         if self.states.on_removed(0, player) || removed {
@@ -351,10 +358,7 @@ impl Wire {
                 Vec::new()
             }
             WorldEvent::Roster(RosterPacket::Left { player }) => {
-                self.units.clear_party_player(*player);
-                if facts.world.player_id != Some(*player) {
-                    self.retire_peer_facts(*player);
-                }
+                self.on_player_left(*player, facts.world.player_id);
                 Vec::new()
             }
             WorldEvent::UnloadComplete => {
@@ -603,6 +607,7 @@ impl Wire {
                     effects.push(Effect::ClearHirelingSpeeds);
                 }
             }
+            ServerMessage::PlayerLeft(m) => self.on_player_left(m.unit_id, facts.world.player_id),
             ServerMessage::UnloadComplete(_) => {
                 self.retire_visible_player_facts(facts.world.player_id);
                 let (status_changed, speeds_cleared) = self.reset_monster_status(true);

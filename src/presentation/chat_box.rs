@@ -376,6 +376,14 @@ impl ChatBox {
                 self.history.remove(0);
             }
         }
+        use crate::mods::clanker::{ai, chat::chat};
+        if chat().enabled() && let Some(question) = line.trim_start().strip_prefix('?') {
+            // A line for Clanker is never sent to the game.
+            if !question.trim().is_empty() {
+                ai::clanker().ask(ai::Ask::Text(question.trim().to_string()));
+            }
+            return ChatOutcome::Taken;
+        }
         if chat_commands_on()
             && let Some(cmd) = parse_client_command(&line)
         {

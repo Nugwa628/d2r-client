@@ -120,19 +120,22 @@ export interface D2RHostImports {
   set_packet_output(ptr: number, len: number): number;
   send_packet(targetKind: number, targetId: number, opcode: number, binPtr: number, binLen: number): number;
   query_monsters_and_corpses(outPtr: number, outCap: number): number;
+  world_command(playerId: number, requestId: number, payloadPtr: number, payloadLen: number): number;
   set_corpse_airborne(unitId: number, airborne: number): number;
   land_corpse(unitId: number, targetX: number, targetY: number): bigint;
 }
 
 /** Required and optional guest exports recognized by `d2-mod`. */
 export interface D2RModGuestExports {
-  memory: WebAssembly.Memory;
+  /** A `WebAssembly.Memory`, described by its shape so that the SDK needs no DOM typings. */
+  memory: { readonly buffer: ArrayBuffer };
   d2r_mod_alloc(len: number): number;
   d2r_mod_dealloc?(ptr: number, len: number): void;
   d2r_mod_init(): void;
   d2r_mod_shutdown?(): void;
   d2r_mod_invoke?(callbackId: number, payloadPtr: number, payloadLen: number): bigint;
   d2r_mod_on_net_message?(senderId: number, channelId: number, payloadPtr: number, payloadLen: number): number;
+  d2r_mod_on_world_reply?(playerId: number, requestId: number, payloadPtr: number, payloadLen: number): number;
   d2r_mod_on_packet?(dir: number, opcode: number, peerId: number, binPtr: number, binLen: number): number;
 }
 
@@ -153,6 +156,8 @@ export interface D2RHostBridge {
   setPacketOutput(bin: Uint8Array): number;
   sendPacket(targetKind: ModNetTargetKind, targetId: number, opcode: number, bin: Uint8Array): number;
   queryMonstersAndCorpsesBin(): Uint8Array | null;
+  /** Absent in hosts that cannot run game commands. */
+  worldCommand?(playerId: number, requestId: number, command: Uint8Array): number;
   setCorpseAirborne(unitId: number, airborne: boolean): number;
   landCorpse(unitId: number, targetX: number, targetY: number): TileCoord | null;
 }

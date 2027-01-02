@@ -1024,6 +1024,16 @@ fn publish_pair(
     finish_first_save(dir, first)
 }
 
+/// The text on the clipboard, for an explicit paste.
+pub fn clipboard_text() -> Result<String, String> {
+    clipboard::read()
+}
+
+/// Puts text on the clipboard, for an explicit copy.
+pub fn set_clipboard_text(text: &str) -> Result<(), String> {
+    clipboard::write(text)
+}
+
 /// Called only by the explicit Paste action.
 pub fn paste_profile() -> Result<Profile, String> {
     Profile::parse(clipboard::read()?.as_bytes())

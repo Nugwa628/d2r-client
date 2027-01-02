@@ -32,6 +32,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use d2r_client_core::diag;
+use crate::mods::theorycrafter;
 use super::control::{self, Command, Event, GameSpec, ParseError};
 
 /// Ephemeral TLS 1.3 realm-proof credentials passed to `d2-server serve-control`.
@@ -461,6 +462,8 @@ pub(in crate::realm_ui) struct Warm<L: Launch> {
     /// ids of [`Warm::command`] commands and the events they caused (the last 64), for a later command lane
     commands: VecDeque<String>,
     replies: VecDeque<Event>,
+    /// The mods of this client that have a part in the server and are on.
+    mods: Vec<&'static str>,
 }
 
 impl<L: Launch> Warm<L> {
@@ -482,6 +485,7 @@ impl<L: Launch> Warm<L> {
             timing: Timing::default(),
             commands: VecDeque::new(),
             replies: VecDeque::new(),
+            mods: Vec::new(),
         }
     }
 
@@ -542,8 +546,19 @@ impl<L: Launch> Warm<L> {
         run.process.send(&line)
     }
 
-    /// Sends any other command object (a later addition such as the server root's draft `debug` command; the
-    /// product never starts the server with `--debug-commands`). Without a string `id` it gets a fresh one (`c<n>`);
+    /// Tells which mods the server has to run. It reads them only at its start, so a server with others is replaced.
+    pub fn use_mods(&mut self, mods: Vec<&'static str>, wait: Duration) {
+        if self.mods == mods {
+            return;
+        }
+        self.mods = mods;
+        if self.run.is_some() {
+            self.shutdown(wait);
+            self.start();
+        }
+    }
+
+    /// Sends any other command object, for commands the server gets later. Without a string `id` it gets a fresh one (`c<n>`);
     /// returns the id. The events with that id are kept for [`Warm::replies`]; the state machine ignores them.
     pub fn command(&mut self, mut command: serde_json::Value) -> io::Result<String> {
         let Some(object) = command.as_object_mut().filter(|o| o.get("cmd").is_some_and(serde_json::Value::is_string)) else {
@@ -1148,6 +1163,10 @@ impl Launch for Spawner {
         if let Some(err) = child.stderr.take() {
             let _log = std::thread::Builder::new().name("d2-server log".into()).spawn(move || {
                 for line in io::BufReader::new(err).lines().map_while(Result::ok) {
+                    if let Some(message) = theorycrafter::damage::from_log(&line) {
+                        theorycrafter::hub::hub().damage(message, Instant::now());
+                        continue;
+                    }
                     eprintln!("d2-server (log): {line}");
                     let _ = tx.send(Output::Log(line));
                 }

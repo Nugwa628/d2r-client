@@ -82,7 +82,8 @@
 //!   - A walk supplies [`ActorInput::destination`] for `world_feed::host_commands`.
 //!   - `0xAC` has no heading, and the mode byte of `0x6A` is zero for targeted modes. Without
 //!     a direction, target or destination, the initial heading remains unknown here.
-//!   - Only local player targets can be resolved through [`ActorSync::set_player`].
+//!   - [`ActorSync::set_player`] resolves the local player. Targeted actions and unit casts can also
+//!     sample a live remote player at receipt. Later assignments never change a sampled direction.
 //! - **Mode restart.** Hireling actions restart on entry, even after an interruption between syncs.
 //!   Ordinary repeats keep the clock across retargets and casts. Each sequence starts afresh.
 //!   Other monsters restart on a change of mode or a new cast.
@@ -420,7 +421,8 @@ impl ActorSync {
 
     /// Called after the registry applies the packet, so both the source position carried by a mode packet
     /// and the last confirmed target position are sampled before later events can move either unit.
-    pub(crate) fn observe_monster(&mut self, packet: &MonsterPacket, registry: &MonsterRegistry) {
+    pub(crate) fn observe_monster(&mut self, packet: &MonsterPacket, registry: &MonsterRegistry,
+        remote: impl FnOnce(u32) -> Option<Position>) {
         if !packet.is_monster() || matches!(packet, MonsterPacket::UnitLife { .. }) {
             return;
         }
@@ -435,7 +437,11 @@ impl ActorSync {
             }
         }
         if packet.aim().is_some() && let Some(unit) = registry.get(id) {
-            let heading = self.direction_to_target(unit, registry);
+            let remote = |id| match packet {
+                MonsterPacket::TargetAction { .. } | MonsterPacket::TargetActionAt { .. } => remote(id),
+                _ => None,
+            };
+            let heading = self.event_direction(unit, registry, remote);
             self.observed_aim.insert(id, (unit.spawn, heading));
         } else {
             self.observed_aim.remove(&id);
@@ -443,7 +449,8 @@ impl ActorSync {
     }
 
     /// Sample aim direction for a monster skill cast (`0x4C` / `0x4D`).
-    pub(crate) fn observe_cast_aim(&mut self, packet: &d2_gs::skill_casts::CastPacket, registry: &MonsterRegistry) {
+    pub(crate) fn observe_cast_aim(&mut self, packet: &d2_gs::skill_casts::CastPacket, registry: &MonsterRegistry,
+        remote: impl FnOnce(u32) -> Option<Position>) {
         use d2_gs::skill_casts::CastPacket;
         let (id, queued, skill) = match *packet {
             CastPacket::OnUnit { unit_type: UNIT_MONSTER, unit_id, queued, skill, .. } => (ServerUnitId(unit_id), queued, u32::from(skill)),
@@ -451,9 +458,25 @@ impl ActorSync {
             _ => return,
         };
         if let Some(unit) = registry.get(id) && unit.aim.is_some() && !unit.ignores_hireling_cast(queued, skill) {
-            let heading = self.direction_to_target(unit, registry);
+            // A zero-point cast retains the old registry aim. Only a fresh unit target
+            // can identify the current occupant of a reused player ID.
+            let remote = |id| match packet {
+                CastPacket::OnUnit { target_type: UNIT_PLAYER, target_id, .. }
+                    if *target_id == id && unit.alive() => remote(id),
+                _ => None,
+            };
+            let heading = self.event_direction(unit, registry, remote);
             self.observed_aim.insert(id, (unit.spawn, heading));
         }
+    }
+
+    fn event_direction(&self, unit: &MonsterUnit, registry: &MonsterRegistry,
+        remote: impl FnOnce(u32) -> Option<Position>) -> Option<u8> {
+        let target = self.target_point(unit, registry).or_else(|| match unit.aim? {
+            Aim::Unit(t) if t.unit_type == UNIT_PLAYER => remote(t.id.0),
+            _ => None,
+        })?;
+        path_direction(unit.position, target)
     }
 
     fn aim_direction(&self, u: &MonsterUnit, registry: &MonsterRegistry) -> Option<u8> {

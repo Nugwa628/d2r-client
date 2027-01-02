@@ -3,8 +3,6 @@
 
 use std::collections::BTreeSet;
 
-use d2r_ui::options::Options;
-
 use crate::mods::ModKeybindSet;
 use crate::ui::mod_keys::{self, ModKeys};
 
@@ -67,27 +65,26 @@ pub(super) fn sync_keybinds(
     registered: &mut BTreeSet<String>,
     sets: Vec<ModKeybindSet>,
     reset_ids: &BTreeSet<String>,
-    options: &mut Options,
     keys: &mut ModKeys,
 ) -> Vec<String> {
     for id in reset_ids {
-        mod_keys::unregister_mod_keybinds(options, keys, id);
+        mod_keys::unregister_mod_keybinds(keys, id);
         registered.remove(id);
     }
     let mut warnings = Vec::new();
     for set in &sets {
         let is_registered = registered.contains(&set.mod_id);
         if set.enabled && !is_registered {
-            warnings.extend(mod_keys::register_mod_keybinds(options, &set.mod_id, &set.decls).warnings);
+            warnings.extend(mod_keys::register_mod_keybinds(keys, &set.mod_id, &set.decls).warnings);
             registered.insert(set.mod_id.clone());
         } else if !set.enabled && is_registered {
-            mod_keys::unregister_mod_keybinds(options, keys, &set.mod_id);
+            mod_keys::unregister_mod_keybinds(keys, &set.mod_id);
             registered.remove(&set.mod_id);
         }
     }
     let gone: Vec<String> = registered.iter().filter(|id| !sets.iter().any(|set| &set.mod_id == *id)).cloned().collect();
     for id in gone {
-        mod_keys::unregister_mod_keybinds(options, keys, &id);
+        mod_keys::unregister_mod_keybinds(keys, &id);
         registered.remove(&id);
     }
     warnings
@@ -106,8 +103,8 @@ mod tests {
         ModKeybindSet { mod_id: mod_id.to_owned(), decls: vec![decl("open")], enabled }
     }
 
-    fn rows(options: &Options) -> usize {
-        options.mod_bindings().specs().len()
+    fn rows(keys: &ModKeys) -> usize {
+        keys.bindings().specs().len()
     }
 
     #[test]
@@ -159,25 +156,25 @@ mod tests {
 
     #[test]
     fn disabling_the_last_enabled_mod_unregisters_its_controls_rows() {
-        let (mut options, mut keys, mut registered) = (Options::in_memory(), ModKeys::default(), BTreeSet::new());
+        let (mut keys, mut registered) = (ModKeys::default(), BTreeSet::new());
         let empty = BTreeSet::new();
-        assert!(sync_keybinds(&mut registered, vec![set("alpha", true)], &empty, &mut options, &mut keys).is_empty());
-        assert_eq!((registered.len(), rows(&options)), (1, 1));
+        assert!(sync_keybinds(&mut registered, vec![set("alpha", true)], &empty, &mut keys).is_empty());
+        assert_eq!((registered.len(), rows(&keys)), (1, 1));
 
-        sync_keybinds(&mut registered, vec![set("alpha", false)], &empty, &mut options, &mut keys);
-        assert_eq!((registered.len(), rows(&options)), (0, 0), "1 -> 0 enabled drops the row");
-        sync_keybinds(&mut registered, vec![set("alpha", true)], &empty, &mut options, &mut keys);
-        assert_eq!((registered.len(), rows(&options)), (1, 1), "and a re-enable brings it back");
+        sync_keybinds(&mut registered, vec![set("alpha", false)], &empty, &mut keys);
+        assert_eq!((registered.len(), rows(&keys)), (0, 0), "1 -> 0 enabled drops the row");
+        sync_keybinds(&mut registered, vec![set("alpha", true)], &empty, &mut keys);
+        assert_eq!((registered.len(), rows(&keys)), (1, 1), "and a re-enable brings it back");
     }
 
     #[test]
     fn a_mod_that_vanished_from_the_declarations_loses_its_rows() {
-        let (mut options, mut keys, mut registered) = (Options::in_memory(), ModKeys::default(), BTreeSet::new());
+        let (mut keys, mut registered) = (ModKeys::default(), BTreeSet::new());
         let empty = BTreeSet::new();
-        sync_keybinds(&mut registered, vec![set("alpha", true), set("beta", true)], &empty, &mut options, &mut keys);
-        assert_eq!(rows(&options), 2);
-        sync_keybinds(&mut registered, vec![set("beta", true)], &empty, &mut options, &mut keys);
-        assert_eq!((registered.iter().cloned().collect::<Vec<_>>(), rows(&options)), (vec!["beta".to_owned()], 1));
+        sync_keybinds(&mut registered, vec![set("alpha", true), set("beta", true)], &empty, &mut keys);
+        assert_eq!(rows(&keys), 2);
+        sync_keybinds(&mut registered, vec![set("beta", true)], &empty, &mut keys);
+        assert_eq!((registered.iter().cloned().collect::<Vec<_>>(), rows(&keys)), (vec!["beta".to_owned()], 1));
     }
 
     #[test]
@@ -186,9 +183,9 @@ mod tests {
         use d2_mod::hooks::{HookFlow, HookRegistry, InputAction, InputActionPayload, Phase};
         use d2r_ui::bindings::Input;
 
-        let (mut options, mut keys, mut registered) = (Options::in_memory(), ModKeys::default(), BTreeSet::new());
+        let (mut keys, mut registered) = (ModKeys::default(), BTreeSet::new());
         let empty = BTreeSet::new();
-        sync_keybinds(&mut registered, vec![set("alpha", true)], &empty, &mut options, &mut keys);
+        sync_keybinds(&mut registered, vec![set("alpha", true)], &empty, &mut keys);
 
         let hooks = HookRegistry::new();
         let events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
@@ -200,22 +197,22 @@ mod tests {
         });
 
         let f9 = Input::Key(0x78);
-        assert!(keys.on_input(&hooks, options.mod_bindings(), f9, true), "press reaches the old instance");
+        assert!(keys.on_input(&hooks, f9, true), "press reaches the old instance");
         assert_eq!(*events.lock().unwrap(), vec![true]);
 
         // Between frames `alpha` was disabled and re-enabled: `sets` still shows `enabled: true`,
         // while `reset_ids` carries the disable transition.
         let resets = BTreeSet::from(["alpha".to_owned()]);
-        sync_keybinds(&mut registered, vec![set("alpha", true)], &resets, &mut options, &mut keys);
-        assert_eq!((registered.len(), rows(&options)), (1, 1), "fresh instance is registered");
+        sync_keybinds(&mut registered, vec![set("alpha", true)], &resets, &mut keys);
+        assert_eq!((registered.len(), rows(&keys)), (1, 1), "fresh instance is registered");
 
         // Releasing the key held from the old instance must NOT fire `pressed: false` to the new instance.
-        assert!(!keys.on_input(&hooks, options.mod_bindings(), f9, false));
+        assert!(!keys.on_input(&hooks, f9, false));
         assert_eq!(*events.lock().unwrap(), vec![true], "stale release was dropped");
 
         // A brand-new press and release work normally on the new instance.
-        assert!(keys.on_input(&hooks, options.mod_bindings(), f9, true));
-        assert!(keys.on_input(&hooks, options.mod_bindings(), f9, false));
+        assert!(keys.on_input(&hooks, f9, true));
+        assert!(keys.on_input(&hooks, f9, false));
         assert_eq!(*events.lock().unwrap(), vec![true, true, false]);
     }
 }

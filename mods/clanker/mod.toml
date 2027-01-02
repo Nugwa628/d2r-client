@@ -1,0 +1,22 @@
+id = "clanker"
+name = "Clanker"
+version = "0.1.0"
+author = "5andr0"
+side = "client"
+builtin_plugin = "clanker"
+description = "Talk or write to Codex or Claude inside the game with your own login. Other mods add tools, prompts and buttons."
+load_order = 50
+enabled = false
+dependencies = []
+conflicts = []
+
+[[hotkeys]]
+id = "open"
+title = "Open Clanker"
+key = "Ctrl+Shift+A"
+
+[[hotkeys]]
+id = "talk"
+title = "Hold to Talk"
+description = "Clanker listens while you hold the key"
+key = "Ctrl+Shift+T"

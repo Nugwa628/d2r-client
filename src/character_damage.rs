@@ -1783,7 +1783,6 @@ abyss\t5\t\t
         .unwrap();
         assert_eq!(range, [220, 440]);
     }
-
     #[test]
     fn dual_wield_uses_primary_weapon_one_handed_and_keeps_secondary_attributes() {
         use crate::live_items::InstanceTail;

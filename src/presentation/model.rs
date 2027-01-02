@@ -1378,6 +1378,7 @@ mod tests {
         // No wire / no hero id -> not poisoned.
         assert!(!lower_hud(&s, &t, &belt, &keys, OpenPanels::default()).poisoned);
         s.world_hero = Some(crate::connected_movement::ConfirmedHero {
+            local_reassign: 0,
             player: 42,
             class: 1,
             world: crate::world_feed::WorldIdentity { act: 0, area: 3, seed: 1 },

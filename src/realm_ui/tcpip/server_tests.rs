@@ -87,6 +87,7 @@ impl Fake {
                 emit(sim, serde_json::json!({"event":"created","id":id,"name":v["name"],"class":v["class"],"bytes":save.len(),"save":hex}));
             }
             "debug" => emit(sim, serde_json::json!({"event":"debug","id":id,"ok":true,"op":v["op"],"unit":{"id":5}})),
+            "save" => emit(sim, serde_json::json!({"event":"saved","id":id,"ok":true,"unit":{"id":5}})),
             _ => emit(sim, serde_json::json!({"event":"error","id":id,"code":"bad-command","message":"unknown"})),
         }
     }
@@ -606,26 +607,41 @@ fn status_events_and_unknown_events_pass_through() {
 }
 
 #[test]
+fn a_change_of_the_mods_replaces_the_server() {
+    let launcher = Launcher::new(vec![Script::default(), Script::default()]);
+    let mut w = warm(&launcher);
+    w.use_mods(vec!["devtools"], Duration::from_secs(5));
+    assert_eq!(w.phase(), &Phase::Down(Down::NotStarted), "setting them starts nothing");
+    w.start();
+    w.tick();
+    w.use_mods(vec!["devtools"], Duration::from_secs(5));
+    assert_eq!(launcher.count(), 1);
+    w.use_mods(Vec::new(), Duration::from_secs(5));
+    w.tick();
+    assert_eq!((launcher.count(), w.phase()), (2, &Phase::Idle));
+}
+
+#[test]
 fn other_commands_go_out_as_they_are_and_their_events_are_kept() {
-    // the server root's draft debug commands (`serve-control --debug-commands`) need no state machine change
+    // commands the server gets later need no state machine change
     let launcher = Launcher::new(vec![Script::default()]);
     let mut w = warm(&launcher);
     w.start();
     w.tick();
     assert_eq!(w.phase(), &Phase::Idle);
-    let spawn = w.command(serde_json::json!({"cmd":"debug","op":"spawn-monster","class":"zombie"})).unwrap();
+    let save = w.command(serde_json::json!({"cmd":"save","name":"Mira"})).unwrap();
     let frob = w.command(serde_json::json!({"cmd":"frob","id":"x1"})).unwrap();
     assert_eq!(frob, "x1", "an own id is kept");
-    assert!(w.command(serde_json::json!(["debug"])).is_err() && w.command(serde_json::json!({"op":"warp"})).is_err());
+    assert!(w.command(serde_json::json!(["save"])).is_err() && w.command(serde_json::json!({"name":"Mira"})).is_err());
     w.tick();
     let sent = launcher.fake(0).lock().log.clone();
-    let line = sent.iter().find(|l| l.contains("spawn-monster")).expect("sent");
-    assert_eq!(serde_json::from_str::<Value>(line).unwrap(), serde_json::json!({"cmd":"debug","id":spawn,"op":"spawn-monster","class":"zombie"}));
-    let replies = w.replies(&spawn);
+    let line = sent.iter().find(|l| l.contains("Mira")).expect("sent");
+    assert_eq!(serde_json::from_str::<Value>(line).unwrap(), serde_json::json!({"cmd":"save","id":save,"name":"Mira"}));
+    let replies = w.replies(&save);
     assert_eq!(replies.len(), 1, "{replies:?}");
     let Event::Other { event, fields, .. } = &replies[0] else { panic!("{replies:?}") };
-    assert_eq!((event.as_str(), &fields["ok"], &fields["unit"]["id"]), ("debug", &Value::Bool(true), &serde_json::json!(5)));
-    assert!(w.replies(&spawn).is_empty(), "taken once");
+    assert_eq!((event.as_str(), &fields["ok"], &fields["unit"]["id"]), ("saved", &Value::Bool(true), &serde_json::json!(5)));
+    assert!(w.replies(&save).is_empty(), "taken once");
     assert!(matches!(w.replies("x1").as_slice(), [Event::Error { code, .. }] if code == "bad-command"));
     assert_eq!(w.phase(), &Phase::Idle, "the state machine is untouched");
     let game = w.host(&spec("Hero", 1), &mut quiet).expect("hosts after other commands");

@@ -12,7 +12,7 @@ use crate::abi::{
     host_deregister_hook, host_dispatch_hook, host_get_mod_channel_id, host_land_corpse,
     host_log, host_query_monsters_and_corpses, host_read_asset, host_register_hook,
     host_send_mod_message, host_send_packet, host_set_corpse_airborne, host_set_packet_output,
-    host_subscribe_packet,
+    host_subscribe_packet, host_world_command,
 };
 use crate::packets::{CastAt, CastHand, CastOn, CastRepeat, PacketCodec, c2s, s2c};
 
@@ -37,6 +37,7 @@ pub struct PacketContext {
 
 type RawPacketHandler = Box<dyn FnMut(PacketContext, &[u8]) -> PacketVerdict<Vec<u8>>>;
 type NetMessageHandler = Box<dyn FnMut(u32, u16, &[u8])>;
+type WorldReplyHandler = Box<dyn FnMut(u32, u32, &[u8])>;
 
 /// Stateful typed binary mod runtime managing packet subscriptions, `0xEC` handlers, and host calls.
 #[derive(Default)]
@@ -44,6 +45,7 @@ pub struct ModApp {
     c2s_handlers: BTreeMap<u8, Vec<RawPacketHandler>>,
     s2c_handlers: BTreeMap<u8, Vec<RawPacketHandler>>,
     net_handlers: Vec<NetMessageHandler>,
+    world_reply_handlers: Vec<WorldReplyHandler>,
 }
 
 /// Ergonomic alias for [`ModApp`] when routing typed per-opcode packet callbacks.
@@ -85,6 +87,19 @@ impl ModApp {
         F: FnMut(u32, u16, &[u8]) + 'static,
     {
         self.net_handlers.push(Box::new(handler));
+    }
+
+    /// Queues one game command for the player whose message is being handled; see [`host_world_command`].
+    pub fn world_command(&self, player_id: u32, request_id: u32, command: &[u8]) -> i32 {
+        host_world_command(player_id, request_id, command)
+    }
+
+    /// Registers a callback for the JSON results of `world_command`: `(player_id, request_id, payload)`.
+    pub fn on_world_reply<F>(&mut self, handler: F)
+    where
+        F: FnMut(u32, u32, &[u8]) + 'static,
+    {
+        self.world_reply_handlers.push(Box::new(handler));
     }
 
     pub fn query_monsters_and_corpses(&self) -> Result<Vec<WorldUnitSnapshot>, String> {
@@ -179,6 +194,14 @@ impl ModApp {
     pub fn dispatch_net_message(&mut self, sender_id: u32, channel_id: u16, payload: &[u8]) -> i32 {
         for handler in self.net_handlers.iter_mut() {
             handler(sender_id, channel_id, payload);
+        }
+        0
+    }
+
+    /// Dispatches an incoming `d2r_mod_on_world_reply` call from the host.
+    pub fn dispatch_world_reply(&mut self, player_id: u32, request_id: u32, payload: &[u8]) -> i32 {
+        for handler in self.world_reply_handlers.iter_mut() {
+            handler(player_id, request_id, payload);
         }
         0
     }

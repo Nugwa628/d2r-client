@@ -10,6 +10,7 @@ pub struct ConfirmedHero {
     pub player: u32,
     pub class: u8,
     pub position: Position,
+    pub local_reassign: u64,
 }
 
 impl ConfirmedHero {
@@ -19,6 +20,7 @@ impl ConfirmedHero {
             player: world.player_id?,
             class: world.hud.class?,
             position: world.position?,
+            local_reassign: world.local_reassign,
         })
     }
 }
@@ -42,13 +44,59 @@ impl WorldWalk {
     }
 }
 
+/// Last local pose handed to this world. Only a server reassign that moves
+/// the same actor breaks particle continuity. Walking and redraws do not.
+#[derive(Default)]
+pub struct HeroContinuity(Option<((u32, u64), u64, [f32; 2])>);
+
+impl HeroContinuity {
+    pub fn update(&mut self, owner: Option<(u32, u64)>, pose: Option<(u64, [f32; 2])>) -> bool {
+        let previous = self.0;
+        self.0 = owner.zip(pose).map(|(owner, (seq, at))| (owner, seq, at));
+        matches!((previous, self.0), (Some((a, old, from)), Some((b, new, to)))
+            if a == b && old != new && from != to)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn only_a_local_reassignment_that_moves_the_drawn_owner_breaks_continuity() {
+        use d2_gs::d2gs::WorldEvent;
+        let mut world = ClientWorld::new("Armor");
+        world.player_id = Some(5);
+        world.hud.class = Some(1);
+        let zone = Some(WorldIdentity { act: 0, area: 2, seed: 19 });
+        let owner = Some((5, 1));
+        let mut trail = HeroContinuity::default();
+        let sample = |world: &ClientWorld, x| {
+            let hero = ConfirmedHero::read(world, zone).unwrap();
+            Some((hero.local_reassign, [x, 0.0]))
+        };
+        let place = |unit_type, id, x| WorldEvent::Position { unit_type, id, position: Position { x, y: 5010 } };
+        world.apply(&place(0, 5, 5000));
+        assert!(!trail.update(owner, sample(&world, 0.0)));
+        world.apply(&place(0, 6, 5050));
+        world.apply(&place(1, 5, 5050));
+        assert!(!trail.update(owner, sample(&world, 1.0)), "ordinary movement");
+        world.apply(&place(0, 5, 5000));
+        assert!(!trail.update(owner, sample(&world, 1.0)), "stationary reassign");
+        world.apply(&place(0, 5, 5010));
+        world.apply(&place(0, 5, 5020));
+        assert!(trail.update(owner, sample(&world, 86.0)), "coalesced jumps");
+        assert!(!trail.update(owner, sample(&world, 87.0)), "already delivered");
+        world.apply(&place(0, 5, 5030));
+        assert!(!trail.update(Some((5, 2)), sample(&world, 99.0)), "new assignment");
+        assert!(!trail.update(None, None));
+        assert!(!trail.update(owner, sample(&world, 0.0)));
+    }
+
+    #[test]
     fn ground_walk_is_a_server_request_and_rechecks_the_local_player() {
         let hero = ConfirmedHero {
+            local_reassign: 0,
             world: WorldIdentity { act: 0, area: 1, seed: 19 },
             player: 5,
             class: 1,

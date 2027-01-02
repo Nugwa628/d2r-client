@@ -173,6 +173,57 @@ fn fire_wall_uses_hard_synergies_before_mastery_and_dps_conversion() {
 }
 
 #[test]
+fn installed_channel_bar_requires_a_positive_effective_rank() {
+    let (_, table) = installed();
+    let template = table.text("StrSkillManaCostPerSecond").unwrap();
+    let pattern = fill(template, &[Arg::Text("{cost}")]);
+    let (prefix, suffix) = pattern.split_once("{cost}").expect("per-second cost placeholder");
+    let is_cost = |line: &str| line.starts_with(prefix) && line.ends_with(suffix);
+    for (id, above_cap) in [(41, 10), (230, 10), (382, 16)] {
+        let mut inputs = SkillDescInputs::default();
+        // One trained point with bonuses beyond the training cap of twenty.
+        inputs.ranks.insert(id, DescRank { hard: Some(1), effective: Some(33) });
+        let ranked = table.lines(&inputs, id, TipKind::Bar).unwrap();
+        let expected = fill(template, &[Arg::Num(f64::from(above_cap))]);
+        let costs: Vec<_> = texts(&ranked).into_iter().filter(|s| is_cost(s)).collect();
+        assert_eq!(costs, [expected.as_str()], "skill {id}: {ranked:?}");
+        let title = &ranked[0].text;
+        assert!(!title.is_empty());
+
+        for rank in [
+            None,
+            Some(DescRank { hard: Some(1), effective: None }),
+            Some(DescRank { hard: Some(0), effective: Some(0) }),
+        ] {
+            let mut state = SkillDescInputs::default();
+            if let Some(r) = rank {
+                state.ranks.insert(id, r);
+            }
+            let lines = table.lines(&state, id, TipKind::Bar).unwrap();
+            assert_eq!(&lines[0].text, title);
+            assert!(!texts(&lines).into_iter().any(is_cost), "skill {id} {rank:?}: {lines:?}");
+        }
+    }
+}
+
+#[test]
+fn installed_channel_costs_scale_with_effective_rank() {
+    let (_, table) = installed();
+    let template = table.text("StrSkillManaCostPerSecond").unwrap();
+    // Inferno, Arctic Blast and Bind Demon first increase at effective rank 3.
+    for (id, initial, at_twenty) in [(41, 4, 8), (230, 4, 8), (382, 9, 13)] {
+        let mut inputs = SkillDescInputs::default();
+        assert_eq!(table.eval_text(&inputs, id, 0, "mps").unwrap(), 0);
+        for (rank, cost) in [(1, initial), (2, initial), (3, initial + 1), (20, at_twenty)] {
+            inputs.ranks.insert(id, DescRank { hard: Some(1), effective: Some(rank) });
+            let expected = fill(template, &[Arg::Num(f64::from(cost))]);
+            let lines = table.lines(&inputs, id, TipKind::Bar).unwrap();
+            assert!(texts(&lines).contains(&expected.as_str()), "skill {id} rank {rank}: {lines:?}");
+        }
+    }
+}
+
+#[test]
 fn elemental_ranges_agree_with_the_sorceress_hover_table() {
     let (reader, table) = installed();
     let skills_txt = reader.read(SKILLS).unwrap();

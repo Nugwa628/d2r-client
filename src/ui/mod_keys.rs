@@ -3,8 +3,99 @@ use std::collections::{BTreeMap, HashSet};
 
 use d2_mod::data_patch::KeybindDecl;
 use d2_mod::hooks::{HookRegistry, InputAction, InputActionPayload};
-use d2r_ui::bindings::{Input, ModBindings, ModKeybindSpec, VK_CTRLS, VK_SHIFTS};
-use d2r_ui::options::Options;
+use d2r_ui::bindings::{Input, VK_CTRLS, VK_SHIFTS};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModKeybindSpec {
+    pub mod_id: String,
+    pub action_id: String,
+    pub label: String,
+    pub default_key: Option<Input>,
+    pub default_secondary: Option<Input>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModBindings {
+    specs: Vec<ModKeybindSpec>,
+    slots: Vec<[Option<Input>; 2]>,
+    saved: BTreeMap<(String, String), [Option<Input>; 2]>,
+}
+
+impl ModBindings {
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    pub fn specs(&self) -> &[ModKeybindSpec] {
+        &self.specs
+    }
+
+    pub fn get(&self, row: usize, slot: usize) -> Option<Input> {
+        self.slots.get(row)?.get(slot).copied().flatten()
+    }
+
+    pub fn unbound(&self, row: usize) -> bool {
+        self.slots.get(row).is_none_or(|s| s[0].is_none() && s[1].is_none())
+    }
+
+    pub fn assign(&mut self, row: usize, slot: usize, input: Input) {
+        if let (Some(spec), Some(entry)) = (self.specs.get(row), self.slots.get_mut(row))
+            && slot < 2
+        {
+            entry[slot] = Some(input);
+            self.saved.insert((spec.mod_id.clone(), spec.action_id.clone()), *entry);
+        }
+    }
+
+    pub fn clear(&mut self, row: usize, slot: usize) {
+        if let (Some(spec), Some(entry)) = (self.specs.get(row), self.slots.get_mut(row))
+            && slot < 2
+        {
+            entry[slot] = None;
+            self.saved.insert((spec.mod_id.clone(), spec.action_id.clone()), *entry);
+        }
+    }
+
+    pub fn register(&mut self, mod_id: &str, specs: Vec<ModKeybindSpec>) -> usize {
+        self.unregister(mod_id);
+        let added = specs.len();
+        for spec in specs {
+            let key = (spec.mod_id.clone(), spec.action_id.clone());
+            let slots = self.saved.get(&key).copied().unwrap_or([spec.default_key, spec.default_secondary]);
+            self.specs.push(spec);
+            self.slots.push(slots);
+        }
+        added
+    }
+
+    pub fn unregister(&mut self, mod_id: &str) -> usize {
+        let mut removed = 0;
+        let mut i = 0;
+        while i < self.specs.len() {
+            if self.specs[i].mod_id == mod_id {
+                self.specs.remove(i);
+                self.slots.remove(i);
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn actions_for(&self, input: Input) -> Vec<(&str, &str)> {
+        self.specs
+            .iter()
+            .zip(self.slots.iter())
+            .filter(|(_, slots)| slots.contains(&Some(input)))
+            .map(|(spec, _)| (spec.mod_id.as_str(), spec.action_id.as_str()))
+            .collect()
+    }
+}
 
 /// The result of registering one mod's keybind declarations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -58,16 +149,16 @@ pub fn specs_from_decls(mod_id: &str, decls: &[KeybindDecl]) -> (Vec<ModKeybindS
     (specs, warnings)
 }
 
-/// Registers a mod's keybinds in the Controls Mods category (replacing its earlier rows); its saved keys apply.
-pub fn register_mod_keybinds(options: &mut Options, mod_id: &str, decls: &[KeybindDecl]) -> KeybindReport {
+/// Registers a mod's keybinds (replacing its earlier rows); its saved keys apply.
+pub fn register_mod_keybinds(keys: &mut ModKeys, mod_id: &str, decls: &[KeybindDecl]) -> KeybindReport {
     let (specs, warnings) = specs_from_decls(mod_id, decls);
-    KeybindReport { registered: options.register_mod_keybinds(mod_id, specs), warnings }
+    KeybindReport { registered: keys.bindings.register(mod_id, specs), warnings }
 }
 
 /// Removes a disabled mod's rows (its saved keys stay) and forgets its held keys; returns the rows removed.
-pub fn unregister_mod_keybinds(options: &mut Options, keys: &mut ModKeys, mod_id: &str) -> usize {
+pub fn unregister_mod_keybinds(keys: &mut ModKeys, mod_id: &str) -> usize {
     keys.forget_mod(mod_id);
-    options.unregister_mod_keybinds(mod_id)
+    keys.bindings.unregister(mod_id)
 }
 
 struct Held {
@@ -79,24 +170,34 @@ struct Held {
 /// The mod keys currently down: turns key events into `input.action` presses and releases.
 #[derive(Default)]
 pub struct ModKeys {
+    bindings: ModBindings,
     held: BTreeMap<Input, Vec<Held>>,
 }
 
 impl ModKeys {
-    /// One key or mouse event; returns whether a mod handler consumed it (the game must not act on it).
-    pub fn on_input(&mut self, hooks: &HookRegistry, mods: &ModBindings, input: Input, pressed: bool) -> bool {
-        if matches!(input, Input::WheelUp | Input::WheelDown) {
-            let down = self.press(hooks, mods, input);
-            return self.release(hooks, input) | down;
-        }
-        if pressed { self.press(hooks, mods, input) } else { self.release(hooks, input) }
+    pub fn bindings(&self) -> &ModBindings {
+        &self.bindings
     }
 
-    fn press(&mut self, hooks: &HookRegistry, mods: &ModBindings, input: Input) -> bool {
+    pub fn bindings_mut(&mut self) -> &mut ModBindings {
+        &mut self.bindings
+    }
+
+    /// One key or mouse event; returns whether a mod handler consumed it (the game must not act on it).
+    pub fn on_input(&mut self, hooks: &HookRegistry, input: Input, pressed: bool) -> bool {
+        if matches!(input, Input::WheelUp | Input::WheelDown) {
+            let down = self.press(hooks, input);
+            return self.release(hooks, input) | down;
+        }
+        if pressed { self.press(hooks, input) } else { self.release(hooks, input) }
+    }
+
+    fn press(&mut self, hooks: &HookRegistry, input: Input) -> bool {
         if let Some(held) = self.held.get(&input) {
             return held.iter().any(|h| h.consumed);
         }
-        let actions: Vec<(String, String)> = mods.actions_for(input).into_iter().map(|(m, a)| (m.to_owned(), a.to_owned())).collect();
+        let actions: Vec<(String, String)> =
+            self.bindings.actions_for(input).into_iter().map(|(m, a)| (m.to_owned(), a.to_owned())).collect();
         let held: Vec<Held> = actions
             .into_iter()
             .map(|(mod_id, action_id)| {
@@ -197,11 +298,11 @@ mod tests {
         }
     }
 
-    fn registered() -> Options {
-        let mut o = Options::in_memory();
-        let r = register_mod_keybinds(&mut o, "sample.mod", &[decl("toggle", Some("F5")), decl("hold", Some("Shift+K")), decl("free", None)]);
+    fn registered() -> ModKeys {
+        let mut keys = ModKeys::default();
+        let r = register_mod_keybinds(&mut keys, "sample.mod", &[decl("toggle", Some("F5")), decl("hold", Some("Shift+K")), decl("free", None)]);
         assert_eq!((r.registered, r.warnings.is_empty()), (3, true));
-        o
+        keys
     }
 
     fn recorder(hooks: &HookRegistry, consume: &'static [&'static str]) -> Seen {
@@ -215,102 +316,91 @@ mod tests {
         seen
     }
 
-    fn rebind(o: &mut Options, row: usize, slot: usize, input: Input) {
-        o.start_capture(d2r_ui::bindings::mod_row(row), slot);
-        o.capture_key(input);
-        o.apply();
-    }
-
     #[test]
     fn mod_keys_register_manifest_keybinds_with_parsed_defaults() {
-        let o = registered();
-        let m = o.mod_bindings();
+        let keys = registered();
+        let m = keys.bindings();
         assert_eq!(m.len(), 3);
         assert_eq!(m.specs()[0].label, "toggle label");
         assert_eq!(m.get(0, 0), Some(Input::Key(0x74)));
         assert_eq!(m.get(1, 0), Some(Input::ShiftKey(0x4B)));
         assert!(m.unbound(2));
-        assert_eq!(o.edit_mods, *m);
     }
 
     #[test]
     fn mod_keys_report_unknown_default_keys_and_repeated_ids() {
-        let mut o = Options::in_memory();
-        let r = register_mod_keybinds(&mut o, "sample.mod", &[decl("a", Some("Hyper")), decl("b", Some("G")), decl("a", Some("H"))]);
+        let mut keys = ModKeys::default();
+        let r = register_mod_keybinds(&mut keys, "sample.mod", &[decl("a", Some("Hyper")), decl("b", Some("G")), decl("a", Some("H"))]);
         assert_eq!(r.registered, 2);
         assert_eq!(r.warnings.len(), 2);
         assert!(r.warnings[0].contains("Hyper") && r.warnings[1].contains("twice"));
-        assert!(o.mod_bindings().unbound(0), "an unknown default starts unbound");
-        assert_eq!(o.mod_bindings().get(1, 0), Some(Input::Key(0x47)));
+        assert!(keys.bindings().unbound(0), "an unknown default starts unbound");
+        assert_eq!(keys.bindings().get(1, 0), Some(Input::Key(0x47)));
         // registering again replaces the rows
-        assert_eq!(register_mod_keybinds(&mut o, "sample.mod", &[decl("c", None)]).registered, 1);
-        assert_eq!(o.mod_bindings().len(), 1);
+        assert_eq!(register_mod_keybinds(&mut keys, "sample.mod", &[decl("c", None)]).registered, 1);
+        assert_eq!(keys.bindings().len(), 1);
     }
 
     #[test]
     fn mod_keys_dispatch_press_and_release_with_the_mod_id() {
-        let o = registered();
+        let mut keys = registered();
         let hooks = HookRegistry::new();
         let seen = recorder(&hooks, &[]);
-        let mut keys = ModKeys::default();
-        assert!(!keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x74), true));
+        assert!(!keys.on_input(&hooks, Input::Key(0x74), true));
         assert!(keys.is_held("sample.mod", "toggle"));
-        assert!(!keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x74), false));
+        assert!(!keys.on_input(&hooks, Input::Key(0x74), false));
         assert!(!keys.is_held("sample.mod", "toggle"));
         let id = Some("sample.mod".to_owned());
         assert_eq!(*seen.lock().unwrap(), vec![(id.clone(), "toggle".to_owned(), true), (id, "toggle".to_owned(), false)]);
         // an unbound key and a release without a press do nothing
-        assert!(!keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x41), true));
-        assert!(!keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x41), false));
+        assert!(!keys.on_input(&hooks, Input::Key(0x41), true));
+        assert!(!keys.on_input(&hooks, Input::Key(0x41), false));
         assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[test]
     fn mod_keys_follow_a_rebind_and_the_old_key_stops() {
-        let mut o = registered();
-        rebind(&mut o, 0, 0, Input::Key(0x47));
+        let mut keys = registered();
+        keys.bindings_mut().assign(0, 0, Input::Key(0x47));
         let hooks = HookRegistry::new();
         let seen = recorder(&hooks, &[]);
-        let mut keys = ModKeys::default();
-        keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x74), true);
+        keys.on_input(&hooks, Input::Key(0x74), true);
         assert!(seen.lock().unwrap().is_empty(), "F5 no longer triggers it");
-        keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x47), true);
+        keys.on_input(&hooks, Input::Key(0x47), true);
         assert_eq!(seen.lock().unwrap()[0].1, "toggle");
-        assert_eq!(o.mod_bindings().actions_for(Input::Key(0x47)), vec![("sample.mod", "toggle")]);
+        assert_eq!(keys.bindings().actions_for(Input::Key(0x47)), vec![("sample.mod", "toggle")]);
     }
 
     #[test]
     fn mod_keys_propagate_consumed_from_the_handler() {
-        let o = registered();
+        let mut keys = registered();
         let hooks = HookRegistry::new();
         let seen = recorder(&hooks, &["toggle"]);
-        let mut keys = ModKeys::default();
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x74), true), "the press is consumed");
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x74), true), "so is the auto-repeat");
+        assert!(keys.on_input(&hooks, Input::Key(0x74), true), "the press is consumed");
+        assert!(keys.on_input(&hooks, Input::Key(0x74), true), "so is the auto-repeat");
         assert_eq!(seen.lock().unwrap().len(), 1, "the repeat is not dispatched again");
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x74), false), "and the release");
-        assert!(!keys.on_input(&hooks, o.mod_bindings(), Input::ShiftKey(0x4B), true), "another action stays unconsumed");
+        assert!(keys.on_input(&hooks, Input::Key(0x74), false), "and the release");
+        assert!(!keys.on_input(&hooks, Input::ShiftKey(0x4B), true), "another action stays unconsumed");
     }
 
     #[test]
     fn mod_keys_release_a_shift_chord_with_either_key_and_on_focus_loss() {
-        let o = registered();
+        let mut keys = registered();
         let hooks = HookRegistry::new();
         let seen = recorder(&hooks, &[]);
-        let mut keys = ModKeys::default();
         // Key released first
-        keys.on_input(&hooks, o.mod_bindings(), Input::ShiftKey(0x4B), true);
+        keys.on_input(&hooks, Input::ShiftKey(0x4B), true);
         assert!(keys.is_held("sample.mod", "hold"));
-        keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x4B), false);
+        keys.on_input(&hooks, Input::Key(0x4B), false);
         assert!(!keys.is_held("sample.mod", "hold"));
         // Shift released first
-        keys.on_input(&hooks, o.mod_bindings(), Input::ShiftKey(0x4B), true);
+        keys.on_input(&hooks, Input::ShiftKey(0x4B), true);
         assert!(keys.is_held("sample.mod", "hold"));
-        keys.on_input(&hooks, o.mod_bindings(), Input::Key(VK_SHIFTS[0]), false);
+        keys.on_input(&hooks, Input::Key(VK_SHIFTS[0]), false);
         assert!(!keys.is_held("sample.mod", "hold"));
         // Focus loss releases all held actions
-        keys.on_input(&hooks, o.mod_bindings(), Input::ShiftKey(0x4B), true);
-        keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x74), true);
+        keys.on_input(&hooks, Input::ShiftKey(0x4B), true);
+        keys.on_input(&hooks, Input::Key(0x74), true);
         keys.release_all(&hooks);
         assert!(!keys.is_held("sample.mod", "hold") && !keys.is_held("sample.mod", "toggle"));
         let pressed: Vec<bool> = seen.lock().unwrap().iter().map(|s| s.2).collect();
@@ -319,12 +409,11 @@ mod tests {
 
     #[test]
     fn mod_keys_wheel_is_a_press_and_release_in_one_event() {
-        let mut o = registered();
-        rebind(&mut o, 2, 0, Input::WheelUp);
+        let mut keys = registered();
+        keys.bindings_mut().assign(2, 0, Input::WheelUp);
         let hooks = HookRegistry::new();
         let seen = recorder(&hooks, &["free"]);
-        let mut keys = ModKeys::default();
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::WheelUp, true));
+        assert!(keys.on_input(&hooks, Input::WheelUp, true));
         assert!(!keys.is_held("sample.mod", "free"));
         let events: Vec<(String, bool)> = seen.lock().unwrap().iter().map(|s| (s.1.clone(), s.2)).collect();
         assert_eq!(events, vec![("free".to_owned(), true), ("free".to_owned(), false)]);
@@ -332,82 +421,78 @@ mod tests {
 
     #[test]
     fn mod_keys_unregister_cleans_up_a_disabled_mod() {
-        let mut o = registered();
-        register_mod_keybinds(&mut o, "other.mod", &[decl("x", Some("G"))]);
-        rebind(&mut o, 0, 0, Input::Key(0x41));
+        let mut keys = registered();
+        register_mod_keybinds(&mut keys, "other.mod", &[decl("x", Some("G"))]);
+        keys.bindings_mut().assign(0, 0, Input::Key(0x41));
         let hooks = HookRegistry::new();
         let seen = recorder(&hooks, &[]);
-        let mut keys = ModKeys::default();
-        keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x41), true);
-        keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x47), true);
+        keys.on_input(&hooks, Input::Key(0x41), true);
+        keys.on_input(&hooks, Input::Key(0x47), true);
         assert!(keys.is_held("sample.mod", "toggle") && keys.is_held("other.mod", "x"));
-        assert_eq!(unregister_mod_keybinds(&mut o, &mut keys, "sample.mod"), 3);
+        assert_eq!(unregister_mod_keybinds(&mut keys, "sample.mod"), 3);
         assert!(!keys.is_held("sample.mod", "toggle") && keys.is_held("other.mod", "x"));
-        assert_eq!(o.mod_bindings().len(), 1);
-        assert_eq!(o.edit_mods.len(), 1);
+        assert_eq!(keys.bindings().len(), 1);
         let before = seen.lock().unwrap().len();
-        assert!(!keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x74), true), "the disabled mod's default is gone");
-        assert!(!keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x41), false));
+        assert!(!keys.on_input(&hooks, Input::Key(0x74), true), "the disabled mod's default is gone");
+        assert!(!keys.on_input(&hooks, Input::Key(0x41), false));
         assert_eq!(seen.lock().unwrap().len(), before, "no release is sent to the removed mod");
         // enabling it again brings its saved key back
-        register_mod_keybinds(&mut o, "sample.mod", &[decl("toggle", Some("F5"))]);
-        assert_eq!(o.mod_bindings().actions_for(Input::Key(0x41)), vec![("sample.mod", "toggle")]);
+        register_mod_keybinds(&mut keys, "sample.mod", &[decl("toggle", Some("F5"))]);
+        assert_eq!(keys.bindings().actions_for(Input::Key(0x41)), vec![("sample.mod", "toggle")]);
     }
 
     #[test]
     fn mod_keys_two_mods_on_one_key_both_get_the_action() {
-        let mut o = Options::in_memory();
-        register_mod_keybinds(&mut o, "a.mod", &[decl("go", Some("G"))]);
-        register_mod_keybinds(&mut o, "b.mod", &[decl("go", Some("G"))]);
+        let mut keys = ModKeys::default();
+        register_mod_keybinds(&mut keys, "a.mod", &[decl("go", Some("G"))]);
+        register_mod_keybinds(&mut keys, "b.mod", &[decl("go", Some("G"))]);
         let hooks = HookRegistry::new();
         let seen = recorder(&hooks, &["go"]);
-        let mut keys = ModKeys::default();
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x47), true));
+        assert!(keys.on_input(&hooks, Input::Key(0x47), true));
         let ids: Vec<Option<String>> = seen.lock().unwrap().iter().map(|s| s.0.clone()).collect();
         assert_eq!(ids, vec![Some("a.mod".to_owned()), Some("b.mod".to_owned())]);
     }
 
     #[test]
     fn mod_keys_ctrl_chord_and_secondary_default_both_fire_and_release_cleanly() {
-        let mut o = Options::in_memory();
+        let mut keys = ModKeys::default();
         let report = register_mod_keybinds(
-            &mut o,
+            &mut keys,
             "sample.mod",
             &[decl_pair("panel", Some("Ctrl+F12"), Some("F12")), decl_pair("bad_sec", Some("F6"), Some("Hyper"))],
         );
         assert_eq!(report.registered, 2);
         assert_eq!(report.warnings.len(), 1);
         assert!(report.warnings[0].contains("Hyper"));
-        assert_eq!(o.mod_bindings().get(0, 0), Some(Input::CtrlKey(0x7B)));
-        assert_eq!(o.mod_bindings().get(0, 1), Some(Input::Key(0x7B)));
-        assert_eq!(o.mod_bindings().get(1, 0), Some(Input::Key(0x75)));
-        assert_eq!(o.mod_bindings().get(1, 1), None);
+        assert_eq!(keys.bindings().get(0, 0), Some(Input::CtrlKey(0x7B)));
+        assert_eq!(keys.bindings().get(0, 1), Some(Input::Key(0x7B)));
+        assert_eq!(keys.bindings().get(1, 0), Some(Input::Key(0x75)));
+        assert_eq!(keys.bindings().get(1, 1), None);
 
         let hooks = HookRegistry::new();
         let seen = recorder(&hooks, &["panel"]);
-        let mut keys = ModKeys::default();
 
         // Ctrl+F12 pressed, F12 released first (with Ctrl still down as CtrlKey, then as plain Key).
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::CtrlKey(0x7B), true));
+        assert!(keys.on_input(&hooks, Input::CtrlKey(0x7B), true));
         assert!(keys.is_held("sample.mod", "panel"));
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::CtrlKey(0x7B), false));
+        assert!(keys.on_input(&hooks, Input::CtrlKey(0x7B), false));
         assert!(!keys.is_held("sample.mod", "panel"));
 
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::CtrlKey(0x7B), true));
+        assert!(keys.on_input(&hooks, Input::CtrlKey(0x7B), true));
         assert!(keys.is_held("sample.mod", "panel"));
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x7B), false));
+        assert!(keys.on_input(&hooks, Input::Key(0x7B), false));
         assert!(!keys.is_held("sample.mod", "panel"));
 
         // Ctrl+F12 pressed, Ctrl released first.
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::CtrlKey(0x7B), true));
+        assert!(keys.on_input(&hooks, Input::CtrlKey(0x7B), true));
         assert!(keys.is_held("sample.mod", "panel"));
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(VK_CTRLS[0]), false));
+        assert!(keys.on_input(&hooks, Input::Key(VK_CTRLS[0]), false));
         assert!(!keys.is_held("sample.mod", "panel"));
 
         // Secondary slot F12 fires the same action.
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x7B), true));
+        assert!(keys.on_input(&hooks, Input::Key(0x7B), true));
         assert!(keys.is_held("sample.mod", "panel"));
-        assert!(keys.on_input(&hooks, o.mod_bindings(), Input::Key(0x7B), false));
+        assert!(keys.on_input(&hooks, Input::Key(0x7B), false));
         assert!(!keys.is_held("sample.mod", "panel"));
 
         let events: Vec<(String, bool)> = seen.lock().unwrap().iter().map(|s| (s.1.clone(), s.2)).collect();

@@ -217,6 +217,8 @@ pub struct ClientWorld {
     // Saved bodies share the local name and also use unit type zero.
     visible_peers: std::collections::BTreeSet<u32>,
     pub position: Option<d2_gs::d2gs::Position>,
+    /// Local 0x15 sequence. A snapshot can coalesce a reassign with later movement.
+    pub local_reassign: u64,
     /// Last complete 0x18 for this local placement, including potion rates, offsets and padding.
     pub(crate) vitals18: Option<d2_gs::d2gs_messages::s2c::VitalsPrediction>,
     pub hud: PlayerHud,
@@ -1229,6 +1231,7 @@ impl ClientWorld {
             visible_peers: Default::default(),
             vitals18: None,
             position: None,
+            local_reassign: 0,
             skills: d2_gs::skill_packets::LocalSkills::new(),
             levitation_removed: false,
             quest_record: None,
@@ -1705,6 +1708,7 @@ impl ClientWorld {
                 }
             }
             WorldEvent::Position { unit_type: 0, id, position } if self.player_id == Some(*id) => {
+                self.local_reassign = self.local_reassign.wrapping_add(1);
                 self.position = Some(*position);
             }
             // A monster's 0x15 reassign places it (`MonsterRegistry::apply_position`).

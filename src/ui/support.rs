@@ -28,6 +28,7 @@ pub const CLIENT: Host = Host {
         defaults: super::skill_keys::client_defaults,
         revision: super::skill_keys::DEFAULTS_REVISION,
         previous: super::skill_keys::previous_defaults,
+        hidden: super::skill_keys::hidden_inputs,
     }),
 };
 

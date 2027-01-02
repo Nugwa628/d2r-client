@@ -30,17 +30,18 @@ wgpu = { version = "=31.0.0", default-features = false, features = ["std", "dx12
 [dependencies]
 # d2-proto: the client direction only (C->S encoders, S->C decoders). The server direction (S->C encoders, C->S
 # decoders, `d2gs_send`) is for tests only, through [dev-dependencies]; the release exe never carries it.
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463", default-features = false, features = ["client"] }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463", default-features = false, features = ["client", "serde"] }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0", default-features = false, features = ["client"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0", default-features = false, features = ["client", "serde"] }
 # gambling prices: the 1.14d gameplay values of the item tables (the legacy server prices by them)
-d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
-d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
-d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" } # Shared 3-tier mod system (data patches, wasmi Wasm runtime, Rust plugins)
-d2-realm-tls = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" } # Pure-Rust TLS 1.3 transport and RFC 5705/8446 channel binding for CAP_REALM_PROOF
+d2-compat = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0" }
+d2-items = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0" }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0" } # Shared 3-tier mod system (data patches, wasmi Wasm runtime, Rust plugins)
+d2-mpq = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0" } # 1.14d tables from the player's own classic installation
+d2-realm-tls = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0" } # Pure-Rust TLS 1.3 transport and RFC 5705/8446 channel binding for CAP_REALM_PROOF
 # The realm transport seam (TransportPolicy, ServerTrust, PeerStream); std only without `quic`.
-d2-transport = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
-d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
-d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463" }
+d2-transport = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0" }
+d2-save = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0" }
+d2-tables = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0" }
 # cookie_check + realm proof: the bounded arithmetic VM that holds the issuer key inside its opaque
 # embedded image and performs the startup cookie validation (`prepare_cookie`), per-join login
 # proofs (`prove`), and host-side authorization (`challenge`/`authorize`). No key material lives in
@@ -61,6 +62,8 @@ winit = "=0.30.13"
 pollster = "=0.4.0"
 serde = { version = "=1.0.229", features = ["derive"], optional = true }
 serde_json = "=1.0.154"
+# The `[clanker]` section of mod manifests; the version and features d2-mod reads manifests with.
+toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 # fx-stage: the stage's scene format, table names and control channel, shared with the dev tool d2r-stage-server
 # (serde_json only; the server direction stays in that tool).
 d2r-stage-scene = { path = "tools/d2r-stage-server/scene" }
@@ -82,8 +85,8 @@ rusty_alloc = { version = "=2.7.0", optional = true }
 
 [dev-dependencies]
 # tests: both directions (round trips, S->C test frames) and the recorded frame fixtures
-d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463", features = ["client", "server"] }
-d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463", features = ["client", "server", "fixtures"] }
+d2-bnet = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0", features = ["client", "server"] }
+d2-gs = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0", features = ["client", "server", "fixtures"] }
 # The crate under rusty_alloc-api (already in the graph, same version and patch), for the allocator tests
 # that look at its heap registry (`rusty_alloc::init`): a heap left behind by an ended thread stays registered.
 rusty_alloc = "=2.7.0"
@@ -103,6 +106,14 @@ zeroize = "=1.9.2"
 windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_System_Registry"] } # Win32_Security_Cryptography (DPAPI, the saved sign-in); cookie_check/ownership_check: Win32_System_Registry (MachineGuid/ACCOUNT_TS) + Win32_Storage_FileSystem (GetVolumeInformationW); sorceress: Win32_UI_Input_KeyboardAndMouse
 # gamepad: the live device backend of `ui::gamepad` (Windows Gaming Input), only with the feature `world`; tests use the synthetic backend.
 gilrs = { version = "=0.11.2", default-features = false, features = ["wgi"], optional = true }
+
+# Microphone of the Clanker mod; the version d2r-audio plays with.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal = { version = "=0.18.2", default-features = false }
+
+# Live voice input of the Clanker mod over WebRTC, with the cryptography of Windows.
+[target.'cfg(windows)'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["wincrypto"] }
 
 [features]
 # QUIC realm transport (quinn, ring); off by default, so the default build carries neither.

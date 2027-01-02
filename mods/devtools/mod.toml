@@ -1,0 +1,14 @@
+id = "devtools"
+name = "DevTools"
+version = "0.1.0"
+author = "5andr0"
+side = "both"
+builtin_plugin = "devtools"
+wasm_module = "server.wasm"
+required = false
+permissions = ["world.command"]
+description = "Commands for testing in games you host: spawn monsters and items, travel, heal, god mode, gold, level. Type them in the chat or give them to Clanker."
+load_order = 55
+enabled = false
+dependencies = []
+conflicts = []

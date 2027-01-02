@@ -659,6 +659,12 @@ impl SkillDescTable {
                 }
                 body.extend(self.block(&eval, skill, level, &desc.dsc2, true, kind, Tint::Default));
                 for line in desc.desc.iter().rev() {
+                    // A missing bar rank evaluates mps to zero. A formatted zero would imply free use.
+                    if kind == TipKind::Bar && level == 0 && line.func == 74
+                        && line.texta == "StrSkillManaCostPerSecond"
+                    {
+                        continue;
+                    }
                     if id == FIRE_WALL && matches!(kind, TipKind::Item { rank: None, .. })
                         && line.texta == FIRE_WALL_DPS
                     {

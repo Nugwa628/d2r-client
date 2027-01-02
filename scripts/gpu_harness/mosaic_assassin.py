@@ -1,6 +1,6 @@
 """Native Mosaic Assassin charge-up, finisher, and retained charge timer GPU harness.
 
-Launches `d2-server serve-control --d2r --debug-commands`, joins with a dual-Mosaic
+Launches `d2-server serve-control --d2r` and the DevTools mod, joins with a dual-Mosaic
 Assassin save (`MosaicSin.d2s`, supplied or generated from `--test-exe`), warps to
 Cold Plains (level 3), spawns live monsters, charges up Martial Arts skills followed
 by Dragon Talon (255), Dragon Tail (270), and Dragon Flight (275) finishers, and
@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from .common import base_env, inspect_d2s_header, write_verdict
+from .devtools import DevToolsClient, client_env, install
 from .serve_control import ServeControl, generate_native_fixtures
 
 CHARGE_OVERLAY_RE = re.compile(
@@ -150,13 +151,13 @@ def analyze_mosaic_log(
     panics = len(PANIC_RE.findall(log_text))
 
     warped = any(
-        e.get("event") == "debug" and e.get("ok") is True and e.get("level") == 3
+        e.get("op") == "warp" and e.get("ok") is True and e.get("level") == 3
         for e in debug_events
     )
     spawned = sum(
         1
         for e in debug_events
-        if e.get("event") == "debug" and e.get("ok") is True and e.get("class") is not None
+        if e.get("op") == "spawn-monster" and e.get("ok") is True and e.get("class") is not None
     )
     reached_level = bool(re.search(r"level 3 ready|level Some\(3\)", log_text))
     hero_died = bool(re.search(r"world local hero life.*Some\(Dead\)", log_text))
@@ -222,7 +223,7 @@ def analyze_mosaic_log(
     }
 
 
-def _wait_log_marker(log_path: Path, marker: str, proc: subprocess.Popen[bytes], timeout_s: float) -> bool:
+def _wait_log_marker(log_path: Path, marker: str, proc: DevToolsClient, timeout_s: float) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -236,14 +237,13 @@ def _wait_log_marker(log_path: Path, marker: str, proc: subprocess.Popen[bytes],
 
 
 def _spawn_wave(
-    server: ServeControl,
-    hero_name: str,
+    client: DevToolsClient,
     monster_class: int,
     offsets: tuple[tuple[int, int], ...],
     debug_events: list[dict[str, object]],
 ) -> None:
     for dx, dy in offsets:
-        debug_events.append(server.debug("spawn-monster", hero_name, **{"class": monster_class, "dx": dx, "dy": dy}))
+        debug_events.append(client.run("spawn-monster", **{"class": monster_class, "dx": dx, "dy": dy}))
 
 
 def run_mosaic_assassin(args: argparse.Namespace) -> int:
@@ -279,8 +279,9 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
     difficulty = args.difficulty or "nightmare"
     monster_class = 24 if args.all_stacks else 5
 
-    server = ServeControl(Path(args.server_exe), Path(args.server_data_dir), server_dir)
-    client_proc: subprocess.Popen[bytes] | None = None
+    mods_dir = install(out_dir / "mods")
+    server = ServeControl(Path(args.server_exe), Path(args.server_data_dir), server_dir, mods_dir=mods_dir)
+    client_proc: DevToolsClient | None = None
     client_log_path = out_dir / "client.log"
     debug_events: list[dict[str, object]] = []
     client_rc = -1
@@ -307,6 +308,7 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
             "D2R_PACKET_HEADERS": "1",
             "D2R_CLIENT_MONSTER_ADMISSION": "1",
             "D2R_CLIENT_EXIT_AFTER_WORLD_S": str(args.cap),
+            **client_env(mods_dir),
         }
         if args.record:
             extra_env["D2R_CLIENT_RECORD_DIR"] = str(record_dir)
@@ -314,77 +316,65 @@ def run_mosaic_assassin(args: argparse.Namespace) -> int:
             extra_env["D2R_CLIENT_HUD"] = "0"
             extra_env["D2R_CLOCK_START"] = "day,0.5"
         env = base_env(extra_env)
-        with client_log_path.open("wb") as log_file:
-            client_proc = subprocess.Popen(
-                argv,
-                cwd=str(out_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
-            server.wait_player_joined(hero_name, timeout_s=120.0)
-            time.sleep(2.5)
-            debug_events.append(server.debug("warp", hero_name, level=3))
-            # Wait until Cold Plains finishes loading before spawning targets so the hero is alive and active.
-            if _wait_log_marker(client_log_path, "level 3 ready", client_proc, timeout_s=60.0):
-                if args.all_stacks:
-                    _spawn_wave(
-                        server,
-                        hero_name,
-                        monster_class,
-                        ((3, 0), (0, 3), (-3, 0), (0, -3), (4, 2), (-4, 2)),
-                        debug_events,
-                    )
-                else:
-                    _spawn_wave(server, hero_name, monster_class, ((3, 0), (0, 3), (-3, 0)), debug_events)
-
+        client_proc = DevToolsClient(argv, client_log_path, cwd=out_dir, env=env)
+        server.wait_player_joined(hero_name, timeout_s=120.0)
+        time.sleep(2.5)
+        client_proc.wait_ready()
+        debug_events.append(client_proc.run("warp", level=3))
+        # Wait until Cold Plains finishes loading before spawning targets so the hero is alive and active.
+        if _wait_log_marker(client_log_path, "level 3 ready", client_proc, timeout_s=60.0):
             if args.all_stacks:
-                if _wait_log_marker(client_log_path, "mosaic.mid_charge_shot: shot", client_proc, timeout_s=45.0):
-                    _spawn_wave(
-                        server,
-                        hero_name,
-                        monster_class,
-                        ((3, 0), (-3, 0), (0, 3), (3, -2)),
-                        debug_events,
-                    )
-                if _wait_log_marker(client_log_path, "mosaic.all_stacks_shot: shot", client_proc, timeout_s=45.0):
-                    _spawn_wave(
-                        server,
-                        hero_name,
-                        monster_class,
-                        ((3, 1), (-3, 1), (1, -3), (-1, -3), (4, 0)),
-                        debug_events,
-                    )
-                if _wait_log_marker(client_log_path, "mosaic.after_talon_meteor: shot", client_proc, timeout_s=45.0):
-                    _spawn_wave(
-                        server,
-                        hero_name,
-                        monster_class,
-                        ((3, 0), (0, 3), (-3, 0), (4, -1), (-4, 1)),
-                        debug_events,
-                    )
-                if _wait_log_marker(client_log_path, "mosaic.after_tail_lightning: shot", client_proc, timeout_s=45.0):
-                    # Spawn a fresh cluster nearby + a mid-range pack for Dragon Flight teleport kick + Talon barrage.
-                    _spawn_wave(
-                        server,
-                        hero_name,
-                        monster_class,
-                        ((3, 0), (7, 2), (8, 0), (7, -2), (6, 3), (9, 1)),
-                        debug_events,
-                    )
+                _spawn_wave(
+                    client_proc,
+                    monster_class,
+                    ((3, 0), (0, 3), (-3, 0), (0, -3), (4, 2), (-4, 2)),
+                    debug_events,
+                )
             else:
-                if _wait_log_marker(client_log_path, "mosaic.charged_shot: shot", client_proc, timeout_s=30.0):
-                    _spawn_wave(server, hero_name, monster_class, ((3, 0), (-3, 0)), debug_events)
-                if _wait_log_marker(client_log_path, "mosaic.double_charged_shot: shot", client_proc, timeout_s=30.0):
-                    _spawn_wave(server, hero_name, monster_class, ((3, 0), (-3, 0)), debug_events)
+                _spawn_wave(client_proc, monster_class, ((3, 0), (0, 3), (-3, 0)), debug_events)
 
-            try:
-                client_rc = client_proc.wait(timeout=args.cap + 60)
-            except subprocess.TimeoutExpired:
-                client_proc.kill()
-                client_proc.wait()
-                client_rc = 124
+        if args.all_stacks:
+            if _wait_log_marker(client_log_path, "mosaic.mid_charge_shot: shot", client_proc, timeout_s=45.0):
+                _spawn_wave(
+                    client_proc,
+                    monster_class,
+                    ((3, 0), (-3, 0), (0, 3), (3, -2)),
+                    debug_events,
+                )
+            if _wait_log_marker(client_log_path, "mosaic.all_stacks_shot: shot", client_proc, timeout_s=45.0):
+                _spawn_wave(
+                    client_proc,
+                    monster_class,
+                    ((3, 1), (-3, 1), (1, -3), (-1, -3), (4, 0)),
+                    debug_events,
+                )
+            if _wait_log_marker(client_log_path, "mosaic.after_talon_meteor: shot", client_proc, timeout_s=45.0):
+                _spawn_wave(
+                    client_proc,
+                    monster_class,
+                    ((3, 0), (0, 3), (-3, 0), (4, -1), (-4, 1)),
+                    debug_events,
+                )
+            if _wait_log_marker(client_log_path, "mosaic.after_tail_lightning: shot", client_proc, timeout_s=45.0):
+                # Spawn a fresh cluster nearby + a mid-range pack for Dragon Flight teleport kick + Talon barrage.
+                _spawn_wave(
+                    client_proc,
+                    monster_class,
+                    ((3, 0), (7, 2), (8, 0), (7, -2), (6, 3), (9, 1)),
+                    debug_events,
+                )
+        else:
+            if _wait_log_marker(client_log_path, "mosaic.charged_shot: shot", client_proc, timeout_s=30.0):
+                _spawn_wave(client_proc, monster_class, ((3, 0), (-3, 0)), debug_events)
+            if _wait_log_marker(client_log_path, "mosaic.double_charged_shot: shot", client_proc, timeout_s=30.0):
+                _spawn_wave(client_proc, monster_class, ((3, 0), (-3, 0)), debug_events)
+
+        try:
+            client_rc = client_proc.wait(timeout=args.cap + 60)
+        except subprocess.TimeoutExpired:
+            client_proc.kill()
+            client_proc.wait()
+            client_rc = 124
     except Exception as exc:
         error_note = str(exc)
         if client_proc is not None and client_proc.poll() is None:

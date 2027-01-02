@@ -10,7 +10,7 @@ Auto-generated developer reference for the unified **`d2-mod`** modding system s
 
 | Component | Coverage | Source of Truth |
 | --- | --- | --- |
-| Core Wasm Host ABI (`d2r_host`) | **13 imports**, **8 guest exports** | `d2-proto/crates/d2-mod/src/wasm_host.rs` |
+| Core Wasm Host ABI (`d2r_host`) | **14 imports**, **9 guest exports** | `d2-proto/crates/d2-mod/src/wasm_host.rs` |
 | Built-in Engine/Client Hooks | **12 hooks** + automap & server gameplay hooks | `d2-proto/crates/d2-mod/src/hooks.rs` |
 | C2S D2GS Packet SDK | **96 typed (103 total)** opcodes | `d2-proto/spec/d2gs/catalogue.toml` |
 | S2C D2GS Packet SDK | **130 typed (146 total)** opcodes | `d2-proto/spec/d2gs/catalogue.toml` |
@@ -130,8 +130,8 @@ runtime overhead.
 |   - Typed on*/send* helpers, BinReader/BinWriter, auto-subscribe           |
 +----------------------------------------------------------------------------+
 | Layer 1: Mandatory Binary Core Wasm ABI v1 (`d2-mod::wasm_host`)           |
-|   - 13 host imports under module "d2r_host"                                |
-|   - 8 guest exports (memory, alloc, init, invoke, on_packet, ...)         |
+|   - 14 host imports under module "d2r_host"                                |
+|   - 9 guest exports (memory, alloc, init, invoke, on_packet, ...)         |
 |   - Zero JSON on the packet/world hot path (`MOD_BIN_ABI_VERSION = 1`)     |
 |   - 256-bit lock-free AtomicOpcodeMask (~1 ns unsubscribed fast path)      |
 +----------------------------------------------------------------------------+
@@ -156,6 +156,7 @@ min_version = "0.1.0"
 required = false
 side = "both"           # "both" | "client" | "server"
 wasm_module = "mod.wasm"
+# permissions = ["world.command"]   # Lets the server part run game commands
 
 [hooks]
 c2s_opcodes = [0x01, 0x15]   # Optional static opcode subscriptions

@@ -40,6 +40,27 @@ fn item_cast(
 
 impl CastFeed {
     pub fn observe_item_cast(&self, event: &WorldEvent, world: &crate::world::ClientWorld, movement: &MovementLane, now: u64) {
+        // A producer can see several events before the window drains this queue.
+        // Never replay old act coordinates or a retired player's effects.
+        let retired = match event {
+            WorldEvent::ActLoaded { .. } | WorldEvent::UnloadComplete
+            | WorldEvent::Motion(d2_gs::movement::ServerMotion::Terminated) => {
+                self.lock().item_casts.clear();
+                return;
+            }
+            WorldEvent::PlayerAssigned { id, .. } => *id,
+            WorldEvent::Roster(d2_gs::party_roster::RosterPacket::Left { player }) => *player,
+            WorldEvent::Monster(d2_gs::monsters::MonsterPacket::Removed { unit }) if unit.unit_type == 0 => unit.id.0,
+            WorldEvent::Cast(_) => return self.enqueue_item_cast(event, world, movement, now),
+            _ => return,
+        };
+        self.lock().item_casts.retain(|cast| match cast.caster {
+            StagedOverlayOwner::Local(id) | StagedOverlayOwner::Other { id, .. } => id != retired,
+            StagedOverlayOwner::Monster { .. } => true,
+        });
+    }
+
+    fn enqueue_item_cast(&self, event: &WorldEvent, world: &crate::world::ClientWorld, movement: &MovementLane, now: u64) {
         let point = |p: d2_gs::d2gs::Position| [f32::from(p.x), f32::from(p.y)];
         let player = |id| {
             if world.player_id == Some(id) {
@@ -149,5 +170,24 @@ mod tests {
         ]);
         assert!(feed.take().1.is_empty(), "no ordinary cast was queued");
         feed.drain_item_casts(|c| panic!("presented twice: {c:?}"));
+    }
+    #[test]
+    fn pending_item_casts_retire_before_reassignment_and_act_change() {
+        let feed = CastFeed::default();
+        let world = crate::world::ClientWorld::new("Hero");
+        let lane = MovementLane::new(None, false, false);
+        let local = route(at(true, ME, 70, 80, 1)).unwrap();
+        let peer = route(at(true, PEER, 70, 80, 1)).unwrap();
+        feed.lock().item_casts.extend([peer, local]);
+        let replace = WorldEvent::PlayerAssigned {
+            id: PEER, name: b"Next".to_vec(), class: 1, position: d2_gs::d2gs::Position { x: 1, y: 2 },
+        };
+        feed.observe_item_cast(&replace, &world, &lane, 10);
+        let mut seen = Vec::new();
+        feed.drain_item_casts(|cast| seen.push(cast));
+        assert_eq!(seen, [local]);
+        feed.lock().item_casts.extend([peer, local]);
+        feed.observe_item_cast(&WorldEvent::ActLoaded { act: 1, area: 40, seed: 1 }, &world, &lane, 20);
+        feed.drain_item_casts(|_| panic!("stale item cast from previous act"));
     }
 }

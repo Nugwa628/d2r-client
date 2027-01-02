@@ -50,7 +50,7 @@
 //!   quest log). Its close button, Esc, closing the inventory, or opening another left panel close it locally until
 //!   the next server open (`StashView::opened`) or until the snapshot drops the stash and brings it back. Each such
 //!   local close sends [`Action::CloseStash`] once per server open (the product sends the close and drops the stash).
-//!   With nothing held, a press on open ground closes it and the inventory, and the same press acts on the world.
+//!   With nothing held, a press on open ground closes the personal stash and the inventory, and the same press acts on the world.
 //!   The withdraw button and the inventory gold button while the stash is open (a deposit, never a drop) open the
 //!   shared gold dialog with the installed `@strGoldWithdraw` / `@strGoldDeposit` title (stash module
 //!   HYPOTHESIS) and the snapshot's `max_withdraw` / `max_deposit`; its OK sends [`Action::StashWithdraw`] /
@@ -206,6 +206,10 @@ use super::npc_menu::NpcMenuPresenter;
 mod initial_placement;
 mod occlusion;
 mod chronicle;
+mod clanker;
+mod devtools;
+mod mod_hotkeys;
+mod theorycrafter;
 #[cfg(d2r_world_host)]
 mod loot_filter;
 #[cfg(d2r_world_host)]
@@ -819,8 +823,9 @@ fn same_place(a: PanelKind, b: PanelKind) -> bool {
 }
 
 /// The game's key bindings for `character` (module note); the layers taken are printed under the UI trace.
-fn load_keys(character: Option<&str>, trace: bool) -> GameKeys {
+pub(crate) fn load_keys(character: Option<&str>, trace: bool) -> GameKeys {
     let keys = game_keys::default_saved_games_dir().map(|d| GameKeys::load(&d, character)).unwrap_or_default();
+    crate::ui::skill_keys::keep_key_file(&keys);
     if trace {
         for n in &keys.notes {
             eprintln!("d2r-client ui: keys: {n}");
@@ -1156,6 +1161,8 @@ struct BagPointer {
 #[derive(Clone, Copy)]
 struct MousePress {
     button: MouseButton,
+    // Physical identity survives cancellation of spell and ground routing.
+    left_serial: Option<u64>,
     cursor: [f32; 2],
     shift: bool,
     bank_ctrl: bool,
@@ -1170,6 +1177,42 @@ struct MousePress {
 }
 
 impl MousePress {
+    fn record_left(
+        queue: &mut std::collections::VecDeque<Self>, latest: &mut u64,
+        was_down: bool, down: bool, cursor: [f32; 2], shift: bool,
+    ) -> Option<u64> {
+        if !Self::record(queue, MouseButton::Left, was_down, down, cursor, shift) {
+            return None;
+        }
+        *latest = latest.wrapping_add(1).max(1);
+        queue.back_mut().expect("just queued a left press").left_serial = Some(*latest);
+        Some(*latest)
+    }
+
+    fn finish_left(held: &mut bool, released: &mut bool, down: bool) {
+        *released |= !down && *held;
+        *held = down;
+    }
+
+    fn dequeue(
+        queue: &mut std::collections::VecDeque<Self>, latest: u64,
+        down: bool, released: &mut bool, cursor: [f32; 2],
+    ) -> (Option<Self>, Input, bool) {
+        let pointer = queue.pop_front();
+        let input = Input {
+            cursor: pointer.map_or(cursor, |p| p.cursor),
+            pressed: pointer.is_some_and(|p| p.button == MouseButton::Left),
+            down,
+            released: std::mem::take(released),
+            ..Input::default()
+        };
+        // A tap queued ahead of a newer held press has the same button flags,
+        // but owns its release. A trailing right press says nothing about either.
+        let stale_grid_release = input.pressed && input.released && input.down
+            && pointer.and_then(|p| p.left_serial) == Some(latest);
+        (pointer, input, stale_grid_release)
+    }
+
     #[cfg(d2r_world_host)]
     fn reveal_for_frame(queue: &std::collections::VecDeque<Self>, held: bool) -> bool {
         queue.front().map_or(held, |press| press.loot_unfiltered)
@@ -1178,7 +1221,7 @@ impl MousePress {
     fn record(queue: &mut std::collections::VecDeque<Self>, button: MouseButton, was_down: bool, down: bool, cursor: [f32; 2], shift: bool) -> bool {
         let edge = down && !was_down;
         if edge {
-            queue.push_back(Self { button, cursor, shift, bank_ctrl: false, loot_unfiltered: false, player: None, edge: None, ground_edge: None, waypoint_cancelled: false, trace: None, waypoint_witness: None });
+            queue.push_back(Self { button, left_serial: None, cursor, shift, bank_ctrl: false, loot_unfiltered: false, player: None, edge: None, ground_edge: None, waypoint_cancelled: false, trace: None, waypoint_witness: None });
         }
         edge
     }
@@ -1228,9 +1271,20 @@ fn step_pending_extra_page_move(
     if in_bag { DeferredExtraPageAction::Send(pending) } else { DeferredExtraPageAction::Cancel }
 }
 
+/// Item commands may reuse a draw only at its sampled window position.
+fn item_hover_at<T>(hover: Option<T>, sampled: [f32; 2], current: [f32; 2]) -> Option<T> {
+    hover.filter(|_| sampled == current && current[0] >= 0. && current[1] >= 0.)
+}
+
 struct UiState {
     overlay: Overlay,
     chronicle: chronicle::Window,
+    clanker: clanker::Window,
+    theorycrafter: theorycrafter::Window,
+    devtools: devtools::Window,
+    mod_hotkeys: mod_hotkeys::Hotkeys,
+    /// The item under the cursor in the last drawn frame: in a panel, worn by the mercenary or in the belt.
+    item_below: Option<crate::mods::theorycrafter::view::Item>,
     #[cfg(d2r_world_host)]
     loot: crate::loot::Runtime,
     #[cfg(d2r_world_host)]
@@ -1285,6 +1339,8 @@ struct UiState {
     stash_dismissed: Option<(u32, u32)>,
     /// A local close of the open stash waits to be sent as [`Action::CloseStash`] (set once per server open).
     stash_close_requested: Option<u32>,
+    // A held binding must not dismiss a newly opened or restored stash.
+    stash_force_held: bool,
     /// The last traced placement verdict (inventory or stash panel, `D2R_CLIENT_UI_TRACE`), traced on change.
     placement_traced: Option<String>,
     /// The hireling panel (left place) with the snapshot's confirmed hireling (`super::hireling` note).
@@ -1628,7 +1684,7 @@ impl UiState {
     /// Controls rows follow the enabled mods' `[[keybinds]]`; a disabled or reloaded mod's rows and held keys go.
     fn sync_mod_keybinds(&mut self) {
         let resets = crate::mods::take_pending_keybind_resets();
-        let warnings = mod_layer::sync_keybinds(&mut self.mod_state.keybinds, crate::mods::declared_keybinds(), &resets, &mut self.overlay.options, &mut self.mod_keys);
+        let warnings = mod_layer::sync_keybinds(&mut self.mod_state.keybinds, crate::mods::declared_keybinds(), &resets, &mut self.mod_keys);
         for warning in warnings {
             crate::mods::record_startup_warning(warning);
         }
@@ -1657,7 +1713,7 @@ impl UiState {
             return false;
         }
         let input = mod_key_input(vk, self.ctrl, self.shift);
-        self.mod_keys.on_input(d2_mod::global_hooks(), self.overlay.options.mod_bindings(), input, pressed)
+        self.mod_keys.on_input(d2_mod::global_hooks(), input, pressed)
     }
 
     fn read_item_pictures_ahead(&mut self) {
@@ -1864,7 +1920,9 @@ impl UiState {
     }
 
     fn cursor_moved(&mut self, [x, y]: [f64; 2]) {
-        self.cursor = [x as f32, y as f32];
+        let next = [x as f32, y as f32];
+        self.item_below = item_hover_at(self.item_below.take(), self.cursor, next);
+        self.cursor = next;
     }
 
     fn discard_presses(&mut self, reason: &'static str) {
@@ -1969,10 +2027,10 @@ impl UiState {
     }
 
     fn left_button_from(&mut self, down: bool, source: &'static str) {
-        if MousePress::record(&mut self.mouse_presses, MouseButton::Left, self.down, down, self.cursor, self.shift) {
+        if let Some(edge) = MousePress::record_left(
+            &mut self.mouse_presses, &mut self.sorc.left_edge, self.down, down, self.cursor, self.shift,
+        ) {
             self.hand_ctrl = None;
-            self.sorc.left_edge = self.sorc.left_edge.wrapping_add(1).max(1);
-            let edge = self.sorc.left_edge;
             self.bag_pointer = (self.panel.is_open() && self.snapshot.bag_move_births.is_some()).then_some(BagPointer {
                 edge, cursor: self.snapshot.bag_drop_birth, selected: self.bag_pick, released_at: None,
             });
@@ -2009,8 +2067,7 @@ impl UiState {
             }
             self.retire_ground_button(source);
         }
-        self.released |= !down && self.down;
-        self.down = down;
+        MousePress::finish_left(&mut self.down, &mut self.released, down);
     }
 
     fn repair_left_button(&mut self, os_down: Option<bool>, now: u64, feed: Option<&crate::casts::CastFeed>) {
@@ -2919,6 +2976,8 @@ impl UiState {
             d2r_render::corpse::set_external_hover(None);
         }
         self.chronicle = Default::default();
+        self.clanker = Default::default();
+        self.theorycrafter.reset();
         self.sheet_monsters.clear();
         self.belt_pointer = BeltPointer::default();
         self.close_gold();
@@ -2945,6 +3004,7 @@ impl UiState {
         self.stash.set_open(false);
         self.stash_dismissed = None;
         self.stash_close_requested = None;
+        self.stash_force_held = false;
         self.stash.tabs.select(d2r_ui::stash_tabs::PERSONAL);
         self.message_log.set_expanded(false);
         self.chat_box.close();
@@ -3123,6 +3183,8 @@ impl UiState {
                     self.terror_shake = Default::default();
                 }
                 self.chronicle = Default::default();
+                self.clanker = Default::default();
+                self.theorycrafter.reset();
                 self.belt_pointer = BeltPointer::default();
                 self.close_gold();
                 self.tree = SkillTreePanel::default();
@@ -4929,6 +4991,11 @@ impl App {
         ui_window.live.sync_diag_logs(&overlay.options.store);
         Ok(UiState {
             chronicle: Default::default(),
+            clanker: Default::default(),
+            theorycrafter: Default::default(),
+            devtools: Default::default(),
+            mod_hotkeys: Default::default(),
+            item_below: None,
             #[cfg(d2r_world_host)]
             loot: Default::default(),
             #[cfg(d2r_world_host)]
@@ -4972,6 +5039,7 @@ impl App {
             stash: StashPanel::default(),
             stash_dismissed: None,
             stash_close_requested: None,
+            stash_force_held: false,
             placement_traced: None,
             hireling,
             party,
@@ -5349,7 +5417,8 @@ impl App {
                     window_px,
                 );
                 if delta_x.is_finite() && delta_x.abs() > 0.5 && window_px[0] > 1.0 {
-                    ui.cursor[0] = (ui.cursor[0] + delta_x).clamp(0.0, window_px[0] - 1.0);
+                    let x = (ui.cursor[0] + delta_x).clamp(0.0, window_px[0] - 1.0);
+                    ui.cursor_moved([f64::from(x), f64::from(ui.cursor[1])]);
                     if focus::window_focused(&g.window) && !hand::active() {
                         let _ = g.window.set_cursor_position(winit::dpi::PhysicalPosition::new(
                             f64::from(ui.cursor[0]),
@@ -6208,12 +6277,16 @@ impl App {
             }
         }
         let item_ctrl = ui.ctrl || hand_item_ctrl;
-        let pointer = ui.mouse_presses.pop_front();
+        let (pointer, mouse_input, stale_grid_release) = MousePress::dequeue(
+            &mut ui.mouse_presses, ui.sorc.left_edge, ui.down, &mut ui.released, ui.cursor,
+        );
         let mut disposition = pointer.and_then(|p| p.trace);
         if ui.trace_presses && let Some(p) = pointer.filter(|p| p.button == MouseButton::Left) {
             ui.trace_input("left-dequeued", format_args!("original_edge={:?} queued_ground_edge={:?} queued_cast_edge={:?} queued_pixel={:?} ground_edge={:?} ground_owner={:?} queue_remaining={}",
                 p.trace.map(|e| e.id), p.ground_edge, p.edge, p.cursor, ui.ground_down_edge, ui.ground_owner, ui.mouse_presses.len()));
         }
+        // A queued press can draw at an older cursor even after CursorMoved cleared the hover.
+        let sampled_cursor = mouse_input.cursor;
         let pointer_moved_after_press = pointer.is_some_and(|p| p.cursor != ui.cursor);
         #[cfg(feature = "world")]
         let physical_cursor = ui.cursor;
@@ -6221,7 +6294,7 @@ impl App {
         let mut posed_hits = None;
         let press_shift = pointer.map_or(ui.shift, |p| p.shift);
         let lazy_parts = ui_lazy_parts_on();
-        let frame_cursor = super::world_view::frame_cursor(pointer.map_or(ui.cursor, |p| p.cursor), window_size, [w, h]);
+        let frame_cursor = super::world_view::frame_cursor(mouse_input.cursor, window_size, [w, h]);
         let ui_viewport = ui_viewport_for(ui_mode, [w as f32, h as f32]);
         let world_cursor = crate::world_pointer::window_cursor(frame_cursor, [w as f32, h as f32], !window_focused)
             .filter(|&c| ui_viewport.contains(c));
@@ -6266,11 +6339,9 @@ impl App {
             // swap chain keeps the open extent and is stretched to the client area (perf H4), and the UI, the
             // covered rectangles and the drawn world boxes are all in frame pixels. Without one it is the identity.
             cursor: frame_cursor,
-            down: ui.down,
-            pressed: pointer.is_some_and(|p| p.button == MouseButton::Left),
-            released: std::mem::take(&mut ui.released),
             wheel: std::mem::take(&mut ui.wheel),
             dt: (now - ui.last_frame).as_secs_f32().min(0.25),
+            ..mouse_input
         };
         ui.last_frame = now;
 
@@ -6288,7 +6359,8 @@ impl App {
         let legacy_screen = ui.overlay.screen;
         let raw_input = input.clone();
         let speech_options_input = (ui.overlay.screen != Screen::Closed).then(|| input.clone()); // The menu, Options and Bestiary screens
-        let input = if speech_options_input.is_some() {
+        let mod_window_open = speech_options_input.is_none() && (ui.theorycrafter.is_open() || ui.clanker.is_open());
+        let input = if speech_options_input.is_some() || mod_window_open {
             Input { cursor: [-1., -1.], dt: input.dt, ..Default::default() }
         } else {
             input
@@ -6642,6 +6714,7 @@ impl App {
         }
         let selected_bag_birth = ui.bag_pick;
         let bag_carrying_before_draw = ui.panel.selected_item(&inventory).is_some();
+        ui.vendor.set_local_carry(bag_carrying_before_draw);
         // The carried item for our trade grid's clicks (`super::trade` note).
         ui.trade.set_carry(super::trade::TradeCarry::new(&inventory, ui.panel.selected_item(&inventory), ui.snapshot.cursor_item.as_ref().map(|c| (c.id, c.size))));
         let belt_in = PointerInput {
@@ -8184,7 +8257,10 @@ impl App {
             let cube_carried = panel.selected_item(&inventory).and_then(|id| inventory.items.iter().find(|i| i.id == id).copied());
             cube_event = cube.draw(u, cube_view.as_deref(), cube_carried, layout.filter(|_| panel.is_open()).map(|l| (l, &inventory)));
             // The shop (left place) before the inventory too; it hit-tests the open bag for the Ctrl + left click sell.
-            vendor_event = vendor.draw(u, vendor_view.as_deref(), layout.filter(|_| panel.is_open()).map(|l| (l, &inventory)), vendor_input);
+            vendor_event = vendor.draw_with_grid_release_guard(
+                u, vendor_view.as_deref(), layout.filter(|_| panel.is_open()).map(|l| (l, &inventory)),
+                vendor_input, stale_grid_release,
+            );
             if sockets_free {
                 cube.draw_sockets(u, cube_view.as_deref());
             }
@@ -8809,6 +8885,15 @@ impl App {
             .or_else(|| (identify_ux && !extended && ui.stash.is_open()).then(|| ui.stash.hovered_item()).flatten())
             .or_else(|| (identify_ux && ui.cube.is_open()).then(|| ui.cube.hovered_item()).flatten())
             .or_else(|| (identify_ux && ui.stash.is_open()).then(|| ui.stash.hovered_cube_item()).flatten());
+        let item_below = legacy_res.as_ref().and_then(|r| r.hovered_item.map(|h| h.item_id))
+            .or_else(|| ui.panel.is_open().then(|| ui.panel.hovered_item()).flatten())
+            .or_else(|| ui.stash.is_open().then(|| ui.stash.hovered_item()).flatten())
+            .or_else(|| ui.cube.is_open().then(|| ui.cube.hovered_item()).flatten())
+            .or_else(|| ui.hireling.hovered_item())
+            .or_else(|| belt_hover.map(|h| h.item_id));
+        // As it is drawn: until the next click its id can mean another item.
+        ui.item_below = item_hover_at(item_below, sampled_cursor, ui.cursor)
+            .and_then(|id| crate::mods::theorycrafter::view::item(&ui.snapshot, id));
         let identify_target = ui.snapshot.item_targeting
             .filter(|_| input.pressed && inv_event.is_none() && ui.snapshot.cursor_item.is_none())
             .and_then(|used| identify_hovered.filter(|target| *target != used).map(|target| (target, used)));
@@ -10103,11 +10188,14 @@ impl App {
         if press.free() && ui.waypoint.is_open() && super::waypoint::close_rules_on() {
             ui.waypoint.dismiss();
         }
-        let stash_walk_dismissed = stash_walk_dismisses(
+        let force_held = ui.moves.force_moving(&ui.keys, ui.ctrl, press_shift);
+        let force_pressed = force_held && !ui.stash_force_held;
+        ui.stash_force_held = force_held;
+        let stash_walk_dismissed = !ui.snapshot.shared_negotiated && stash_walk_dismisses(
             press,
             window_focused && secondary_pressed && ui_viewport.contains(input.cursor),
-            window_focused && world_cursor.is_some() && crate::casts::force_move_on()
-                && ui.moves.force_moving(&ui.keys, ui.ctrl, press_shift),
+            window_focused && world_cursor.is_some() && ui_viewport.contains(input.cursor)
+                && crate::casts::force_move_on() && force_pressed,
             ui.stash.is_open(),
             carrying || carried_from.is_some() || ui.snapshot.cursor_item.is_some(),
             npc_menu_was || speech_options_input.is_some() || ui.overlay.screen != Screen::Closed
@@ -11123,6 +11211,36 @@ impl App {
             // Cancel sends nothing.
             _ => {}
         }
+        let commands = ui.devtools.follow(&ui.snapshot);
+        ui.theorycrafter.publish(&ui.snapshot, commands, now);
+        ui.devtools.exchange(&mut ui.message_log, &mut ui.chat_window);
+        if !ui.snapshot.hud.character_name.is_empty() {
+            // The character's own key file is loaded.
+            let windows = ui.clanker.is_open() || ui.theorycrafter.is_open();
+            ui.mod_hotkeys.exchange(&mut ui.overlay, windows, &mut ui.message_log, &mut ui.chat_window);
+        }
+        ui.clanker.exchange(&mut ui.message_log, &mut ui.chat_window);
+        if speech_options_input.is_none() {
+            // Clanker's window lies over the editor.
+            let covers = ui.clanker.is_open();
+            let below = if covers { Input { cursor: [-1., -1.], dt: raw_input.dt, ..Default::default() } } else { raw_input.clone() };
+            let inventory = ui.layout.as_ref().filter(|_| ui.panel.is_open() && !legacy_active);
+            if let Some((frame, leave)) = ui.theorycrafter.frame(&mut ui.overlay, &below, [w, h], &ui.snapshot, world_bounds.as_ref(), inventory, covers, now) {
+                out.list.quads.extend(frame.list.quads);
+                out.sounds.extend(frame.sounds);
+                ui.legacy_quit_requested |= leave;
+            }
+            let editing = ui.theorycrafter.is_open();
+            let places = clanker::Places {
+                inventory: inventory.filter(|_| !editing),
+                below: ui.theorycrafter.button_end(),
+                screen: !editing && !ui_panel_sides(ui).0,
+            };
+            if let Some(frame) = ui.clanker.frame(&mut ui.overlay, &raw_input, [w, h], &places) {
+                out.list.quads.extend(frame.list.quads);
+                out.sounds.extend(frame.sounds);
+            }
+        }
         if !ui_mode.is_classic() && !use_legacy_coordinator
             && let Some(clock) = speech_options_input.is_none().then(|| crate::ui::live::clock(&mut ui.overlay, input.dt, w, h)).flatten()
         {
@@ -11273,8 +11391,9 @@ impl App {
                 sent.push(action);
             }
         }
-        // ui: this frame's NPC close (0x30) and stash close (0x4F 18) are written before its walk, so the server ends them first.
-        let stash_close = ui.stash_close_requested.take().map(|opened| Action::CloseStash { opened });
+        // ui: this frame's NPC close (0x30) and personal stash walk-away close are written before its walk, so the server ends them first.
+        let stash_close = if stash_walk_dismissed { ui.stash_close_requested.take() } else { None };
+        let stash_close = stash_close.map(|opened| Action::CloseStash { opened });
         for a in ui.npc_menu.take_cancels().into_iter().chain(ui.vendor.take_closes()).chain(stash_close) {
             if ui.trace {
                 eprintln!("d2r-client ui: action {a:?}");
@@ -11356,7 +11475,7 @@ impl App {
             && !ui.chat_box.is_open()
             && !ui.chat_window.wants_keys();
         ui.hud_clicks(hud_events, automap_input);
-        // A HUD button that closed the stash just now (`hud_clicks`): one close request per server open (`stash_closed`).
+        // Other local closes keep their original ordering, including HUD buttons.
         if let Some(opened) = ui.stash_close_requested.take() {
             let action = Action::CloseStash { opened };
             if ui.trace {
@@ -11434,6 +11553,8 @@ impl App {
             || ui.moves.wants_frames() || !ui.mouse_presses.is_empty() || pointer_moved_after_press
             || ui.ui.quick.active()
             || ui.message_log.has_fading_lines()
+            || ui.theorycrafter.animates()
+            || ui.clanker.animates()
             || ui.chat_window.has_fading_lines(ui.chat_box.is_open(), ui.trade.ui_flag, ui.message_log.is_expanded())
             || ui.snapshot.movement.is_some_and(|m| m.moving)
         {
@@ -12004,7 +12125,9 @@ impl App {
                 match ui.chat_box.key(super::chat_box::ChatKey::Enter, &roster) {
                     super::chat_box::ChatOutcome::Send(action) => {
                         eprintln!("hand: ChatSend -> {action:?}");
-                        let _ = self.actions.send(action);
+                        if !ui.devtools.takes(&action) {
+                            let _ = self.actions.send(action);
+                        }
                     }
                     other => eprintln!("hand: ChatSend -> {other:?}"),
                 }
@@ -14507,6 +14630,11 @@ impl App {
                 self.redraw();
                 return;
             }
+            // The release of a mod's key also counts while a menu is open.
+            if ui.mod_hotkeys.release(&event, &mut ui.clanker) {
+                self.redraw();
+                return;
+            }
             // Capture before the physical press can create a bag sample, ground edge or cast.
             if ui.overlay.screen != Screen::Pause {
                 ui.chronicle.force_close();
@@ -14516,6 +14644,26 @@ impl App {
                 button: MouseButton::Right, state: ElementState::Released, ..
             });
             if !prior_hold && ui.chronicle.capture(&event) {
+                self.redraw();
+                return;
+            }
+            let scene = clanker::Scene {
+                snapshot: &ui.snapshot,
+                playing: ui.overlay.screen == Screen::Closed && self.stop_intent.is_none() && !self.shared.ended(),
+                typing: text_input_owns_keys(ui),
+                cursor: ui.cursor,
+                vk: if let WindowEvent::KeyboardInput { event, .. } = &event { key_vk(event) } else { None },
+                ctrl: ui.ctrl,
+                shift: ui.shift,
+                alt: ui.alt,
+                // A carried item, a shop, a trade or a scroll in use gives the buttons another meaning.
+                item: ui.item_below.as_ref().filter(|_| ui.snapshot.cursor_item.is_none() && ui.snapshot.item_targeting.is_none()
+                    && !ui.vendor.is_open() && !ui.trade.ui_flag),
+                compares: ui.quick.compare_cycle_shown,
+            };
+            if ui.mod_hotkeys.press(&event, &scene, &mut ui.overlay.options, &mut ui.clanker, &mut ui.theorycrafter)
+                || !prior_hold && (ui.clanker.capture(&event, &scene) || ui.theorycrafter.capture(&event, &scene))
+            {
                 self.redraw();
                 return;
             }
@@ -14579,7 +14727,7 @@ impl App {
                     let to_show_items = forward_to_show_items(&ui.keys, bindings, vk, pressed, ui.shift, ui.ctrl);
                     let to_movement = forward_to_movement(&ui.keys, bindings, vk, pressed, ui.shift, ui.ctrl);
                     if to_show_items {
-                        ui.show_items_keys.key(vk, pressed);
+                        show_items_keyboard_event(&mut ui.show_items_keys, vk, pressed, key.repeat, *is_synthetic);
                     }
                     ui.ui.quick.key(vk, pressed); // The Quick Cast key's release
                     if to_movement {
@@ -14661,7 +14809,7 @@ impl App {
                         ui.show_items_keys.clear();
                         ui.moves.clear();
                         ui.bestiary_pointer.clear_keys();
-                        ui.overlay.options.cancel_capture();
+                        cancel_controls_capture(&mut ui.overlay.options);
                         ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Left, self.config.world_casts.as_ref());
                         ui.release_pointer_hold(d2_gs::skill_casts::CastHand::Right, self.config.world_casts.as_ref());
                         ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
@@ -14704,7 +14852,7 @@ impl App {
                     if ui.held_input().is_some() {
                         ui.trace_input("cursor-left", format_args!("action=clear-cast-aim-and-holds"));
                     }
-                    ui.cursor = [-1., -1.];
+                    ui.cursor_moved([-1., -1.]);
                     ui.sorc.picker_hover = None;
                     ui.cancel_left_ground_hold(self.config.world_casts.as_ref());
                     ui.sorc.fire_bolt_hold = None;
@@ -14842,8 +14990,8 @@ impl App {
                     ui.alt = m.state().alt_key();
                     // Notify Options Controls key capture when Shift or Ctrl is released so bare-modifier
                     // bindings complete cleanly instead of staying stuck in capture mode.
-                    if controls_capture_polish_on() && ui.overlay.screen == Screen::Options {
-                        ui.overlay.options.capture_modifiers_held(ui.shift, ui.ctrl);
+                    if controls_capture_polish_on() {
+                        ui.overlay.options.capture_modifiers(ui.ctrl, ui.shift, ui.alt);
                     }
                     if ui.trace_presses && old != (ui.ctrl, ui.shift) {
                         ui.trace_input("window-modifiers", format_args!("before={old:?} ctrl={} shift={}", ui.ctrl, ui.shift));
@@ -14895,7 +15043,7 @@ impl App {
                     ui.gold_keys.clear();
                     ui.show_items_keys.clear();
                     ui.bestiary_pointer.clear_keys();
-                    ui.overlay.options.cancel_capture();
+                    cancel_controls_capture(&mut ui.overlay.options);
                     #[cfg(d2r_world_host)]
                     loot_keys::focus_lost(&mut ui.loot_reveal, &mut ui.overlay.options);
                     ui.moves.clear();
@@ -15244,7 +15392,9 @@ impl App {
                     }
                     match outcome {
                         Some(ChatOutcome::Send(action)) => {
-                            let _ = self.actions.send(action);
+                            if !ui.devtools.takes(&action) {
+                                let _ = self.actions.send(action);
+                            }
                             self.redraw();
                             return;
                         }
@@ -15490,7 +15640,16 @@ impl App {
                 if duo_panels != 0 && let Some(ui) = self.ui.as_mut() {
                     if duo_panels & crate::duo_script::PANEL_PARTY != 0 { ui.toggle_party(); }
                     if duo_panels & crate::duo_script::PANEL_INVENTORY != 0 { ui.toggle_inventory(); }
+                    for tab in (0..crate::duo_script::EDITOR_TABS.len()).filter(|t| duo_panels & (crate::duo_script::PANEL_EDITOR << t) != 0) {
+                        ui.theorycrafter.show_tab(tab, &ui.snapshot);
+                    }
+                    for tab in (0..crate::duo_script::CLANKER_TABS.len()).filter(|t| duo_panels & (crate::duo_script::PANEL_EDITOR << (crate::duo_script::EDITOR_TABS.len() + t)) != 0) {
+                        ui.clanker.show_tab(tab);
+                    }
                     eprintln!("duo: panels {duo_panels:#04b}: party open {}", ui.party.is_open());
+                }
+                if let Some(file) = crate::duo_script::TALK.lock().unwrap_or_else(|e| e.into_inner()).take() && let Some(ui) = self.ui.as_mut() {
+                    ui.clanker.speak(file);
                 }
                 let now = Instant::now();
                 let period = if crate::ui::live::uncapped_redraw_on() { self.frame_pacing() } else { self.frame_period };
@@ -15603,6 +15762,20 @@ fn os_client_cursor(window: &winit::window::Window) -> Option<[f64; 2]> {
     {
         let _ = window;
         None
+    }
+}
+
+fn show_items_keyboard_event(
+    keys: &mut d2r_ui::ground_labels::ShowItemsKeys,
+    vk: u16,
+    pressed: bool,
+    repeat: bool,
+    synthetic: bool,
+) {
+    if pressed && (repeat || synthetic) {
+        keys.restore_held_key(vk);
+    } else {
+        keys.key(vk, pressed);
     }
 }
 
@@ -16557,6 +16730,13 @@ fn pause_clean_resume_on() -> bool {
 fn party_click_outside_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_PARTY_CLICK_OUTSIDE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Focus loss and occlusion can both hide modifier releases from Controls.
+fn cancel_controls_capture(options: &mut d2r_ui::options::Options) {
+    // Cancel first so releasing a pending Shift cannot assign it to a game command.
+    options.cancel_capture();
+    options.capture_modifiers(false, false, false);
 }
 
 fn controls_capture_polish_on() -> bool {
@@ -17849,9 +18029,9 @@ mod info_panels {
             assert!(!mod_key_press_allowed(Screen::Closed, true, true, KeyInput::CtrlKey(0x7B)));
             assert!(!mod_key_press_allowed(Screen::Pause, false, true, KeyInput::Key(0x7B)));
 
-            let mut options = Options::in_memory();
+            let mut mod_keys = ModKeys::default();
             let report = register_mod_keybinds(
-                &mut options,
+                &mut mod_keys,
                 "tools.mod",
                 &[KeybindDecl {
                     id: "toggle".into(),
@@ -17923,11 +18103,10 @@ mod info_panels {
             overlays.draw(&mut ui, &frame);
             assert!(overlays.captures_keyboard(), "TextInput inside mod panel owns keyboard");
 
-            let mut mod_keys = ModKeys::default();
             let ctrl_f12 = mod_key_input(0x7B, true, false);
             assert!(mod_key_press_allowed(Screen::Closed, false, overlays.captures_keyboard(), ctrl_f12));
-            assert!(mod_keys.on_input(&hooks, options.mod_bindings(), ctrl_f12, true));
-            assert!(mod_keys.on_input(&hooks, options.mod_bindings(), ctrl_f12, false));
+            assert!(mod_keys.on_input(&hooks, ctrl_f12, true));
+            assert!(mod_keys.on_input(&hooks, ctrl_f12, false));
             assert!(!panels.is_open("tools.panel"), "Ctrl+F12 closed open mod panel while TextInput was focused");
 
             // Repeat with secondary F12 while TextInput is focused.
@@ -17937,8 +18116,8 @@ mod info_panels {
             assert!(overlays.captures_keyboard());
             let f12 = mod_key_input(0x7B, false, false);
             assert!(mod_key_press_allowed(Screen::Closed, false, overlays.captures_keyboard(), f12));
-            assert!(mod_keys.on_input(&hooks, options.mod_bindings(), f12, true));
-            assert!(mod_keys.on_input(&hooks, options.mod_bindings(), f12, false));
+            assert!(mod_keys.on_input(&hooks, f12, true));
+            assert!(mod_keys.on_input(&hooks, f12, false));
             assert!(!panels.is_open("tools.panel"), "F12 closed open mod panel while TextInput was focused");
         }
     }
@@ -20049,6 +20228,155 @@ mod world_drop_tests {
         }
     }
 
+    #[derive(Default)]
+    struct GridMouse {
+        queue: std::collections::VecDeque<MousePress>,
+        latest: u64,
+        down: bool,
+        released: bool,
+        right: bool,
+    }
+
+    impl GridMouse {
+        fn left(&mut self, down: bool, cursor: [f32; 2]) {
+            let _ = MousePress::record_left(&mut self.queue, &mut self.latest, self.down, down, cursor, false);
+            MousePress::finish_left(&mut self.down, &mut self.released, down);
+        }
+
+        fn right(&mut self, down: bool, cursor: [f32; 2]) {
+            MousePress::record(&mut self.queue, MouseButton::Right, self.right, down, cursor, false);
+            self.right = down;
+        }
+
+        fn frame(&mut self, cursor: [f32; 2]) -> (Option<MousePress>, Input, bool) {
+            MousePress::dequeue(&mut self.queue, self.latest, self.down, &mut self.released, cursor)
+        }
+    }
+
+    #[test]
+    fn item_hover_expires_on_motion_and_cannot_return_from_a_queued_press() {
+        let (a, b) = ([10., 20.], [30., 40.]);
+        let mut mouse = GridMouse::default();
+        mouse.right(true, a);
+        mouse.right(false, a);
+        let drawn = item_hover_at(Some(7), a, a);
+        assert_eq!(drawn, Some(7));
+        assert_eq!(item_hover_at(drawn, a, [-1., -1.]), None);
+        let moved = item_hover_at(drawn, a, b);
+        assert_eq!(moved, None);
+        assert_eq!(item_hover_at(moved, b, a), None);
+
+        let (press, input, _) = mouse.frame(b);
+        assert_eq!(press.unwrap().button, MouseButton::Right);
+        assert_eq!(input.cursor, a);
+        assert_eq!(item_hover_at(drawn, input.cursor, b), None);
+        let (press, input, _) = mouse.frame(b);
+        assert!(press.is_none());
+        assert_eq!(item_hover_at(Some(8), input.cursor, b), Some(8));
+    }
+
+    #[test]
+    fn vendor_grid_replacement_keeps_raw_release_and_right_fifo() {
+        let (a, b, outside) = ([10., 20.], [30., 40.], [900., 800.]);
+        let mut mouse = GridMouse::default();
+        mouse.left(true, a);
+        assert_eq!(mouse.frame(a).0.unwrap().left_serial, Some(1));
+        mouse.left(false, a);
+        mouse.left(true, b);
+        mouse.left(true, outside);
+        mouse.right(true, a);
+        mouse.right(true, outside);
+        mouse.right(false, outside);
+        assert_eq!(mouse.queue.len(), 2);
+        let (press, input, stale) = mouse.frame(outside);
+        assert_eq!(press.unwrap().left_serial, Some(2));
+        assert_eq!(input.cursor, b);
+        assert!(input.pressed && input.released && input.down && stale);
+        let (press, input, stale) = mouse.frame(outside);
+        assert_eq!(press.unwrap().button, MouseButton::Right);
+        assert_eq!(input.cursor, a);
+        assert!(!input.pressed && !input.released && input.down && !stale);
+        mouse.left(false, outside);
+        let (press, input, stale) = mouse.frame(outside);
+        assert!(press.is_none() && !input.pressed && input.released && !input.down && !stale);
+        assert_eq!(input.cursor, outside);
+    }
+
+    #[test]
+    fn vendor_grid_completed_tap_keeps_release_before_later_left() {
+        let (b, c) = ([30., 40.], [50., 60.]);
+        for (later, retired) in [(false, false), (true, false), (true, true)] {
+            let mut mouse = GridMouse::default();
+            mouse.left(true, b);
+            mouse.left(false, b);
+            if later {
+                mouse.left(true, c);
+                if retired {
+                    mouse.queue.pop_back(); // A retired press still owns the physical hold.
+                }
+            }
+            let (press, input, stale) = mouse.frame(c);
+            assert_eq!(press.unwrap().left_serial, Some(1));
+            assert_eq!(input.cursor, b);
+            assert!(input.pressed && input.released && !stale);
+            assert_eq!(input.down, later);
+            assert_eq!(mouse.queue.len(), usize::from(later && !retired));
+            if later && !retired {
+                let (press, input, stale) = mouse.frame(b);
+                assert_eq!(press.unwrap().left_serial, Some(2));
+                assert_eq!(input.cursor, c);
+                assert!(input.pressed && input.down && !input.released && !stale);
+            }
+        }
+    }
+
+    #[test]
+    fn vendor_grid_right_on_release_and_unstamped_press_never_claim_stale_up() {
+        let at = [30., 40.];
+        let mut mouse = GridMouse::default();
+        mouse.left(true, at);
+        mouse.frame(at);
+        mouse.left(false, at);
+        mouse.right(true, at);
+        let (press, input, stale) = mouse.frame(at);
+        assert_eq!(press.unwrap().button, MouseButton::Right);
+        assert!(input.released && !input.pressed && !input.down && !stale);
+        MousePress::record(&mut mouse.queue, MouseButton::Left, false, true, at, false);
+        mouse.down = true;
+        mouse.released = true;
+        assert!(!mouse.frame(at).2);
+    }
+
+    #[test]
+    fn only_a_free_world_press_with_nothing_held_and_no_overlay_walks_away_from_an_open_stash() {
+        let left = WorldPress { pressed: true, ..WorldPress::default() };
+        let idle = WorldPress::default();
+        assert!(stash_walk_dismisses(left, false, false, true, false, false), "left");
+        assert!(stash_walk_dismisses(idle, true, false, true, false, false), "right");
+        assert!(stash_walk_dismisses(idle, false, true, true, false, false), "force move");
+        assert!(!stash_walk_dismisses(idle, false, false, true, false, false), "no press");
+        assert!(!stash_walk_dismisses(left, true, true, false, false, false), "the stash is not open");
+        assert!(!stash_walk_dismisses(left, true, true, true, true, false), "an item is held");
+        assert!(!stash_walk_dismisses(left, true, true, true, false, true), "an overlay has the input");
+        for press in [
+            WorldPress { consumed: true, ..left },
+            WorldPress { over_panel: true, ..left },
+            WorldPress { over_hud: true, ..left },
+            WorldPress { blocked: true, ..left },
+        ] {
+            assert!(!stash_walk_dismisses(press, true, true, true, false, false), "{press:?}");
+        }
+    }
+
+    #[test]
+    fn a_stash_gates_movement_while_open_and_on_a_close_frame_that_was_not_a_walk_away() {
+        assert!(!stash_movement_blocked(false, false, false), "no stash");
+        assert!(stash_movement_blocked(true, true, false), "open");
+        assert!(stash_movement_blocked(false, true, false), "just opened");
+        assert!(stash_movement_blocked(true, false, false), "closed by its own button");
+        assert!(!stash_movement_blocked(true, false, true), "closed to walk away");
+    }
+
     #[test]
     fn only_a_free_world_press_with_nothing_held_and_no_overlay_walks_away_from_an_open_stash() {
         let left = WorldPress { pressed: true, ..WorldPress::default() };
@@ -20824,6 +21152,50 @@ mod world_drop_tests {
         opts.apply();
         assert_ne!(opts.bindings().get(ci, 0), Some(Input::Key(0x47)));
         assert!(crate::ui::skill_keys::bindings_changed(&mut seen, opts.bindings()));
+    }
+
+    #[test]
+    fn restored_show_items_key_does_not_toggle_or_restart_the_timer() {
+        use d2r_ui::ground_labels::{LabelMode, ShowItems, ShowItemsKeys, show_items_keys};
+
+        let vk = game_keys::vk_for_with_unmodified(None, None, "AltLeft").unwrap();
+        let keys = GameKeys::defaults();
+        let bound = show_items_keys(&keys);
+        assert!(bound.contains(&Some(KeyInput::Key(vk))));
+        assert!(!gameplay_key_press_blocked(false, false, false, false));
+        #[cfg(d2r_world_host)]
+        assert!(loot_keys::keyboard(&keys, &crate::ui::skill_keys::client_defaults(), vk, false, false).is_none());
+
+        for mode in [LabelMode::Toggle, LabelMode::Timed, LabelMode::Hold] {
+            for (repeat, synthetic) in [(false, true), (true, false)] {
+                let mut tracker = ShowItemsKeys::default();
+                let mut labels = ShowItems::new(mode);
+                let send = |keys: &mut ShowItemsKeys, down, repeat, synthetic| {
+                    show_items_keyboard_event(keys, vk, down, repeat, synthetic);
+                };
+                send(&mut tracker, true, false, false);
+                tracker.clear();
+                // Windows can restore a held key before the focus notification.
+                send(&mut tracker, true, repeat, synthetic);
+                let (held, pressed) = tracker.take_for_mode(bound, mode);
+                assert!(held);
+                let visible = labels.update_timed(held, pressed, 0., 10.);
+                assert_eq!(visible, mode != LabelMode::Toggle);
+                send(&mut tracker, true, true, false);
+                send(&mut tracker, false, false, false);
+                let (held, pressed) = tracker.take_for_mode(bound, mode);
+                assert!(!labels.update_timed(held, pressed, 0.016, 10.));
+
+                // Release before the first restored draw must not leave a pending edge either.
+                tracker.clear();
+                send(&mut tracker, true, repeat, synthetic);
+                send(&mut tracker, false, false, false);
+                assert_eq!(tracker.take_for_mode(bound, mode), (false, false));
+                send(&mut tracker, true, false, false);
+                send(&mut tracker, false, false, false);
+                assert_eq!(tracker.take_for_mode(bound, mode), (false, true));
+            }
+        }
     }
 
     #[test]

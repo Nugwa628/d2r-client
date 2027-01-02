@@ -366,6 +366,9 @@ pub fn build_panel_data_with_diagnostics(
                     client_plugin,
                 } => {
                     let id = manifest.id.clone();
+                    // The running client knows more than a copy that was written for the game server.
+                    let dependencies = manager.and_then(|m| m.metadata_for(&id))
+                        .map_or_else(|| manifest.dependencies.clone(), |m| m.dependencies.iter().map(|d| d.as_str().to_owned()).collect());
                     seen_ids.insert(id.clone());
                     let is_active = active_ids.contains(&id);
                     let wanted = persisted
@@ -376,7 +379,7 @@ pub fn build_panel_data_with_diagnostics(
                     let mut status = classify_status(
                         is_active,
                         wanted,
-                        &manifest.dependencies,
+                        &dependencies,
                         &manifest.conflicts,
                         &active_ids,
                     );
@@ -426,7 +429,7 @@ pub fn build_panel_data_with_diagnostics(
                         description: manifest.description,
                         author,
                         source_label,
-                        dependencies: manifest.dependencies,
+                        dependencies,
                         conflicts: manifest.conflicts,
                         layer_summary,
                         runtime_errors,
@@ -466,7 +469,11 @@ pub fn build_panel_data_with_diagnostics(
             continue;
         }
         let is_active = active_ids.contains(&id);
-        let bundled = mods::ragdoll_physics::bundled_display_meta(&id);
+        let bundled = mods::ragdoll_physics::bundled_display_meta(&id)
+            .or_else(|| mods::clanker::bundled_display_meta(&id))
+            .or_else(|| mods::theorycrafter::bundled_display_meta(&id))
+            .or_else(|| mods::devtools::bundled_display_meta(&id));
+        let dependencies = manager.and_then(|m| m.metadata_for(&id)).map(|m| m.dependencies.iter().map(|d| d.as_str().to_owned()).collect()).unwrap_or_default();
         let (kinds, source_label, layer_summary, description, author) = if let Some(meta) = bundled {
             (
                 ModKindFlags {
@@ -534,7 +541,7 @@ pub fn build_panel_data_with_diagnostics(
             description,
             author,
             source_label,
-            dependencies: Vec::new(),
+            dependencies,
             conflicts: Vec::new(),
             layer_summary,
             runtime_errors: diagnostics
@@ -573,12 +580,15 @@ pub fn toggle_mod(id: &str, enable: bool) -> Result<String, String> {
     };
 
     let mut persisted = load_state(&dir)?;
-    let outcome = mods::with_manager(|manager| toggle_mod_in_manager(manager, id, enable));
+    let outcome = mods::with_manager(|manager| toggle_with_dependencies(manager, id, enable));
+    mods::sync_declared();
 
     match outcome {
-        Some(Ok(msg)) => {
-            mods::clear_mod_errors(id);
-            persisted.enabled.insert(id.to_owned(), enable);
+        Some(Ok((changed, msg))) => {
+            for id in changed {
+                mods::clear_mod_errors(&id);
+                persisted.enabled.insert(id, enable);
+            }
             save_state_atomic(&dir, &persisted)?;
             Ok(msg)
         }
@@ -687,6 +697,60 @@ pub fn toggle_mod_in_manager(
             "Disabled '{id}' ({removed} live hook(s) deregistered)."
         ))
     }
+}
+
+/// Toggles a mod together with the mods it needs, or with the active mods that need it. Returns the
+/// ids that changed and a message. When one cannot be enabled, none is.
+pub fn toggle_with_dependencies(manager: &mut ModManager, id: &str, enable: bool) -> Result<(Vec<String>, String), String> {
+    fn add_needed(manager: &ModManager, id: &str, order: &mut Vec<String>, seen: &mut BTreeSet<String>) {
+        if !seen.insert(id.to_owned()) {
+            return;
+        }
+        let Some(metadata) = manager.metadata_for(id) else { return };
+        for dependency in &metadata.dependencies {
+            if !manager.is_enabled(dependency.as_str()) {
+                add_needed(manager, dependency.as_str(), order, seen);
+            }
+        }
+        order.push(id.to_owned());
+    }
+    let mut ids = Vec::new();
+    if enable {
+        add_needed(manager, id, &mut ids, &mut BTreeSet::new());
+    } else {
+        // Dependencies come first in the activation order.
+        let mut dependents = vec![id.to_owned()];
+        for active in manager.enabled_mods() {
+            let needs = manager.metadata_for(active.as_str()).is_some_and(|m| m.dependencies.iter().any(|d| dependents.iter().any(|i| i == d.as_str())));
+            if needs && active.as_str() != id {
+                dependents.push(active.as_str().to_owned());
+            }
+        }
+        dependents.reverse();
+        ids = dependents;
+    }
+    if !ids.iter().any(|i| i == id) {
+        ids.push(id.to_owned());
+    }
+    let mut message = String::new();
+    for (i, each) in ids.iter().enumerate() {
+        match toggle_mod_in_manager(manager, each, enable) {
+            Ok(text) if each == id => message = text,
+            Ok(_) => {}
+            Err(err) => {
+                for done in ids[..i].iter().rev() {
+                    let _ = toggle_mod_in_manager(manager, done, !enable);
+                }
+                return Err(err);
+            }
+        }
+    }
+    let others: Vec<_> = ids.iter().filter(|i| *i != id).map(String::as_str).collect();
+    if !others.is_empty() {
+        let why = if enable { "it needs them" } else { "they need it" };
+        message = format!("{message} Also {}: {} ({why}).", if enable { "enabled" } else { "disabled" }, others.join(", "));
+    }
+    Ok((ids, message))
 }
 
 /// Cleanly tears down active mods, re-scans `<mods_dir>`, re-applies persisted `mods-state.json`
@@ -1356,5 +1420,23 @@ dependencies = ["nonexistent-core"]
         assert!(!hooks.has_any_hooks());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mod_switches_with_what_it_needs() {
+        let mut manager = ModManager::new(Arc::new(d2_mod::HookRegistry::new()));
+        for (id, needs) in [("base", ""), ("middle", "\"base\""), ("top", "\"middle\""), ("broken", "\"base\", \"absent\"")] {
+            let toml = format!("id = \"{id}\"\nname = \"{id}\"\nenabled = false\ndependencies = [{needs}]\n");
+            manager.register_manifest(ModManifest::parse_toml(&toml).unwrap(), None).unwrap();
+        }
+        let (changed, message) = toggle_with_dependencies(&mut manager, "top", true).unwrap();
+        assert_eq!(changed, ["base", "middle", "top"]);
+        assert!(message.contains("base, middle"), "{message}");
+        let (changed, _) = toggle_with_dependencies(&mut manager, "base", false).unwrap();
+        assert_eq!(changed, ["top", "middle", "base"]);
+        assert!(manager.enabled_mods().is_empty());
+        assert!(toggle_with_dependencies(&mut manager, "broken", true).is_err());
+        assert!(manager.enabled_mods().is_empty(), "a failed toggle leaves nothing behind");
+        assert!(toggle_with_dependencies(&mut manager, "nowhere", true).unwrap_err().contains("unknown mod"));
     }
 }

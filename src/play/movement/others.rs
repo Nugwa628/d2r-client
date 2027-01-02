@@ -83,6 +83,8 @@ pub struct OtherUnit {
     pub velocity_percent: Option<i32>,
     /// Base attack rate from 0x20 stat 68, when sent.
     pub attack_rate_base: Option<i32>,
+    /// Base other_animrate from 0x20 stat 69, when sent.
+    pub other_anim_rate_base: Option<i32>,
     /// The speed stats of the worn items and the states ([`OthersTracker::set_item_speeds`]).
     pub item_speed: ItemSpeed,
     /// The last cast the server published for the unit (0x4C / 0x4D).
@@ -207,12 +209,16 @@ impl ItemSpeed {
     /// add `120 * IAS / (120 + IAS)`, unclamped. Cast speed uses merged stat 105.
     /// Return `None` without weapon tables.
     pub fn rates(&self, attack_rate_base: Option<i32>) -> Option<OtherRates> {
+        self.rates_with_bases(attack_rate_base, None)
+    }
+
+    fn rates_with_bases(&self, attack_rate_base: Option<i32>, other_base: Option<i32>) -> Option<OtherRates> {
         let weapon_speed = self.weapon_speed?;
         let rate = attack_rate_base.unwrap_or(100) + self.attack_rate - weapon_speed;
         Some(OtherRates {
             fcr: u32::try_from(self.faster_cast).unwrap_or(0),
             attack_rate: crate::cast_sounds::raw_rate(rate, self.faster_attack),
-            other_anim_rate: 100 + self.other_anim_rate,
+            other_anim_rate: other_base.unwrap_or(100).saturating_add(self.other_anim_rate),
         })
     }
 }
@@ -455,6 +461,7 @@ impl OthersTracker {
                 let at = OtherUnit::point(*position);
                 let previous = self.units.get(id).map(|u| u.velocity_percent);
                 let attack_rate_base = self.units.get(id).and_then(|u| u.attack_rate_base);
+                let other_anim_rate_base = self.units.get(id).and_then(|u| u.other_anim_rate_base);
                 let item_speed = self.units.get(id).map(|u| u.item_speed).unwrap_or_default();
                 let unit = OtherUnit {
                     id: *id,
@@ -469,6 +476,7 @@ impl OthersTracker {
                     corpse_of: owner,
                     velocity_percent: previous.flatten(),
                     attack_rate_base: if owner.is_some() { None } else { attack_rate_base },
+                    other_anim_rate_base: if owner.is_some() { None } else { other_anim_rate_base },
                     item_speed: if owner.is_some() { ItemSpeed::default() } else { item_speed },
                     cast: None,
                     holds_cast: false,
@@ -533,10 +541,25 @@ impl OthersTracker {
                 self.set_velocity_percent(m.unit_id, m.value);
             }
             WorldEvent::WideUnitStat { unit_id, stat: VELOCITY_PERCENT, value } => self.set_velocity_percent(*unit_id, *value),
-            WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::UnitStat(m)) if u16::from(m.stat) == ATTACK_RATE => {
-                self.set_attack_rate_base(m.unit_id, m.value);
+            WorldEvent::Message(d2_gs::d2gs_messages::ServerMessage::UnitStat(m)) if matches!(u16::from(m.stat), ATTACK_RATE | OTHER_ANIM_RATE) => {
+                if u16::from(m.stat) == ATTACK_RATE {
+                    self.set_attack_rate_base(m.unit_id, m.value);
+                } else if let Some(u) = self.units.get_mut(&m.unit_id).filter(|u| u.corpse_of.is_none()) {
+                    if u.other_anim_rate_base != Some(m.value) {
+                        u.other_anim_rate_base = Some(m.value);
+                        self.bump();
+                    }
+                }
             }
             WorldEvent::WideUnitStat { unit_id, stat: ATTACK_RATE, value } => self.set_attack_rate_base(*unit_id, *value),
+            WorldEvent::WideUnitStat { unit_id, stat: OTHER_ANIM_RATE, value } => {
+                if let Some(u) = self.units.get_mut(unit_id).filter(|u| u.corpse_of.is_none()) {
+                    if u.other_anim_rate_base != Some(*value) {
+                        u.other_anim_rate_base = Some(*value);
+                        self.bump();
+                    }
+                }
+            }
             WorldEvent::Movement { unit_type: 0, id, origin, target, mode } => {
                 let class = self.units.get(id).map(|u| u.class);
                 if let Some(u) = self.units.get_mut(id).filter(|u| u.corpse_of.is_none()) {
@@ -780,7 +803,7 @@ impl OthersTracker {
             u.item_speed = speed;
             changed = true;
             // One line per change of another player's derived speed inputs (live evidence).
-            let rates = speed.rates(u.attack_rate_base);
+            let rates = speed.rates_with_bases(u.attack_rate_base, u.other_anim_rate_base);
             eprintln!(
                 "others-rate: player {} class {} FCR {} IAS {} attackrate {:+} (base {:?}) weapon speed {:?} FRW {} velocity {:+} (base {:?}) -> {}",
                 u.id, u.class, speed.faster_cast, speed.faster_attack, speed.attack_rate, u.attack_rate_base, speed.weapon_speed,
@@ -1022,7 +1045,7 @@ impl OthersView {
                     sampled.insert(id, c.serial);
                 }
                 // The unit's derived cast and attack rates time its cast clip.
-                let rates = u.item_speed.rates(u.attack_rate_base).map(|r| CastRates {
+                let rates = u.item_speed.rates_with_bases(u.attack_rate_base, u.other_anim_rate_base).map(|r| CastRates {
                     fcr: r.fcr,
                     attack: d2r_render::attack::AttackRates { attack: r.attack_rate, other_anim: r.other_anim_rate },
                 });

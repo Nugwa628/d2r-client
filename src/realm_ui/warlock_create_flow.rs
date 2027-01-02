@@ -11,7 +11,7 @@ use crate::warlock_writer::supports_profile;
 use d2_gs::d2r::Profile;
 use d2_save::d2r::game_version;
 use d2r_ui::{
-    frontend::{CLASS_KEYS, Layouts, TextInput, TextKey, input_style, tree, walk, wrapped_label},
+    frontend::{CLASS_KEYS, Layouts, TextInput, TextKey, dropdown_list, input_style, tree, walk, wrapped_label},
     ui::{Ui, id},
 };
 
@@ -271,11 +271,19 @@ fn draw_widgets(ui: &mut Ui<'_>, layouts: &Layouts, view: &View<'_>, name: &mut 
     }
     let version_dropdown_open =
         !ui.pointer_blocked() && dropdown_enabled && ui.st.open_dropdown == Some(version_dropdown_id());
+    let over_version = dropdown_enabled && layouts.create.get("GameVersionDropdown").is_some_and(|node| {
+        let field = tree::rect(ui, node, at);
+        let up = node.fields.get("expandUpwards").and_then(|v| v.as_bool()) == Some(true);
+        field.contains(ui.input.cursor)
+            || (ui.st.open_dropdown == Some(id(&[SCOPE, &node.name]))
+                && dropdown_list::list_rect(field, editions.len(), up).contains(ui.input.cursor))
+    });
     let mut widget = |ui: &mut Ui<'_>, node: &tree::Node| {
         if node.kind == "HDCharacterSelectorWidget" {
             if let Some(class) = CLASS_KEYS.iter().position(|&key| key == node.name) {
                 let area = tree::rect(ui, node, at);
-                if ui.interact(id(&[SCOPE, &node.name]), area, (class as u8) <= max_class).clicked {
+                let selectable = (class as u8) <= max_class && !over_version;
+                if ui.interact(id(&[SCOPE, &node.name]), area, selectable).clicked {
                     click = Click::Select(class as u8);
                     if view.selected_class != Some(class as u8) {
                         if let Some(prev) = view.selected_class {

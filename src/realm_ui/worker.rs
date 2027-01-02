@@ -2598,7 +2598,7 @@ impl Realm {
                 if !crate::ruleset::classic_creatable() && !c.expansion {
                     return Err(RealmError::Protocol(crate::ruleset::EDITION_NOT_CREATABLE.into()));
                 }
-                let flags = create_char_flags(&c, crate::ruleset::native_realm());
+                let flags = creation_flags(&c);
                 self.mcp_mut()?.char_create(u32::from(c.class), flags, &c.name)?;
                 self.preview_acts.forget(&c.name);
                 self.characters()?
@@ -2704,6 +2704,10 @@ impl Realm {
             Cmd::Quit => return Ok(None),
         }))
     }
+}
+
+pub(super) fn creation_flags(c: &NewCharacter) -> u16 {
+    create_char_flags(c, crate::ruleset::native_realm())
 }
 
 /// Encode MCP `CharCreate.flags` (`0x02`) from a `NewCharacter` request.

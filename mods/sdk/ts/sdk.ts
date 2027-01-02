@@ -83,17 +83,33 @@ export interface PacketContext {
 
 export type PacketHandler<T> = (ctx: PacketContext, packet: T) => PacketVerdict<T>;
 export type NetMessageHandler = (senderId: number, channelId: number, payload: Uint8Array) => void;
+export type WorldReplyHandler = (playerId: number, requestId: number, payload: Uint8Array) => void;
 
 type RawPacketHandler = (ctx: PacketContext, bin: Uint8Array) => PacketVerdict<Uint8Array>;
 
-function castPointOpcode(hand: CastHand, repeat: CastRepeat): C2SOpcode {
+type CastPointOpcode =
+  | typeof C2S_OPCODE.LeftSkillAt
+  | typeof C2S_OPCODE.LeftSkillAtHeld
+  | typeof C2S_OPCODE.RightSkillAt
+  | typeof C2S_OPCODE.RightSkillAtHeld;
+type CastUnitOpcode =
+  | typeof C2S_OPCODE.LeftSkillOn
+  | typeof C2S_OPCODE.LeftSkillOnStand
+  | typeof C2S_OPCODE.LeftSkillOnHeld
+  | typeof C2S_OPCODE.LeftSkillOnStandHeld
+  | typeof C2S_OPCODE.RightSkillOn
+  | typeof C2S_OPCODE.RightSkillOnStand
+  | typeof C2S_OPCODE.RightSkillOnHeld
+  | typeof C2S_OPCODE.RightSkillOnStandHeld;
+
+function castPointOpcode(hand: CastHand, repeat: CastRepeat): CastPointOpcode {
   if (hand === "Left") {
     return repeat === "Press" ? C2S_OPCODE.LeftSkillAt : C2S_OPCODE.LeftSkillAtHeld;
   }
   return repeat === "Press" ? C2S_OPCODE.RightSkillAt : C2S_OPCODE.RightSkillAtHeld;
 }
 
-function castUnitOpcode(hand: CastHand, repeat: CastRepeat, stand: boolean): C2SOpcode {
+function castUnitOpcode(hand: CastHand, repeat: CastRepeat, stand: boolean): CastUnitOpcode {
   if (hand === "Left") {
     if (repeat === "Press") return stand ? C2S_OPCODE.LeftSkillOnStand : C2S_OPCODE.LeftSkillOn;
     return stand ? C2S_OPCODE.LeftSkillOnStandHeld : C2S_OPCODE.LeftSkillOnHeld;
@@ -108,6 +124,7 @@ export class D2RMod {
   private readonly c2sHandlers = new Map<number, RawPacketHandler[]>();
   private readonly s2cHandlers = new Map<number, RawPacketHandler[]>();
   private readonly netHandlers: NetMessageHandler[] = [];
+  private readonly worldReplyHandlers: WorldReplyHandler[] = [];
 
   constructor(host: D2RHostBridge) {
     this.host = host;
@@ -148,6 +165,24 @@ export class D2RMod {
   /** Registers a handler for inbound `0xEC` mod-channel messages. */
   onNetMessage(handler: NetMessageHandler): void {
     this.netHandlers.push(handler);
+  }
+
+  // -------------------------------------------------------------------------
+  // Game Commands (needs `permissions = ["world.command"]` in `mod.toml`)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Queues one game command, a UTF-8 JSON object with `op`, for the player whose message is being handled.
+   * Only works inside an `onNetMessage` handler and only for the host of the game. Returns `0` when queued,
+   * `-1` bad length, `-3` second command in this callback, `-5` not permitted.
+   */
+  worldCommand(playerId: number, requestId: number, command: Uint8Array): number {
+    return this.host.worldCommand?.(playerId >>> 0, requestId >>> 0, command) ?? -5;
+  }
+
+  /** Registers a handler for the JSON results of `worldCommand`, matched by `requestId`. */
+  onWorldReply(handler: WorldReplyHandler): void {
+    this.worldReplyHandlers.push(handler);
   }
 
   // -------------------------------------------------------------------------
@@ -256,13 +291,21 @@ export class D2RMod {
     return 0;
   }
 
+  /** Entry point to wire directly from exported `d2r_mod_on_world_reply`. */
+  handleWorldReply(playerId: number, requestId: number, payload: Uint8Array): number {
+    for (const handler of this.worldReplyHandlers) {
+      handler(playerId, requestId, payload);
+    }
+    return 0;
+  }
+
   // -------------------------------------------------------------------------
   // Ergonomic High-Level Helpers (Multi-Opcode Casts & UTF-8 Chat)
   // -------------------------------------------------------------------------
 
   /** Subscribe to all four C2S point-cast opcodes (`0x05`, `0x08`, `0x0C`, `0x0F`). */
   onCastAt(handler: PacketHandler<C2SCastAt>): void {
-    const specs: ReadonlyArray<readonly [C2SOpcode, CastHand, CastRepeat]> = [
+    const specs: ReadonlyArray<readonly [CastPointOpcode, CastHand, CastRepeat]> = [
       [C2S_OPCODE.LeftSkillAt, "Left", "Press"],
       [C2S_OPCODE.LeftSkillAtHeld, "Left", "Held"],
       [C2S_OPCODE.RightSkillAt, "Right", "Press"],
@@ -281,7 +324,7 @@ export class D2RMod {
 
   /** Subscribe to all eight C2S unit-cast opcodes (`0x06`, `0x07`, `0x09`, `0x0A`, `0x0D`, `0x0E`, `0x10`, `0x11`). */
   onCastOn(handler: PacketHandler<C2SCastOn>): void {
-    const specs: ReadonlyArray<readonly [C2SOpcode, CastHand, CastRepeat, boolean]> = [
+    const specs: ReadonlyArray<readonly [CastUnitOpcode, CastHand, CastRepeat, boolean]> = [
       [C2S_OPCODE.LeftSkillOn, "Left", "Press", false],
       [C2S_OPCODE.LeftSkillOnStand, "Left", "Press", true],
       [C2S_OPCODE.LeftSkillOnHeld, "Left", "Held", false],

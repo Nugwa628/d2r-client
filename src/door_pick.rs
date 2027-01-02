@@ -135,6 +135,7 @@ pub struct DoorDefinition {
     /// `IsDoor`: hovering sends 0x3D. False for an [`OPERATED_FNS`] object or a container (press only).
     pub door: bool,
     ordinary_chest: bool,
+    lockable_chest: bool,
     /// `objects.txt` `AutoMap` cel (`0` = none), for live automap landmark icons.
     pub automap: u16,
     /// objects.txt `FrameCnt0..7` (frames; the compiled table holds them times 256).
@@ -374,6 +375,7 @@ fn definitions_where(objects: &str, index: &str, door: bool, wanted: impl Fn(usi
     let sub_col = col("SubClass".to_owned());
     let class_col = col("Class".to_owned());
     let name_col = col("Name".to_owned());
+    let lockable_col = col("Lockable".to_owned());
     let automap_col = col("AutoMap".to_owned());
     let keys = hd_object_keys(index);
     let rows = lines.filter(|line| !line.trim().is_empty() && line.split('\t').next().map(str::trim) != Some("Expansion"));
@@ -400,9 +402,11 @@ fn definitions_where(objects: &str, index: &str, door: bool, wanted: impl Fn(usi
         } else {
             container_operate_sound(sint(operate_col), sint(sub_col), text(class_col), text(name_col), &path)
         };
+        // Lockable also appears on non-chests such as baskets and coffins.
+        let lockable_chest = !door && asset == "chests" && int(lockable_col, 0) == 1;
         let automap = u16::try_from(int(automap_col, 0)).unwrap_or(0);
         let row = ObjectRow::parse(objects, record)?;
-        out.push((record, DoorDefinition { row, path, door, ordinary_chest: false, automap, frames, deltas, operate_sound, mode_audio: Default::default() }));
+        out.push((record, DoorDefinition { row, path, door, ordinary_chest: false, lockable_chest, automap, frames, deltas, operate_sound, mode_audio: Default::default() }));
     }
     Ok(out)
 }
@@ -416,6 +420,8 @@ struct LiveDoor {
     assigned_level: Option<u16>,
     /// The server mode: its 0x51, then each 0x0E (module note).
     mode: u8,
+    /// Only a new assignment supplies lock state. Mode updates retain it.
+    locked_chest: bool,
     /// Time of the last 0x3D for this door.
     sent_ms: Option<u64>,
     /// Last targetable byte from 0x0E. Before the first update, use `Selectable<mode>`.
@@ -427,8 +433,8 @@ struct LiveDoor {
 }
 
 impl LiveDoor {
-    fn new(key: ObjectKey, record: u16, subtile: [f32; 2], mode: u8, assigned_level: Option<u16>, opens_at: Option<Instant>) -> Self {
-        Self { key, record, subtile, assigned_level, mode, sent_ms: None, targetable: None, transition: None, opens_at }
+    fn new(key: ObjectKey, record: u16, subtile: [f32; 2], mode: u8, locked_chest: bool, assigned_level: Option<u16>, opens_at: Option<Instant>) -> Self {
+        Self { key, record, subtile, assigned_level, mode, locked_chest, sent_ms: None, targetable: None, transition: None, opens_at }
     }
 
     /// The mode drawn at `now`: the transition mode while it plays, else the server mode.
@@ -518,6 +524,13 @@ impl DoorBinding {
         self.doors.values().map(|d| (d.key, d.record, d.mode, d.subtile, self.definitions.get(&d.record).is_some_and(|def| def.door))).collect()
     }
 
+    /// OperateFn 4 is a chest. The binding also contains quest interactions such as the orifice.
+    pub(crate) fn is_chest(&self, key: ObjectKey) -> bool {
+        self.doors.get(&key.guid).filter(|live| live.key == key)
+            .and_then(|live| self.definitions.get(&live.record))
+            .is_some_and(|def| def.row.operate_fn == 4)
+    }
+
     /// The key of the live instance of server object `guid` (console `door hover|press <id>`).
     pub fn key_of(&self, guid: u32) -> Option<ObjectKey> {
         self.doors.get(&guid).map(|d| d.key)
@@ -558,7 +571,8 @@ impl DoorBinding {
                     let opens_at = (!def.door && assign.mode == 1)
                         .then(|| def.row.operate_ms.map(|ms| now + Duration::from_millis(u64::from(ms))))
                         .flatten();
-                    self.doors.insert(assign.guid, LiveDoor::new(key, assign.class, subtile, assign.mode, level, opens_at));
+                    let locked_chest = def.lockable_chest && assign.interact_type & 0x80 != 0;
+                    self.doors.insert(assign.guid, LiveDoor::new(key, assign.class, subtile, assign.mode, locked_chest, level, opens_at));
                     if self.feeds_mode(def) {
                         feed_mode(&self.object_input, key, assign.mode);
                     }
@@ -727,10 +741,10 @@ impl DoorBinding {
             .then_some((live.record, shown.mode, live.assigned_level?))
     }
 
-    /// The installed row of a current, selectable non-door object owned by this binding (chests, barrels, urns,
+    /// The installed row and chest lock state of a current, selectable non-door object owned by this binding (chests, barrels, urns,
     /// caskets, baskets, racks, wells, secret doors, timed gates). With `D2R_EXTRA_CONTAINERS=0`, keeps the
     /// earlier chest / well / timed-gate subset.
-    pub(crate) fn chest_label_row(&self, key: ObjectKey) -> Option<&ObjectRow> {
+    pub(crate) fn chest_label_row(&self, key: ObjectKey) -> Option<(&ObjectRow, bool)> {
         let live = self.doors.get(&key.guid).filter(|live| live.key == key)?;
         let definition = self.definitions.get(&live.record)?;
         let allowed = if extra_containers_on() {
@@ -738,7 +752,7 @@ impl DoorBinding {
         } else {
             definition.ordinary_chest || definition.row.operate_fn == 22 || definition.row.operate_fn == 61
         };
-        (allowed && definition.row.selectable_in(live.mode)).then_some(&definition.row)
+        (allowed && definition.row.selectable_in(live.mode)).then_some((&definition.row, live.locked_chest))
     }
 
     /// Live automap object icons (`AutoMap > 0` in `objects.txt`: wells 130/132/137/138/322,
@@ -1019,7 +1033,7 @@ mod tests {
         let t0 = Instant::now();
         b.on_event_at(&assign(50, 0, 0), t0);
         let ObjectCommand::Spawn { key, .. } = b.take_commands()[0] else { panic!() };
-        assert_eq!(b.chest_label_row(key).unwrap().record, 0);
+        assert_eq!(b.chest_label_row(key).unwrap().0.record, 0);
         assert_eq!(b.press(key), Some(50), "a press sends 0x13 type 2");
         assert_eq!(b.hover(key, 1_000), None, "not IsDoor: no 0x3D");
         // Opened (2): Selectable2 is 0, so the chest is no longer offered; the targetable byte is a door's only.
@@ -1032,7 +1046,7 @@ mod tests {
         let renewed = b.pickables_at(t0).next().unwrap().key;
         assert_ne!(renewed, key);
         assert!(b.chest_label_row(key).is_none());
-        assert_eq!(b.chest_label_row(renewed).unwrap().record, 0);
+        assert_eq!(b.chest_label_row(renewed).unwrap().0.record, 0);
     }
 
     #[test]
@@ -1113,7 +1127,7 @@ mod tests {
         let now = Instant::now();
         b.on_event_at(&assign(99, 449, 0), now);
         let ObjectCommand::Spawn { key, .. } = b.take_commands()[0] else { panic!() };
-        assert_eq!(b.chest_label_row(key).map(|r| r.name.as_str()), Some("Gate"), "closed Harrogath Gate offers hover label");
+        assert_eq!(b.chest_label_row(key).map(|(r, _)| r.name.as_str()), Some("Gate"), "closed Harrogath Gate offers hover label");
         assert!(b.take_sounds().is_empty(), "initial spawn is silent");
         b.on_event_at(&state(99, 3, false, 1), now);
         let sounds = b.take_sounds();

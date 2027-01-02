@@ -1000,7 +1000,7 @@ impl Network {
             self.melee.replaying = false;
             self.melee.offered = None;
             if let (Some(gesture), Some((cast, sent_at))) = (active_gesture, cast) {
-                self.arm_fire_bolt(gesture, cast, sent_at);
+                self.arm_fire_bolt(gesture, cast, sent_at, false);
             } else if self.session.commands_written() == before {
                 let skill_delay = self.world.resistance.player_state(crate::casts::STATE_SKILLDELAY) == Some(true);
                 if chase_fix_on() && skill_delay && waited < EXPIRE_MS {

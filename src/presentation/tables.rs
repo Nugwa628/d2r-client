@@ -127,6 +127,7 @@ pub struct Tables {
     pub weapon_rows: weapon_speed::WeaponRows,
     /// Installed `levels.txt` `Id` -> localized `levels.json` area name (for Party screen).
     level_names: HashMap<u16, String>,
+    pub(super) monster_levels: [HashMap<u16, i32>; 2],
     /// The level entry titles (levels.txt `LevelEntry`, `super::level_banner`).
     level_entries: super::level_banner::EntryTitles,
     /// Tables that could not be read (the values fall back or stay blank; the window still opens).
@@ -283,10 +284,17 @@ impl Tables {
             Ok(n) => t.item_skill_names = n,
             Err(e) => t.missing.push(format!("item skill names: {e}")),
         }
-        match (files.read(LEVELS), text(LEVEL_STRINGS).and_then(|s| strings_en(&s))) {
-            (Ok(b), Ok(mut strings)) => {
+        let levels = files.read(LEVELS).map(|b| Tsv::parse(&b));
+        if let Ok(levels) = &levels {
+            t.monster_levels = ["MonLvlEx(N)", "MonLvlEx(H)"].map(|column| {
+                level_keys_of(levels, column).into_iter().filter_map(|(id, value)| {
+                    Some((id, value.parse::<i32>().ok().filter(|&level| level > 0)?))
+                }).collect()
+            });
+        }
+        match (levels, text(LEVEL_STRINGS).and_then(|s| strings_en(&s))) {
+            (Ok(levels), Ok(mut strings)) => {
                 overlay_namespaced_strings(&mut strings, files);
-                let levels = Tsv::parse(&b);
                 t.level_names = level_names_of(&levels, &strings);
                 let den_hack = text(super::level_banner::LAYOUT_PATH).ok().and_then(|l| super::level_banner::den_hack_of(&l));
                 t.level_entries = super::level_banner::EntryTitles::new(level_keys_of(&levels, "LevelEntry"), &strings, den_hack.as_deref());

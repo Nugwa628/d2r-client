@@ -1090,3 +1090,57 @@ fn town_heal_reaches_the_connected_service_handler() {
     observer.pickup_receive(&[0x2c, 1, 43, 0, 0, 0, 10, 0]);
     assert_eq!(voices_of(&observer.net.sounds, "npc_heal"), voices);
 }
+
+// The window writes a local stash close ahead of the walk of the same press: the open stash holds a walk written first.
+impl StarterNetwork {
+    fn open_stash(world: ClientWorld) -> (Self, u32) {
+        let mut fixture = Self::load(world, 0);
+        fixture.net.stash.on_trade_ui(16);
+        let opened = fixture.net.stash.opened().expect("the Bank opened");
+        (fixture, opened)
+    }
+
+    fn written(&self) -> u64 {
+        self.net.session.commands_written()
+    }
+
+    fn expect(&mut self, bytes: &[u8]) {
+        use std::io::Read;
+        let mut actual = vec![0; bytes.len()];
+        self.peer.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, bytes);
+    }
+}
+
+#[test]
+#[ignore = "requires installed English UI, skill and item tables and classic 1.14d item stat widths"]
+fn a_stash_close_written_before_the_walk_frees_it_and_one_written_after_leaves_it_held() {
+    use d2_gs::movement::MoveCommand;
+    use d2_gs::stash_commands::StashCommand;
+
+    d2r_assets::gamefiles::require();
+
+    let target = Position { x: 190, y: 200 };
+    let walk = Action::Move { target, run: false };
+    let close = StashCommand::Close.encode();
+
+    let (mut closed_first, opened) = StarterNetwork::open_stash(join("Rowan", 1));
+    let before = closed_first.written();
+    for action in [Action::CloseStash { opened }, walk] {
+        assert!(closed_first.net.on_action(action).unwrap());
+    }
+    assert!(!closed_first.net.stash.is_open());
+    // The recoverable close write is not counted, so only the walk raises the count.
+    assert_eq!(closed_first.written(), before + 1, "the walk is written");
+    closed_first.expect(&close);
+    closed_first.expect(&MoveCommand::Walk(target).encode());
+
+    let (mut walked_first, opened) = StarterNetwork::open_stash(join("Rowan", 1));
+    let before = walked_first.written();
+    for action in [walk, Action::CloseStash { opened }] {
+        assert!(walked_first.net.on_action(action).unwrap());
+    }
+    assert!(!walked_first.net.stash.is_open());
+    assert_eq!(walked_first.written(), before, "walk first: the open stash holds it");
+    walked_first.expect(&close);
+}

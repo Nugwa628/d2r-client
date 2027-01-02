@@ -6,7 +6,7 @@ Supports two complementary verification legs (either or both):
    presentation plus `show_item_level=false` and `show_item_level=true`, and composes PNG
    contact sheets + full 1920x1080 PNGs.
 2. Live Connected Run (`--client` + `--server-exe` + `--server-data-dir`): spawns unique `cjw`
-   (ilvl 110) drops via `d2-server serve-control --d2r --debug-commands`, picks them up from
+   (ilvl 110) drops via `d2-server serve-control --d2r` and the DevTools mod, picks them up from
    the ground, identifies them with `isc`, opens Inventory, and captures 1920x1080 PNGs.
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ from .common import (
     run_logged,
     write_verdict,
 )
+from .devtools import DevToolsClient, client_env, install
 from .serve_control import ServeControl, generate_native_fixtures
 
 MATRIX_SELECTOR = (
@@ -118,7 +119,7 @@ def build_colossal_jewel_contact_sheets(dump_dir: Path, out_dir: Path, *, margin
 def build_live_jewel_steps(count: int = 3) -> str:
     """Build `D2R_MOVE_STEPS` to pick up and identify server-spawned ground `cjw` drops."""
     lines = [
-        "# Wait for server debug spawn-item drops of unique cjw next to the hero.",
+        "# Wait for the spawn-item drops of unique cjw next to the hero.",
         "jewel.wait_drop 3500 Report",
         "jewel.ground_shot 800 Shot",
     ]
@@ -144,7 +145,7 @@ def build_live_jewel_steps(count: int = 3) -> str:
 def analyze_live_jewel_log(log_text: str, debug_events: list[dict[str, object]]) -> dict[str, object]:
     """Validate ground spawn, pickup, and identification of live `cjw` jewels.
 
-    Note: `d2-server` `debug spawn-item` has no `DropConditionCalc` / unique-row override,
+    Note: the `spawn-item` command has no `DropConditionCalc` / unique-row override,
     so `code=cjw quality=unique` falls back to Rare `cjw` (`row=NotDecoded`). Unique rows
     420..425 are verified by the DX12 tooltip matrix leg (`--test-exe`), while this live leg
     verifies wire spawn, ground pickup, `isc` scroll identification, and Inventory rendering.
@@ -152,7 +153,7 @@ def analyze_live_jewel_log(log_text: str, debug_events: list[dict[str, object]])
     spawned = sum(
         1
         for e in debug_events
-        if e.get("event") == "debug" and e.get("ok") is True and e.get("code") == "cjw"
+        if e.get("op") == "spawn-item" and e.get("ok") is True and e.get("code") == "cjw"
     )
     pickups = len(PICKUP_PASS_RE.findall(log_text))
     ident_matches = list(IDENTIFY_PASS_RE.finditer(log_text))
@@ -215,8 +216,9 @@ def _run_live_leg(args: argparse.Namespace, out_dir: Path) -> dict[str, object]:
     steps_path = out_dir / "steps.txt"
     steps_path.write_text(build_live_jewel_steps(count=drop_count), encoding="utf-8")
 
-    server = ServeControl(Path(args.server_exe), Path(args.server_data_dir), server_dir)
-    client_proc: subprocess.Popen[bytes] | None = None
+    mods_dir = install(out_dir / "mods")
+    server = ServeControl(Path(args.server_exe), Path(args.server_data_dir), server_dir, mods_dir=mods_dir)
+    client_proc: DevToolsClient | None = None
     client_log_path = out_dir / "client.log"
     debug_events: list[dict[str, object]] = []
     client_rc = -1
@@ -238,27 +240,21 @@ def _run_live_leg(args: argparse.Namespace, out_dir: Path) -> dict[str, object]:
                 "D2R_CLIENT_MOVE_SCRIPT_DUMP": str(frames_dir),
                 "D2R_PACKET_HEADERS": "1",
                 "D2R_CLIENT_EXIT_AFTER_WORLD_S": str(args.cap),
+                **client_env(mods_dir),
             }
         )
-        with client_log_path.open("wb") as log_file:
-            client_proc = subprocess.Popen(
-                argv,
-                cwd=str(out_dir),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
-            server.wait_player_joined(hero_name, timeout_s=120.0)
-            time.sleep(2.0)
-            for _ in range(drop_count):
-                debug_events.append(server.debug("spawn-item", hero_name, code="cjw", quality="unique", level=110))
-            try:
-                client_rc = client_proc.wait(timeout=args.cap + 60)
-            except subprocess.TimeoutExpired:
-                client_proc.kill()
-                client_proc.wait()
-                client_rc = 124
+        client_proc = DevToolsClient(argv, client_log_path, cwd=out_dir, env=env)
+        server.wait_player_joined(hero_name, timeout_s=120.0)
+        time.sleep(2.0)
+        client_proc.wait_ready()
+        for _ in range(drop_count):
+            debug_events.append(client_proc.run("spawn-item", code="cjw", quality="unique", level=110))
+        try:
+            client_rc = client_proc.wait(timeout=args.cap + 60)
+        except subprocess.TimeoutExpired:
+            client_proc.kill()
+            client_proc.wait()
+            client_rc = 124
     except Exception as exc:
         error_note = str(exc)
         if client_proc is not None and client_proc.poll() is None:

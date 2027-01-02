@@ -668,6 +668,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         }
         #[cfg(all(windows, feature = "world"))]
         joinbench::profile_session();
+        mods::devtools::stdio::start();
         presentation::arm_hand(); // The unattended mouse hand (D2R_HAND)
     }
     if args == ["--version"] {

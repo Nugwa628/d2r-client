@@ -15,6 +15,31 @@ fn unhex(h: &str) -> Vec<u8> {
 }
 
 #[test]
+fn raw_player_leave_retires_only_the_departing_peer() {
+    use d2_gs::d2gs_messages::s2c;
+    let mut world = ClientWorld::new("Sage");
+    world.player_id = Some(1);
+    let facts = Facts { world: &world, now_ms: 0 };
+    let mut wire = Wire::new();
+    for unit_id in [1, 2, 3] {
+        let stat = ServerMessage::UnitStat(s2c::UnitStat { unit_id, stat: 6, value: 100 }).encode();
+        wire.on_frame(&stat, &facts);
+    }
+    let fade = [0xa7, 0, 2, 0, 0, 0, 159];
+    wire.on_frame(&fade, &facts);
+    let before = wire.publish();
+    assert_eq!(before.unit_states, [((0, 2), vec![159])]);
+    wire.on_frame(&[0x5c, 2, 0, 0, 0], &facts);
+    wire.on_frame(&fade, &facts);
+    let after = wire.publish();
+    assert_eq!(after.remote_players.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [1, 3]);
+    assert!(after.revision > before.revision && after.unit_states.is_empty());
+    assert_eq!(wire.take_life_restored(), [3]);
+    wire.on_frame(&[0x5c, 1, 0, 0, 0], &facts);
+    assert_eq!(wire.publish().remote_players, after.remote_players);
+}
+
+#[test]
 fn departed_peer_fade_and_stats_do_not_follow_the_next_reveal() {
     use d2_gs::d2gs::decode_world_typed;
     use d2_gs::d2gs_messages::s2c;

@@ -424,7 +424,16 @@ fn tooltip_gpu_dump() {
     let a_at = pack(w, &a_specs, &[(0, 0, [2, 4])]);
     let mut a_packets = insight(w, 0, 0);
     a_packets.extend(a_specs.iter().zip(&a_at).map(|(s, &(c, r))| author(w, s, c, r)));
-    let b_specs = [&ORB, &BOOTS];
+    const BARDICHE: Spec = Spec {
+        quality: 3,
+        level: 50,
+        flags: ItemFlags::SOCKETED,
+        durability: (50, 50),
+        sockets: Some(3),
+        stats: &[(75, 10)],
+        ..Spec::new(13, b"bar ")
+    };
+    let b_specs = [&ORB, &BOOTS, &BARDICHE];
     let b_at = pack(w, &b_specs, &[]);
     let b_packets: Vec<_> = b_specs.iter().zip(&b_at).map(|(s, &(c, r))| author(w, s, c, r)).collect();
 
@@ -441,6 +450,7 @@ fn tooltip_gpu_dump() {
         Case { name: "small_charm", item: 9, class: PALADIN, hints: DROP_ONLY, order: &["Small Charm", "Keep in Inventory to Gain Bonus"], last: "+10 to Attack Rating" },
     ];
     let scene_b = [
+        Case { name: "superior_bardiche_empty_sockets", item: 13, class: PALADIN, hints: EQUIP_DROP, order: &["Superior Bardiche", "Two-Hand Damage", "Durability: 50 of 55"], last: "Socketed (3)" },
         Case { name: "orb_sorceress", item: 11, class: SORCERESS, hints: EQUIP_DROP, order: &["Eagle Orb", "One-Hand Damage", "Durability"], last: "Attack Speed" },
         Case { name: "orb_paladin", item: 11, class: PALADIN, hints: DROP_ONLY, order: &["Eagle Orb", "One-Hand Damage", "Durability", "Sorceress Only"], last: "Attack Speed" },
         Case { name: "boots_assassin", item: 12, class: ASSASSIN, hints: EQUIP_DROP, order: &["Battle Boots", "Defense: 41", "Kick Damage: 37 to 64", "Durability: 18 of 18"], last: "Required" },

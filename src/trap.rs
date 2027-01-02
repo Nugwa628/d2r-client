@@ -557,7 +557,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn monster_projectile_foes_selects_live_opposing_units() {
         let units = [

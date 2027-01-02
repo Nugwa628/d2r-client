@@ -18,6 +18,7 @@ impl Saves {
             sink,
             selected: selected.clone(),
             hosted: None,
+            edited: None,
         };
         let scan = ReturnScan::new(self, Some(&run));
         after_listing(scan.saves());

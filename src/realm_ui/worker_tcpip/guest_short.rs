@@ -129,6 +129,7 @@ fn check_return(deliver_leave: bool) {
                 plan: StopPlan::PUBLIC,
                 character: selected.row.name.clone(),
             }),
+            edited: None,
             selected,
         });
 

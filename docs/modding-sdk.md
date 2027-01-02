@@ -35,8 +35,8 @@ channels:
 │   • Typed `onWalk` / `onS2CItemWorld` / `onUnitHit` / `send*` / `PacketRouter`│
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Layer 1: Portable Core Wasm Binary ABI (`d2-mod::wasm_host` + `binary.rs`)   │
-│   • 13 Host imports in module `"d2r_host"`                                   │
-│   • 8 Guest exports (`memory`, `d2r_mod_alloc`, `d2r_mod_init`,              │
+│   • 14 Host imports in module `"d2r_host"`                                   │
+│   • 9 Guest exports (`memory`, `d2r_mod_alloc`, `d2r_mod_init`,              │
 │     `d2r_mod_on_packet`, `d2r_mod_on_net_message`, `d2r_mod_invoke`, …)      │
 │   • Callable directly from C, C++, TinyGo, Zig, C# Wasm, AssemblyScript      │
 └──────────────────────────────────────────────────────────────────────────────┘
@@ -452,7 +452,82 @@ func sendCustomSubOp(playerID uint32, subOp byte, body []byte) int32 {
 
 ---
 
-## 4. Binary World Queries (`WorldUnit`, 24-Byte Records) & Corpse Transport
+## 4. Running Game Commands (`world_command`)
+
+The server part of a mod can run commands in the game: spawn monsters and items, move, heal, set gold or level. Add
+this at the top level of `mod.toml`:
+
+```toml
+permissions = ["world.command"]
+```
+
+Call `world_command` inside the handler of a mod message, with the sender of that message. The server runs the
+command after the handler returns and delivers the JSON result to the world reply handler, with the request number you
+chose. Only the player who hosts the game may do this; for everyone else the call returns `-5`.
+
+The [Mod Wiki](mod-wiki/api-wasm-abi.md#running-game-commands-world_command) has all rules, return codes and commands.
+
+### Rust
+
+```rust
+use d2r_mod_sdk::{ModApp, ModNetTarget, send_mod_message, world_command};
+
+const MSG_HEAL: &[u8] = b"heal";
+const REQUEST_HEAL: u32 = 1;
+
+fn setup_heal(app: &mut ModApp) {
+    app.on_net_message(|player_id, _channel_id, payload| {
+        if payload != MSG_HEAL {
+            return;
+        }
+        if world_command(player_id, REQUEST_HEAL, br#"{"op":"heal"}"#) != 0 {
+            let _ = send_mod_message(ModNetTarget::Player(player_id), b"not allowed", 0);
+        }
+    });
+    // `{"healed":true,"ok":true}` or `{"error":"...","ok":false}`
+    app.on_world_reply(|player_id, request_id, payload| {
+        if request_id == REQUEST_HEAL {
+            let _ = send_mod_message(ModNetTarget::Player(player_id), payload, 0);
+        }
+    });
+}
+```
+
+`export_wasm_mod!` exports `d2r_mod_on_world_reply` for you.
+
+### AssemblyScript
+
+```ts
+import {
+  TARGET_PLAYER, d2r_mod_alloc, d2r_mod_dealloc, readBytes, readUtf8, sendModMessageBytes, sendModMessageUtf8,
+  worldCommandUtf8,
+} from "../../ts/assemblyscript/d2r_host";
+
+export { d2r_mod_alloc, d2r_mod_dealloc };
+
+export function d2r_mod_init(): void {}
+
+export function d2r_mod_on_net_message(playerId: u32, _channelId: u32, ptr: i32, len: i32): i32 {
+  if (readUtf8(ptr, len) == "heal" && worldCommandUtf8(playerId, 1, '{"op":"heal"}') != 0) {
+    sendModMessageUtf8(TARGET_PLAYER, playerId, 0, "not allowed");
+  }
+  return 0;
+}
+
+export function d2r_mod_on_world_reply(playerId: u32, _requestId: u32, ptr: i32, len: i32): i32 {
+  sendModMessageBytes(TARGET_PLAYER, playerId, 0, readBytes(ptr, len));
+  return 0;
+}
+```
+
+Build with `--use abort=`, as in the [toolchain table](#toolchain-quick-reference). Without it, the module imports
+`env.abort`, which the mod host does not have, and does not load.
+
+With `D2RMod` from `sdk.ts`, use `worldCommand` and `onWorldReply`, and call `handleWorldReply` from the export.
+
+---
+
+## 5. Binary World Queries (`WorldUnit`, 24-Byte Records) & Corpse Transport
 
 Mods can inspect all live monsters and corpses on-demand and coordinate physics or telekinetic
 corpse displacement cleanly with the server's collision map:
@@ -466,8 +541,8 @@ little-endian `WorldUnit` records (`WORLD_UNIT_RECORD_LEN = 24`):
 | --- | --- | --- | --- |
 | `0` | `4` | `u32 LE` | `unit_id` |
 | `4` | `2` | `u16 LE` | `class_id` |
-| `6` | `1` | `u8` | `flags` (`bit 0 = alive`, `bit 1 = is_corpse`, `bit 2 = airborne`) |
-| `7` | `1` | `u8` | `rarity` (`0` Normal, `1` Champion, `2` Unique, `3` SuperUnique/Boss, `4` Minion) |
+| `6` | `1` | `u8` | `rarity` (`0` Normal, `1` Champion, `2` Unique, `3` SuperUnique/Boss, `4` Minion) |
+| `7` | `1` | `u8` | `flags` (`bit 0 = alive`, `bit 1 = is_corpse`, `bit 2 = airborne`) |
 | `8` | `4` | `i32 LE` | `x` |
 | `12` | `4` | `i32 LE` | `y` |
 | `16` | `4` | `i32 LE` | `hp` |
@@ -532,7 +607,7 @@ export function flingNearestCorpse(mod: D2RMod, dx: number, dy: number): void {
 
 ---
 
-## 5. Binary Automap & Pathing Overlays (`automap` Module)
+## 6. Binary Automap & Pathing Overlays (`automap` Module)
 
 Both `mods/sdk/rust/` (`d2r_mod_sdk::packets::automap`) and `mods/sdk/ts/packets.ts` include
 typed binary encoders/decoders for the client's Automap & Pathing overlay hooks (`abi_ver = 1`):
@@ -563,6 +638,7 @@ exact field layouts and hook IDs.
 | `set_packet_output` | `(ptr: i32, len: i32) -> i32` | Supplies mutated canonical binary packet (`abi_ver=1`, max `MAX_MOD_PACKET_BIN` = 64 KiB) before returning `2` (`Modify`); `0` ok, `-1` invalid memory/length |
 | `send_packet` | `(target_kind: i32, target_id: u32, opcode: u32, bin_ptr: i32, bin_len: i32) -> i32` | Sends canonical binary packet (`abi_ver=1`, max 64 KiB); `0` ok, `-1` bad memory/length, `-2` bad target/opcode, `-3` no net sender, `-4` encode/send failed |
 | `query_monsters_and_corpses` | `(out_ptr: i32, out_cap: i32) -> i32` | `out_cap=0` queries binary byte length (`3 + 24 * count`); else writes `[abi_ver=1][count: u16 LE][24-byte WorldUnit records...]` (`-1` no bridge/query err, `-2` small buf, `-3` write err) |
+| `world_command` | `(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Needs `permissions = ["world.command"]`; `0` queued, `-1` bad memory/length (1 to 16,380 bytes), `-3` second command in this callback, `-5` not permitted |
 | `set_corpse_airborne` | `(unit_id: u32, airborne: i32) -> i32` | `1` updated, `0` not a dead monster corpse, `-2` no world bridge, `-3` bridge error |
 | `land_corpse` | `(unit_id: u32, target_x: i32, target_y: i32) -> i64` | `>= 0`: `((x & 0x7FFF_FFFF) << 32) \| (y & 0xFFFF_FFFF)`; `-1` not a corpse, `-2` no bridge, `-3` error |
 
@@ -577,6 +653,7 @@ exact field layouts and hook IDs.
 | `d2r_mod_shutdown` | `()` | Optional; called on disable (`cleanup_fuel = 250_000`) |
 | `d2r_mod_invoke` | `(callback_id: u32, payload_ptr: i32, payload_len: i32) -> i64` | Required if using `register_hook` (`fuel_per_call = 5_000_000`) |
 | `d2r_mod_on_net_message` | `(sender_id: u32, channel_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Optional; inbound `0xEC` mod messages (`>= 0` ok, `< 0` error) |
+| `d2r_mod_on_world_reply` | `(player_id: u32, request_id: u32, payload_ptr: i32, payload_len: i32) -> i32` | Required when using `world_command`; receives the JSON result (`>= 0` ok, `< 0` error) |
 | `d2r_mod_on_packet` | `(dir: i32, opcode: u32, peer_id: u32, bin_ptr: i32, bin_len: i32) -> i32` | Optional; subscribed packets in binary ABI v1 (`0=Allow, 1=Block, 2=Modify`) |
 
 ---
@@ -586,7 +663,7 @@ exact field layouts and hook IDs.
 | Language | Recommended Build Command | SDK Entry Point |
 | --- | --- | --- |
 | **Rust (`no_std` + `alloc`)** | `cargo build --target wasm32-unknown-unknown --release` | `mods/sdk/rust` (`d2r-mod-sdk`, zero dependencies, MIT) |
-| **AssemblyScript / TS** | `asc assemblyscript_mod.ts -o mod.wasm --optimize --runtime minimal --exportRuntime` | `mods/sdk/ts/assemblyscript/d2r_host.ts` + `mods/sdk/ts/sdk.ts` |
+| **AssemblyScript / TS** | `asc assemblyscript_mod.ts -o mod.wasm --optimize --runtime minimal --exportRuntime --use abort=` | `mods/sdk/ts/assemblyscript/d2r_host.ts` + `mods/sdk/ts/sdk.ts` |
 | **C / C++ (Clang)** | `clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-dynamic mod.c -o mod.wasm` | Layer 1 `"d2r_host"` imports |
 | **Go (TinyGo)** | `tinygo build -target=wasm-unknown -no-debug -o mod.wasm .` | `//go:wasmimport d2r_host ...` |
 | **C# (.NET / Wasm)** | NativeAOT-LLVM / Wasm target with `[DllImport("d2r_host")]` & `[UnmanagedCallersOnly]` | Layer 1 `"d2r_host"` imports |

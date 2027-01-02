@@ -3175,17 +3175,13 @@ impl Network {
                 Ok(command) => self.send_moves(vec![command]),
                 Err(why) => eprintln!("movement: resurrect not sent: {why:?}"),
             },
-            Action::MoveItem(_) | Action::MoveBagItem { .. } | Action::PlaceBagCursor(_) | Action::PlaceBagTarget { .. } | Action::UseItem(_) | Action::UseItemOnItem { .. } | Action::PlaceBodyCursor(_) | Action::PlaceCursorItem { .. } | Action::PickStashItem(_) | Action::PickBagItem(_) | Action::PickEquipmentItem { .. } | Action::MoveStashItem { .. } | Action::PlaceCursorInStash { .. } | Action::MoveCubeItem(_) | Action::PlaceCursorInCube { .. } | Action::DropCursorItem { .. } | Action::PickUpGroundItem { .. } | Action::DropCarriedItem { .. } | Action::TradeItem(_)
-                if self.ui.pending() == Some(UiCommand::SwapWeaponSets) =>
-            {
+            _ if action.requires_inventory_idle() && self.ui.pending() == Some(UiCommand::SwapWeaponSets) => {
                 eprintln!("inventory: {action:?} ignored, the weapon swap is still waiting for the server");
             }
-            Action::MoveItem(_) | Action::MoveBagItem { .. } | Action::PlaceBagCursor(_) | Action::PlaceBagTarget { .. } | Action::UseItem(_) | Action::UseItemOnItem { .. } | Action::PlaceBodyCursor(_) | Action::PlaceCursorItem { .. } | Action::PickStashItem(_) | Action::PickBagItem(_) | Action::PickEquipmentItem { .. } | Action::MoveStashItem { .. } | Action::PlaceCursorInStash { .. } | Action::MoveCubeItem(_) | Action::PlaceCursorInCube { .. } | Action::DropCursorItem { .. } | Action::PickUpGroundItem { .. } | Action::DropCarriedItem { .. } | Action::TradeItem(_) if self.belt.busy() => { // TradeItem
+            _ if action.requires_inventory_idle() && self.belt.busy() => {
                 eprintln!("inventory: {action:?} ignored, a belt request is still waiting for the server");
             }
-            Action::MoveItem(_) | Action::MoveBagItem { .. } | Action::PlaceBagCursor(_) | Action::PlaceBagTarget { .. } | Action::UseItem(_) | Action::UseItemOnItem { .. } | Action::PlaceCursorItem { .. } | Action::PickStashItem(_) | Action::PickBagItem(_) | Action::PickEquipmentItem { .. } | Action::MoveStashItem { .. } | Action::PlaceCursorInStash { .. } | Action::MoveCubeItem(_) | Action::PlaceCursorInCube { .. } | Action::DropCursorItem { .. } | Action::PickUpGroundItem { .. } | Action::DropCarriedItem { .. } | Action::TradeItem(_)
-                if self.wire.item_use.waiting(self.now_ms()) =>
-            {
+            _ if action.requires_inventory_idle() && self.wire.item_use.waiting(self.now_ms()) => {
                 // The server cursor item is in flight (socket, tome, cube, stack).
                 eprintln!("inventory: {action:?} ignored, the cursor item's onto-item command is still waiting for the server");
             }
@@ -4295,6 +4291,7 @@ impl Network {
                     }
                     match dispatch {
                         PointerDispatch::Cast(aim) => {
+                            let chest_only_objects = press.itemless_telekinesis(item_target);
                             self.fire_bolt_hold = None;
                             self.melee.clear_rmb_ground_walk();
                             self.end_left_ground_hold(now);
@@ -4342,6 +4339,7 @@ impl Network {
                                         gesture,
                                         weapons: self.fire_bolt_weapons(),
                                         cadence: crate::casts::FireBoltCadence::at(wake),
+                                        chest_only_objects,
                                     });
                                 }
                                 return Ok(true);
@@ -4368,6 +4366,7 @@ impl Network {
                                             gesture,
                                             weapons: self.fire_bolt_weapons(),
                                             cadence: crate::casts::FireBoltCadence::after_send(now, melee_approach::CLIENT_TICK_MS),
+                                            chest_only_objects: false,
                                         });
                                     }
                                     return Ok(true);
@@ -4381,7 +4380,7 @@ impl Network {
                                 .map(|kind| (kind, CastRepeat::Press));
                             let cast = self.cast_command(press.hand, aim, press.stand, now, true, hold_press, bash_target);
                             if let (Some(gesture), Some((cast, sent_at))) = (gesture, cast) {
-                                self.arm_fire_bolt(gesture, cast, sent_at);
+                                self.arm_fire_bolt(gesture, cast, sent_at, chest_only_objects);
                                 if self.melee.continuous_melee_attack()
                                     && self.fire_bolt_hold.as_ref().is_some_and(|h| h.gesture == gesture)
                                 {
@@ -4398,6 +4397,7 @@ impl Network {
                                         gesture,
                                         weapons: self.fire_bolt_weapons(),
                                         cadence: crate::casts::FireBoltCadence::after_send(now, melee_approach::CLIENT_TICK_MS),
+                                        chest_only_objects,
                                     });
                                 }
                             }
@@ -4654,7 +4654,9 @@ impl Network {
             .resistance
             .attack_rate(&w.hud.attributes, &w.items, w.hud.class)
             .or_else(|| w.hud.attributes.get(&68).and_then(|&v| i32::try_from(v).ok()));
-        let other_anim_rate = w.resistance.other_anim_rate(&w.hud.attributes, &w.items, w.hud.class).unwrap_or(100);
+        let other_anim_rate = w.resistance.other_anim_rate(&w.hud.attributes, &w.items, w.hud.class)
+            .or_else(|| w.hud.attributes.get(&69).map(|&v| v as i32))
+            .unwrap_or(100);
         let ctx = crate::cast_sounds::hero_anim_context_for_class(&w.items, w.hud.class, attackrate, ias, fcr);
         crate::cast_sounds::HeroAnimContext { other_anim_rate, ..ctx }
     }
@@ -5208,7 +5210,7 @@ impl Network {
         skill == 0 || charged || usable || self.granted_hand_skills().contains(&skill)
     }
 
-    fn arm_fire_bolt(&mut self, gesture: crate::casts::PointerHoldGesture, cast: crate::casts::PresentedCast, sent_at: u64) {
+    fn arm_fire_bolt(&mut self, gesture: crate::casts::PointerHoldGesture, cast: crate::casts::PresentedCast, sent_at: u64, chest_only_objects: bool) {
         if cast.skill != u32::from(gesture.kind.skill()) || !self.pointer_hold_context(gesture) {
             return;
         }
@@ -5219,6 +5221,7 @@ impl Network {
                 gesture,
                 weapons: self.fire_bolt_weapons(),
                 cadence: crate::casts::FireBoltCadence::after_send(sent_at, cycle_ms),
+                chest_only_objects,
             });
         }
     }
@@ -5299,15 +5302,7 @@ impl Network {
             }
             if let Some(press) = pick {
                 let corpse = crate::casts::targets_corpse(crate::casts::active_skill_costs(), Some(kind.skill()));
-                let aim = if crate::casts::is_vanilla(Some(kind.skill()), crate::casts::TELEKINESIS)
-                    && crate::casts::telekinesis_object_on()
-                    && let Some(object) = press.object_target
-                    && self.pointer.object_telekinesis_live(object, &self.world)
-                {
-                    PointerDispatch::Cast(CastAim::Unit { unit_type: crate::casts::UNIT_OBJECT, unit_id: object.guid })
-                } else {
-                    press.route_hold_repeat_for_world(hold.gesture, &self.pointer, &self.world, corpse)
-                };
+                let aim = press.route_active_repeat(&hold, &self.pointer, &self.world, corpse);
                 if let PointerDispatch::Cast(aim) = aim {
                     let mut aim = aim;
                     let rmb_melee_ground = self.melee.continuous_melee_attack()
@@ -9771,7 +9766,7 @@ impl Network {
                 eprintln!("casts: the server refused skill {} sent at {} ms (0x5A CANTDOTHAT)", refused.skill, refused.at_ms);
             }
         }
-        self.pointer.on_event_at(event, &self.world, self.now_ms());
+        self.pointer.on_event_with_players(event, &self.world, self.now_ms(), now, &self.movement.players);
         if let Some(observer) = &mut self.fury_observer {
             observer.observe(self.world.hud.skill_owner, &self.pointer.object_input,
                 self.world.resistance.player_state(139));
@@ -10864,6 +10859,7 @@ impl PlayNetwork {
                     std::time::Instant::now(),
                 );
                 net.tick();
+                crate::mods::devtools::link::link().tick(std::time::Instant::now());
                 // Drain queued outbound C2S 0xEC ModMessage frames from the active ModNetSender.
                 if net
                     .session
@@ -11155,6 +11151,7 @@ impl PlayNetwork {
                 );
                 if published.as_ref() != Some(&key) {
                     let inventory = world.items.view();
+                    let other_weapons = world.items.other_weapons();
                     let bag_move_births = Some(inventory.items.iter().filter_map(|view| {
                         let player = world.player_id?;
                         let item = world.items.get(view.id)?;
@@ -11185,6 +11182,7 @@ impl PlayNetwork {
                         equip_arrivals: inventory.equip_arrivals(&world.items),
                         stash_unequip_refusal,
                         inventory: Some(inventory),
+                        other_weapons,
                         bag_belt_cursor_empty: confirmed_cursor == d2_gs::item_commands::Cursor::Empty,
                         bag_move_births,
                         gold: confirmed_gold(&world.hud.attributes, 14),
@@ -12312,7 +12310,6 @@ mod melee_hold_tests {
         assert!(!is_retail_teleport_with(TELEPORT, false));
         assert!(!is_retail_teleport_with(CHARGE, true));
     }
-
     fn skill_costs() -> SkillCosts {
         let mut tsv = String::from(
             "skill\t*Id\tleftskill\tminmana\tmanashift\tmana\tlvlmana\tpassive\trepeat\tInTown\trange\tsrvdofunc\taura\tTargetCorpse\tTargetItem\tTargetAlly\tTargetPet\tscroll\n"

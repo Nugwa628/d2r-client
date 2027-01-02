@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
+import tempfile
 from pathlib import Path
 
 from .common import (
@@ -27,17 +29,49 @@ def build_contact_sheets(dump_dir: Path, out_dir: Path, *, margin: int = 8) -> d
     """Validate `manifest.json` and build off, on, and side-by-side PNG contact sheets."""
     manifest_path = dump_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    width = int(manifest["width"])
-    height = int(manifest["height"])
-    captures = manifest.get("captures", [])
-    off_caps = [c for c in captures if not c.get("show_item_level")]
-    on_caps = [c for c in captures if c.get("show_item_level")]
-    if len(off_caps) != 18 or len(on_caps) != 18:
-        raise ValueError(f"expected 18 off and 18 on captures, found {len(off_caps)} off and {len(on_caps)} on")
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("captures"), list):
+        raise ValueError("invalid tooltip manifest")
+    width, height = manifest.get("width"), manifest.get("height")
+    if any(type(n) is not int or n <= 0 for n in (width, height)):
+        raise ValueError("invalid frame dimensions")
 
-    def extract_tile(entry: dict[str, object]) -> tuple[int, int, bytes]:
-        rgba = (dump_dir / str(entry["file"])).read_bytes()
-        rx, ry, rw, rh = [float(v) for v in entry["rect"]]  # type: ignore[index]
+    # Preserve the producer's family ordering even if the two modes arrive in different orders.
+    expected = {*range(401, 407), *range(426, 438)}
+    off, on = {}, {}
+    for entry in manifest["captures"]:
+        if not isinstance(entry, dict) or type(entry.get("show_item_level")) is not bool:
+            raise ValueError("invalid tooltip capture mode")
+        row, show = entry.get("row"), entry["show_item_level"]
+        group = on if show else off
+        if type(row) is not int or row not in expected or row in group:
+            raise ValueError(f"unexpected or duplicate row {row} (show_item_level={show})")
+        tag = "on" if show else "off"
+        if entry.get("file") != f"sunder_{row}_{tag}_{width}x{height}.rgba":
+            raise ValueError(f"wrong frame for row {row} ({tag})")
+        body = entry.get("body")
+        if not isinstance(body, list) or len(body) < 2 or not all(isinstance(line, str) for line in body):
+            raise ValueError(f"invalid tooltip body for row {row}")
+        group[row] = entry
+    if off.keys() != expected or on.keys() != expected:
+        raise ValueError("expected the 18 Sunder rows in each mode")
+    for row, entry in off.items():
+        # The installed 95032 matrix uses strings_en. Level 75 is the requirement.
+        body = entry["body"]
+        if any(line.startswith("Item Level:") for line in body) or on[row]["body"] != body[:2] + ["Item Level: 83"] + body[2:]:
+            raise ValueError(f"unexpected item level or changed tooltip text for row {row}")
+
+    def extract_tile(entry: dict) -> tuple[int, int, bytes]:
+        rgba = (dump_dir / entry["file"]).read_bytes()
+        if len(rgba) != width * height * 4:
+            raise ValueError(f"wrong RGBA length for {entry['file']}")
+        bounds = entry.get("rect")
+        if not isinstance(bounds, list) or len(bounds) != 4 or not all(
+            type(n) in (float, int) and math.isfinite(n) for n in bounds
+        ):
+            raise ValueError("invalid tooltip rectangle")
+        rx, ry, rw, rh = bounds
+        if rx < 0 or ry < 0 or rw <= 0 or rh <= 0 or rx + rw > width or ry + rh > height:
+            raise ValueError("tooltip rectangle outside frame")
         rect = (
             int(rx) - margin,
             int(ry) - margin,
@@ -46,8 +80,8 @@ def build_contact_sheets(dump_dir: Path, out_dir: Path, *, margin: int = 8) -> d
         )
         return crop_rgba(rgba, width, height, rect)
 
-    off_tiles = [extract_tile(c) for c in off_caps]
-    on_tiles = [extract_tile(c) for c in on_caps]
+    off_tiles = [extract_tile(c) for c in off.values()]
+    on_tiles = [extract_tile(on[row]) for row in off]
     interleaved = []
     for off_tile, on_tile in zip(off_tiles, on_tiles):
         interleaved.append(off_tile)
@@ -65,17 +99,11 @@ def build_contact_sheets(dump_dir: Path, out_dir: Path, *, margin: int = 8) -> d
         target.write_bytes(encode_png_rgba(sw, sh, buf))
         written[name] = str(target)
 
-    # Confirm every "on" capture includes an Item Level row while "off" does not.
-    level_diff_ok = all(
-        any(line.startswith("Item Level:") for line in on_c["body"])
-        and not any(line.startswith("Item Level:") for line in off_c["body"])
-        for off_c, on_c in zip(off_caps, on_caps)
-    )
     return {
         "charm_count": 18,
-        "off_count": len(off_caps),
-        "on_count": len(on_caps),
-        "level_diff_ok": level_diff_ok,
+        "off_count": len(off),
+        "on_count": len(on),
+        "level_diff_ok": True,
         "sheets": written,
     }
 
@@ -85,6 +113,12 @@ def run_tooltip_matrix(args: argparse.Namespace) -> int:
     dump_dir = out_dir / "dump"
     sheets_dir = out_dir / "sheets"
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Never reuse a previous manifest or any of its frames.
+    try:
+        dump_dir.mkdir()
+    except FileExistsError:
+        dump_dir = Path(tempfile.mkdtemp(prefix="dump-", dir=out_dir))
 
     test_exe = Path(args.test_exe).resolve()
     env = base_env(
@@ -97,13 +131,19 @@ def run_tooltip_matrix(args: argparse.Namespace) -> int:
     log_path = out_dir / "test.log"
     rc = run_logged(argv, log_path, cwd=test_exe.parent, env=env, timeout_s=args.cap)
 
-    verdict: dict[str, object] = {"exit_code": rc, "selector": TEST_SELECTOR}
-    if rc == 0 and (dump_dir / "manifest.json").is_file():
-        sheet_report = build_contact_sheets(dump_dir, sheets_dir)
-        verdict.update(sheet_report)
-        verdict["passed"] = bool(sheet_report["level_diff_ok"])
-    else:
-        verdict["passed"] = False
+    verdict: dict[str, object] = {"exit_code": rc, "selector": TEST_SELECTOR, "dump": str(dump_dir), "passed": False}
+    if rc == 0:
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            # With --nocapture, diagnostics can appear between the selector and its result.
+            if not any(s.startswith(f"test {TEST_SELECTOR} ...") for s in lines) or not any(
+                s.startswith("test result: ok. 1 passed; 0 failed; 0 ignored;") for s in lines
+            ):
+                raise ValueError("missing successful exact tooltip test")
+            verdict.update(build_contact_sheets(dump_dir, sheets_dir))
+            verdict["passed"] = True
+        except (OSError, ValueError, OverflowError) as error:
+            verdict["error"] = str(error)
     write_verdict(out_dir / "verdict.json", verdict)
     print(f"tooltip_matrix: exit={rc} passed={verdict['passed']}")
     return 0 if verdict["passed"] else 1

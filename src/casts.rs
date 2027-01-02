@@ -394,7 +394,6 @@ impl CostRow {
     pub fn is_charge(&self) -> bool {
         self.srvdofunc == 67 || self.cltdofunc == 37 || self.cltstfunc == 25
     }
-
     pub fn is_melee_attack(&self, skill: u16, ranged_weapon: bool) -> bool {
         self.is_melee_attack_with(skill, ranged_weapon, d2r_assets::skill_identity::retail(u32::from(skill)))
     }
@@ -420,7 +419,6 @@ impl CostRow {
         self.melee || (self.range_both && !ranged_weapon)
     }
 }
-
 /// 4-byte ASCII item type code (lowercase, space/NUL padded) so [`WeaponReq`] and [`CostRow`] stay `Copy`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypeCode {
@@ -1188,6 +1186,8 @@ pub struct ActiveFireBoltHold {
     pub gesture: PointerHoldGesture,
     pub weapons: [Option<(u32, u32)>; 4],
     pub cadence: FireBoltCadence,
+    /// Keep a newly admitted itemless Telekinesis press from acquiring a menu on a later sample.
+    pub chest_only_objects: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1301,6 +1301,10 @@ impl PointerCast {
         self.route_pointer_with_item(current_skill, pointer, world, corpse, false)
     }
 
+    pub fn itemless_telekinesis(self, item: bool) -> bool {
+        item && is_vanilla(self.skill, TELEKINESIS) && self.ground_item.is_none()
+    }
+
     pub fn route_pointer_with_item(
         self,
         current_skill: Option<u16>,
@@ -1309,7 +1313,12 @@ impl PointerCast {
         corpse: bool,
         item: bool,
     ) -> PointerDispatch {
-        if item {
+        if is_vanilla(current_skill, TELEKINESIS)
+            && (self.world.is_none() || self.hand != CastHand::Right || (!item && self.ground_item.is_some()))
+        {
+            return PointerDispatch::Ignore;
+        }
+        if item && !self.itemless_telekinesis(item) {
             if self.skill != current_skill || self.world != pointer.identity() {
                 return PointerDispatch::Ignore;
             }
@@ -1330,7 +1339,7 @@ impl PointerCast {
             && telekinesis_skill(current_skill, d2r_assets::skill_identity::retail(u32::from(TELEKINESIS)))
             && telekinesis_object_on()
             && let Some(object) = self.object_target
-            && pointer.object_telekinesis_live(object, world)
+            && (if item { pointer.telekinesis_chest(object) } else { pointer.object_telekinesis_live(object, world) })
         {
             return PointerDispatch::Cast(CastAim::Unit { unit_type: UNIT_OBJECT, unit_id: object.guid });
         }
@@ -1371,6 +1380,36 @@ impl PointerCast {
             return PointerDispatch::Ignore;
         }
         self.route(Some(gesture.kind.skill()), Some(gesture.world), eligible)
+    }
+
+    pub fn route_active_repeat(
+        self,
+        hold: &ActiveFireBoltHold,
+        pointer: &crate::world_pointer::PointerProducer,
+        world: &crate::world::ClientWorld,
+        corpse: bool,
+    ) -> PointerDispatch {
+        let gesture = hold.gesture;
+        if is_vanilla(Some(gesture.kind.skill()), TELEKINESIS) {
+            if self.hand != CastHand::Right || self.world != Some(gesture.world) || self.world != pointer.identity()
+                || PointerHoldKind::from_press(&self) != Some(gesture.kind) || self.ground_item.is_some()
+            {
+                return PointerDispatch::Ignore;
+            }
+            if let Some(key) = self.object_target {
+                let allowed = telekinesis_object_on() && if hold.chest_only_objects {
+                    pointer.telekinesis_chest(key)
+                } else {
+                    pointer.object_telekinesis_live(key, world)
+                };
+                return if allowed {
+                    PointerDispatch::Cast(CastAim::Unit { unit_type: UNIT_OBJECT, unit_id: key.guid })
+                } else {
+                    PointerDispatch::Ignore
+                };
+            }
+        }
+        self.route_hold_repeat_for_world(gesture, pointer, world, corpse)
     }
 
     pub fn route_hold_repeat_for_world(
@@ -1421,7 +1460,7 @@ impl PointerCast {
         if let Some(key) = self.target.filter(|key| eligible(*key)) {
             return PointerDispatch::Cast(CastAim::Unit { unit_type: UNIT_MONSTER, unit_id: key.id.0 });
         }
-        if self.cast_on_ground && current_skill.is_some_and(unit_only) {
+        if is_vanilla(current_skill, TELEKINESIS) || (self.cast_on_ground && current_skill.is_some_and(unit_only)) {
             return PointerDispatch::Ignore;
         }
         if self.cast_on_ground {
@@ -3476,7 +3515,6 @@ mod tests {
         );
         assert_eq!(PointerHoldKind::from_press(&atk_stand).unwrap().unit_bound(), None);
     }
-
     #[test]
     fn fire_ball47_rmb_hold_continues_after_target_death() {
         use crate::monster_view::ActorKey;

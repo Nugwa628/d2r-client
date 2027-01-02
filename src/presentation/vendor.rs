@@ -133,11 +133,29 @@ impl OpeningInput {
     }
 }
 
+/// A bag widget identifies an item by ID, which can be reused during a click.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SaleRecipient {
+    actor: crate::monster_view::ActorKey,
+    opened: u32,
+    item_id: u32,
+    spawn: u32,
+}
+
+impl SaleRecipient {
+    fn from_offer(view: &VendorView, item_id: u32) -> Option<Self> {
+        let offer = view.trade_offer.as_ref()?;
+        let &(_, spawn) = offer.items.iter().find(|(id, _)| *id == item_id)?;
+        Some(Self { actor: offer.actor, opened: view.opened, item_id, spawn })
+    }
+}
+
 /// The window's shop state (module note).
 #[derive(Default)]
 pub struct VendorPresenter {
     /// None: the installed layout could not be read (logged); the shop stays closed.
     layout: Option<VendorLayout>,
+    sale_press: Option<SaleRecipient>,
     panel: VendorPanel,
     shown: Option<(u32, u32)>,
     opening_input: OpeningInput,
@@ -168,7 +186,9 @@ pub struct VendorPresenter {
     repair_unshown: bool,
     /// The character's confirmed server cursor item (the window sets it every frame).
     server_cursor: Option<u32>,
-    /// A drop sale's press is held; its release buys nothing.
+    /// A local inventory selection can precede confirmation. It cannot authorize a sale.
+    local_carry: bool,
+    /// A carried press blocks purchases through release, even if no sale was queued.
     drop_press: bool,
     /// Gamble refresh already requested for `(opened, at)`: blocks double-clicks until reopen or cooldown expiry.
     refresh_sent: Option<(u32, std::time::Instant)>,
@@ -305,6 +325,8 @@ impl VendorPresenter {
     }
 
     fn follow_open(&mut self, shown: Option<(u32, u32)>) {
+        self.drop_press = false;
+        self.sale_press = None;
         self.shown = shown;
         self.panel.set_open(shown.is_some());
         self.opening_input = if shown.is_some() { OpeningInput::FirstDraw } else { OpeningInput::Ready };
@@ -481,6 +503,11 @@ impl VendorPresenter {
         self.server_cursor = item;
     }
 
+    /// Suppress store purchases while the inventory holds an unconfirmed selection.
+    pub fn set_local_carry(&mut self, carrying: bool) {
+        self.local_carry = carrying;
+    }
+
     /// Harden Vendor Ctrl+Left-Click safety (never block inventory in Gamble mode where selling
     /// is refused, and never sell while carrying an item on cursor; `D2R_VENDOR_QOL=0` off).
     pub fn vendor_qol_on() -> bool {
@@ -519,6 +546,19 @@ impl VendorPresenter {
         inventory: Option<(&InventoryLayout, &Inventory<'_>)>,
         input: VendorInput,
     ) -> Option<VendorAction> {
+        self.draw_with_grid_release_guard(u, view, inventory, input, false)
+    }
+
+    /// The window can identify a release that predates the queued grid press.
+    pub fn draw_with_grid_release_guard(
+        &mut self,
+        u: &mut Ui<'_>,
+        view: Option<&VendorView>,
+        inventory: Option<(&InventoryLayout, &Inventory<'_>)>,
+        input: VendorInput,
+        stale_release: bool,
+    ) -> Option<VendorAction> {
+        let prior_sale = self.sale_press.take();
         self.opening_blocked = self.opening_input.blocks(u.input);
         let Some(v) = self.shown_view(view) else { return None };
         self.sync_pending(v);
@@ -543,7 +583,26 @@ impl VendorPresenter {
         let over = VendorPanel::bounds(u, layout).contains(u.input.cursor);
         let drop_sale = self.drop_sale(v, live && over && u.input.pressed);
         self.panel.block_input(blocked || self.opening_blocked);
-        let action = self.panel.draw(u, layout, &frame, input);
+        let action = self.panel.draw_with_grid_release_guard(u, layout, &frame, input, stale_release);
+        // Bind only the drawn Ctrl press. A refresh may invalidate it, never retarget it.
+        let recipient = if u.input.pressed {
+            match self.panel.hovered() {
+                Some(VendorHover::Inventory { item_id }) if live && self.panel.takes_inventory_clicks(input) => {
+                    SaleRecipient::from_offer(v, item_id)
+                }
+                _ => None,
+            }
+        } else {
+            prior_sale.filter(|r| SaleRecipient::from_offer(v, r.item_id) == Some(*r))
+        };
+        let action = action.filter(|a| match a {
+            VendorAction::Sell { item_id, .. } => recipient.is_some_and(|r| r.item_id == *item_id),
+            _ => true,
+        });
+        // A masked release still ends the gesture. A stale release belongs to an older press.
+        if u.input.down && (!u.input.released || stale_release) {
+            self.sale_press = recipient;
+        }
         self.panel.block_input(blocked);
         let action = self.store_click(action, drop_sale, u.input);
         if let Some((l, inv)) = inventory.filter(|_| cursor && !self.opening_blocked)
@@ -560,18 +619,19 @@ impl VendorPresenter {
         sale: Option<Action>,
         input: &d2r_ui::ui::Input,
     ) -> Option<VendorAction> {
-        // Always record the press, even with a full cursor. The sale can clear it before release.
-        let dropping = self.drop_blocks_buy(sale.is_some(), input);
+        let carrying = self.local_carry || self.server_cursor.is_some() || sale.is_some();
+        let blocked = self.drop_blocks_buy(carrying, input);
         self.requests.extend(sale);
-        let blocked = dropping || self.server_cursor.is_some();
         action.filter(|a| !(blocked && matches!(a, VendorAction::Buy { .. } | VendorAction::BuyAsk { .. })))
     }
 
-    /// Whether this frame belongs to a drop sale's click, from its press through its release. Store clicks land on the
+    /// Whether this frame belongs to a carried click, from its press through its release. Store clicks land on the
     /// release, and the server may have emptied the cursor by then, so the release frame still counts.
-    fn drop_blocks_buy(&mut self, sold: bool, input: &d2r_ui::ui::Input) -> bool {
-        // A new press starts a new click.
-        let blocks = sold || (self.drop_press && !input.pressed);
+    fn drop_blocks_buy(&mut self, carrying: bool, input: &d2r_ui::ui::Input) -> bool {
+        // After cancellation (for example focus loss) the button can be up
+        // without a release. Do not spend the next click on the old gesture.
+        let prior = self.drop_press && !input.pressed && (input.down || input.released);
+        let blocks = carrying || prior;
         self.drop_press = blocks && input.down;
         blocks
     }
@@ -1150,6 +1210,159 @@ mod tests {
             assert_eq!(p.drop_sale(&v, false), None, "no press");
             assert_eq!(p.drop_sale(&v, true), Some(Action::VendorSellCursor { actor, opened: 1, item_id: 40, spawn: 3 }), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn carried_press_without_a_sale_cannot_buy_replacement_stock_on_release() {
+        use crate::presentation::{ItemView, StoreItemView, VendorTradeOffer};
+        use d2r_ui::jsonc::{self, Profile};
+        use d2r_ui::ui::Input;
+
+        let layout = jsonc::parse(r#"{
+            "type": "ConfirmationModal",
+            "children": [
+                {"name": "Frame", "fields": {"filename": "fixture"}},
+                {"name": "Prompt", "fields": {}},
+                {"name": "Confirm", "fields": {"filename": "fixture"}},
+                {"name": "Dismiss", "fields": {"filename": "fixture"}}
+            ]
+        }"#).unwrap();
+        let press = Input { pressed: true, down: true, ..Default::default() };
+        let hold = Input { down: true, ..Default::default() };
+        let release = Input { released: true, ..Default::default() };
+        let actor = crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(31), spawn: 2 };
+        for offer in [None, Some(VendorTradeOffer { actor, items: vec![], cursor: Some((41, 3)) })] {
+            for ask in [true, false] {
+                let (mut p, mut view) = shown();
+                p.confirm = Some(ConfirmLayout::from_tree(&layout, &Profile::default()).unwrap());
+                view.trade_offer = offer.clone();
+                view.items.push(StoreItemView {
+                    tab: 3, price: None,
+                    item: ItemView {
+                        id: 5, label: "Stock".into(), size: [1, 1],
+                        location: Location::Bag { column: 0, row: 0 }, art: None,
+                        usable: false, hover: Default::default(),
+                    },
+                });
+                p.set_server_cursor(Some(40));
+                let sale = p.drop_sale(&view, press.pressed);
+                assert_eq!(sale, None);
+                assert_eq!(p.store_click(None, sale, &press), None);
+                assert!(p.take_requests().is_empty());
+                p.set_server_cursor(None);
+                assert_eq!(p.store_click(None, None, &hold), None);
+
+                // The grid owns the press. The release resolves the item now under the pointer.
+                view.items[0].item.id = 6;
+                assert!(!p.buy_verify.ask(&view, 5, 3), "removed stock cannot open a dialog");
+                let candidate = || Some(if ask {
+                    VendorAction::BuyAsk { item_id: 6, tab: 3 }
+                } else {
+                    VendorAction::Buy { item_id: 6, tab: 3 }
+                });
+                if let Some(action) = p.store_click(candidate(), None, &release) {
+                    p.on_event(action, Some(&view));
+                }
+                assert!(!p.buy_verify.verifying(), "the drop opened a buy dialog");
+                assert!(p.take_requests().is_empty(), "the drop bought stock");
+
+                assert_eq!(p.store_click(None, None, &press), None);
+                let action = p.store_click(candidate(), None, &release).expect("fresh click");
+                p.on_event(action, Some(&view));
+                assert_eq!(p.buy_verify.verifying(), ask);
+                if ask {
+                    assert!(p.take_requests().is_empty());
+                } else {
+                    assert_eq!(p.take_requests(), [Action::VendorBuy {
+                        npc: 31, opened: 1, item_id: 6, tab: 3, shift: false, shown: None, asked: false,
+                    }]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn refused_cursor_sale_keeps_the_release_blocked_and_allows_a_fresh_press() {
+        use d2r_ui::ui::Input;
+        let (mut p, mut view) = shown();
+        let actor = crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(31), spawn: 2 };
+        view.trade_offer = Some(crate::presentation::VendorTradeOffer {
+            actor, items: vec![], cursor: Some((40, 3)),
+        });
+        let press = Input { pressed: true, down: true, ..Default::default() };
+        let release = Input { released: true, ..Default::default() };
+        let fast = Input { pressed: true, released: true, ..Default::default() };
+        let ask = || Some(VendorAction::BuyAsk { item_id: 6, tab: 3 });
+        p.set_server_cursor(Some(40));
+        let sale = p.drop_sale(&view, press.pressed);
+        assert_eq!(p.store_click(None, sale, &press), None);
+        assert_eq!(p.take_requests(), [Action::VendorSellCursor { actor, opened: 1, item_id: 40, spawn: 3 }]);
+        view.notice = Some(TradeNotice::Refused { code: 7, text: "@TransactionResults6", serial: 4 });
+        p.sync_pending(&view);
+        assert_eq!(p.store_click(ask(), None, &release), None);
+        assert!(p.take_requests().is_empty());
+        view.notice = None;
+        p.sync_pending(&view);
+        assert_eq!(p.store_click(ask(), None, &fast), None, "still carrying");
+        assert_eq!(p.store_click(None, None, &press), None);
+        p.set_server_cursor(None);
+        assert_eq!(p.store_click(ask(), None, &fast), ask(), "new press replaces stale hold");
+    }
+
+    #[test]
+    fn local_carry_blocks_store_release_without_authorizing_a_sale() {
+        use d2r_ui::ui::Input;
+        let (mut p, mut view) = shown();
+        view.trade_offer = Some(crate::presentation::VendorTradeOffer {
+            actor: crate::monster_view::ActorKey { id: d2_gs::monsters::ServerUnitId(31), spawn: 2 },
+            items: vec![], cursor: Some((40, 3)),
+        });
+        let press = Input { pressed: true, down: true, ..Default::default() };
+        let release = Input { released: true, ..Default::default() };
+        let ask = || Some(VendorAction::BuyAsk { item_id: 6, tab: 3 });
+        p.set_local_carry(true);
+        assert_eq!(p.drop_sale(&view, true), None);
+        assert_eq!(p.store_click(None, None, &press), None);
+        p.set_local_carry(false);
+        assert_eq!(p.store_click(ask(), None, &release), None);
+        assert_eq!(p.store_click(None, None, &press), None);
+        assert_eq!(p.store_click(ask(), None, &release), ask());
+        assert!(p.take_requests().is_empty());
+    }
+
+    #[test]
+    fn cancelled_carry_does_not_consume_a_fresh_quick_purchase() {
+        use d2r_ui::ui::Input;
+        let buy = || Some(VendorAction::Buy { item_id: 6, tab: 3 });
+        let press = Input { pressed: true, down: true, ..Default::default() };
+        let held = Input { down: true, ..Default::default() };
+        let release = Input { released: true, ..Default::default() };
+        for cancel in [false, true] {
+            let (mut panel, _) = shown();
+            panel.set_local_carry(true);
+            assert_eq!(panel.store_click(None, None, &press), None);
+            panel.set_local_carry(false);
+            assert_eq!(panel.store_click(buy(), None, &held), None);
+            if !cancel {
+                assert_eq!(panel.store_click(buy(), None, &release), None);
+            }
+            // Right presses produce a purchase independently of the left button.
+            assert_eq!(panel.store_click(buy(), None, &Input::default()), buy());
+            assert!(panel.take_requests().is_empty());
+        }
+    }
+
+    #[test]
+    fn reopening_a_store_forgets_the_old_carried_press() {
+        use d2r_ui::ui::Input;
+        let (mut panel, _) = shown();
+        panel.set_server_cursor(Some(40));
+        let press = Input { pressed: true, down: true, ..Default::default() };
+        assert_eq!(panel.store_click(None, None, &press), None);
+        assert!(panel.drop_press);
+        panel.set_server_cursor(None);
+        panel.follow_open(Some((31, 2)));
+        assert!(!panel.drop_press);
     }
 
     #[test]

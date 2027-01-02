@@ -520,7 +520,6 @@ fn logon_failed(route: &LogonRoute<'_>, open: Option<&OpenGame>, error: &io::Err
         (_, None) => Cleanup::Unverified(NetworkUnverified::Logon),
     }
 }
-
 /// A lost realm session has no local save to settle; an open game's save stays unverified.
 fn session_failed(open: Option<&OpenGame>) -> Cleanup {
     match open {
@@ -967,7 +966,9 @@ fn run_attached(ticket: GameTicket, quic: Option<QuicTarget>, realm_edition: Opt
                     error.kind()
                 ));
             }
-            report.cleanup = session_failed(open.as_ref());
+            if shared.is_none() {
+                report.cleanup = session_failed(open.as_ref());
+            }
             Failed { phase: Playing, error }
         }
     }
