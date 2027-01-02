@@ -2,3 +2,5 @@
 scripts/test_package_licences.py :: d2r-client@0\.1\.0
 scripts/test_windows_pins.py :: ssh://git@github\.com/5andr0/
 src/cookie_check.rs :: let base = PathBuf::from\(.C:.*AppData.*Local.\);
+# Upstream 5andr0/d2r-client public commit already published in upstream/main.
+commit 2a75676999 :: Kier Taylor <
