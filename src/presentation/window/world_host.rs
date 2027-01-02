@@ -2013,6 +2013,18 @@ fn settle_live_resize(
     true
 }
 
+fn drive_live_resize(
+    want: Option<[u32; 2]>,
+    mut request: impl FnMut(Option<[u32; 2]>) -> d2r_render::world_frame::ResizeOutput,
+) -> d2r_render::world_frame::ResizeOutput {
+    let output = request(want);
+    // Retire a rejected generation immediately so a subsequent resize event for the same size does not stay idle.
+    if want.is_some() && matches!(output, d2r_render::world_frame::ResizeOutput::Rejected(_)) {
+        let _ = request(None);
+    }
+    output
+}
+
 /// Drives `WorldFrameHost::resize_output` once per frame (the viewer's WM1
 /// controller, `map-viewer/window_resize.rs`). The host prepares the targets on a worker, reconfigures this
 /// surface through the closure on a quiet queue and swaps them; a committed extent becomes the swap-chain config
@@ -2036,20 +2048,22 @@ fn live_resize(controller: ResizeController, g: &mut super::Gfx, seen: &mut Opti
         let s = window_state.inner_size();
         [s.width, s.height]
     });
-    let out = v.host.resize_output(v.live_want, &mut |device, extent| {
-        let swap_ext = swapchain_extent_for(target_window, extent, max_dim, fixed);
-        let mut next = old.clone();
-        (next.width, next.height) = (swap_ext[0], swap_ext[1]);
-        attempted = true;
-        if super::replace_surface(
-            surface_ready,
-            || crate::surface::configure(surface, device, &next) || crate::surface::configure(surface, device, &next),
-            || crate::surface::configure(surface, device, &old),
-        ) {
-            configured_swap = swap_ext;
-            return Ok(());
-        }
-        Err(format!("the window surface was not configured at {swap_ext:?}"))
+    let out = drive_live_resize(v.live_want, |want| {
+        v.host.resize_output(want, &mut |device, extent| {
+            let swap_ext = swapchain_extent_for(target_window, extent, max_dim, fixed);
+            let mut next = old.clone();
+            (next.width, next.height) = (swap_ext[0], swap_ext[1]);
+            attempted = true;
+            if super::replace_surface(
+                surface_ready,
+                || crate::surface::configure(surface, device, &next) || crate::surface::configure(surface, device, &next),
+                || crate::surface::configure(surface, device, &old),
+            ) {
+                configured_swap = swap_ext;
+                return Ok(());
+            }
+            Err(format!("the window surface was not configured at {swap_ext:?}"))
+        })
     });
     match out {
         Out::Committed(extent) => {
@@ -4489,6 +4503,45 @@ mod tests {
         assert_eq!(live_want_rule(&mut to_32_9, None, [3040, 1440], ms(600)), None, "21:9 to 32:9 keeps 19:9 scene extent");
         let mut to_5k = Some((t0, [5120, 2880]));
         assert_eq!(live_want_rule(&mut to_5k, None, [1920, 1080], ms(600)), Some([3861, 2172]), "5K clamps to pixel budget");
+    }
+
+    #[test]
+    fn rejected_live_resize_retires_generation_for_subsequent_same_size_event() {
+        use d2r_render::world_frame::ResizeOutput as Out;
+        let open = [1600, 900];
+        let target = [1920, 1080];
+        for reason in ["preparation", "configuration"] {
+            let mut active = None;
+            let mut preparations = 0;
+            let mut request = |size| {
+                if active == size {
+                    return Out::Idle;
+                }
+                active = size;
+                let Some(size) = size else { return Out::Idle };
+                preparations += 1;
+                if preparations == 1 { Out::Rejected(reason.into()) } else { Out::Committed(size) }
+            };
+            assert!(matches!(drive_live_resize(Some(target), &mut request), Out::Rejected(_)));
+            let now = std::time::Instant::now();
+            let mut seen = Some((now, target));
+            let retry = live_want_rule(&mut seen, None, open, now + EXTENT_SETTLE);
+            assert_eq!(retry, Some(target));
+            assert!(
+                matches!(drive_live_resize(retry, &mut request), Out::Committed(s) if s == target),
+                "same-size retry stayed idle after {reason} rejection"
+            );
+            assert_eq!(preparations, 2);
+        }
+        for result in [Out::Pending, Out::Idle, Out::Unsupported, Out::Committed(target)] {
+            let mut calls = 0;
+            let mut result = Some(result);
+            let _ = drive_live_resize(Some(target), |_| {
+                calls += 1;
+                result.take().unwrap()
+            });
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]
