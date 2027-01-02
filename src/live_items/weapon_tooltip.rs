@@ -471,7 +471,7 @@ mod tests {
             stats: HoverField::Value(HoverStatLists { complete: true, ..Default::default() }),
             socket_properties: HoverField::Absent, ..Default::default()
         };
-        let result = Tables::load(files).unwrap().for_item(entry, &hover).unwrap_or_default();
+        let result = Tables::load(files).unwrap().for_entry(entry, &hover, None).unwrap_or_default();
         hover.weapon_damage = result.0;
         for level in [None, Some(0), Some(1), Some(99)] {
             assert_eq!(hover.weapon_damage_at(level), result);
@@ -525,7 +525,7 @@ mod tests {
                 STAT_COST => {
                     let base = String::from_utf8(Files("1").read(path)?).unwrap();
                     let header = base.split("perlevel\t").next().unwrap()
-                        .replacen("op stat3\n", "op stat3\top param\top base\n", 1);
+                        .replacen("op stat3\top base\top param\n", "op stat3\top param\top base\n", 1);
                     Ok(format!("{header}item_maxdamage_perlevel\t218\t\t4\tmaxdamage\tsecondary_maxdamage\titem_throw_maxdamage\t3\tlevel\n").into_bytes())
                 }
                 _ => Files("1").read(path),
@@ -669,7 +669,7 @@ mod tests {
             stats: HoverField::Value(HoverStatLists { base: stats(&[(218, 8)]), complete: true, ..Default::default() }),
             ..Default::default()
         };
-        assert!(tables.for_item(entry, &hover).is_none());
+        assert!(tables.for_entry(entry, &hover, None).is_none());
         let (damage, enhanced) = tables.project(hover.base_code.as_deref().unwrap(), &hover, Some(10)).unwrap();
         assert_eq!((damage.one_hand, damage.throw, enhanced), (Some((2, 14)), Some((6, 19)), [false, true]));
     }

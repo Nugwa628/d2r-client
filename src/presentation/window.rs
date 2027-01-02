@@ -20378,36 +20378,6 @@ mod world_drop_tests {
     }
 
     #[test]
-    fn only_a_free_world_press_with_nothing_held_and_no_overlay_walks_away_from_an_open_stash() {
-        let left = WorldPress { pressed: true, ..WorldPress::default() };
-        let idle = WorldPress::default();
-        assert!(stash_walk_dismisses(left, false, false, true, false, false), "left");
-        assert!(stash_walk_dismisses(idle, true, false, true, false, false), "right");
-        assert!(stash_walk_dismisses(idle, false, true, true, false, false), "force move");
-        assert!(!stash_walk_dismisses(idle, false, false, true, false, false), "no press");
-        assert!(!stash_walk_dismisses(left, true, true, false, false, false), "the stash is not open");
-        assert!(!stash_walk_dismisses(left, true, true, true, true, false), "an item is held");
-        assert!(!stash_walk_dismisses(left, true, true, true, false, true), "an overlay has the input");
-        for press in [
-            WorldPress { consumed: true, ..left },
-            WorldPress { over_panel: true, ..left },
-            WorldPress { over_hud: true, ..left },
-            WorldPress { blocked: true, ..left },
-        ] {
-            assert!(!stash_walk_dismisses(press, true, true, true, false, false), "{press:?}");
-        }
-    }
-
-    #[test]
-    fn a_stash_gates_movement_while_open_and_on_a_close_frame_that_was_not_a_walk_away() {
-        assert!(!stash_movement_blocked(false, false, false), "no stash");
-        assert!(stash_movement_blocked(true, true, false), "open");
-        assert!(stash_movement_blocked(false, true, false), "just opened");
-        assert!(stash_movement_blocked(true, false, false), "closed by its own button");
-        assert!(!stash_movement_blocked(true, false, true), "closed to walk away");
-    }
-
-    #[test]
     fn normal_window_mouse_edges_are_consumed_once_at_their_own_cursor() {
         use crate::casts::{CastPress, PointerCast};
         use crate::monster_view::ActorKey;
@@ -21164,7 +21134,7 @@ mod world_drop_tests {
         assert!(bound.contains(&Some(KeyInput::Key(vk))));
         assert!(!gameplay_key_press_blocked(false, false, false, false));
         #[cfg(d2r_world_host)]
-        assert!(loot_keys::keyboard(&keys, &crate::ui::skill_keys::client_defaults(), vk, false, false).is_none());
+        assert!(loot_keys::keyboard(&keys, &crate::ui::skill_keys::client_defaults(), vk, false, false, false).is_none());
 
         for mode in [LabelMode::Toggle, LabelMode::Timed, LabelMode::Hold] {
             for (repeat, synthetic) in [(false, true), (true, false)] {

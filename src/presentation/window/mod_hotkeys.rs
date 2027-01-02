@@ -485,7 +485,7 @@ mod tests {
         use d2r_ui::inventory::Location;
         use std::sync::Arc;
         let item = |id, code: &str, location| ItemView {
-            id, label: code.into(), size: [1, 1], location, art: None, usable: false,
+            id, label: code.into(), size: [1, 1], location, art: None, classic_art: None, usable: false,
             hover: ItemHover { base_code: Some(code.into()), quality: Some(HoverQuality::Rare), ..Default::default() },
         };
         let bag = |column| Location::Bag { column, row: 0 };
@@ -503,7 +503,7 @@ mod tests {
         assert!(still(&shows(Vec::new(), Vec::new()), &ring).is_none());
         // The belt closes up when a potion is drunk.
         let belt = |slot| Snapshot {
-            belt: Some(Arc::new(BeltView { items: vec![BeltItemView { id: 5, slot, label: String::new(), art: None }], tips: vec![item(5, "hp5", bag(0))], ..Default::default() })),
+            belt: Some(Arc::new(BeltView { items: vec![BeltItemView { id: 5, slot, label: String::new(), art: None, classic_art: None }], tips: vec![item(5, "hp5", bag(0))], ..Default::default() })),
             ..Default::default()
         };
         let potion = view::item(&belt(4), 5).unwrap();

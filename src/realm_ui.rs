@@ -4860,7 +4860,7 @@ mod tests {
                 front.screen = Screen::Create;
                 front.busy = false;
                 front.on_create(CreateEvent::Create(NewCharacter {
-                    name: "Willow".into(), class, expansion, hardcore: true, ladder: true,
+                    name: "Willow".into(), class, expansion, rotw: false, hardcore: true, ladder: true,
                 }));
                 let [Cmd::CreateCharacter(sent)] = front.outbox.as_slice() else { panic!("missing create command") };
                 let expected = expansion || matches!(class, 5 | 6);

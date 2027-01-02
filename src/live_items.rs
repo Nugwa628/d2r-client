@@ -6705,7 +6705,7 @@ Odd	odd	1	1	x
                 }).collect(),
                 stop: None, end_bit: Some(64), trailing_bits: Some(0),
             };
-            hover_max_durability(l, &item, &stats, &tail, u8::from(socketed) * 2, 45, current).ok()
+            hover_max_durability(l, &item, &stats, &tail, !socketed, 45, current).ok()
         };
         let runeword = ItemFlags::SOCKETED | ItemFlags::RUNEWORD;
         assert_eq!(max(&mut l, true, 0, 74, &[(Base, 75, 65)]), Some(74), "45 + 45 * 65 / 100");

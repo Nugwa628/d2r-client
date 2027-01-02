@@ -586,7 +586,7 @@ fn dress(snapshot: &mut Snapshot) {
         next += 1;
         let entry = catalog.resolve(&d2r_assets::item_catalog::ItemCode::new(code).unwrap()).unwrap();
         let hover = ItemHover { base_code: Some(code.into()), base_name: entry.display_name.clone(), quality: Some(quality), ..Default::default() };
-        ItemView { id: next, label: label.into(), size: [1, 1], location, art: entry.base_icon.hd.path().map(str::to_owned), usable: false, hover }
+        ItemView { id: next, label: label.into(), size: [1, 1], location, art: entry.base_icon.hd.path().map(str::to_owned), classic_art: None, usable: false, hover }
     };
     use HoverQuality::{Magic, Normal, Rare, Set, Unique};
     let worn = [
@@ -599,7 +599,7 @@ fn dress(snapshot: &mut Snapshot) {
     snapshot.inventory = Some(Arc::new(InventoryView { size: [10, 4], items }));
     snapshot.other_weapons = Arc::new(vec![item("crs", "Call to Arms", Unique, Location::Equipment(11)), item("uit", "Spirit", Unique, Location::Equipment(12))]);
     let potion = item("rvl", "Full Rejuvenation Potion", Normal, Location::Bag { column: 1, row: 0 });
-    let slot = BeltItemView { id: potion.id, slot: 1, label: potion.label.clone(), art: None };
+    let slot = BeltItemView { id: potion.id, slot: 1, label: potion.label.clone(), art: None, classic_art: None };
     snapshot.belt = Some(Arc::new(BeltView { equipped: None, items: vec![slot], tips: vec![potion] }));
     snapshot.hireling = Some(Arc::new(HirelingView { equipment: vec![
         item("7s8", "Infinity", Unique, Location::Equipment(4)), item("xh9", "Crown of Thieves", Unique, Location::Equipment(1)), item("utp", "Fortitude", Unique, Location::Equipment(3)),
@@ -861,7 +861,7 @@ fn drawn(data: &Data, saved: &SavedItem, id: u32) -> crate::presentation::ItemVi
     let base = describe::values(&ext.lists[0]).into_iter().map(|s| HoverStat { id: s.id, param: s.param, value: s.value }).collect();
     let filled = saved.socketed.len() as u8;
     ItemView {
-        id, label: words.name, size: [1, 1], art: None, usable: false,
+        id, label: words.name, size: [1, 1], art: None, classic_art: None, usable: false,
         location: d2r_ui::inventory::Location::Bag { column: saved.item.x as u8, row: saved.item.y as u8 },
         hover: ItemHover {
             base_code: Some(saved.item.code_str()), base_name: Some(words.base), quality: Some(quality), item_level: Some(ext.ilvl as u8), ethereal: Some(false),

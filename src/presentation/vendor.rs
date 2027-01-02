@@ -1240,7 +1240,7 @@ mod tests {
                     tab: 3, price: None,
                     item: ItemView {
                         id: 5, label: "Stock".into(), size: [1, 1],
-                        location: Location::Bag { column: 0, row: 0 }, art: None,
+                        location: Location::Bag { column: 0, row: 0 }, art: None, classic_art: None,
                         usable: false, hover: Default::default(),
                     },
                 });

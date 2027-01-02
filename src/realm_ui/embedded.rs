@@ -1412,7 +1412,7 @@ mod logon_failure_return_tests {
                         outcome,
                     );
                     if let Some(msg) = notice {
-                        front.notice = Some(Modal::message(msg));
+                        front.notice = Some(crate::realm_ui::Modal::message(msg));
                     }
                     assert!(window_session.event(session_id, Event::NetworkDrained).complete.is_none());
                     assert_eq!(window_session.phase(), Phase::Draining);
@@ -1430,7 +1430,7 @@ mod logon_failure_return_tests {
                         outcome,
                     );
                     if let Some(msg) = notice {
-                        front.notice = Some(Modal::message(msg));
+                        front.notice = Some(crate::realm_ui::Modal::message(msg));
                     }
                     assert!(window_session.event(session_id, Event::NetworkDrained).complete.is_none());
                     assert_eq!(window_session.phase(), Phase::Draining);
@@ -1550,7 +1550,7 @@ mod logon_failure_return_tests {
                     outcome,
                 );
                 if let Some(msg) = notice {
-                    front.notice = Some(Modal::message(msg));
+                    front.notice = Some(crate::realm_ui::Modal::message(msg));
                 }
                 assert!(window_session.event(session_id, Event::NetworkDrained).complete.is_none());
                 assert!(flow.poll_never_attached(&mut lease).unwrap());
@@ -1567,7 +1567,7 @@ mod logon_failure_return_tests {
                     outcome,
                 );
                 if let Some(msg) = notice {
-                    front.notice = Some(Modal::message(msg));
+                    front.notice = Some(crate::realm_ui::Modal::message(msg));
                 }
                 assert!(window_session.event(session_id, Event::NetworkDrained).complete.is_none());
                 flow.stage_closed(&mut lease, released_surface, &stage_receipt).unwrap();

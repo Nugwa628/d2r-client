@@ -426,7 +426,7 @@ mod tests {
         let show = |rings: &[(u32, u8)]| {
             time.set(time.get() + Duration::from_secs(1));
             let ring = |&(id, column): &(u32, u8)| ItemView {
-                id, label: "Ring".into(), size: [1, 1], location: Location::Bag { column, row: 0 }, art: None, usable: false,
+                id, label: "Ring".into(), size: [1, 1], location: Location::Bag { column, row: 0 }, art: None, classic_art: None, usable: false,
                 hover: ItemHover { base_code: Some("rin".into()), quality: Some(HoverQuality::Rare), ..Default::default() },
             };
             let mut s = Snapshot { inventory: Some(Arc::new(InventoryView { size: [10, 4], items: rings.iter().map(ring).collect() })), ..Default::default() };
@@ -476,7 +476,7 @@ mod tests {
         use crate::presentation::{HoverField, InventoryView, ItemHover, ItemView};
         use d2r_ui::inventory::Location;
         let item = |id, code: &str, quality, level, column| ItemView {
-            id, label: "Ring".into(), size: [1, 1], location: Location::Bag { column, row: 0 }, art: None, usable: false,
+            id, label: "Ring".into(), size: [1, 1], location: Location::Bag { column, row: 0 }, art: None, classic_art: None, usable: false,
             hover: ItemHover { base_code: Some(code.into()), quality, item_level: level, ..Default::default() },
         };
         let first = item(7, "rin", Some(Rare), Some(60), 0);
